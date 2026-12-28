@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::{BranchDiff, RowSample, WireQueryResult};
+use crate::{BranchDiff, RowSample, SchemaDiffSql, WireQueryResult};
 
 /// Most bytes of a result, counted by [`cost`]. The rest of an answer of 32 KB is for its frame.
 pub const BUDGET: usize = 31 << 10;
@@ -194,6 +194,61 @@ pub fn diff_reply(mut diff: BranchDiff, budget: usize, hint: &str) -> Value {
     reply
 }
 
+/// Runnable SQL diff bounded to stay under `budget` (32 KB MCP response cap).
+pub fn diff_sql_reply(mut diff: SchemaDiffSql, budget: usize, hint: &str) -> Value {
+    let whole = json!(diff);
+    if cost(&whole) <= budget {
+        return whole;
+    }
+    let total = diff.statements.len();
+    let all = std::mem::take(&mut diff.statements);
+    diff.sql.clear();
+    // Cap long individual warnings first so warnings cannot blow past `budget`.
+    for w in &mut diff.warnings {
+        *w = cut(std::mem::take(w), MAX_TEXT / 4);
+    }
+    let mut reply = json!(diff);
+    reply["truncated"] = json!(true);
+    reply["statements_total"] = json!(total);
+    reply["hint"] = json!(hint);
+    // Reserve at least half the budget for statements if warnings are large.
+    if cost(&reply) > budget / 2 {
+        fit(&mut reply, budget / 2, hint);
+    }
+    let mut kept: Vec<String> = Vec::new();
+    for stmt in all {
+        let mut candidate = reply.clone();
+        let mut next = kept.clone();
+        next.push(stmt.clone());
+        candidate["sql"] = json!(next.join("\n\n"));
+        candidate["statements"] = json!(next);
+        if cost(&candidate) <= budget {
+            kept = next;
+        } else {
+            if kept.is_empty() {
+                // Even a single statement exceeds the budget: keep a truncated prefix of it.
+                let mut max_len = MAX_TEXT;
+                while max_len >= 32 {
+                    let cut_stmt = cut(stmt.clone(), max_len);
+                    let mut c = reply.clone();
+                    c["sql"] = json!(cut_stmt);
+                    c["statements"] = json!([cut_stmt]);
+                    if cost(&c) <= budget {
+                        kept.push(cut_stmt);
+                        break;
+                    }
+                    max_len /= 2;
+                }
+            }
+            break;
+        }
+    }
+    reply["sql"] = json!(kept.join("\n\n"));
+    reply["statements"] = json!(kept);
+    fit(&mut reply, budget, hint);
+    reply
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +388,51 @@ mod tests {
             "{shown}"
         );
         assert!(!one["tables"][0]["samples"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn large_sql_diff_stays_within_budget() {
+        let make = |n: usize, body: usize| {
+            let statements: Vec<String> = (0..n)
+                .map(|i| format!("CREATE TABLE t{i} (x TEXT DEFAULT '{}');", "a".repeat(body)))
+                .collect();
+            let sql = statements.join("\n\n");
+            SchemaDiffSql {
+                branch: "feat".into(),
+                base: "main".into(),
+                branch_commit: 2,
+                base_commit: 1,
+                three_way: true,
+                identical: false,
+                statements,
+                sql,
+                warnings: Vec::new(),
+            }
+        };
+        let small = diff_sql_reply(make(2, 10), BUDGET, "more");
+        assert!(small.get("truncated").is_none());
+        assert_eq!(small["statements"].as_array().unwrap().len(), 2);
+
+        for (n, body) in [(200, 200), (1, 40_000)] {
+            let reply = diff_sql_reply(make(n, body), BUDGET, "more");
+            assert!(cost(&reply) <= BUDGET, "{n} x {body}: {}", cost(&reply));
+            assert_eq!(reply["truncated"], true);
+            assert_eq!(reply["statements_total"], n);
+            assert_eq!(reply["hint"], "more");
+            assert!(!reply["statements"].as_array().unwrap().is_empty());
+        }
+
+        // Huge warnings must also be bounded under `BUDGET`.
+        let mut noisy = make(3, 50);
+        noisy.warnings = (0..200)
+            .map(|i| format!("warning {i}: {}", "w".repeat(200)))
+            .collect();
+        let reply = diff_sql_reply(noisy, BUDGET, "more");
+        assert!(
+            cost(&reply) <= BUDGET,
+            "warnings blew budget: {}",
+            cost(&reply)
+        );
+        assert_eq!(reply["truncated"], true);
     }
 }

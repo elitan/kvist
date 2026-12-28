@@ -26,7 +26,7 @@ pub use args::{
     Action, Command, DEFAULT_DRAIN_TIMEOUT, DRAIN_TIMEOUT_VAR, MAX_BRANCH_BYTES_VAR, ServeOptions,
     USAGE, parse_args, parse_drain_timeout, parse_max_branch_bytes, parse_ttl,
 };
-pub use exec::ExecOptions;
+pub use exec::{ChildCommand, ExecOptions};
 pub use git::git_branch_slug;
 pub use import::{ImportOptions, ImportTarget};
 pub use local::Local;
@@ -34,7 +34,7 @@ pub use remote::Remote;
 pub use sync::SyncOptions;
 pub use verify::{VerifyReport, run_verify, verify_dir};
 
-use crate::{BranchDiff, Change, PgError, RowSample, WireQueryResult};
+use crate::{BranchDiff, Change, PgError, RowSample, SchemaDiffSql, WireQueryResult};
 
 /// Which server to manage.
 #[derive(Clone)]
@@ -162,6 +162,16 @@ pub trait Backend: Send {
         base: Option<&str>,
         samples: Option<usize>,
     ) -> Result<BranchDiff, String>;
+    /// Runnable PostgreSQL DDL for schema changes on `name` compared to `base`
+    /// (3-way from `merge_base` by default, or 2-way when `two_way` is true).
+    fn diff_sql(
+        &self,
+        _name: &str,
+        _base: Option<&str>,
+        _two_way: bool,
+    ) -> Result<SchemaDiffSql, String> {
+        Err("branch diff --sql is not supported by this backend".into())
+    }
     /// Run SQL. With `read_only`, refuse anything but plain reads.
     fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, PgError>;
 
@@ -209,13 +219,50 @@ pub fn run_branch(
         Action::Diff {
             name,
             base,
+            samples: _,
+            sql: true,
+            two_way,
+        } => {
+            let diff = backend.diff_sql(name, base.as_deref(), *two_way)?;
+            if json {
+                writeln!(out, "{}", json!(diff)).map_err(|e| e.to_string())?;
+            } else {
+                for warning in &diff.warnings {
+                    eprintln!("Warning: {warning}");
+                }
+                if !diff.sql.is_empty() {
+                    writeln!(out, "{}", diff.sql).map_err(|e| e.to_string())?;
+                }
+            }
+            return Ok(0);
+        }
+        Action::Diff {
+            name,
+            base,
             samples,
+            sql: false,
+            two_way: _,
         } => {
             let diff = backend.diff(name, base.as_deref(), *samples)?;
             let text = describe_diff(&diff);
             (json!(diff), text)
         }
-        Action::Reset { name, from } => {
+        Action::Reset {
+            name,
+            from,
+            exec: Some(command),
+        } => {
+            let report = exec::reset_and_exec(backend, name, from.as_deref(), command, json)?;
+            if json {
+                writeln!(out, "{}", json!(report)).map_err(|e| e.to_string())?;
+            }
+            return Ok(report.exit_code);
+        }
+        Action::Reset {
+            name,
+            from,
+            exec: None,
+        } => {
             let branch = backend.reset(name, from.as_deref())?;
             let from = from.as_deref().or(branch.parent.as_deref());
             let text = format!("Reset {} to {}", branch.name, from.unwrap_or("main"));

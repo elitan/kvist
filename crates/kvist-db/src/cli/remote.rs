@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{Backend, Branch, rfc3339, without_secrets};
 use crate::http;
-use crate::{BranchDiff, PgError, WireQueryResult};
+use crate::{BranchDiff, PgError, SchemaDiffSql, WireQueryResult};
 
 /// Longer than the server's own limit for a query.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -350,6 +350,15 @@ impl Backend for Remote {
         let query: Vec<String> = base.into_iter().chain(samples).collect();
         let path = self.one(name, "/diff?") + &query.join("&");
         Ok(self.call("GET", &path, None)?)
+    }
+
+    fn diff_sql(
+        &self,
+        _name: &str,
+        _base: Option<&str>,
+        _two_way: bool,
+    ) -> Result<SchemaDiffSql, String> {
+        Err("branch diff --sql is currently supported on local kvistdb servers only".into())
     }
 
     fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, PgError> {

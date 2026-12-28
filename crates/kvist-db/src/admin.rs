@@ -21,7 +21,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use kvist_core::naming::normalize_slug;
 use kvist_sql::types::parse_as_of_timestamp_ms;
-use kvist_sql::{DiffOptions, branch_diff};
+use kvist_sql::{DiffBaseMode, DiffOptions, branch_diff, branch_diff_sql};
 use kvist_store::{BranchInfo, CommitId, KvistStore, StoreError};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -107,6 +107,14 @@ pub enum BranchCommand {
         name: String,
         base: String,
         samples: Option<usize>,
+    },
+    /// Runnable PostgreSQL DDL for schema changes on `name` compared to `base`
+    /// (3-way from `merge_base` by default, or 2-way when `two_way` is true).
+    DiffSql {
+        name: String,
+        base: String,
+        #[serde(default)]
+        two_way: bool,
     },
 }
 
@@ -829,6 +837,20 @@ impl AdminServer {
                 let (name, base) = (self.find(name), self.find(base));
                 let diff = DiffOptions::with_samples(samples)
                     .and_then(|options| branch_diff(&self.store, &base, &name, options));
+                to_value(&diff.map_err(|e| e.to_string())?)
+            }
+            BranchCommand::DiffSql {
+                name,
+                base,
+                two_way,
+            } => {
+                let (name, base) = (self.find(name), self.find(base));
+                let mode = if two_way {
+                    DiffBaseMode::TwoWay
+                } else {
+                    DiffBaseMode::ThreeWay
+                };
+                let diff = branch_diff_sql(&self.store, &base, &name, mode);
                 to_value(&diff.map_err(|e| e.to_string())?)
             }
         }

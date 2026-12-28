@@ -9,7 +9,10 @@ use serde::de::DeserializeOwned;
 
 use super::{Backend, Branch, rfc3339};
 use crate::admin::{BranchCommand, BranchDetails, BranchEntry, send_command};
-use crate::{BranchDiff, PgError, WireQueryResult, check_syntax, execute_sql_url, is_mutating_sql};
+use crate::{
+    BranchDiff, PgError, SchemaDiffSql, WireQueryResult, check_syntax, execute_sql_url,
+    is_mutating_sql,
+};
 
 const MAIN: &str = "main";
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -136,6 +139,19 @@ impl Backend for Local {
             name: name.into(),
             base: base.unwrap_or(MAIN).into(),
             samples,
+        })
+    }
+
+    fn diff_sql(
+        &self,
+        name: &str,
+        base: Option<&str>,
+        two_way: bool,
+    ) -> Result<SchemaDiffSql, String> {
+        self.send(&BranchCommand::DiffSql {
+            name: name.into(),
+            base: base.unwrap_or(MAIN).into(),
+            two_way,
         })
     }
 

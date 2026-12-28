@@ -4,7 +4,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 #![deny(clippy::unreachable)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -15,18 +15,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use ts_rs::TS;
 
-use crate::ast::{ColumnDef, Identity};
+use crate::ast::{
+    ColumnDef, Expr, FunctionArg, FunctionArgMode, FunctionKind, FunctionReturns, FunctionType,
+    Identity, ParallelSafety, Query, SelectItem, SetExpr, Volatility,
+};
 use crate::catalog::*;
 use crate::composite::CompositeSchema;
 use crate::deparse::{format_view_sql, has_default};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::{RowEnv, eval_expr, pg_quote_ident};
 use crate::executor::{
-    coerce_column_value, find_mutable_call, function_definition, trigger_definition,
+    coerce_column_value, default_expr_name, find_mutable_call, function_definition,
+    trigger_definition,
 };
 use crate::extensions::{InstalledExtension, PREFIX_CAT_EXTENSION, implicit_extension};
 use crate::pg_catalog::{col_default_sql, format_index_def, resolve_constraints, shown_expr};
-use crate::types::Value;
+use crate::types::{DataType, Value};
 
 /// The most rows of each table that a caller can ask to see.
 pub const MAX_SAMPLES: usize = 100;
@@ -1417,4 +1421,3236 @@ fn shorten(cells: &mut Cells, other: &Cells) {
         }
         *text = short;
     }
+}
+
+// ---- Executable SQL Schema Diff (3-way merge_base + dependency-ordered DDL)
+
+/// How [`branch_diff_sql`] selects the base snapshot to diff against.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffBaseMode {
+    /// Diff `branch` against `merge_base(base, branch)` when a common ancestor exists,
+    /// falling back to `base` head otherwise. Emits only what `branch` changed since forking.
+    #[default]
+    ThreeWay,
+    /// Diff `branch` directly against `base` head.
+    TwoWay,
+}
+
+/// Runnable PostgreSQL DDL generated from comparing two branch states.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaDiffSql {
+    pub branch: String,
+    pub base: String,
+    /// Commit on `branch` being diffed.
+    pub branch_commit: u64,
+    /// Commit used as the old side (`merge_base(base, branch)` in 3-way mode, or `base` head).
+    pub base_commit: u64,
+    /// True when `base_commit` came from `merge_base(base, branch)`.
+    pub three_way: bool,
+    /// True when no DDL statements need to be emitted.
+    pub identical: bool,
+    /// Ordered, standalone PostgreSQL DDL statements (each ending with `;`).
+    pub statements: Vec<String>,
+    /// All statements joined by `\n\n` (empty when `statements` is empty).
+    pub sql: String,
+    /// Non-fatal notes (for example, changes in non-default databases or fallback notices).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// A schema-qualified object name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct QualifiedName {
+    pub schema: String,
+    pub name: String,
+}
+
+impl QualifiedName {
+    pub fn new(schema: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            schema: schema.into(),
+            name: name.into(),
+        }
+    }
+
+    /// Format as SQL identifier, omitting `public.` and quoting when needed.
+    pub fn to_sql(&self) -> String {
+        qual_name(&self.schema, &self.name)
+    }
+}
+
+/// Format `schema.name`, omitting `public.` and quoting identifiers when required.
+fn qual_name(schema: &str, name: &str) -> String {
+    if schema.is_empty() || schema.eq_ignore_ascii_case("public") {
+        pg_quote_ident(name)
+    } else {
+        format!("{}.{}", pg_quote_ident(schema), pg_quote_ident(name))
+    }
+}
+
+/// An extension to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionDiff {
+    pub name: String,
+    pub schema: String,
+}
+
+/// An enum type to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDiff {
+    pub name: QualifiedName,
+    pub variants: Vec<String>,
+}
+
+/// One alteration step on an existing enum type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnumAlterOp {
+    AddValue {
+        value: String,
+        before: Option<String>,
+    },
+    RenameValue {
+        from: String,
+        to: String,
+    },
+}
+
+/// A live table column that temporarily casts to `text` while its enum type is recreated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumRecreateColumn {
+    pub table: QualifiedName,
+    pub column: String,
+    pub is_array: bool,
+    pub drop_old_default: bool,
+    pub restore_type_sql: Option<String>,
+    pub restore_default: Option<String>,
+}
+
+/// A modification to an existing enum type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumModification {
+    pub name: QualifiedName,
+    pub ops: Vec<EnumAlterOp>,
+    /// When the enum cannot be evolved with `ALTER TYPE` (e.g. labels removed/reordered),
+    /// contains the full target variant list for drop+recreate.
+    pub recreate_variants: Option<Vec<String>>,
+    /// Existing columns that reference this enum and must be cast through `text` around recreation.
+    pub recreate_columns: Vec<EnumRecreateColumn>,
+}
+
+/// A composite type field definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositeFieldDiff {
+    pub name: String,
+    pub type_sql: String,
+    /// Referenced composite type name (if any) for dependency sorting.
+    pub referenced_type: Option<QualifiedName>,
+}
+
+/// A composite type to create or recreate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositeDiff {
+    pub name: QualifiedName,
+    pub fields: Vec<CompositeFieldDiff>,
+}
+
+/// A sequence to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequenceDiff {
+    pub name: QualifiedName,
+    pub data_type: String,
+    pub start: i64,
+    pub increment: i64,
+    pub min_value: i64,
+    pub max_value: i64,
+    pub cache: i64,
+    pub cycle: bool,
+    pub owner: Option<(QualifiedName, String)>,
+}
+
+/// Ownership change for a sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SequenceOwnerChange {
+    Unchanged,
+    Detach,
+    Attach {
+        table: QualifiedName,
+        column: String,
+    },
+}
+
+/// A modification to an existing sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequenceModification {
+    pub old_name: QualifiedName,
+    pub new_name: QualifiedName,
+    pub alter_clauses: Vec<String>,
+    pub owner_change: SequenceOwnerChange,
+}
+
+/// A named table constraint (`p`, `u`, `c`, `f`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstraintDiff {
+    pub name: String,
+    /// `"p"`, `"u"`, `"c"`, or `"f"`.
+    pub kind: String,
+    pub definition: String,
+    /// For foreign keys: referenced table.
+    pub ref_table: Option<QualifiedName>,
+    pub validated: bool,
+}
+
+/// A non-constraint index definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDiff {
+    pub name: QualifiedName,
+    pub create_sql: String,
+}
+
+/// A trigger definition attached to a table or view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerDiff {
+    pub name: String,
+    pub create_sql: String,
+    pub enabled: bool,
+    pub referenced_columns: Vec<String>,
+}
+
+/// A trigger enabled/disabled state toggle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerStateDiff {
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// A new table to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableCreateDiff {
+    pub name: QualifiedName,
+    pub columns: Vec<String>,
+    pub inline_constraints: Vec<ConstraintDiff>,
+    pub foreign_keys: Vec<ConstraintDiff>,
+    pub indexes: Vec<IndexDiff>,
+    pub triggers: Vec<TriggerDiff>,
+}
+
+/// A column-level alteration on an existing table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnAlterDiff {
+    pub name: String,
+    pub drop_and_readd_sql: Option<String>,
+    pub drop_expression: bool,
+    pub drop_identity: bool,
+    pub drop_default_before_type: bool,
+    pub alter_type: Option<String>,
+    pub set_expression: Option<String>,
+    pub add_identity: Option<Identity>,
+    pub add_identity_options: String,
+    pub set_identity: Option<Identity>,
+    pub set_default: Option<String>,
+    pub drop_default: bool,
+    pub set_not_null: Option<bool>,
+}
+
+/// Modifications to an existing table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableAlterDiff {
+    pub old_name: QualifiedName,
+    pub new_name: QualifiedName,
+    pub drop_triggers: Vec<String>,
+    pub drop_foreign_keys: Vec<String>,
+    pub drop_indexes: Vec<QualifiedName>,
+    pub drop_constraints: Vec<String>,
+    pub rename_columns: Vec<(String, String)>,
+    pub drop_columns: Vec<String>,
+    pub alter_columns: Vec<ColumnAlterDiff>,
+    pub add_columns: Vec<String>,
+    pub add_generated_columns: Vec<String>,
+    pub add_constraints: Vec<ConstraintDiff>,
+    pub validate_constraints: Vec<String>,
+    pub add_foreign_keys: Vec<ConstraintDiff>,
+    pub add_indexes: Vec<IndexDiff>,
+    pub add_triggers: Vec<TriggerDiff>,
+    pub trigger_states: Vec<TriggerStateDiff>,
+}
+
+/// A table to drop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableDropDiff {
+    pub name: QualifiedName,
+    /// Tables this dropped table had foreign keys to (for child-before-parent drop order).
+    pub fk_targets: Vec<QualifiedName>,
+}
+
+/// A view to create or replace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewDiff {
+    pub name: QualifiedName,
+    pub query_sql: String,
+    pub reads: Vec<QualifiedName>,
+    pub triggers: Vec<TriggerDiff>,
+}
+
+/// Modifications to an existing view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewModification {
+    pub name: QualifiedName,
+    pub query_changed: bool,
+    pub must_drop_first: bool,
+    pub query_sql: String,
+    pub old_reads: Vec<QualifiedName>,
+    pub new_reads: Vec<QualifiedName>,
+    pub drop_triggers: Vec<String>,
+    pub add_triggers: Vec<TriggerDiff>,
+    pub trigger_states: Vec<TriggerStateDiff>,
+}
+
+/// A view to drop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewDropDiff {
+    pub name: QualifiedName,
+    pub reads: Vec<QualifiedName>,
+}
+
+/// A function or procedure to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionDiff {
+    pub name: QualifiedName,
+    pub signature_key: String,
+    pub create_sql: String,
+    /// True when the function's parameter/return types reference a newly added table or view,
+    /// so it must be created after tables rather than before tables/indexes.
+    pub depends_on_new_relation: bool,
+}
+
+/// A function or procedure to drop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionDropDiff {
+    pub kind: FunctionKind,
+    pub name: QualifiedName,
+    pub input_types: Vec<String>,
+    /// True when the function's parameter/return types reference a dropped table/view/enum/composite
+    /// and must be dropped before those objects are dropped.
+    pub drop_before_relations: bool,
+}
+
+/// A modified function or procedure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionModification {
+    pub drop_first: Option<FunctionDropDiff>,
+    pub create_sql: String,
+    pub signature_key: String,
+}
+
+/// Structured schema differences between two snapshots of a single database.
+/// Pass to [`render_schema_diff_sql`] to emit dependency-ordered PostgreSQL DDL.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchemaDiff {
+    pub schemas_added: Vec<String>,
+    pub schemas_removed: Vec<String>,
+    pub extensions_added: Vec<ExtensionDiff>,
+    pub extensions_removed: Vec<String>,
+    pub enums_added: Vec<EnumDiff>,
+    pub enums_modified: Vec<EnumModification>,
+    pub enums_removed: Vec<QualifiedName>,
+    pub composites_renamed: Vec<(QualifiedName, String)>,
+    pub composites_added: Vec<CompositeDiff>,
+    pub composites_modified: Vec<CompositeDiff>,
+    pub composites_removed: Vec<CompositeDiff>,
+    pub sequences_added: Vec<SequenceDiff>,
+    pub sequences_modified: Vec<SequenceModification>,
+    pub sequences_removed: Vec<QualifiedName>,
+    pub tables_added: Vec<TableCreateDiff>,
+    pub tables_modified: Vec<TableAlterDiff>,
+    pub tables_removed: Vec<TableDropDiff>,
+    pub views_added: Vec<ViewDiff>,
+    pub views_modified: Vec<ViewModification>,
+    pub views_removed: Vec<ViewDropDiff>,
+    pub functions_added: Vec<FunctionDiff>,
+    pub functions_modified: Vec<FunctionModification>,
+    pub functions_removed: Vec<FunctionDropDiff>,
+    pub warnings: Vec<String>,
+}
+
+impl SchemaDiff {
+    pub fn is_empty(&self) -> bool {
+        self.schemas_added.is_empty()
+            && self.schemas_removed.is_empty()
+            && self.extensions_added.is_empty()
+            && self.extensions_removed.is_empty()
+            && self.enums_added.is_empty()
+            && self.enums_modified.is_empty()
+            && self.enums_removed.is_empty()
+            && self.composites_renamed.is_empty()
+            && self.composites_added.is_empty()
+            && self.composites_modified.is_empty()
+            && self.composites_removed.is_empty()
+            && self.sequences_added.is_empty()
+            && self.sequences_modified.is_empty()
+            && self.sequences_removed.is_empty()
+            && self.tables_added.is_empty()
+            && self.tables_modified.is_empty()
+            && self.tables_removed.is_empty()
+            && self.views_added.is_empty()
+            && self.views_modified.is_empty()
+            && self.views_removed.is_empty()
+            && self.functions_added.is_empty()
+            && self.functions_modified.is_empty()
+            && self.functions_removed.is_empty()
+    }
+}
+
+/// Generate runnable, dependency-ordered PostgreSQL DDL for the schema changes on `branch`
+/// compared to `base` (in the default `"postgres"` database).
+///
+/// With [`DiffBaseMode::ThreeWay`] (the default), compares `branch` against
+/// `store.merge_base(base, branch)` when a common ancestor is available, falling back to `base`
+/// head otherwise. This ensures newer migrations on `base` do not produce spurious `DROP`
+/// statements.
+pub fn branch_diff_sql(
+    store: &KvistStore,
+    base: &str,
+    branch: &str,
+    mode: DiffBaseMode,
+) -> SqlResult<SchemaDiffSql> {
+    with_stack(JSON_STACK, || {
+        branch_diff_sql_in_database(store, base, branch, "postgres", mode)
+    })?
+}
+
+/// Same as [`branch_diff_sql`], scoped to a specific database name.
+pub fn branch_diff_sql_in_database(
+    store: &KvistStore,
+    base: &str,
+    branch: &str,
+    database: &str,
+    mode: DiffBaseMode,
+) -> SqlResult<SchemaDiffSql> {
+    let base_snap = store.read_branch(base)?;
+    let branch_snap = store.read_branch(branch)?;
+    let mut warnings = Vec::new();
+    let (old_snap, three_way) = match mode {
+        DiffBaseMode::ThreeWay => match store.merge_base(base, branch) {
+            Ok(lca) => match store.read_commit(lca) {
+                Ok(snap) => (snap, true),
+                Err(_) => {
+                    warnings.push(format!(
+                        "common ancestor commit {} is no longer retained; falling back to 2-way diff against {base}",
+                        lca.0
+                    ));
+                    (base_snap, false)
+                }
+            },
+            Err(_) => {
+                warnings.push(format!(
+                    "no common ancestor between {base} and {branch}; falling back to 2-way diff against {base}"
+                ));
+                (base_snap, false)
+            }
+        },
+        DiffBaseMode::TwoWay => (base_snap, false),
+    };
+
+    let target_prefix = db_namespace_prefix(database);
+    let mut diff = if old_snap.root_page() == branch_snap.root_page() {
+        SchemaDiff::default()
+    } else {
+        // Warn if other databases also have schema changes not covered by single-database SQL.
+        let mut all_prefixes = BTreeSet::from([Vec::new()]);
+        database_prefixes(&old_snap, &mut all_prefixes)?;
+        database_prefixes(&branch_snap, &mut all_prefixes)?;
+        for prefix in &all_prefixes {
+            if *prefix == target_prefix {
+                continue;
+            }
+            if has_catalog_changes(store, &old_snap, &branch_snap, prefix)? {
+                warnings.push(format!(
+                    "schema changes in database '{}' are omitted from single-database SQL output",
+                    database_name(prefix)
+                ));
+            }
+        }
+        compute_schema_diff(store, &old_snap, &branch_snap, &target_prefix)?
+    };
+    warnings.append(&mut diff.warnings);
+    let statements = render_schema_diff_sql(&diff);
+    let sql = statements.join("\n\n");
+    Ok(SchemaDiffSql {
+        branch: branch.into(),
+        base: base.into(),
+        branch_commit: branch_snap.commit_id().0,
+        base_commit: old_snap.commit_id().0,
+        three_way,
+        identical: statements.is_empty(),
+        statements,
+        sql,
+        warnings,
+    })
+}
+
+fn has_catalog_changes(
+    store: &KvistStore,
+    old: &ReadSnapshot,
+    new: &ReadSnapshot,
+    prefix: &[u8],
+) -> SqlResult<bool> {
+    for entry in CatalogPrefix::ALL {
+        let kind = match entry {
+            CatalogPrefix::Object(CatalogKind::Database)
+            | CatalogPrefix::Meta
+            | CatalogPrefix::SeqCounter => continue,
+            CatalogPrefix::Object(kind) => kind.prefix(),
+        };
+        let start = [prefix, kind].concat();
+        let end = next_prefix(&start);
+        let range = DiffRange {
+            start: Some(&start),
+            end: end.as_deref(),
+        };
+        let mut differs = false;
+        store.for_each_difference(old, new, range, |_| {
+            differs = true;
+            Ok::<_, SqlError>(false)
+        })?;
+        if differs {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Compute a structured [`SchemaDiff`] between `old` and `new` snapshots for the database at
+/// `db_prefix` (empty slice for `"postgres"`).
+pub fn compute_schema_diff(
+    store: &KvistStore,
+    old: &ReadSnapshot,
+    new: &ReadSnapshot,
+    db_prefix: &[u8],
+) -> SqlResult<SchemaDiff> {
+    let old_side = Side::new(old, db_prefix)?;
+    let new_side = Side::new(new, db_prefix)?;
+    let mut diff = SchemaDiff::default();
+
+    let start = [db_prefix, b"\x01cat/"].concat();
+    let end = next_prefix(&start);
+    let range = DiffRange {
+        start: Some(&start),
+        end: end.as_deref(),
+    };
+
+    let mut raw_schemas: Vec<(Option<SchemaMeta>, Option<SchemaMeta>)> = Vec::new();
+    let mut raw_extensions: Vec<(Option<InstalledExtension>, Option<InstalledExtension>)> =
+        Vec::new();
+    let mut raw_enums: Vec<(Option<EnumSchema>, Option<EnumSchema>)> = Vec::new();
+    let mut raw_composites: Vec<(Option<CompositeSchema>, Option<CompositeSchema>)> = Vec::new();
+    let mut raw_sequences: Vec<(Option<SequenceSchema>, Option<SequenceSchema>)> = Vec::new();
+    let mut raw_tables: Vec<(Option<TableSchema>, Option<TableSchema>)> = Vec::new();
+    let mut raw_views: Vec<(Option<ViewSchema>, Option<ViewSchema>)> = Vec::new();
+    let mut raw_functions: Vec<(Option<FunctionSchema>, Option<FunctionSchema>)> = Vec::new();
+
+    for entry in store.diff_snapshots(old, new, range)?.0 {
+        let (key, old_raw, new_raw) = match entry {
+            DiffEntry::Added { key, value } => (key, None, Some(value)),
+            DiffEntry::Removed { key, old_value } => (key, Some(old_value), None),
+            DiffEntry::Modified {
+                key,
+                old_value,
+                new_value,
+            } => (key, Some(old_value), Some(new_value)),
+        };
+        let key = &key[db_prefix.len()..];
+        let Some((CatalogPrefix::Object(kind), suffix)) = CatalogPrefix::classify(key) else {
+            continue;
+        };
+        match kind {
+            CatalogKind::Database => continue,
+            CatalogKind::Schema => {
+                let o = old_raw
+                    .as_deref()
+                    .map(from_json::<SchemaMeta>)
+                    .transpose()?;
+                let n = new_raw
+                    .as_deref()
+                    .map(from_json::<SchemaMeta>)
+                    .transpose()?;
+                raw_schemas.push((o, n));
+            }
+            CatalogKind::Extension => {
+                let name = String::from_utf8_lossy(suffix);
+                let decode_ext = |raw: Option<&[u8]>| -> SqlResult<Option<InstalledExtension>> {
+                    let ext = match raw {
+                        Some(raw) => Some(from_json::<InstalledExtension>(raw)?),
+                        None => implicit_extension(&name),
+                    };
+                    Ok(ext.filter(|e| !e.dropped))
+                };
+                raw_extensions.push((
+                    decode_ext(old_raw.as_deref())?,
+                    decode_ext(new_raw.as_deref())?,
+                ));
+            }
+            CatalogKind::Enum => {
+                let o = old_raw
+                    .as_deref()
+                    .map(from_json::<EnumSchema>)
+                    .transpose()?;
+                let n = new_raw
+                    .as_deref()
+                    .map(from_json::<EnumSchema>)
+                    .transpose()?;
+                raw_enums.push((o, n));
+            }
+            CatalogKind::Composite => {
+                let o = old_raw
+                    .as_deref()
+                    .map(from_json::<CompositeSchema>)
+                    .transpose()?;
+                let n = new_raw
+                    .as_deref()
+                    .map(from_json::<CompositeSchema>)
+                    .transpose()?;
+                raw_composites.push((o, n));
+            }
+            CatalogKind::Sequence => {
+                let o = old_raw
+                    .as_deref()
+                    .map(from_json::<SequenceSchema>)
+                    .transpose()?;
+                let n = new_raw
+                    .as_deref()
+                    .map(from_json::<SequenceSchema>)
+                    .transpose()?;
+                raw_sequences.push((o, n));
+            }
+            CatalogKind::Table => {
+                let decode_tbl = |raw: Option<&[u8]>| -> SqlResult<Option<TableSchema>> {
+                    raw.map(|r| {
+                        let mut t = read_table(r)?;
+                        t.fill_names();
+                        sort_parts(&mut t);
+                        Ok(t)
+                    })
+                    .transpose()
+                };
+                raw_tables.push((
+                    decode_tbl(old_raw.as_deref())?,
+                    decode_tbl(new_raw.as_deref())?,
+                ));
+            }
+            CatalogKind::View => {
+                let decode_view = |raw: Option<&[u8]>| -> SqlResult<Option<ViewSchema>> {
+                    raw.map(|r| {
+                        let mut v: ViewSchema = from_json(r)?;
+                        v.triggers.sort_by(|a, b| a.name.cmp(&b.name));
+                        Ok(v)
+                    })
+                    .transpose()
+                };
+                raw_views.push((
+                    decode_view(old_raw.as_deref())?,
+                    decode_view(new_raw.as_deref())?,
+                ));
+            }
+            CatalogKind::Function => {
+                let o = old_raw
+                    .as_deref()
+                    .map(from_json::<FunctionSchema>)
+                    .transpose()?;
+                let n = new_raw
+                    .as_deref()
+                    .map(from_json::<FunctionSchema>)
+                    .transpose()?;
+                raw_functions.push((o, n));
+            }
+        }
+    }
+
+    // Join renamed tables and sequences by catalog id.
+    join_by_id(&mut raw_tables, |t| t.id);
+    join_by_id(&mut raw_sequences, |s| s.id);
+    join_by_id(&mut raw_composites, |c| c.id);
+
+    // 1. Schemas
+    for (old_s, new_s) in raw_schemas {
+        match (old_s, new_s) {
+            (None, Some(s)) if !s.name.eq_ignore_ascii_case("public") => {
+                diff.schemas_added.push(s.name);
+            }
+            (Some(s), None) if !s.name.eq_ignore_ascii_case("public") => {
+                diff.schemas_removed.push(s.name);
+            }
+            (Some(_), Some(_)) | (None, None) | (None, Some(_)) | (Some(_), None) => {}
+        }
+    }
+    diff.schemas_added.sort();
+    diff.schemas_removed.sort();
+
+    // 2. Extensions
+    for (old_e, new_e) in raw_extensions {
+        match (old_e, new_e) {
+            (None, Some(e)) => diff.extensions_added.push(ExtensionDiff {
+                name: e.name,
+                schema: e.schema,
+            }),
+            (Some(e), None) => diff.extensions_removed.push(e.name),
+            (Some(_), Some(_)) | (None, None) => {}
+        }
+    }
+    diff.extensions_added.sort_by(|a, b| a.name.cmp(&b.name));
+    diff.extensions_removed.sort();
+
+    // 3. Enums
+    for (old_e, new_e) in raw_enums {
+        match (old_e, new_e) {
+            (None, Some(e)) => diff.enums_added.push(EnumDiff {
+                name: QualifiedName::new(e.schema, e.name),
+                variants: e.variants,
+            }),
+            (Some(e), None) => diff
+                .enums_removed
+                .push(QualifiedName::new(e.schema, e.name)),
+            (Some(o), Some(n)) if o.variants != n.variants => {
+                diff.enums_modified.push(diff_enum(&o, &n));
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+        }
+    }
+    diff.enums_added.sort_by(|a, b| a.name.cmp(&b.name));
+    diff.enums_modified.sort_by(|a, b| a.name.cmp(&b.name));
+    diff.enums_removed.sort();
+
+    // 4. Composite types
+    for (old_c, new_c) in raw_composites {
+        match (old_c, new_c) {
+            (None, Some(c)) => diff.composites_added.push(composite_diff(&c)),
+            (Some(c), None) => diff.composites_removed.push(composite_diff(&c)),
+            (Some(o), Some(n)) => {
+                let old_d = composite_diff(&o);
+                let new_d = composite_diff(&n);
+                if old_d.name != new_d.name {
+                    if old_d.name.schema == new_d.name.schema && old_d.fields == new_d.fields {
+                        diff.composites_renamed.push((old_d.name, new_d.name.name));
+                    } else {
+                        diff.composites_removed.push(old_d);
+                        diff.composites_added.push(new_d);
+                    }
+                } else if old_d.fields != new_d.fields {
+                    diff.composites_modified.push(new_d);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    diff.composites_renamed.sort();
+    diff.composites_added.sort_by(|a, b| a.name.cmp(&b.name));
+    diff.composites_modified.sort_by(|a, b| a.name.cmp(&b.name));
+    diff.composites_removed.sort_by(|a, b| a.name.cmp(&b.name));
+
+    // Index new-side sequences by (table_id, column_name) so identity columns can include custom options.
+    let new_seqs_by_owner: HashMap<(u32, String), SequenceSchema> = new_side
+        .view
+        .kv_scan_prefix(PREFIX_CAT_SEQUENCE)?
+        .into_iter()
+        .filter_map(|(_, raw)| from_json::<SequenceSchema>(&raw).ok())
+        .filter_map(|s| s.owner.clone().map(|owner| (owner, s)))
+        .collect();
+
+    // Track tables and columns being added/dropped/altered for sequence, FK, trigger & view dependencies.
+    let mut dropped_table_ids: HashSet<u32> = HashSet::new();
+    let mut dropped_table_names: HashSet<QualifiedName> = HashSet::new();
+    let mut added_table_names: HashSet<QualifiedName> = HashSet::new();
+    let mut dropped_columns: HashSet<(u32, String)> = HashSet::new();
+    let mut dropped_identity_cols: HashSet<(u32, String)> = HashSet::new();
+    let mut altered_or_dropped_table_cols: HashSet<(QualifiedName, String)> = HashSet::new();
+    let mut type_changed_table_cols: HashSet<(QualifiedName, String)> = HashSet::new();
+    let mut renamed_col_by_table: HashMap<u32, HashMap<String, String>> = HashMap::new();
+    let mut created_identity_owners: HashSet<(u32, String)> = HashSet::new();
+
+    // 5. Tables
+    for (old_t, new_t) in &raw_tables {
+        match (old_t, new_t) {
+            (None, Some(t)) => {
+                added_table_names.insert(QualifiedName::new(&t.schema, &t.name));
+                for c in &t.columns {
+                    if c.identity.is_some() {
+                        created_identity_owners.insert((t.id, c.name.clone()));
+                    }
+                }
+                diff.tables_added
+                    .push(build_table_create(t, &new_side, &new_seqs_by_owner)?);
+            }
+            (Some(t), None) => {
+                dropped_table_ids.insert(t.id);
+                let qn = QualifiedName::new(&t.schema, &t.name);
+                dropped_table_names.insert(qn.clone());
+                for c in &t.columns {
+                    altered_or_dropped_table_cols.insert((qn.clone(), c.name.to_ascii_lowercase()));
+                }
+                let fk_targets = t
+                    .foreign_keys
+                    .iter()
+                    .map(|fk| QualifiedName::new(&fk.ref_schema, &fk.ref_table))
+                    .collect();
+                diff.tables_removed.push(TableDropDiff {
+                    name: qn,
+                    fk_targets,
+                });
+            }
+            (Some(o), Some(n)) => {
+                if let Some(meta) =
+                    build_table_alter(o, n, &old_side, &new_side, &new_seqs_by_owner)?
+                {
+                    let old_qn = QualifiedName::new(&o.schema, &o.name);
+                    for col in meta.dropped_cols {
+                        dropped_columns.insert((o.id, col.clone()));
+                        altered_or_dropped_table_cols
+                            .insert((old_qn.clone(), col.to_ascii_lowercase()));
+                    }
+                    for col in meta.changed_cols {
+                        altered_or_dropped_table_cols
+                            .insert((old_qn.clone(), col.to_ascii_lowercase()));
+                    }
+                    for col in meta.type_changed_cols {
+                        type_changed_table_cols.insert((old_qn.clone(), col));
+                    }
+                    for col in meta.added_identity_cols {
+                        created_identity_owners.insert((n.id, col));
+                    }
+                    for col in meta.dropped_identity_cols {
+                        dropped_identity_cols.insert((o.id, col));
+                    }
+                    if !meta.alter.rename_columns.is_empty() {
+                        let map: HashMap<String, String> =
+                            meta.alter.rename_columns.iter().cloned().collect();
+                        renamed_col_by_table.insert(o.id, map);
+                    }
+                    diff.tables_modified.push(meta.alter);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    // If a column's type changed on either side of a foreign key, drop and re-add that FK around
+    // the type alteration even when the constraint definition text itself did not change.
+    if !type_changed_table_cols.is_empty() {
+        let mut mod_idx_by_old: HashMap<QualifiedName, usize> = diff
+            .tables_modified
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.old_name.clone(), i))
+            .collect();
+        for old_t in old_side.tables.values() {
+            if dropped_table_ids.contains(&old_t.id) {
+                continue;
+            }
+            let Some(new_t) = new_side.tables.get(&old_t.id) else {
+                continue;
+            };
+            let old_qn = QualifiedName::new(&old_t.schema, &old_t.name);
+            let new_qn = QualifiedName::new(&new_t.schema, &new_t.name);
+            let old_cons = resolve_table_constraints(old_t, &old_side)?;
+            let new_cons = resolve_table_constraints(new_t, &new_side)?;
+            for fk in &old_t.foreign_keys {
+                let cname = fk.constraint_name(&old_t.name);
+                let local_changed = fk.columns.iter().any(|&ci| {
+                    old_t.columns.get(ci).is_some_and(|c| {
+                        type_changed_table_cols
+                            .contains(&(old_qn.clone(), c.name.to_ascii_lowercase()))
+                    })
+                });
+                let ref_qn = QualifiedName::new(&fk.ref_schema, &fk.ref_table);
+                let ref_cols: Vec<String> = if fk.ref_columns.is_empty() {
+                    old_side
+                        .tables
+                        .values()
+                        .find(|t| {
+                            t.schema.eq_ignore_ascii_case(&fk.ref_schema)
+                                && t.name.eq_ignore_ascii_case(&fk.ref_table)
+                        })
+                        .map(|rt| {
+                            rt.primary_key
+                                .iter()
+                                .filter_map(|&ci| rt.columns.get(ci).map(|c| c.name.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    fk.ref_columns.clone()
+                };
+                let remote_changed = ref_cols.iter().any(|rc| {
+                    type_changed_table_cols.contains(&(ref_qn.clone(), rc.to_ascii_lowercase()))
+                });
+                if !local_changed && !remote_changed {
+                    continue;
+                }
+                let Some(new_fk) = new_cons
+                    .iter()
+                    .find(|c| c.kind == "f" && c.name == cname)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let _ = &old_cons;
+                if let Some(&idx) = mod_idx_by_old.get(&old_qn) {
+                    let entry = &mut diff.tables_modified[idx];
+                    if !entry.drop_foreign_keys.contains(&cname) {
+                        entry.drop_foreign_keys.push(cname);
+                    }
+                    if !entry.add_foreign_keys.iter().any(|c| c.name == new_fk.name) {
+                        entry.add_foreign_keys.push(new_fk);
+                    }
+                } else {
+                    let idx = diff.tables_modified.len();
+                    mod_idx_by_old.insert(old_qn.clone(), idx);
+                    diff.tables_modified.push(TableAlterDiff {
+                        old_name: old_qn.clone(),
+                        new_name: new_qn.clone(),
+                        drop_triggers: Vec::new(),
+                        drop_foreign_keys: vec![cname],
+                        drop_indexes: Vec::new(),
+                        drop_constraints: Vec::new(),
+                        rename_columns: Vec::new(),
+                        drop_columns: Vec::new(),
+                        alter_columns: Vec::new(),
+                        add_columns: Vec::new(),
+                        add_generated_columns: Vec::new(),
+                        add_constraints: Vec::new(),
+                        validate_constraints: Vec::new(),
+                        add_foreign_keys: vec![new_fk],
+                        add_indexes: Vec::new(),
+                        add_triggers: Vec::new(),
+                        trigger_states: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    diff.tables_added.sort_by(|a, b| a.name.cmp(&b.name));
+    diff.tables_modified
+        .sort_by(|a, b| a.old_name.cmp(&b.old_name));
+    diff.tables_removed.sort_by(|a, b| a.name.cmp(&b.name));
+
+    // Attach live columns that reference any recreated enum so `DROP TYPE` succeeds cleanly,
+    // and mark those columns as altered for view & trigger dependency tracking.
+    let mut recreated_enum_names: HashSet<QualifiedName> = HashSet::new();
+    for e in &mut diff.enums_modified {
+        if e.recreate_variants.is_none() {
+            continue;
+        }
+        recreated_enum_names.insert(e.name.clone());
+        let matches_enum = |c: &ColumnDef| -> Option<bool> {
+            let raw = c.type_display.as_deref()?;
+            let qn = match raw.split_once('.') {
+                Some((s, n)) => QualifiedName::new(s, n),
+                None => QualifiedName::new("public", raw),
+            };
+            if qn == e.name {
+                Some(matches!(c.data_type, DataType::Array(_)))
+            } else {
+                None
+            }
+        };
+        let mut cols = Vec::new();
+        for old_t in old_side.tables.values() {
+            if dropped_table_ids.contains(&old_t.id) {
+                continue;
+            }
+            let old_qn = QualifiedName::new(&old_t.schema, &old_t.name);
+            let new_t = new_side.tables.get(&old_t.id);
+            let rename_map = renamed_col_by_table.get(&old_t.id);
+            for (oi, oc) in old_t.columns.iter().enumerate() {
+                let Some(is_array) = matches_enum(oc) else {
+                    continue;
+                };
+                altered_or_dropped_table_cols
+                    .insert((old_qn.clone(), oc.name.to_ascii_lowercase()));
+                // Even if this column is dropped in Phase 3, cast it to `text` in Phase 2 so
+                // `DROP TYPE` succeeds before Phase 3 drops the column.
+                let is_dropped = dropped_columns.contains(&(old_t.id, oc.name.clone()));
+                let target_col_name = rename_map
+                    .and_then(|m| m.get(&oc.name))
+                    .map(String::as_str)
+                    .unwrap_or(oc.name.as_str());
+                let (restore_type_sql, restore_default) = if is_dropped {
+                    (None, None)
+                } else {
+                    match new_t.and_then(|nt| {
+                        nt.columns
+                            .iter()
+                            .enumerate()
+                            .find(|(_, nc)| nc.name == target_col_name)
+                            .map(|(ni, nc)| (nt, ni, nc))
+                    }) {
+                        Some((nt, ni, nc)) if matches_enum(nc).is_some() => {
+                            (Some(type_sql(nc)), col_default_sql(nt, ni))
+                        }
+                        _ => (None, None),
+                    }
+                };
+                cols.push(EnumRecreateColumn {
+                    table: old_qn.clone(),
+                    column: oc.name.clone(),
+                    is_array,
+                    drop_old_default: col_default_sql(old_t, oi).is_some(),
+                    restore_type_sql,
+                    restore_default,
+                });
+            }
+        }
+        cols.sort_by(|a, b| (&a.table, &a.column).cmp(&(&b.table, &b.column)));
+        e.recreate_columns = cols;
+    }
+
+    // Ensure any table trigger referencing a column whose enum is being recreated is dropped in
+    // Phase 1 and recreated in Phase 4 so Phase 2's `ALTER COLUMN ... TYPE text` succeeds.
+    if !recreated_enum_names.is_empty() {
+        let mut recreated_cols_by_table: HashMap<QualifiedName, HashSet<String>> = HashMap::new();
+        for e in &diff.enums_modified {
+            for col in &e.recreate_columns {
+                recreated_cols_by_table
+                    .entry(col.table.clone())
+                    .or_default()
+                    .insert(col.column.to_ascii_lowercase());
+            }
+        }
+        let mut mod_idx_by_old: HashMap<QualifiedName, usize> = diff
+            .tables_modified
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.old_name.clone(), i))
+            .collect();
+        for (tbl_qn, col_set) in recreated_cols_by_table {
+            let Some(old_t) = old_side
+                .tables
+                .values()
+                .find(|t| QualifiedName::new(&t.schema, &t.name) == tbl_qn)
+            else {
+                continue;
+            };
+            let Some(new_t) = new_side.tables.get(&old_t.id) else {
+                continue;
+            };
+            let new_trigs = table_triggers(new_t);
+            for ot in table_triggers(old_t) {
+                if !ot.referenced_columns.iter().any(|c| col_set.contains(c)) {
+                    continue;
+                }
+                let matching_new = new_trigs.iter().find(|nt| nt.name == ot.name).cloned();
+                if let Some(&idx) = mod_idx_by_old.get(&tbl_qn) {
+                    let entry = &mut diff.tables_modified[idx];
+                    if !entry.drop_triggers.contains(&ot.name) {
+                        entry.drop_triggers.push(ot.name.clone());
+                    }
+                    if let Some(nt) = matching_new
+                        && !entry.add_triggers.iter().any(|t| t.name == nt.name)
+                    {
+                        entry.add_triggers.push(nt);
+                    }
+                } else if let Some(nt) = matching_new {
+                    let idx = diff.tables_modified.len();
+                    mod_idx_by_old.insert(tbl_qn.clone(), idx);
+                    diff.tables_modified.push(TableAlterDiff {
+                        old_name: tbl_qn.clone(),
+                        new_name: QualifiedName::new(&new_t.schema, &new_t.name),
+                        drop_triggers: vec![ot.name],
+                        drop_foreign_keys: Vec::new(),
+                        drop_indexes: Vec::new(),
+                        drop_constraints: Vec::new(),
+                        rename_columns: Vec::new(),
+                        drop_columns: Vec::new(),
+                        alter_columns: Vec::new(),
+                        add_columns: Vec::new(),
+                        add_generated_columns: Vec::new(),
+                        add_constraints: Vec::new(),
+                        validate_constraints: Vec::new(),
+                        add_foreign_keys: Vec::new(),
+                        add_indexes: Vec::new(),
+                        add_triggers: vec![nt],
+                        trigger_states: Vec::new(),
+                    });
+                }
+            }
+        }
+        diff.tables_modified
+            .sort_by(|a, b| a.old_name.cmp(&b.old_name));
+    }
+
+    // 6. Sequences
+    for (old_s, new_s) in raw_sequences {
+        match (old_s, new_s) {
+            (None, Some(s)) => {
+                // Skip sequences automatically created by `GENERATED ... AS IDENTITY` on a new
+                // table, newly added column, or existing column with `ADD GENERATED ... AS IDENTITY`.
+                if let Some(owner) = &s.owner
+                    && created_identity_owners.contains(owner)
+                {
+                    continue;
+                }
+                diff.sequences_added
+                    .push(build_sequence_diff(&s, &new_side));
+            }
+            (Some(s), None) => {
+                // Skip sequences automatically dropped with their owning table, column, or `DROP IDENTITY`.
+                if let Some((tid, col)) = &s.owner
+                    && (dropped_table_ids.contains(tid)
+                        || dropped_columns.contains(&(*tid, col.clone()))
+                        || dropped_identity_cols.contains(&(*tid, col.clone())))
+                {
+                    continue;
+                }
+                diff.sequences_removed
+                    .push(QualifiedName::new(s.schema, s.name));
+            }
+            (Some(o), Some(n)) => {
+                if let Some(m) = build_sequence_mod(&o, &n, &old_side, &new_side) {
+                    diff.sequences_modified.push(m);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    diff.sequences_added.sort_by(|a, b| a.name.cmp(&b.name));
+    diff.sequences_modified
+        .sort_by(|a, b| a.old_name.cmp(&b.old_name));
+    diff.sequences_removed.sort();
+
+    // 7. Views
+    let mut added_view_names: HashSet<QualifiedName> = HashSet::new();
+    let mut dropped_view_names: HashSet<QualifiedName> = HashSet::new();
+    for (old_v, new_v) in raw_views {
+        match (old_v, new_v) {
+            (None, Some(v)) => {
+                added_view_names.insert(QualifiedName::new(&v.schema, &v.name));
+                diff.views_added.push(build_view_diff(&v));
+            }
+            (Some(v), None) => {
+                let qn = QualifiedName::new(&v.schema, &v.name);
+                dropped_view_names.insert(qn.clone());
+                diff.views_removed.push(ViewDropDiff {
+                    name: qn,
+                    reads: view_reads(&v),
+                });
+            }
+            (Some(o), Some(n)) => {
+                if let Some(m) =
+                    build_view_mod(&o, &n, &dropped_table_names, &altered_or_dropped_table_cols)
+                {
+                    diff.views_modified.push(m);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    // Scan ALL views on `old_side` and `new_side` so that:
+    // 1. Any unchanged view reading a dropped/altered table column or recreated-enum column is
+    //    dropped in Phase 1 and recreated in Phase 4.
+    // 2. Any view (modified OR unchanged) that transitively reads a dropped/recreated view is
+    //    upgraded to `must_drop_first = true` so `DROP VIEW` never fails on dependents.
+    let all_old_views: BTreeMap<QualifiedName, ViewSchema> = old_side
+        .view
+        .kv_scan_prefix(PREFIX_CAT_VIEW)?
+        .into_iter()
+        .filter_map(|(_, raw)| from_json::<ViewSchema>(&raw).ok())
+        .map(|mut v| {
+            v.triggers.sort_by(|a, b| a.name.cmp(&b.name));
+            (QualifiedName::new(&v.schema, &v.name), v)
+        })
+        .collect();
+    let all_new_views: BTreeMap<QualifiedName, ViewSchema> = new_side
+        .view
+        .kv_scan_prefix(PREFIX_CAT_VIEW)?
+        .into_iter()
+        .filter_map(|(_, raw)| from_json::<ViewSchema>(&raw).ok())
+        .map(|mut v| {
+            v.triggers.sort_by(|a, b| a.name.cmp(&b.name));
+            (QualifiedName::new(&v.schema, &v.name), v)
+        })
+        .collect();
+
+    let mut must_drop_views: HashSet<QualifiedName> = diff
+        .views_removed
+        .iter()
+        .map(|v| v.name.clone())
+        .chain(
+            diff.views_modified
+                .iter()
+                .filter(|v| v.must_drop_first)
+                .map(|v| v.name.clone()),
+        )
+        .collect();
+
+    // Seed with any old view reading an altered/dropped column or dropped table.
+    let mut mod_view_idx: HashMap<QualifiedName, usize> = diff
+        .views_modified
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.name.clone(), i))
+        .collect();
+    for (qn, old_v) in &all_old_views {
+        if must_drop_views.contains(qn) {
+            continue;
+        }
+        let reads_broken = old_v.reads.as_deref().unwrap_or(&[]).iter().any(|src| {
+            let src_qn = QualifiedName::new(&src.schema, &src.name);
+            dropped_table_names.contains(&src_qn)
+                || src.columns.iter().any(|c| {
+                    altered_or_dropped_table_cols
+                        .contains(&(src_qn.clone(), c.to_ascii_lowercase()))
+                })
+        });
+        if reads_broken && let Some(new_v) = all_new_views.get(qn) {
+            must_drop_views.insert(qn.clone());
+            if let Some(&idx) = mod_view_idx.get(qn) {
+                let entry = &mut diff.views_modified[idx];
+                entry.query_changed = true;
+                entry.must_drop_first = true;
+                entry.drop_triggers.clear();
+                entry.add_triggers = view_triggers(new_v);
+                entry.trigger_states.clear();
+            } else {
+                let idx = diff.views_modified.len();
+                mod_view_idx.insert(qn.clone(), idx);
+                diff.views_modified.push(ViewModification {
+                    name: qn.clone(),
+                    query_changed: true,
+                    must_drop_first: true,
+                    query_sql: format_view_sql(&new_v.query),
+                    old_reads: view_reads(old_v),
+                    new_reads: view_reads(new_v),
+                    drop_triggers: Vec::new(),
+                    add_triggers: view_triggers(new_v),
+                    trigger_states: Vec::new(),
+                });
+            }
+        }
+    }
+
+    // Transitive closure over all views in `old_side` that also exist in `new_side`.
+    if !must_drop_views.is_empty() {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (qn, old_v) in &all_old_views {
+                if must_drop_views.contains(qn) {
+                    continue;
+                }
+                let Some(new_v) = all_new_views.get(qn) else {
+                    continue;
+                };
+                let old_r = view_reads(old_v);
+                if old_r.iter().any(|r| must_drop_views.contains(r)) {
+                    must_drop_views.insert(qn.clone());
+                    if let Some(&idx) = mod_view_idx.get(qn) {
+                        let entry = &mut diff.views_modified[idx];
+                        entry.query_changed = true;
+                        entry.must_drop_first = true;
+                        entry.drop_triggers.clear();
+                        entry.add_triggers = view_triggers(new_v);
+                        entry.trigger_states.clear();
+                    } else {
+                        let idx = diff.views_modified.len();
+                        mod_view_idx.insert(qn.clone(), idx);
+                        diff.views_modified.push(ViewModification {
+                            name: qn.clone(),
+                            query_changed: true,
+                            must_drop_first: true,
+                            query_sql: format_view_sql(&new_v.query),
+                            old_reads: old_r,
+                            new_reads: view_reads(new_v),
+                            drop_triggers: Vec::new(),
+                            add_triggers: view_triggers(new_v),
+                            trigger_states: Vec::new(),
+                        });
+                    }
+                    changed = true;
+                }
+            }
+        }
+    }
+    diff.views_added.sort_by(|a, b| a.name.cmp(&b.name));
+    diff.views_modified.sort_by(|a, b| a.name.cmp(&b.name));
+    diff.views_removed.sort_by(|a, b| a.name.cmp(&b.name));
+
+    // 8. Functions & Procedures
+    let fn_references_any = |f: &FunctionSchema, targets: &HashSet<QualifiedName>| -> bool {
+        f.types().any(|ty| {
+            let Some(raw) = &ty.name else {
+                return false;
+            };
+            let qn = match raw.split_once('.') {
+                Some((s, n)) => QualifiedName::new(s, n),
+                None => QualifiedName::new("public", raw),
+            };
+            targets.contains(&qn)
+        })
+    };
+    let mut new_relations = added_table_names;
+    new_relations.extend(added_view_names);
+    let mut early_drop_targets = dropped_table_names;
+    early_drop_targets.extend(dropped_view_names);
+    early_drop_targets.extend(recreated_enum_names);
+    early_drop_targets.extend(diff.composites_modified.iter().map(|c| c.name.clone()));
+
+    for (old_f, new_f) in raw_functions {
+        match (old_f, new_f) {
+            (None, Some(f)) => diff.functions_added.push(FunctionDiff {
+                name: QualifiedName::new(&f.schema, &f.name),
+                signature_key: format!("{}.{}", f.schema, f.signature()),
+                create_sql: format_function_sql(&f),
+                depends_on_new_relation: fn_references_any(&f, &new_relations),
+            }),
+            (Some(f), None) => diff.functions_removed.push(function_drop_diff(
+                &f,
+                fn_references_any(&f, &early_drop_targets),
+            )),
+            (Some(o), Some(n)) => {
+                let old_sql = format_function_sql(&o);
+                let new_sql = format_function_sql(&n);
+                if old_sql != new_sql {
+                    let drop_early = fn_references_any(&o, &early_drop_targets);
+                    let drop_first = (drop_early || function_needs_drop_before_replace(&o, &n))
+                        .then(|| function_drop_diff(&o, drop_early));
+                    diff.functions_modified.push(FunctionModification {
+                        drop_first,
+                        create_sql: new_sql,
+                        signature_key: format!("{}.{}", n.schema, n.signature()),
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    diff.functions_added
+        .sort_by(|a, b| a.signature_key.cmp(&b.signature_key));
+    diff.functions_modified
+        .sort_by(|a, b| a.signature_key.cmp(&b.signature_key));
+    diff.functions_removed
+        .sort_by(|a, b| (&a.name, &a.input_types).cmp(&(&b.name, &b.input_types)));
+
+    Ok(diff)
+}
+
+fn join_by_id<T>(pairs: &mut Vec<(Option<T>, Option<T>)>, id_of: impl Fn(&T) -> u32) {
+    let mut removed: HashMap<u32, usize> = pairs
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, new))| new.is_none())
+        .filter_map(|(i, (old, _))| Some((id_of(old.as_ref()?), i)))
+        .collect();
+    for i in 0..pairs.len() {
+        if let (None, Some(new)) = &pairs[i]
+            && let Some(from) = removed.remove(&id_of(new))
+        {
+            pairs[i].0 = pairs[from].0.take();
+        }
+    }
+    pairs.retain(|(old, new)| old.is_some() || new.is_some());
+}
+
+fn diff_enum(old: &EnumSchema, new: &EnumSchema) -> EnumModification {
+    let name = QualifiedName::new(&new.schema, &new.name);
+    // Case 1: Pure value additions (every old variant appears in new in the exact same order).
+    let mut old_idx = 0usize;
+    for v in &new.variants {
+        if old_idx < old.variants.len() && &old.variants[old_idx] == v {
+            old_idx += 1;
+        }
+    }
+    if old_idx == old.variants.len() {
+        let mut cur = old.variants.clone();
+        let mut ops = Vec::new();
+        for (i, v) in new.variants.iter().enumerate() {
+            if cur.contains(v) {
+                continue;
+            }
+            let before = new.variants[i + 1..]
+                .iter()
+                .find(|later| cur.contains(*later))
+                .cloned();
+            if let Some(ref b) = before {
+                if let Some(pos) = cur.iter().position(|x| x == b) {
+                    cur.insert(pos, v.clone());
+                }
+            } else {
+                cur.push(v.clone());
+            }
+            ops.push(EnumAlterOp::AddValue {
+                value: v.clone(),
+                before,
+            });
+        }
+        if cur == new.variants {
+            return EnumModification {
+                name,
+                ops,
+                recreate_variants: None,
+                recreate_columns: Vec::new(),
+            };
+        }
+    }
+
+    // Case 2: Pure in-place renames (same length, no target collides with a currently live label).
+    if old.variants.len() == new.variants.len() {
+        let mut cur = old.variants.clone();
+        let mut ops = Vec::new();
+        let mut ok = true;
+        for (i, new_v) in new.variants.iter().enumerate() {
+            if &cur[i] == new_v {
+                continue;
+            }
+            if cur.contains(new_v) {
+                ok = false;
+                break;
+            }
+            ops.push(EnumAlterOp::RenameValue {
+                from: cur[i].clone(),
+                to: new_v.clone(),
+            });
+            cur[i] = new_v.clone();
+        }
+        if ok && cur == new.variants {
+            return EnumModification {
+                name,
+                ops,
+                recreate_variants: None,
+                recreate_columns: Vec::new(),
+            };
+        }
+    }
+
+    // Fallback: incompatible change (labels removed or reordered) -> drop & recreate.
+    EnumModification {
+        name,
+        ops: Vec::new(),
+        recreate_variants: Some(new.variants.clone()),
+        recreate_columns: Vec::new(),
+    }
+}
+
+fn composite_diff(c: &CompositeSchema) -> CompositeDiff {
+    let fields = c
+        .fields
+        .iter()
+        .map(|f| {
+            let referenced_type = f.type_name.as_deref().map(|raw| match raw.split_once('.') {
+                Some((s, n)) => QualifiedName::new(s, n),
+                None => QualifiedName::new("public", raw),
+            });
+            CompositeFieldDiff {
+                name: f.name.clone(),
+                type_sql: type_sql(&f.column()),
+                referenced_type,
+            }
+        })
+        .collect();
+    CompositeDiff {
+        name: QualifiedName::new(&c.schema, &c.name),
+        fields,
+    }
+}
+
+fn format_identity_options(seq: &SequenceSchema) -> String {
+    let mut parts = Vec::new();
+    if seq.increment != 1 {
+        parts.push(format!("INCREMENT BY {}", seq.increment));
+    }
+    let (default_min, default_max) = if seq.data_type == DataType::Int2 {
+        if seq.increment > 0 {
+            (1i64, i64::from(i16::MAX))
+        } else {
+            (i64::from(i16::MIN), -1i64)
+        }
+    } else if seq.data_type == DataType::Int4 {
+        if seq.increment > 0 {
+            (1i64, i64::from(i32::MAX))
+        } else {
+            (i64::from(i32::MIN), -1i64)
+        }
+    } else if seq.increment > 0 {
+        (1i64, i64::MAX)
+    } else {
+        (i64::MIN, -1i64)
+    };
+    if seq.min_value != default_min {
+        parts.push(format!("MINVALUE {}", seq.min_value));
+    }
+    if seq.max_value != default_max {
+        parts.push(format!("MAXVALUE {}", seq.max_value));
+    }
+    let default_start = if seq.increment > 0 {
+        seq.min_value
+    } else {
+        seq.max_value
+    };
+    if seq.start != default_start {
+        parts.push(format!("START WITH {}", seq.start));
+    }
+    if seq.cache != 1 {
+        parts.push(format!("CACHE {}", seq.cache));
+    }
+    if seq.cycle {
+        parts.push("CYCLE".into());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(" "))
+    }
+}
+
+fn format_column_def(
+    t: &TableSchema,
+    col_idx: usize,
+    seqs_by_owner: &HashMap<(u32, String), SequenceSchema>,
+) -> String {
+    let c = &t.columns[col_idx];
+    let mut item = format!("{} {}", pg_quote_ident(&c.name), type_sql(c));
+    if !c.nullable {
+        item.push_str(" NOT NULL");
+    }
+    let ident_opts = || {
+        seqs_by_owner
+            .get(&(t.id, c.name.clone()))
+            .map(format_identity_options)
+            .unwrap_or_default()
+    };
+    match (col_default_sql(t, col_idx), c.identity) {
+        (_, Some(Identity::Always)) => {
+            item.push_str(&format!(" GENERATED ALWAYS AS IDENTITY{}", ident_opts()));
+        }
+        (_, Some(Identity::ByDefault)) => {
+            item.push_str(&format!(
+                " GENERATED BY DEFAULT AS IDENTITY{}",
+                ident_opts()
+            ));
+        }
+        (Some(e), None) if c.generated_expr.is_some() => {
+            item.push_str(&format!(" GENERATED ALWAYS AS ({e}) STORED"));
+        }
+        (Some(e), None) => item.push_str(&format!(" DEFAULT {e}")),
+        (None, None) => {}
+    }
+    item
+}
+
+fn format_clean_index_def(t: &TableSchema, idx: &IndexSchema) -> String {
+    let raw = format_index_def(t, idx);
+    if t.schema.eq_ignore_ascii_case("public") {
+        let unique = if idx.unique { "UNIQUE " } else { "" };
+        let prefix = format!(
+            "CREATE {unique}INDEX {} ON {}.{} USING ",
+            pg_quote_ident(&idx.name),
+            pg_quote_ident(&t.schema),
+            pg_quote_ident(&t.name)
+        );
+        if let Some(rest) = raw.strip_prefix(&prefix) {
+            return format!(
+                "CREATE {unique}INDEX {} ON {} USING {rest}",
+                pg_quote_ident(&idx.name),
+                pg_quote_ident(&t.name)
+            );
+        }
+    }
+    raw
+}
+
+fn format_clean_trigger_def(trigger: &TriggerSchema, schema: &str, table: &str) -> String {
+    let search_path = vec!["public".to_string()];
+    trigger_definition(trigger, (schema, table), &search_path, true)
+}
+
+fn trigger_referenced_columns(trigger: &TriggerSchema) -> Vec<String> {
+    let mut cols: BTreeSet<String> = trigger
+        .events
+        .columns
+        .iter()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if let Some(cond) = &trigger.condition {
+        collect_expr_idents(cond, &mut cols);
+    }
+    cols.into_iter().collect()
+}
+
+fn collect_expr_idents(expr: &Expr, out: &mut BTreeSet<String>) {
+    if let Expr::Identifier(name) = expr {
+        out.insert(name.to_ascii_lowercase());
+    } else if let Expr::CompoundIdent(parts) = expr {
+        if let Some(last) = parts.last() {
+            out.insert(last.to_ascii_lowercase());
+        }
+    } else {
+        crate::executor::for_each_child(expr, &mut |child| {
+            collect_expr_idents(child, out);
+        });
+    }
+}
+
+fn resolve_table_constraints(t: &TableSchema, side: &Side<'_>) -> SqlResult<Vec<ConstraintDiff>> {
+    let find = |schema: &str, name: &str| {
+        Ok(load_table_in_schema(&side.view, schema, name)?.map(Arc::new))
+    };
+    let resolved = resolve_constraints(&side.view, t, 0, &find)?;
+    let fk_by_name: HashMap<String, QualifiedName> = t
+        .foreign_keys
+        .iter()
+        .map(|fk| {
+            (
+                fk.constraint_name(&t.name),
+                QualifiedName::new(&fk.ref_schema, &fk.ref_table),
+            )
+        })
+        .collect();
+    Ok(resolved
+        .into_iter()
+        .map(|c| {
+            let ref_table = (c.contype == "f")
+                .then(|| fk_by_name.get(&c.conname).cloned())
+                .flatten();
+            ConstraintDiff {
+                name: c.conname,
+                kind: c.contype,
+                definition: c.definition,
+                ref_table,
+                validated: c.convalidated,
+            }
+        })
+        .collect())
+}
+
+fn non_constraint_indexes(t: &TableSchema, constraints: &[ConstraintDiff]) -> Vec<IndexDiff> {
+    let of_constraint = |name: &str| {
+        constraints
+            .iter()
+            .filter(|c| matches!(c.kind.as_str(), "p" | "u"))
+            .any(|c| c.name.eq_ignore_ascii_case(name))
+    };
+    t.indexes
+        .iter()
+        .filter(|i| !of_constraint(&i.name))
+        .map(|i| IndexDiff {
+            name: QualifiedName::new(&t.schema, &i.name),
+            create_sql: format_clean_index_def(t, i),
+        })
+        .collect()
+}
+
+fn table_triggers(t: &TableSchema) -> Vec<TriggerDiff> {
+    t.triggers
+        .iter()
+        .map(|tr| TriggerDiff {
+            name: tr.name.clone(),
+            create_sql: format_clean_trigger_def(tr, &t.schema, &t.name),
+            enabled: tr.enabled,
+            referenced_columns: trigger_referenced_columns(tr),
+        })
+        .collect()
+}
+
+fn build_table_create(
+    t: &TableSchema,
+    side: &Side<'_>,
+    seqs_by_owner: &HashMap<(u32, String), SequenceSchema>,
+) -> SqlResult<TableCreateDiff> {
+    let columns = (0..t.columns.len())
+        .map(|i| format_column_def(t, i, seqs_by_owner))
+        .collect();
+    let constraints = resolve_table_constraints(t, side)?;
+    let indexes = non_constraint_indexes(t, &constraints);
+    let mut inline_constraints = Vec::new();
+    let mut foreign_keys = Vec::new();
+    for c in constraints {
+        if c.kind == "f" {
+            foreign_keys.push(c);
+        } else {
+            inline_constraints.push(c);
+        }
+    }
+    Ok(TableCreateDiff {
+        name: QualifiedName::new(&t.schema, &t.name),
+        columns,
+        inline_constraints,
+        foreign_keys,
+        indexes,
+        triggers: table_triggers(t),
+    })
+}
+
+struct TableAlterMeta {
+    alter: TableAlterDiff,
+    dropped_cols: Vec<String>,
+    added_identity_cols: Vec<String>,
+    dropped_identity_cols: Vec<String>,
+    changed_cols: Vec<String>,
+    type_changed_cols: Vec<String>,
+}
+
+fn build_table_alter(
+    old: &TableSchema,
+    new: &TableSchema,
+    old_side: &Side<'_>,
+    new_side: &Side<'_>,
+    new_seqs_by_owner: &HashMap<(u32, String), SequenceSchema>,
+) -> SqlResult<Option<TableAlterMeta>> {
+    let old_name = QualifiedName::new(&old.schema, &old.name);
+    let new_name = QualifiedName::new(&new.schema, &new.name);
+
+    let old_constraints = resolve_table_constraints(old, old_side)?;
+    let new_constraints = resolve_table_constraints(new, new_side)?;
+
+    let mut drop_foreign_keys = Vec::new();
+    let mut drop_constraints = Vec::new();
+    let mut add_constraints = Vec::new();
+    let mut add_foreign_keys = Vec::new();
+    let mut validate_constraints = Vec::new();
+
+    let old_cmap: BTreeMap<(String, String), &ConstraintDiff> = old_constraints
+        .iter()
+        .map(|c| ((c.kind.clone(), c.name.clone()), c))
+        .collect();
+    let new_cmap: BTreeMap<(String, String), &ConstraintDiff> = new_constraints
+        .iter()
+        .map(|c| ((c.kind.clone(), c.name.clone()), c))
+        .collect();
+
+    for (key, oc) in &old_cmap {
+        match new_cmap.get(key) {
+            None => {
+                if oc.kind == "f" {
+                    drop_foreign_keys.push(oc.name.clone());
+                } else {
+                    drop_constraints.push(oc.name.clone());
+                }
+            }
+            Some(nc) if oc.definition != nc.definition => {
+                // Only `NOT VALID` -> validated changed.
+                if !oc.validated
+                    && nc.validated
+                    && oc.definition.strip_suffix(" NOT VALID") == Some(nc.definition.as_str())
+                {
+                    validate_constraints.push(nc.name.clone());
+                } else if oc.kind == "f" {
+                    drop_foreign_keys.push(oc.name.clone());
+                    add_foreign_keys.push((*nc).clone());
+                } else {
+                    drop_constraints.push(oc.name.clone());
+                    add_constraints.push((*nc).clone());
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    for (key, nc) in &new_cmap {
+        if !old_cmap.contains_key(key) {
+            if nc.kind == "f" {
+                add_foreign_keys.push((*nc).clone());
+            } else {
+                add_constraints.push((*nc).clone());
+            }
+        }
+    }
+
+    // Non-constraint indexes
+    let old_indexes = non_constraint_indexes(old, &old_constraints);
+    let new_indexes = non_constraint_indexes(new, &new_constraints);
+    let old_imap: BTreeMap<String, &IndexDiff> = old_indexes
+        .iter()
+        .map(|i| (i.name.name.clone(), i))
+        .collect();
+    let new_imap: BTreeMap<String, &IndexDiff> = new_indexes
+        .iter()
+        .map(|i| (i.name.name.clone(), i))
+        .collect();
+    let mut drop_indexes = Vec::new();
+    let mut add_indexes = Vec::new();
+    for (iname, oi) in &old_imap {
+        match new_imap.get(iname) {
+            None => drop_indexes.push(oi.name.clone()),
+            Some(ni) if oi.create_sql != ni.create_sql => {
+                drop_indexes.push(oi.name.clone());
+                add_indexes.push((*ni).clone());
+            }
+            Some(_) => {}
+        }
+    }
+    for (iname, ni) in &new_imap {
+        if !old_imap.contains_key(iname) {
+            add_indexes.push((*ni).clone());
+        }
+    }
+
+    // Columns: match by name first, then pure positional same-type renames.
+    let old_pos: HashMap<&str, usize> = old
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.as_str(), i))
+        .collect();
+    let new_pos: HashMap<&str, usize> = new
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.as_str(), i))
+        .collect();
+
+    let mut gone_by_slot: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut survived = 0usize;
+    for (i, c) in old.columns.iter().enumerate() {
+        if new_pos.contains_key(c.name.as_str()) {
+            survived += 1;
+        } else {
+            gone_by_slot.entry(survived).or_default().push(i);
+        }
+    }
+
+    let mut matched: Vec<(usize, usize)> = Vec::new();
+    let mut matched_old: HashSet<usize> = HashSet::new();
+    let mut rename_columns: Vec<(String, String)> = Vec::new();
+    let mut add_columns: Vec<String> = Vec::new();
+    let mut add_generated_columns: Vec<String> = Vec::new();
+    let mut added_identity_cols: Vec<String> = Vec::new();
+    let mut dropped_identity_cols: Vec<String> = Vec::new();
+    let mut seen_before = 0usize;
+
+    for (ni, nc) in new.columns.iter().enumerate() {
+        if let Some(&oi) = old_pos.get(nc.name.as_str()) {
+            seen_before += 1;
+            matched.push((oi, ni));
+            matched_old.insert(oi);
+            continue;
+        }
+        // Check for unambiguous same-slot, same-type rename (non-generated).
+        let renamed_from = gone_by_slot.get_mut(&seen_before).and_then(|gone| {
+            let pos = gone.iter().position(|&oi| {
+                let oc = &old.columns[oi];
+                oc.generated_expr.is_none()
+                    && nc.generated_expr.is_none()
+                    && type_sql(oc) == type_sql(nc)
+            })?;
+            Some(gone.remove(pos))
+        });
+        if let Some(oi) = renamed_from {
+            rename_columns.push((old.columns[oi].name.clone(), nc.name.clone()));
+            matched.push((oi, ni));
+            matched_old.insert(oi);
+        } else {
+            if nc.identity.is_some() {
+                added_identity_cols.push(nc.name.clone());
+            }
+            let def = format_column_def(new, ni, new_seqs_by_owner);
+            if nc.generated_expr.is_some() {
+                add_generated_columns.push(def);
+            } else {
+                add_columns.push(def);
+            }
+        }
+    }
+
+    // Drop generated columns before regular columns so dependent generated columns drop first.
+    let mut drop_gen_cols = Vec::new();
+    let mut drop_plain_cols = Vec::new();
+    for (i, c) in old.columns.iter().enumerate() {
+        if !matched_old.contains(&i) {
+            if c.generated_expr.is_some() {
+                drop_gen_cols.push(c.name.clone());
+            } else {
+                drop_plain_cols.push(c.name.clone());
+            }
+        }
+    }
+    let mut drop_columns = drop_gen_cols;
+    drop_columns.extend(drop_plain_cols);
+
+    let mut alter_columns = Vec::new();
+    let mut type_changed_cols: HashSet<String> = HashSet::new();
+    let mut changed_cols_for_views: Vec<String> = Vec::new();
+
+    for (oi, ni) in matched {
+        let oc = &old.columns[oi];
+        let nc = &new.columns[ni];
+        let old_type = type_sql(oc);
+        let new_type = type_sql(nc);
+        let old_gen = oc.generated_expr.as_ref().map(format_expr_sql);
+        let new_gen = nc.generated_expr.as_ref().map(format_expr_sql);
+
+        if oc.name != nc.name {
+            changed_cols_for_views.push(oc.name.clone());
+        }
+
+        // Regular -> generated requires drop & re-add.
+        if oc.generated_expr.is_none() && nc.generated_expr.is_some() {
+            type_changed_cols.insert(oc.name.to_ascii_lowercase());
+            type_changed_cols.insert(nc.name.to_ascii_lowercase());
+            changed_cols_for_views.push(oc.name.clone());
+            alter_columns.push(ColumnAlterDiff {
+                name: nc.name.clone(),
+                drop_and_readd_sql: Some(format_column_def(new, ni, new_seqs_by_owner)),
+                drop_expression: false,
+                drop_identity: false,
+                drop_default_before_type: false,
+                alter_type: None,
+                set_expression: None,
+                add_identity: None,
+                add_identity_options: String::new(),
+                set_identity: None,
+                set_default: None,
+                drop_default: false,
+                set_not_null: None,
+            });
+            continue;
+        }
+
+        let old_def = col_default_sql(old, oi);
+        let new_def = col_default_sql(new, ni);
+        let type_changed = old_type != new_type;
+        if type_changed {
+            type_changed_cols.insert(oc.name.to_ascii_lowercase());
+            type_changed_cols.insert(nc.name.to_ascii_lowercase());
+            changed_cols_for_views.push(oc.name.clone());
+        }
+
+        let mut col_alter = ColumnAlterDiff {
+            name: nc.name.clone(),
+            drop_and_readd_sql: None,
+            drop_expression: false,
+            drop_identity: false,
+            drop_default_before_type: false,
+            alter_type: None,
+            set_expression: None,
+            add_identity: None,
+            add_identity_options: String::new(),
+            set_identity: None,
+            set_default: None,
+            drop_default: false,
+            set_not_null: None,
+        };
+
+        if oc.generated_expr.is_some() && nc.generated_expr.is_some() {
+            if type_changed {
+                col_alter.alter_type = Some(new_type);
+            }
+            if old_gen != new_gen {
+                col_alter.set_expression = new_gen;
+            }
+            if oc.nullable != nc.nullable {
+                col_alter.set_not_null = Some(!nc.nullable);
+            }
+        } else {
+            // Generated -> regular uses non-destructive `ALTER COLUMN ... DROP EXPRESSION`.
+            let dropped_expr = oc.generated_expr.is_some() && nc.generated_expr.is_none();
+            if dropped_expr {
+                col_alter.drop_expression = true;
+            }
+            match (oc.identity, nc.identity) {
+                (Some(_), None) => {
+                    col_alter.drop_identity = true;
+                    dropped_identity_cols.push(oc.name.clone());
+                }
+                (None, Some(id)) => {
+                    if old_def.is_some() && !dropped_expr {
+                        col_alter.drop_default_before_type = true;
+                    }
+                    col_alter.add_identity = Some(id);
+                    col_alter.add_identity_options = new_seqs_by_owner
+                        .get(&(new.id, nc.name.clone()))
+                        .map(format_identity_options)
+                        .unwrap_or_default();
+                    added_identity_cols.push(nc.name.clone());
+                }
+                (Some(a), Some(b)) if a != b => col_alter.set_identity = Some(b),
+                (Some(_), Some(_)) | (None, None) => {}
+            }
+            if type_changed {
+                if old_def.is_some() && oc.identity.is_none() && !dropped_expr {
+                    col_alter.drop_default_before_type = true;
+                }
+                col_alter.alter_type = Some(new_type);
+            }
+            if nc.identity.is_none() {
+                if dropped_expr {
+                    if let Some(d) = &new_def {
+                        col_alter.set_default = Some(d.clone());
+                    }
+                } else {
+                    match (&old_def, &new_def) {
+                        (Some(_), None) => {
+                            if !col_alter.drop_default_before_type {
+                                col_alter.drop_default = true;
+                            }
+                        }
+                        (None, Some(d)) => col_alter.set_default = Some(d.clone()),
+                        (Some(od), Some(nd)) if od != nd || type_changed => {
+                            col_alter.set_default = Some(nd.clone());
+                        }
+                        (Some(_), Some(_)) | (None, None) => {}
+                    }
+                }
+            }
+            if oc.nullable != nc.nullable {
+                col_alter.set_not_null = Some(!nc.nullable);
+            }
+        }
+
+        let any_change = col_alter.drop_expression
+            || col_alter.drop_identity
+            || col_alter.drop_default_before_type
+            || col_alter.alter_type.is_some()
+            || col_alter.set_expression.is_some()
+            || col_alter.add_identity.is_some()
+            || col_alter.set_identity.is_some()
+            || col_alter.set_default.is_some()
+            || col_alter.drop_default
+            || col_alter.set_not_null.is_some();
+        if any_change {
+            alter_columns.push(col_alter);
+        }
+    }
+
+    // Triggers on this table (also drop+recreate kept triggers referencing a type-changed column).
+    let (drop_triggers, add_triggers, trigger_states) = diff_triggers(
+        &table_triggers(old),
+        &table_triggers(new),
+        &type_changed_cols,
+    );
+
+    let renamed_table = old_name != new_name;
+    let is_empty = !renamed_table
+        && drop_triggers.is_empty()
+        && drop_foreign_keys.is_empty()
+        && drop_indexes.is_empty()
+        && drop_constraints.is_empty()
+        && rename_columns.is_empty()
+        && drop_columns.is_empty()
+        && alter_columns.is_empty()
+        && add_columns.is_empty()
+        && add_generated_columns.is_empty()
+        && add_constraints.is_empty()
+        && validate_constraints.is_empty()
+        && add_foreign_keys.is_empty()
+        && add_indexes.is_empty()
+        && add_triggers.is_empty()
+        && trigger_states.is_empty();
+
+    if is_empty {
+        return Ok(None);
+    }
+
+    let type_changed_list: Vec<String> = type_changed_cols.into_iter().collect();
+    Ok(Some(TableAlterMeta {
+        alter: TableAlterDiff {
+            old_name,
+            new_name,
+            drop_triggers,
+            drop_foreign_keys,
+            drop_indexes,
+            drop_constraints,
+            rename_columns,
+            drop_columns: drop_columns.clone(),
+            alter_columns,
+            add_columns,
+            add_generated_columns,
+            add_constraints,
+            validate_constraints,
+            add_foreign_keys,
+            add_indexes,
+            add_triggers,
+            trigger_states,
+        },
+        dropped_cols: drop_columns,
+        added_identity_cols,
+        dropped_identity_cols,
+        changed_cols: changed_cols_for_views,
+        type_changed_cols: type_changed_list,
+    }))
+}
+
+fn diff_triggers(
+    old_triggers: &[TriggerDiff],
+    new_triggers: &[TriggerDiff],
+    type_changed_cols: &HashSet<String>,
+) -> (Vec<String>, Vec<TriggerDiff>, Vec<TriggerStateDiff>) {
+    let old_map: BTreeMap<&str, &TriggerDiff> =
+        old_triggers.iter().map(|t| (t.name.as_str(), t)).collect();
+    let new_map: BTreeMap<&str, &TriggerDiff> =
+        new_triggers.iter().map(|t| (t.name.as_str(), t)).collect();
+
+    let mut drop_triggers = Vec::new();
+    let mut add_triggers = Vec::new();
+    let mut trigger_states = Vec::new();
+
+    for (name, ot) in &old_map {
+        match new_map.get(name) {
+            None => drop_triggers.push((*name).to_string()),
+            Some(nt) => {
+                let touches_changed_col = ot
+                    .referenced_columns
+                    .iter()
+                    .any(|c| type_changed_cols.contains(c));
+                if ot.create_sql != nt.create_sql || touches_changed_col {
+                    drop_triggers.push((*name).to_string());
+                    add_triggers.push((*nt).clone());
+                } else if ot.enabled != nt.enabled {
+                    trigger_states.push(TriggerStateDiff {
+                        name: nt.name.clone(),
+                        enabled: nt.enabled,
+                    });
+                }
+            }
+        }
+    }
+    for (name, nt) in &new_map {
+        if !old_map.contains_key(name) {
+            add_triggers.push((*nt).clone());
+        }
+    }
+    (drop_triggers, add_triggers, trigger_states)
+}
+
+fn resolve_seq_owner(
+    owner: &Option<(u32, String)>,
+    side: &Side<'_>,
+) -> Option<(QualifiedName, String)> {
+    let (tid, col) = owner.as_ref()?;
+    let table = side.tables.get(tid)?;
+    Some((QualifiedName::new(&table.schema, &table.name), col.clone()))
+}
+
+fn build_sequence_diff(s: &SequenceSchema, side: &Side<'_>) -> SequenceDiff {
+    SequenceDiff {
+        name: QualifiedName::new(&s.schema, &s.name),
+        data_type: s.data_type.pg_display_name(),
+        start: s.start,
+        increment: s.increment,
+        min_value: s.min_value,
+        max_value: s.max_value,
+        cache: s.cache,
+        cycle: s.cycle,
+        owner: resolve_seq_owner(&s.owner, side),
+    }
+}
+
+fn is_identity_owner(owner: &Option<(u32, String)>, side: &Side<'_>) -> bool {
+    let Some((tid, col)) = owner.as_ref() else {
+        return false;
+    };
+    let Some(table) = side.tables.get(tid) else {
+        return false;
+    };
+    table
+        .columns
+        .iter()
+        .any(|c| c.name == *col && c.identity.is_some())
+}
+
+fn build_sequence_mod(
+    old: &SequenceSchema,
+    new: &SequenceSchema,
+    old_side: &Side<'_>,
+    new_side: &Side<'_>,
+) -> Option<SequenceModification> {
+    let old_name = QualifiedName::new(&old.schema, &old.name);
+    let new_name = QualifiedName::new(&new.schema, &new.name);
+    let mut alter_clauses = Vec::new();
+    if old.data_type != new.data_type {
+        alter_clauses.push(format!("AS {}", new.data_type.pg_display_name()));
+    }
+    if old.increment != new.increment {
+        alter_clauses.push(format!("INCREMENT BY {}", new.increment));
+    }
+    if old.min_value != new.min_value {
+        alter_clauses.push(format!("MINVALUE {}", new.min_value));
+    }
+    if old.max_value != new.max_value {
+        alter_clauses.push(format!("MAXVALUE {}", new.max_value));
+    }
+    if old.start != new.start {
+        alter_clauses.push(format!("START WITH {}", new.start));
+    }
+    // Tightening MINVALUE/MAXVALUE fails if the sequence's current value falls outside the new
+    // bounds unless RESTART is included.
+    if new.min_value > old.min_value || new.max_value < old.max_value {
+        alter_clauses.push(format!("RESTART WITH {}", new.start));
+    }
+    if old.cache != new.cache {
+        alter_clauses.push(format!("CACHE {}", new.cache));
+    }
+    if old.cycle != new.cycle {
+        alter_clauses.push(if new.cycle {
+            "CYCLE".into()
+        } else {
+            "NO CYCLE".into()
+        });
+    }
+    // PostgreSQL and Kvist maintain identity sequence ownership automatically and reject
+    // `ALTER SEQUENCE ... OWNED BY` on identity sequences.
+    let owner_change =
+        if is_identity_owner(&old.owner, old_side) || is_identity_owner(&new.owner, new_side) {
+            SequenceOwnerChange::Unchanged
+        } else {
+            let old_owner = resolve_seq_owner(&old.owner, old_side);
+            let new_owner = resolve_seq_owner(&new.owner, new_side);
+            match (&old_owner, &new_owner) {
+                (a, b) if a == b => SequenceOwnerChange::Unchanged,
+                (_, None) => SequenceOwnerChange::Detach,
+                (_, Some((table, column))) => SequenceOwnerChange::Attach {
+                    table: table.clone(),
+                    column: column.clone(),
+                },
+            }
+        };
+    if old_name == new_name
+        && alter_clauses.is_empty()
+        && owner_change == SequenceOwnerChange::Unchanged
+    {
+        return None;
+    }
+    Some(SequenceModification {
+        old_name,
+        new_name,
+        alter_clauses,
+        owner_change,
+    })
+}
+
+fn view_reads(v: &ViewSchema) -> Vec<QualifiedName> {
+    v.reads
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| QualifiedName::new(&s.schema, &s.name))
+        .collect()
+}
+
+fn view_triggers(v: &ViewSchema) -> Vec<TriggerDiff> {
+    v.triggers
+        .iter()
+        .map(|tr| TriggerDiff {
+            name: tr.name.clone(),
+            create_sql: format_clean_trigger_def(tr, &v.schema, &v.name),
+            enabled: tr.enabled,
+            referenced_columns: trigger_referenced_columns(tr),
+        })
+        .collect()
+}
+
+fn build_view_diff(v: &ViewSchema) -> ViewDiff {
+    ViewDiff {
+        name: QualifiedName::new(&v.schema, &v.name),
+        query_sql: format_view_sql(&v.query),
+        reads: view_reads(v),
+        triggers: view_triggers(v),
+    }
+}
+
+/// Output `(column_name, formatted_expr)` pairs of a plain `SELECT` view query.
+/// Comparing both name AND expression ensures `CREATE OR REPLACE VIEW` is only used when kept
+/// columns keep their exact type (not just their alias).
+fn view_output_columns(query: &Query) -> Option<Vec<(String, String)>> {
+    let SetExpr::Select(select) = &query.body else {
+        return None;
+    };
+    let mut cols = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        match item {
+            SelectItem::Expr { expr, alias } => {
+                let name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+                cols.push((name, format_expr_sql(expr)));
+            }
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => return None,
+        }
+    }
+    Some(cols)
+}
+
+fn build_view_mod(
+    old: &ViewSchema,
+    new: &ViewSchema,
+    dropped_tables: &HashSet<QualifiedName>,
+    altered_or_dropped_cols: &HashSet<(QualifiedName, String)>,
+) -> Option<ViewModification> {
+    let old_sql = format_view_sql(&old.query);
+    let new_sql = format_view_sql(&new.query);
+    let query_changed = old_sql != new_sql;
+    let empty_cols = HashSet::new();
+    let (drop_triggers, add_triggers, trigger_states) =
+        diff_triggers(&view_triggers(old), &view_triggers(new), &empty_cols);
+
+    if !query_changed
+        && drop_triggers.is_empty()
+        && add_triggers.is_empty()
+        && trigger_states.is_empty()
+    {
+        return None;
+    }
+
+    let reads_broken = old.reads.as_deref().unwrap_or(&[]).iter().any(|src| {
+        let qn = QualifiedName::new(&src.schema, &src.name);
+        dropped_tables.contains(&qn)
+            || src
+                .columns
+                .iter()
+                .any(|c| altered_or_dropped_cols.contains(&(qn.clone(), c.to_ascii_lowercase())))
+    });
+
+    // `CREATE OR REPLACE VIEW` can only append columns (never remove, rename, or reorder).
+    let cols_compatible = if let (Some(oc), Some(nc)) = (
+        view_output_columns(&old.query),
+        view_output_columns(&new.query),
+    ) {
+        nc.len() >= oc.len() && nc[..oc.len()] == oc[..oc.len()]
+    } else {
+        false
+    };
+    let must_drop_first = query_changed && (reads_broken || !cols_compatible);
+    let (drop_triggers, add_triggers, trigger_states) = if must_drop_first {
+        // `DROP VIEW` removes all existing triggers on the view, so recreate every new trigger.
+        (Vec::new(), view_triggers(new), Vec::new())
+    } else {
+        (drop_triggers, add_triggers, trigger_states)
+    };
+
+    Some(ViewModification {
+        name: QualifiedName::new(&new.schema, &new.name),
+        query_changed,
+        must_drop_first,
+        query_sql: new_sql,
+        old_reads: view_reads(old),
+        new_reads: view_reads(new),
+        drop_triggers,
+        add_triggers,
+        trigger_states,
+    })
+}
+
+/// Format a [`FunctionType`] as valid, properly quoted SQL (quoting user-defined schema/type names).
+fn format_function_type_sql(ty: &FunctionType) -> String {
+    match &ty.name {
+        Some(raw) => {
+            let q = match raw.split_once('.') {
+                Some((s, n)) => qual_name(s, n),
+                None => qual_name("public", raw),
+            };
+            if matches!(ty.data_type, DataType::Array(_)) {
+                format!("{q}[]")
+            } else {
+                q
+            }
+        }
+        None => ty.data_type.pg_display_name(),
+    }
+}
+
+fn format_function_arg_sql(arg: &FunctionArg, include_default: bool) -> String {
+    let mut out = String::from(match arg.mode {
+        FunctionArgMode::Out => "OUT ",
+        FunctionArgMode::InOut => "INOUT ",
+        FunctionArgMode::Variadic => "VARIADIC ",
+        FunctionArgMode::In | FunctionArgMode::Table => "",
+    });
+    if let Some(name) = &arg.name {
+        out.push_str(&pg_quote_ident(name));
+        out.push(' ');
+    }
+    let ty_sql = format_function_type_sql(&arg.ty);
+    out.push_str(&ty_sql);
+    if let Some(default) = arg.default.as_ref().filter(|_| include_default) {
+        out.push_str(" DEFAULT ");
+        out.push_str(&format_expr_sql(default));
+        if matches!(default, Expr::Literal(Value::Text(_))) {
+            out.push_str("::");
+            out.push_str(&ty_sql);
+        }
+    }
+    out
+}
+
+fn format_function_sql(f: &FunctionSchema) -> String {
+    let args: Vec<String> = f
+        .args
+        .iter()
+        .filter(|a| a.mode != FunctionArgMode::Table)
+        .map(|a| format_function_arg_sql(a, true))
+        .collect();
+    let returns = match f.kind {
+        FunctionKind::Function => {
+            let table_cols: Vec<String> = f
+                .args
+                .iter()
+                .filter(|a| a.mode == FunctionArgMode::Table)
+                .map(|a| format_function_arg_sql(a, false))
+                .collect();
+            let ret_text = if !table_cols.is_empty() {
+                format!("TABLE({})", table_cols.join(", "))
+            } else {
+                match &f.returns {
+                    FunctionReturns::One(ty) => format_function_type_sql(ty),
+                    FunctionReturns::SetOf(ty) => format!("SETOF {}", format_function_type_sql(ty)),
+                }
+            };
+            format!(" RETURNS {ret_text}\n")
+        }
+        FunctionKind::Procedure => String::new(),
+    };
+    let mut out = format!(
+        "CREATE OR REPLACE {} {}({})\n{returns} LANGUAGE {}\n",
+        f.kind.name().to_ascii_uppercase(),
+        qual_name(&f.schema, &f.name),
+        args.join(", "),
+        f.language
+    );
+    let options = &f.options;
+    let words = [
+        (options.volatility == Volatility::Immutable, "IMMUTABLE"),
+        (options.volatility == Volatility::Stable, "STABLE"),
+        (options.parallel == ParallelSafety::Safe, "PARALLEL SAFE"),
+        (
+            options.parallel == ParallelSafety::Restricted,
+            "PARALLEL RESTRICTED",
+        ),
+        (options.strict, "STRICT"),
+        (options.security_definer, "SECURITY DEFINER"),
+        (options.leakproof, "LEAKPROOF"),
+    ];
+    let words: Vec<&str> = words
+        .iter()
+        .filter(|(is_set, _)| *is_set)
+        .map(|(_, w)| *w)
+        .collect();
+    if !words.is_empty() {
+        out.push_str(&format!(" {}\n", words.join(" ")));
+    }
+    for (name, value) in &options.settings {
+        out.push_str(&format!(" SET {name} TO {}\n", quote(value)));
+    }
+    let mut tag = String::from(f.kind.name());
+    while f.body.contains(&format!("${tag}$")) {
+        tag.push('x');
+    }
+    out.push_str(&format!("AS ${tag}${}${tag}$;", f.body));
+    out
+}
+
+fn function_drop_diff(f: &FunctionSchema, drop_before_relations: bool) -> FunctionDropDiff {
+    let input_types = f
+        .inputs()
+        .map(|a| {
+            let ty = format_function_type_sql(&a.ty);
+            match a.mode {
+                FunctionArgMode::Variadic => format!("VARIADIC {ty}"),
+                FunctionArgMode::In
+                | FunctionArgMode::InOut
+                | FunctionArgMode::Out
+                | FunctionArgMode::Table => ty,
+            }
+        })
+        .collect();
+    FunctionDropDiff {
+        kind: f.kind,
+        name: QualifiedName::new(&f.schema, &f.name),
+        input_types,
+        drop_before_relations,
+    }
+}
+
+fn function_needs_drop_before_replace(old: &FunctionSchema, new: &FunctionSchema) -> bool {
+    if old.kind != new.kind {
+        return true;
+    }
+    if old.returns != new.returns {
+        return true;
+    }
+    let old_outs: Vec<_> = old
+        .args
+        .iter()
+        .filter(|a| a.is_output())
+        .map(|a| (&a.name, &a.ty, a.mode))
+        .collect();
+    let new_outs: Vec<_> = new
+        .args
+        .iter()
+        .filter(|a| a.is_output())
+        .map(|a| (&a.name, &a.ty, a.mode))
+        .collect();
+    if old_outs != new_outs {
+        return true;
+    }
+    for (oa, na) in old.inputs().zip(new.inputs()) {
+        if oa.name.is_some() && oa.name != na.name {
+            return true;
+        }
+        if oa.default.is_some() && na.default.is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Deterministic topological sort over `nodes` where `deps_of(node)` lists prerequisites that
+/// should come BEFORE `node`. Cycles are broken deterministically in input order.
+fn topo_sort<T, K: Eq + Hash + Clone>(
+    items: &[T],
+    key_of: impl Fn(&T) -> K,
+    deps_of: impl Fn(&T) -> Vec<K>,
+) -> Vec<usize> {
+    let index_by_key: HashMap<K, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (key_of(item), i))
+        .collect();
+    let mut visited = vec![false; items.len()];
+    let mut in_stack = vec![false; items.len()];
+    let mut order = Vec::with_capacity(items.len());
+
+    fn visit<T, K: Eq + Hash + Clone>(
+        i: usize,
+        items: &[T],
+        index_by_key: &HashMap<K, usize>,
+        deps_of: &impl Fn(&T) -> Vec<K>,
+        visited: &mut [bool],
+        in_stack: &mut [bool],
+        order: &mut Vec<usize>,
+    ) {
+        if visited[i] {
+            return;
+        }
+        visited[i] = true;
+        in_stack[i] = true;
+        for dep in deps_of(&items[i]) {
+            if let Some(&d) = index_by_key.get(&dep)
+                && d != i
+                && !in_stack[d]
+            {
+                visit(d, items, index_by_key, deps_of, visited, in_stack, order);
+            }
+        }
+        in_stack[i] = false;
+        order.push(i);
+    }
+
+    for i in 0..items.len() {
+        visit(
+            i,
+            items,
+            &index_by_key,
+            &deps_of,
+            &mut visited,
+            &mut in_stack,
+            &mut order,
+        );
+    }
+    order
+}
+
+/// Render a structured [`SchemaDiff`] into dependency-ordered, executable PostgreSQL DDL
+/// statements (each ending with `;`).
+pub fn render_schema_diff_sql(diff: &SchemaDiff) -> Vec<String> {
+    let mut stmts = Vec::new();
+
+    // ---- Phase 1: Drop dependent objects before altering/dropping tables
+
+    // 1. Drop removed/recreated triggers on modified tables and views
+    for t in &diff.tables_modified {
+        let rel = t.old_name.to_sql();
+        for tr in &t.drop_triggers {
+            stmts.push(format!("DROP TRIGGER {} ON {rel};", pg_quote_ident(tr)));
+        }
+    }
+    for v in &diff.views_modified {
+        let rel = v.name.to_sql();
+        for tr in &v.drop_triggers {
+            stmts.push(format!("DROP TRIGGER {} ON {rel};", pg_quote_ident(tr)));
+        }
+    }
+
+    // 2. Drop removed views and views that must be dropped before recreation (dependents first)
+    let mut views_to_drop: Vec<(&QualifiedName, &[QualifiedName])> = Vec::new();
+    for v in &diff.views_removed {
+        views_to_drop.push((&v.name, &v.reads));
+    }
+    for v in &diff.views_modified {
+        if v.must_drop_first {
+            views_to_drop.push((&v.name, &v.old_reads));
+        }
+    }
+    let view_drop_order = topo_sort(
+        &views_to_drop,
+        |(name, _)| (*name).clone(),
+        |(_, reads)| reads.to_vec(),
+    );
+    // Reverse topological order so a view reading another view is dropped first.
+    for i in view_drop_order.into_iter().rev() {
+        stmts.push(format!("DROP VIEW {};", views_to_drop[i].0.to_sql()));
+    }
+
+    // 2b. Drop removed/recreated functions that reference dropped tables/views/recreated types
+    //     so subsequent DROP VIEW / DROP TABLE / DROP TYPE statements succeed cleanly.
+    for f in &diff.functions_removed {
+        if f.drop_before_relations {
+            stmts.push(render_drop_function(f));
+        }
+    }
+    for f in &diff.functions_modified {
+        if let Some(drop) = &f.drop_first
+            && drop.drop_before_relations
+        {
+            stmts.push(render_drop_function(drop));
+        }
+    }
+
+    // 3. Drop removed/modified foreign keys on modified tables
+    for t in &diff.tables_modified {
+        let rel = t.old_name.to_sql();
+        for fk in &t.drop_foreign_keys {
+            stmts.push(format!(
+                "ALTER TABLE {rel} DROP CONSTRAINT {};",
+                pg_quote_ident(fk)
+            ));
+        }
+    }
+
+    // 4. Drop removed/modified non-constraint indexes on modified tables
+    for t in &diff.tables_modified {
+        for idx in &t.drop_indexes {
+            stmts.push(format!("DROP INDEX {};", idx.to_sql()));
+        }
+    }
+
+    // 5. Drop removed/modified PK/UNIQUE/CHECK constraints on modified tables
+    for t in &diff.tables_modified {
+        let rel = t.old_name.to_sql();
+        for con in &t.drop_constraints {
+            stmts.push(format!(
+                "ALTER TABLE {rel} DROP CONSTRAINT {};",
+                pg_quote_ident(con)
+            ));
+        }
+    }
+
+    // 6. Detach sequences whose owner is being removed (before dropping tables)
+    for s in &diff.sequences_modified {
+        if s.owner_change == SequenceOwnerChange::Detach {
+            stmts.push(format!(
+                "ALTER SEQUENCE {} OWNED BY NONE;",
+                s.old_name.to_sql()
+            ));
+        }
+    }
+
+    // 7. Drop removed tables (children before parents via FK topological order)
+    let table_drop_order = topo_sort(
+        &diff.tables_removed,
+        |t| t.name.clone(),
+        |t| t.fk_targets.clone(),
+    );
+    for i in table_drop_order.into_iter().rev() {
+        stmts.push(format!(
+            "DROP TABLE {};",
+            diff.tables_removed[i].name.to_sql()
+        ));
+    }
+
+    // ---- Phase 2: Create schemas, extensions, types, and sequences
+
+    // 8. Create schemas
+    for schema in &diff.schemas_added {
+        stmts.push(format!("CREATE SCHEMA {};", pg_quote_ident(schema)));
+    }
+
+    // 9. Create extensions
+    for ext in &diff.extensions_added {
+        if ext.schema.is_empty() || ext.schema.eq_ignore_ascii_case("public") {
+            stmts.push(format!("CREATE EXTENSION {};", pg_quote_ident(&ext.name)));
+        } else {
+            stmts.push(format!(
+                "CREATE EXTENSION {} WITH SCHEMA {};",
+                pg_quote_ident(&ext.name),
+                pg_quote_ident(&ext.schema)
+            ));
+        }
+    }
+
+    // 10. Create & alter enums
+    for e in &diff.enums_added {
+        let labels: Vec<String> = e.variants.iter().map(|v| quote(v)).collect();
+        stmts.push(format!(
+            "CREATE TYPE {} AS ENUM ({});",
+            e.name.to_sql(),
+            labels.join(", ")
+        ));
+    }
+    for e in &diff.enums_modified {
+        let name = e.name.to_sql();
+        if let Some(variants) = &e.recreate_variants {
+            for col in &e.recreate_columns {
+                let rel = col.table.to_sql();
+                let cid = pg_quote_ident(&col.column);
+                if col.drop_old_default {
+                    stmts.push(format!(
+                        "ALTER TABLE {rel} ALTER COLUMN {cid} DROP DEFAULT;"
+                    ));
+                }
+                let text_ty = if col.is_array { "text[]" } else { "text" };
+                stmts.push(format!(
+                    "ALTER TABLE {rel} ALTER COLUMN {cid} TYPE {text_ty};"
+                ));
+            }
+            let labels: Vec<String> = variants.iter().map(|v| quote(v)).collect();
+            stmts.push(format!("DROP TYPE {name};"));
+            stmts.push(format!(
+                "CREATE TYPE {name} AS ENUM ({});",
+                labels.join(", ")
+            ));
+            for col in &e.recreate_columns {
+                if let Some(target_ty) = &col.restore_type_sql {
+                    let rel = col.table.to_sql();
+                    let cid = pg_quote_ident(&col.column);
+                    stmts.push(format!(
+                        "ALTER TABLE {rel} ALTER COLUMN {cid} TYPE {target_ty} USING {cid}::{target_ty};"
+                    ));
+                    if let Some(def) = &col.restore_default {
+                        stmts.push(format!(
+                            "ALTER TABLE {rel} ALTER COLUMN {cid} SET DEFAULT {def};"
+                        ));
+                    }
+                }
+            }
+        } else {
+            for op in &e.ops {
+                match op {
+                    EnumAlterOp::AddValue { value, before } => match before {
+                        Some(b) => stmts.push(format!(
+                            "ALTER TYPE {name} ADD VALUE {} BEFORE {};",
+                            quote(value),
+                            quote(b)
+                        )),
+                        None => {
+                            stmts.push(format!("ALTER TYPE {name} ADD VALUE {};", quote(value)))
+                        }
+                    },
+                    EnumAlterOp::RenameValue { from, to } => stmts.push(format!(
+                        "ALTER TYPE {name} RENAME VALUE {} TO {};",
+                        quote(from),
+                        quote(to)
+                    )),
+                }
+            }
+        }
+    }
+
+    // 11. Rename, recreate & create composite types (drops in reverse dependency order, creates in dependency order)
+    for (old_name, new_ident) in &diff.composites_renamed {
+        stmts.push(format!(
+            "ALTER TYPE {} RENAME TO {};",
+            old_name.to_sql(),
+            pg_quote_ident(new_ident)
+        ));
+    }
+    let comp_mod_drop_order = topo_sort(
+        &diff.composites_modified,
+        |c| c.name.clone(),
+        |c| {
+            c.fields
+                .iter()
+                .filter_map(|f| f.referenced_type.clone())
+                .collect()
+        },
+    );
+    for i in comp_mod_drop_order.into_iter().rev() {
+        stmts.push(format!(
+            "DROP TYPE {};",
+            diff.composites_modified[i].name.to_sql()
+        ));
+    }
+    let mut composites_to_create: Vec<&CompositeDiff> = Vec::new();
+    for c in &diff.composites_modified {
+        composites_to_create.push(c);
+    }
+    for c in &diff.composites_added {
+        composites_to_create.push(c);
+    }
+    let comp_order = topo_sort(
+        &composites_to_create,
+        |c| c.name.clone(),
+        |c| {
+            c.fields
+                .iter()
+                .filter_map(|f| f.referenced_type.clone())
+                .collect()
+        },
+    );
+    for i in comp_order {
+        let c = composites_to_create[i];
+        let fields: Vec<String> = c
+            .fields
+            .iter()
+            .map(|f| format!("{} {}", pg_quote_ident(&f.name), f.type_sql))
+            .collect();
+        stmts.push(format!(
+            "CREATE TYPE {} AS ({});",
+            c.name.to_sql(),
+            fields.join(", ")
+        ));
+    }
+
+    // 12. Rename/alter existing sequences BEFORE creating new sequences (avoids rename+create name collisions)
+    for s in &diff.sequences_modified {
+        let mut cur_name = s.old_name.clone();
+        if cur_name.schema != s.new_name.schema {
+            stmts.push(format!(
+                "ALTER SEQUENCE {} SET SCHEMA {};",
+                cur_name.to_sql(),
+                pg_quote_ident(&s.new_name.schema)
+            ));
+            cur_name.schema = s.new_name.schema.clone();
+        }
+        if cur_name.name != s.new_name.name {
+            stmts.push(format!(
+                "ALTER SEQUENCE {} RENAME TO {};",
+                cur_name.to_sql(),
+                pg_quote_ident(&s.new_name.name)
+            ));
+            cur_name.name = s.new_name.name.clone();
+        }
+        if !s.alter_clauses.is_empty() {
+            stmts.push(format!(
+                "ALTER SEQUENCE {} {};",
+                cur_name.to_sql(),
+                s.alter_clauses.join(" ")
+            ));
+        }
+    }
+    for s in &diff.sequences_added {
+        let mut stmt = format!(
+            "CREATE SEQUENCE {} AS {} START WITH {} INCREMENT BY {} MINVALUE {} MAXVALUE {} CACHE {}",
+            s.name.to_sql(),
+            s.data_type,
+            s.start,
+            s.increment,
+            s.min_value,
+            s.max_value,
+            s.cache
+        );
+        if s.cycle {
+            stmt.push_str(" CYCLE");
+        }
+        stmt.push(';');
+        stmts.push(stmt);
+    }
+
+    // 12b. Create standalone functions/procedures that do NOT depend on newly added table/view row
+    //      types before tables/indexes so table DEFAULT/CHECK/GENERATED/expression-index clauses
+    //      can call them.
+    for f in &diff.functions_added {
+        if !f.depends_on_new_relation {
+            stmts.push(f.create_sql.clone());
+        }
+    }
+
+    // ---- Phase 3: Rename existing tables, create new tables, alter tables, then FKs, sequence owners, and indexes
+
+    // 13a. Rename existing tables BEFORE creating new tables (handles `RENAME t TO t_old; CREATE TABLE t`).
+    for t in &diff.tables_modified {
+        if t.old_name.name != t.new_name.name {
+            stmts.push(format!(
+                "ALTER TABLE {} RENAME TO {};",
+                t.old_name.to_sql(),
+                pg_quote_ident(&t.new_name.name)
+            ));
+        }
+    }
+
+    // 13b. Create new tables (parents before children; cyclic or modified-parent FKs deferred)
+    let modified_table_names: HashSet<QualifiedName> = diff
+        .tables_modified
+        .iter()
+        .map(|t| t.new_name.clone())
+        .collect();
+    let table_create_order = topo_sort(
+        &diff.tables_added,
+        |t| t.name.clone(),
+        |t| {
+            t.foreign_keys
+                .iter()
+                .filter_map(|fk| fk.ref_table.clone())
+                .collect()
+        },
+    );
+    let mut created_so_far: HashSet<QualifiedName> = HashSet::new();
+    let added_table_set: HashSet<QualifiedName> =
+        diff.tables_added.iter().map(|t| t.name.clone()).collect();
+    let mut deferred_fks: Vec<(&QualifiedName, &ConstraintDiff)> = Vec::new();
+
+    for i in &table_create_order {
+        let t = &diff.tables_added[*i];
+        let mut items = t.columns.clone();
+        for c in &t.inline_constraints {
+            items.push(format!(
+                "CONSTRAINT {} {}",
+                pg_quote_ident(&c.name),
+                c.definition
+            ));
+        }
+        for fk in &t.foreign_keys {
+            let can_inline = match &fk.ref_table {
+                None => true,
+                Some(target) if target == &t.name => true,
+                Some(target) if modified_table_names.contains(target) => false,
+                Some(target) if added_table_set.contains(target) => created_so_far.contains(target),
+                Some(_) => true,
+            };
+            if can_inline {
+                items.push(format!(
+                    "CONSTRAINT {} {}",
+                    pg_quote_ident(&fk.name),
+                    fk.definition
+                ));
+            } else {
+                deferred_fks.push((&t.name, fk));
+            }
+        }
+        let body = items
+            .into_iter()
+            .map(|item| format!("    {item}"))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        stmts.push(format!("CREATE TABLE {} (\n{body}\n);", t.name.to_sql()));
+        created_so_far.insert(t.name.clone());
+    }
+
+    // 14. Alter existing tables
+    //     Order within a table: rename columns -> add plain columns -> alter columns (incl.
+    //     DROP EXPRESSION / SET EXPRESSION) -> drop columns (generated first) -> add generated
+    //     columns -> add/validate constraints.
+    for t in &diff.tables_modified {
+        let rel = t.new_name.to_sql();
+        for (from, to) in &t.rename_columns {
+            stmts.push(format!(
+                "ALTER TABLE {rel} RENAME COLUMN {} TO {};",
+                pg_quote_ident(from),
+                pg_quote_ident(to)
+            ));
+        }
+        for col_def in &t.add_columns {
+            stmts.push(format!("ALTER TABLE {rel} ADD COLUMN {col_def};"));
+        }
+        for col in &t.alter_columns {
+            let col_ident = pg_quote_ident(&col.name);
+            if let Some(def) = &col.drop_and_readd_sql {
+                stmts.push(format!("ALTER TABLE {rel} DROP COLUMN {col_ident};"));
+                stmts.push(format!("ALTER TABLE {rel} ADD COLUMN {def};"));
+                continue;
+            }
+            if col.drop_expression {
+                stmts.push(format!(
+                    "ALTER TABLE {rel} ALTER COLUMN {col_ident} DROP EXPRESSION;"
+                ));
+            }
+            if col.drop_identity {
+                stmts.push(format!(
+                    "ALTER TABLE {rel} ALTER COLUMN {col_ident} DROP IDENTITY;"
+                ));
+            }
+            if col.drop_default_before_type {
+                stmts.push(format!(
+                    "ALTER TABLE {rel} ALTER COLUMN {col_ident} DROP DEFAULT;"
+                ));
+            }
+            if let Some(ty) = &col.alter_type {
+                stmts.push(format!(
+                    "ALTER TABLE {rel} ALTER COLUMN {col_ident} TYPE {ty};"
+                ));
+            }
+            if let Some(expr) = &col.set_expression {
+                stmts.push(format!(
+                    "ALTER TABLE {rel} ALTER COLUMN {col_ident} SET EXPRESSION AS ({expr});"
+                ));
+            }
+            // `ADD GENERATED ... AS IDENTITY` requires the column to already be NOT NULL.
+            if col.set_not_null == Some(true) {
+                stmts.push(format!(
+                    "ALTER TABLE {rel} ALTER COLUMN {col_ident} SET NOT NULL;"
+                ));
+            }
+            if let Some(id) = col.add_identity {
+                let kind = match id {
+                    Identity::Always => "ALWAYS",
+                    Identity::ByDefault => "BY DEFAULT",
+                };
+                stmts.push(format!(
+                    "ALTER TABLE {rel} ALTER COLUMN {col_ident} ADD GENERATED {kind} AS IDENTITY{};",
+                    col.add_identity_options
+                ));
+            }
+            if let Some(id) = col.set_identity {
+                let kind = match id {
+                    Identity::Always => "ALWAYS",
+                    Identity::ByDefault => "BY DEFAULT",
+                };
+                stmts.push(format!(
+                    "ALTER TABLE {rel} ALTER COLUMN {col_ident} SET GENERATED {kind};"
+                ));
+            }
+            if col.drop_default {
+                stmts.push(format!(
+                    "ALTER TABLE {rel} ALTER COLUMN {col_ident} DROP DEFAULT;"
+                ));
+            }
+            if let Some(def) = &col.set_default {
+                stmts.push(format!(
+                    "ALTER TABLE {rel} ALTER COLUMN {col_ident} SET DEFAULT {def};"
+                ));
+            }
+            if col.set_not_null == Some(false) {
+                stmts.push(format!(
+                    "ALTER TABLE {rel} ALTER COLUMN {col_ident} DROP NOT NULL;"
+                ));
+            }
+        }
+        for col in &t.drop_columns {
+            stmts.push(format!(
+                "ALTER TABLE {rel} DROP COLUMN {};",
+                pg_quote_ident(col)
+            ));
+        }
+        for col_def in &t.add_generated_columns {
+            stmts.push(format!("ALTER TABLE {rel} ADD COLUMN {col_def};"));
+        }
+        for c in &t.add_constraints {
+            stmts.push(format!(
+                "ALTER TABLE {rel} ADD CONSTRAINT {} {};",
+                pg_quote_ident(&c.name),
+                c.definition
+            ));
+        }
+        for cname in &t.validate_constraints {
+            stmts.push(format!(
+                "ALTER TABLE {rel} VALIDATE CONSTRAINT {};",
+                pg_quote_ident(cname)
+            ));
+        }
+    }
+
+    // 15. Add deferred foreign keys (cyclic/modified-parent on new tables + added/modified FKs)
+    for (table, fk) in deferred_fks {
+        stmts.push(format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} {};",
+            table.to_sql(),
+            pg_quote_ident(&fk.name),
+            fk.definition
+        ));
+    }
+    for t in &diff.tables_modified {
+        let rel = t.new_name.to_sql();
+        for fk in &t.add_foreign_keys {
+            stmts.push(format!(
+                "ALTER TABLE {rel} ADD CONSTRAINT {} {};",
+                pg_quote_ident(&fk.name),
+                fk.definition
+            ));
+        }
+    }
+
+    // 16. Attach sequence ownership
+    for s in &diff.sequences_added {
+        if let Some((table, col)) = &s.owner {
+            stmts.push(format!(
+                "ALTER SEQUENCE {} OWNED BY {}.{};",
+                s.name.to_sql(),
+                table.to_sql(),
+                pg_quote_ident(col)
+            ));
+        }
+    }
+    for s in &diff.sequences_modified {
+        if let SequenceOwnerChange::Attach { table, column } = &s.owner_change {
+            stmts.push(format!(
+                "ALTER SEQUENCE {} OWNED BY {}.{};",
+                s.new_name.to_sql(),
+                table.to_sql(),
+                pg_quote_ident(column)
+            ));
+        }
+    }
+
+    // 17. Create indexes
+    for i in &table_create_order {
+        for idx in &diff.tables_added[*i].indexes {
+            stmts.push(format!("{};", idx.create_sql));
+        }
+    }
+    for t in &diff.tables_modified {
+        for idx in &t.add_indexes {
+            stmts.push(format!("{};", idx.create_sql));
+        }
+    }
+
+    // ---- Phase 4: Functions, views, and triggers
+
+    // 18. Create & replace functions and procedures (those depending on new tables/views, plus modified)
+    for f in &diff.functions_added {
+        if f.depends_on_new_relation {
+            stmts.push(f.create_sql.clone());
+        }
+    }
+    for f in &diff.functions_modified {
+        if let Some(drop) = &f.drop_first
+            && !drop.drop_before_relations
+        {
+            stmts.push(render_drop_function(drop));
+        }
+        stmts.push(f.create_sql.clone());
+    }
+
+    // 19. Create & replace views (topologically ordered by `reads`)
+    let mut views_to_create: Vec<(&QualifiedName, &str, &[QualifiedName])> = Vec::new();
+    for v in &diff.views_added {
+        views_to_create.push((&v.name, &v.query_sql, &v.reads));
+    }
+    for v in &diff.views_modified {
+        if v.query_changed {
+            views_to_create.push((&v.name, &v.query_sql, &v.new_reads));
+        }
+    }
+    let view_create_order = topo_sort(
+        &views_to_create,
+        |(name, _, _)| (*name).clone(),
+        |(_, _, reads)| reads.to_vec(),
+    );
+    for i in view_create_order {
+        let (name, query_sql, _) = views_to_create[i];
+        stmts.push(format!(
+            "CREATE OR REPLACE VIEW {} AS\n{query_sql}",
+            name.to_sql()
+        ));
+    }
+
+    // 20. Create triggers (on tables and views) and apply enabled/disabled state
+    for i in &table_create_order {
+        let t = &diff.tables_added[*i];
+        let rel = t.name.to_sql();
+        for tr in &t.triggers {
+            stmts.push(format!("{};", tr.create_sql));
+            if !tr.enabled {
+                stmts.push(format!(
+                    "ALTER TABLE {rel} DISABLE TRIGGER {};",
+                    pg_quote_ident(&tr.name)
+                ));
+            }
+        }
+    }
+    for t in &diff.tables_modified {
+        let rel = t.new_name.to_sql();
+        for tr in &t.add_triggers {
+            stmts.push(format!("{};", tr.create_sql));
+            if !tr.enabled {
+                stmts.push(format!(
+                    "ALTER TABLE {rel} DISABLE TRIGGER {};",
+                    pg_quote_ident(&tr.name)
+                ));
+            }
+        }
+        for st in &t.trigger_states {
+            let action = if st.enabled { "ENABLE" } else { "DISABLE" };
+            stmts.push(format!(
+                "ALTER TABLE {rel} {action} TRIGGER {};",
+                pg_quote_ident(&st.name)
+            ));
+        }
+    }
+    for v in &diff.views_added {
+        let rel = v.name.to_sql();
+        for tr in &v.triggers {
+            stmts.push(format!("{};", tr.create_sql));
+            if !tr.enabled {
+                stmts.push(format!(
+                    "ALTER TABLE {rel} DISABLE TRIGGER {};",
+                    pg_quote_ident(&tr.name)
+                ));
+            }
+        }
+    }
+    for v in &diff.views_modified {
+        let rel = v.name.to_sql();
+        for tr in &v.add_triggers {
+            stmts.push(format!("{};", tr.create_sql));
+            if !tr.enabled {
+                stmts.push(format!(
+                    "ALTER TABLE {rel} DISABLE TRIGGER {};",
+                    pg_quote_ident(&tr.name)
+                ));
+            }
+        }
+        for st in &v.trigger_states {
+            let action = if st.enabled { "ENABLE" } else { "DISABLE" };
+            stmts.push(format!(
+                "ALTER TABLE {rel} {action} TRIGGER {};",
+                pg_quote_ident(&st.name)
+            ));
+        }
+    }
+
+    // ---- Phase 5: Cleanup drops (reverse dependency order)
+
+    // 21a. Drop removed functions & procedures (those not already dropped before relations)
+    for f in &diff.functions_removed {
+        if !f.drop_before_relations {
+            stmts.push(render_drop_function(f));
+        }
+    }
+
+    // 21b. Drop removed sequences
+    for seq in &diff.sequences_removed {
+        stmts.push(format!("DROP SEQUENCE {};", seq.to_sql()));
+    }
+
+    // 21c. Drop removed composite types (dependents before dependencies)
+    let comp_drop_order = topo_sort(
+        &diff.composites_removed,
+        |c| c.name.clone(),
+        |c| {
+            c.fields
+                .iter()
+                .filter_map(|f| f.referenced_type.clone())
+                .collect()
+        },
+    );
+    for i in comp_drop_order.into_iter().rev() {
+        stmts.push(format!(
+            "DROP TYPE {};",
+            diff.composites_removed[i].name.to_sql()
+        ));
+    }
+
+    // 21d. Drop removed enums
+    for en in &diff.enums_removed {
+        stmts.push(format!("DROP TYPE {};", en.to_sql()));
+    }
+
+    // 21e. Drop removed extensions
+    for ext in &diff.extensions_removed {
+        stmts.push(format!("DROP EXTENSION {};", pg_quote_ident(ext)));
+    }
+
+    // 21f. Drop removed schemas
+    for schema in &diff.schemas_removed {
+        stmts.push(format!("DROP SCHEMA {};", pg_quote_ident(schema)));
+    }
+
+    stmts
+}
+
+fn render_drop_function(f: &FunctionDropDiff) -> String {
+    let kind = match f.kind {
+        FunctionKind::Function => "FUNCTION",
+        FunctionKind::Procedure => "PROCEDURE",
+    };
+    format!(
+        "DROP {kind} {}({});",
+        f.name.to_sql(),
+        f.input_types.join(", ")
+    )
 }

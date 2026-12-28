@@ -34,7 +34,26 @@ The commands find the server through its data folder. They use `./kvistdb-data` 
 
 `diff` compares with `main`, or with another branch if you pass `--base`. It shows each changed definition as a line diff, and counts the changed rows of each table. Rows that only follow a changed definition do not count, like those that `ADD COLUMN` gave a default. If that default is not the same for all rows, such as `now()`, the diff says that it did not compare the column. Of the changed rows it shows three per table, or as many as you ask for with `--samples`. Counting stops at two million rows of a table, and the diff says so.
 
-Branches don't merge back. To bring a schema change to `main`, run the same migration there, and check with `diff` that nothing else differs.
+Branches don't merge back. To bring a schema change to `main`, generate its SQL migration with `--sql` or run the same migration there, and check with `diff` that nothing else differs.
+
+## Schema migrations and rebasing
+
+Generate runnable PostgreSQL DDL for only what a feature branch changed since it forked from `main` (3-way from their common ancestor, so newer migrations on `main` are never dropped):
+
+```sh
+kvistdb branch diff feature --sql
+kvistdb branch diff feature --sql --base dev
+kvistdb branch diff feature --sql --two-way    # compare directly with base head
+```
+
+Rebase a branch onto a fresh copy of `main` and immediately replay your migrations in one command:
+
+```sh
+kvistdb branch reset feature -- npm run migrate
+kvistdb branch reset feature --from dev -- npm run migrate
+```
+
+The command runs with `DATABASE_URL` and `KVIST_BRANCH` set, and its exit code is passed on. Passing a command after `--` refuses `main` and other protected branches.
 
 ## A branch for every git branch
 
@@ -106,7 +125,7 @@ Add `--json` to `import` or any `branch` command to get JSON. Errors are printed
 | `inspect_schema` | List tables, views, enums and functions, with `search` for a part of a name. Or show all about one `table` and its foreign keys in both directions |
 | `try_sql` | Run SQL on a throwaway copy of `from` (default: `main`) and show the result or error, and what it changed. The copy is then deleted |
 | `query_sql` | Run SQL, with `read_only` if nothing may change. Returns 100 rows, or up to 1,000 with `max_rows` |
-| `branch_diff` | Show the definitions that a branch changed, and how many rows, with some `samples` |
+| `branch_diff` | Show the definitions that a branch changed and how many rows (with `samples`), or runnable PostgreSQL DDL with `sql: true` |
 | `reset_branch` | Make a branch a fresh copy again |
 | `delete_branch` | Delete a branch |
 

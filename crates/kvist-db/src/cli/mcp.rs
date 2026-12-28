@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use limit::{BUDGET, MAX_TEXT, cost, cut, diff_reply, fit, query_reply};
+use limit::{BUDGET, MAX_TEXT, cost, cut, diff_reply, diff_sql_reply, fit, query_reply};
 
 use super::{Backend, Branch, parse_ttl};
 use crate::{DiffOptions, MAX_SAMPLES};
@@ -91,6 +91,10 @@ struct DiffArgs {
     branch: String,
     base: Option<String>,
     samples: Option<usize>,
+    #[serde(default)]
+    sql: bool,
+    #[serde(default)]
+    two_way: bool,
 }
 
 #[derive(Deserialize)]
@@ -290,7 +294,7 @@ fn tools() -> Value {
         tool(
             "branch_diff",
             "Compare branches",
-            "Show what a branch changed compared to another one: every changed definition as a line diff, and for each table how many rows were added, removed and modified, with a few of them.",
+            "Show what a branch changed compared to another one: every changed definition as a line diff and changed row counts, or runnable PostgreSQL DDL when sql is true (using 3-way merge_base by default).",
             &[
                 ("branch*", "string", "Branch with the changes"),
                 (
@@ -299,6 +303,16 @@ fn tools() -> Value {
                     "Branch to compare with. Default: main, or the parent on a remote server"
                 ),
                 ("samples", "integer", "Most rows to show of each table"),
+                (
+                    "sql",
+                    "boolean",
+                    "Emit runnable PostgreSQL DDL for schema changes only (3-way from merge_base by default). Default: false"
+                ),
+                (
+                    "two_way",
+                    "boolean",
+                    "With sql: compare directly against base head instead of merge_base. Default: false"
+                ),
             ],
             true,
             false,
@@ -606,9 +620,21 @@ impl McpServer {
             }
             "branch_diff" => {
                 let a: DiffArgs = args(arguments)?;
-                let diff = backend.diff(&a.branch, a.base.as_deref(), a.samples)?;
-                let hint = "Not everything is shown. Look closer at the branch with query_sql and inspect_schema.";
-                Ok(diff_reply(diff, BUDGET, hint))
+                if a.two_way && !a.sql {
+                    return Err("two_way only works with sql: true".into());
+                }
+                if a.sql && a.samples.is_some() {
+                    return Err("samples does not work with sql: true".into());
+                }
+                if a.sql {
+                    let diff = backend.diff_sql(&a.branch, a.base.as_deref(), a.two_way)?;
+                    let hint = "Not all SQL statements are shown. Run `kvistdb branch diff --sql` directly to get the complete script.";
+                    Ok(diff_sql_reply(diff, BUDGET, hint))
+                } else {
+                    let diff = backend.diff(&a.branch, a.base.as_deref(), a.samples)?;
+                    let hint = "Not everything is shown. Look closer at the branch with query_sql and inspect_schema.";
+                    Ok(diff_reply(diff, BUDGET, hint))
+                }
             }
             _ => Err(format!("unknown tool: {tool}").into()),
         }
@@ -653,7 +679,7 @@ mod tests {
 
     use super::super::Local;
     use super::*;
-    use crate::{BranchDiff, PgError, WireQueryResult};
+    use crate::{BranchDiff, PgError, SchemaDiffSql, WireQueryResult};
 
     fn server() -> McpServer {
         // No server runs here, so tools fail but the protocol works.
@@ -807,6 +833,25 @@ mod tests {
                 truncated: false,
                 schema: Vec::new(),
                 tables: Vec::new(),
+            })
+        }
+        fn diff_sql(
+            &self,
+            name: &str,
+            base: Option<&str>,
+            two_way: bool,
+        ) -> Result<SchemaDiffSql, String> {
+            self.call("diff_sql", "")?;
+            Ok(SchemaDiffSql {
+                branch: name.into(),
+                base: base.unwrap_or("main").into(),
+                branch_commit: 2,
+                base_commit: 1,
+                three_way: !two_way,
+                identical: true,
+                statements: Vec::new(),
+                sql: String::new(),
+                warnings: Vec::new(),
             })
         }
         fn query(&self, name: &str, _: &str, read_only: bool) -> Result<WireQueryResult, PgError> {

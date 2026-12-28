@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use super::Target;
 use super::env_file::is_variable_name;
-use super::exec::ExecOptions;
+use super::exec::{ChildCommand, ExecOptions};
 use super::import::{ImportOptions, ImportTarget};
 use super::sync::SyncOptions;
 use crate::MAX_SAMPLES;
@@ -26,11 +26,13 @@ Manage branches of the running server:
   kvistdb branch list               List branches
   kvistdb branch url <NAME>         Print a branch's connection string
   kvistdb branch info <NAME>        Show a branch and when it expires
-  kvistdb branch diff <NAME> [--base <BRANCH>] [--samples <N>]
-                                    Show what a branch changed: definitions, and how many
-                                    rows of each table
-  kvistdb branch reset <NAME> [--from <BRANCH>]
-                                    Replace a branch with a fresh copy
+  kvistdb branch diff <NAME> [--base <BRANCH>] [--samples <N>] [--sql] [--two-way]
+                                    Show what a branch changed: definitions and row counts,
+                                    or runnable PostgreSQL DDL with --sql (3-way from merge
+                                    base by default)
+  kvistdb branch reset <NAME> [--from <BRANCH>] [-- <COMMAND> [ARGS...]]
+                                    Replace a branch with a fresh copy, and optionally run
+                                    a command with DATABASE_URL and KVIST_BRANCH set
   kvistdb branch delete <NAME>      Delete a branch
   kvistdb branch sync [--name <NAME>] [--parent <BRANCH>] [--ttl <DURATION>] [--reset]
                       [--status] [--env-file <PATH>] [--env-var <VARIABLE>]
@@ -69,6 +71,8 @@ Options:
   --from <BRANCH>    Branch to copy. Default: main
   --base <BRANCH>    Branch to compare with. Default: main
   --samples <N>      Changed rows to show of each table, up to 100. Default: 3
+  --sql              Emit runnable PostgreSQL DDL for schema changes (3-way from merge base)
+  --two-way          With --sql, compare directly against --base head instead of merge base
   --at <TIME>        Copy the branch as it was, e.g. -5m, -2h or a timestamp
   --ttl <DURATION>   Delete the branch after this time, e.g. 30m, 2h or 1d
   --ephemeral        Delete the branch when the command ends
@@ -155,10 +159,13 @@ pub enum Action {
         name: String,
         base: Option<String>,
         samples: Option<usize>,
+        sql: bool,
+        two_way: bool,
     },
     Reset {
         name: String,
         from: Option<String>,
+        exec: Option<ChildCommand>,
     },
     Delete {
         name: String,
@@ -283,7 +290,7 @@ pub fn parse_args(
                 listen = Some(v.parse().map_err(|_| format!("invalid address: {v}"))?);
             }
             "--no-password" | "--ephemeral" | "--json" | "--reset" | "--status" | "--pg-dump"
-            | "--strict" => {}
+            | "--strict" | "--sql" | "--two-way" => {}
             "--env-file" => env_file = Some(PathBuf::from(value_os()?)),
             "--env-var" => {
                 let v = value_str()?;
@@ -367,7 +374,7 @@ pub fn parse_args(
         ["branch", action, ..] => match action {
             "create" => &["--from", "--at", "--ttl"],
             "reset" => &["--from"],
-            "diff" => &["--base", "--samples"],
+            "diff" => &["--base", "--samples", "--sql", "--two-way"],
             "exec" => &["--from", "--ttl", "--ephemeral"],
             "sync" => &[
                 "--name",
@@ -397,15 +404,42 @@ pub fn parse_args(
         ["branch", "list"] => Some(Action::List),
         ["branch", "info", n] => Some(Action::Info { name: name(n) }),
         ["branch", "url", n] => Some(Action::Url { name: name(n) }),
-        ["branch", "diff", n] => Some(Action::Diff {
-            name: name(n),
-            base,
-            samples,
-        }),
-        ["branch", "reset", n] => Some(Action::Reset {
-            name: name(n),
-            from,
-        }),
+        ["branch", "diff", n] => {
+            let sql = has("--sql");
+            let two_way = has("--two-way");
+            if two_way && !sql {
+                return Err("--two-way needs --sql".into());
+            }
+            if sql && samples.is_some() {
+                return Err("--samples does not work with --sql".into());
+            }
+            Some(Action::Diff {
+                name: name(n),
+                base,
+                samples,
+                sql,
+                two_way,
+            })
+        }
+        ["branch", "reset", n] => {
+            let exec = match child.take() {
+                Some(args) => {
+                    let mut command = args.into_iter();
+                    Some(ChildCommand {
+                        program: command
+                            .next()
+                            .ok_or("branch reset needs a command after `--`")?,
+                        args: command.collect(),
+                    })
+                }
+                None => None,
+            };
+            Some(Action::Reset {
+                name: name(n),
+                from,
+                exec,
+            })
+        }
         ["branch", "delete", n] => Some(Action::Delete { name: name(n) }),
         ["branch", "sync"] => {
             if has("--status") && (has("--reset") || has("--ttl")) {
@@ -450,7 +484,7 @@ pub fn parse_args(
         }
     };
     if child.is_some() {
-        return Err("`--` only works with branch exec".into());
+        return Err("`--` only works with branch exec and branch reset".into());
     }
     if let Some(flag) = given.iter().find(|g| {
         let g = g.as_str();
@@ -653,8 +687,38 @@ mod tests {
         assert!(max_bytes("", "nope").is_err());
         assert!(matches!(
             parse("branch diff a --base b --samples 9 --json"),
-            Ok(Command::Branch { json: true, action: Action::Diff { name, base, samples: Some(9) }, .. })
-                if name == "a" && base.as_deref() == Some("b")
+            Ok(Command::Branch {
+                json: true,
+                action: Action::Diff { name, base, samples: Some(9), sql: false, two_way: false },
+                ..
+            }) if name == "a" && base.as_deref() == Some("b")
+        ));
+        assert!(matches!(
+            parse("branch diff a --sql --two-way --base b --json"),
+            Ok(Command::Branch {
+                json: true,
+                action: Action::Diff { name, base, samples: None, sql: true, two_way: true },
+                ..
+            }) if name == "a" && base.as_deref() == Some("b")
+        ));
+        assert!(matches!(
+            parse("branch reset a --from dev -- npm run migrate --flag"),
+            Ok(Command::Branch {
+                json: false,
+                action: Action::Reset { name, from, exec: Some(cmd) },
+                ..
+            }) if name == "a"
+                && from.as_deref() == Some("dev")
+                && cmd.program == "npm"
+                && cmd.args == ["run", "migrate", "--flag"]
+        ));
+        assert!(matches!(
+            parse("branch reset a"),
+            Ok(Command::Branch {
+                json: false,
+                action: Action::Reset { name, from: None, exec: None },
+                ..
+            }) if name == "a"
         ));
         // Everything after `--` belongs to the command.
         assert!(matches!(
@@ -667,6 +731,10 @@ mod tests {
             "branch create",
             "branch diff a --samples 101",
             "branch diff a --samples -1",
+            "branch diff a --two-way",
+            "branch diff a --sql --samples 1",
+            "branch reset a --",
+            "branch list --sql",
             "brnach list",
             "--password x",
             "--listen",
