@@ -672,3 +672,319 @@ fn parallel_scans_stop_when_told_to() {
     );
     assert!(seen.is_ok_and(|workers| workers.iter().all(|&n| n == 1)));
 }
+
+/// Bulk range replace (`btree_replace_range`) across shared boundary leaves, empty/one-page
+/// ranges, branches holding the old root, overflow values, vacuum page reclamation, and random
+/// workloads with `btree_verify` (`audit`) after every step.
+#[test]
+fn bulk_replace_range_edge_cases_and_branches() {
+    let row_key = |table: u32, id: u32| -> Vec<u8> {
+        let mut k = Vec::with_capacity(9);
+        k.push(0x02);
+        k.extend_from_slice(&table.to_be_bytes());
+        k.extend_from_slice(&id.to_be_bytes());
+        k
+    };
+
+    // 1. Empty tree, one-page tree, and tables sharing a single leaf with neighbours.
+    {
+        let disks = Disks::new();
+        let store = disks.open();
+        let mut expected = Map::new();
+
+        // Bulk deletes on an empty tree stay empty.
+        let mut wb = WriteBatch::new("main");
+        for i in 0..200u32 {
+            wb.delete(row_key(2, i));
+        }
+        store.commit(wb).unwrap();
+        audit(&store, "empty tree bulk delete");
+        same(&dump(&store, "main"), &expected, "empty tree bulk delete");
+
+        // Three small tables sharing ONE leaf: t1 (5 rows), t2 (5 rows), t3 (5 rows).
+        let mut wb = WriteBatch::new("main");
+        for t in 1..=3u32 {
+            for i in 0..5u32 {
+                let k = row_key(t, i);
+                let v = vec![t as u8; 20];
+                expected.insert(k.clone(), v.clone());
+                wb.put(k, v);
+            }
+        }
+        store.commit(wb).unwrap();
+        audit(&store, "shared single leaf setup");
+
+        // Replace middle table t2 with 300 rows (mixed inline + overflow) while deleting old keys
+        // plus non-existent keys to engage bulk range replace on a shared leaf.
+        let mut wb = WriteBatch::new("main");
+        for i in 0..200u32 {
+            let k = row_key(2, i);
+            expected.remove(&k);
+            wb.delete(k);
+        }
+        for i in 1000..1300u32 {
+            let k = row_key(2, i);
+            let v = if i % 10 == 0 {
+                vec![0xAA; MAX_INLINE_VAL_LEN + 500]
+            } else {
+                vec![0xBB; 30]
+            };
+            expected.insert(k.clone(), v.clone());
+            wb.put(k, v);
+        }
+        store.commit(wb).unwrap();
+        audit(&store, "shared leaf expand t2");
+        same(&dump(&store, "main"), &expected, "shared leaf expand t2");
+
+        // Keep a branch reading the old root before shrinking/truncating t2 back to empty.
+        store.create_branch("old_t2", "main").unwrap();
+        let old_t2 = expected.clone();
+
+        let mut wb = WriteBatch::new("main");
+        for i in 1000..1300u32 {
+            let k = row_key(2, i);
+            expected.remove(&k);
+            wb.delete(k);
+        }
+        store.commit(wb).unwrap();
+        audit(&store, "truncate middle table t2");
+        same(&dump(&store, "main"), &expected, "truncate middle table t2");
+        same(&dump(&store, "old_t2"), &old_t2, "old_t2 branch intact");
+
+        // Re-insert into the empty middle range (between t1 and t3), then wipe entire tree.
+        let mut wb = WriteBatch::new("main");
+        for i in 0..160u32 {
+            wb.delete(row_key(2, i));
+        }
+        for i in 200..360u32 {
+            let k = row_key(2, i);
+            let v = vec![0xCC; 40];
+            expected.insert(k.clone(), v.clone());
+            wb.put(k, v);
+        }
+        store.commit(wb).unwrap();
+        audit(&store, "refill empty middle range");
+        same(
+            &dump(&store, "main"),
+            &expected,
+            "refill empty middle range",
+        );
+
+        let mut wb = WriteBatch::new("main");
+        for k in std::mem::take(&mut expected).into_keys() {
+            wb.delete(k);
+        }
+        store.commit(wb).unwrap();
+        audit(&store, "wipe entire tree via bulk delete");
+        same(&dump(&store, "main"), &expected, "wipe entire tree");
+        same(&dump(&store, "old_t2"), &old_t2, "old_t2 still intact");
+
+        // Vacuum, checkpoint, and reopen: old_t2 still reads everything, then deleting old_t2
+        // frees every single page down to an empty tree.
+        disks.clock.advance(1);
+        store.vacuum().unwrap();
+        store.checkpoint().unwrap();
+        drop(store);
+        let store = disks.open();
+        audit(&store, "after reopen with branch");
+        same(&dump(&store, "old_t2"), &old_t2, "old_t2 after reopen");
+        store.delete_branch("old_t2").unwrap();
+        disks.clock.advance(1);
+        store.gc_pages(true).unwrap();
+        let final_audit = store.audit().unwrap();
+        assert_eq!(final_audit.leaked, [], "{final_audit:?}");
+    }
+
+    // 2. Compare pages freed against per-key deletes/puts: after dropping the replaced table and
+    //    the old branch, both paths reclaim 100% of old table + overflow pages to the exact same
+    //    live page count as a store that only ever held the surviving neighbour tables.
+    {
+        let build_with_neighbors = |bulk_truncate: bool| -> (usize, usize) {
+            let disks = Disks::new();
+            let store = disks.open();
+            let mut wb = WriteBatch::new("main");
+            for i in 0..400u32 {
+                wb.put(row_key(1, i), vec![1; 80]);
+                wb.put(row_key(3, i), vec![3; 80]);
+            }
+            store.commit(wb).unwrap();
+            let mut wb = WriteBatch::new("main");
+            for i in 0..500u32 {
+                let v = if i % 5 == 0 {
+                    vec![2; MAX_INLINE_VAL_LEN + 2000]
+                } else {
+                    vec![2; 120]
+                };
+                wb.put(row_key(2, i), v);
+            }
+            store.commit(wb).unwrap();
+            store.create_branch("snap", "main").unwrap();
+
+            // Rekey t2 (bulk replace vs per-key small chunks of 50).
+            if bulk_truncate {
+                let mut wb = WriteBatch::new("main");
+                for i in 0..500u32 {
+                    wb.delete(row_key(2, i));
+                }
+                for i in 1000..1500u32 {
+                    let v = if i % 5 == 0 {
+                        vec![4; MAX_INLINE_VAL_LEN + 2000]
+                    } else {
+                        vec![4; 120]
+                    };
+                    wb.put(row_key(2, i), v);
+                }
+                store.commit(wb).unwrap();
+            } else {
+                for chunk in (0..500u32).collect::<Vec<_>>().chunks(50) {
+                    let mut wb = WriteBatch::new("main");
+                    for &i in chunk {
+                        wb.delete(row_key(2, i));
+                        let v = if i % 5 == 0 {
+                            vec![4; MAX_INLINE_VAL_LEN + 2000]
+                        } else {
+                            vec![4; 120]
+                        };
+                        wb.put(row_key(2, 1000 + i), v);
+                    }
+                    store.commit(wb).unwrap();
+                }
+            }
+            store.delete_branch("snap").unwrap();
+            disks.clock.advance(1);
+            store.vacuum().unwrap();
+            let after_rekey = store.audit().unwrap();
+            assert_eq!(after_rekey.leaked, []);
+
+            // Now delete t2 completely and verify all of t2's pages are freed.
+            if bulk_truncate {
+                let mut wb = WriteBatch::new("main");
+                for i in 1000..1500u32 {
+                    wb.delete(row_key(2, i));
+                }
+                store.commit(wb).unwrap();
+            } else {
+                for chunk in (1000..1500u32).collect::<Vec<_>>().chunks(50) {
+                    let mut wb = WriteBatch::new("main");
+                    for &i in chunk {
+                        wb.delete(row_key(2, i));
+                    }
+                    store.commit(wb).unwrap();
+                }
+            }
+            disks.clock.advance(1);
+            store.vacuum().unwrap();
+            let after_drop = store.audit().unwrap();
+            assert_eq!(after_drop.leaked, []);
+            (after_rekey.live, after_drop.live)
+        };
+        let (bulk_rekey_live, bulk_drop_live) = build_with_neighbors(true);
+        let (old_rekey_live, old_drop_live) = build_with_neighbors(false);
+        assert!(
+            bulk_rekey_live <= old_rekey_live,
+            "bulk rekey should use no more live pages than per-key: {bulk_rekey_live} vs {old_rekey_live}"
+        );
+        assert!(
+            bulk_drop_live.abs_diff(old_drop_live) <= 2,
+            "dropping t2 must free all its pages: bulk={bulk_drop_live} vs old={old_drop_live}"
+        );
+    }
+
+    // 3. Random bulk-replace fuzz across multiple tables, branches, overflow values, and vacuum,
+    //    verifying `btree_verify` (`audit`) and exact oracle match after EVERY step.
+    for seed in seeds(6) {
+        let mut rng = StdRng::seed_from_u64(seed + 9_000);
+        let disks = Disks::new();
+        let mut store = disks.open();
+        let mut branches = BTreeMap::from([("main".to_string(), Map::new())]);
+
+        // Seed 4 tables so tables share boundary leaves and sit on both sides of replacements.
+        let mut wb = WriteBatch::new("main");
+        for t in 1..=4u32 {
+            for i in 0..200u32 {
+                let k = row_key(t, i);
+                let v = value(&mut rng);
+                branches
+                    .get_mut("main")
+                    .unwrap()
+                    .insert(k.clone(), v.clone());
+                wb.put(k, v);
+            }
+        }
+        store.commit(wb).unwrap();
+        audit(&store, &format!("fuzz seed={seed} init"));
+
+        for step in 0..35 {
+            let ctx = format!("bulk_fuzz seed={seed} step={step}");
+            let br = branches.keys().choose(&mut rng).unwrap().clone();
+            let t = rng.random_range(1..=4u32);
+            match rng.random_range(0..10) {
+                0..=5 => {
+                    // Full or partial bulk rekey / truncate of table `t` + a catalog key outside it.
+                    let mut wb = WriteBatch::new(&br);
+                    let rows = branches.get_mut(&br).unwrap();
+                    let prefix = [0x02u8]
+                        .into_iter()
+                        .chain(t.to_be_bytes())
+                        .collect::<Vec<_>>();
+                    let existing: Vec<Vec<u8>> = rows
+                        .keys()
+                        .filter(|k| k.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    let del_frac = *[0.5, 0.9, 1.0].choose(&mut rng).unwrap();
+                    let mut deleted = 0usize;
+                    for k in existing {
+                        if rng.random_bool(del_frac) {
+                            rows.remove(&k);
+                            wb.delete(k);
+                            deleted += 1;
+                        }
+                    }
+                    // Pad deletes if needed so >= 128 deletes trigger `btree_replace_range`.
+                    for pad in 0..140u32.saturating_sub(deleted as u32) {
+                        let k = row_key(t, 900_000 + pad);
+                        rows.remove(&k);
+                        wb.delete(k);
+                    }
+                    let puts = *[0usize, 1, 50, 220].choose(&mut rng).unwrap();
+                    let base = rng.random_range(0..500_000u32);
+                    for i in 0..puts as u32 {
+                        let k = row_key(t, base + i);
+                        let v = value(&mut rng);
+                        rows.insert(k.clone(), v.clone());
+                        wb.put(k, v);
+                    }
+                    // Also include a catalog put outside table `t` (just like ALTER TABLE).
+                    let cat_k = format!("\x01cat/tbl/{t}").into_bytes();
+                    let cat_v = format!("step-{step}").into_bytes();
+                    rows.insert(cat_k.clone(), cat_v.clone());
+                    wb.put(cat_k, cat_v);
+                    store.commit(wb).unwrap();
+                }
+                6 if branches.len() < 5 => {
+                    let name = format!("b{step}");
+                    store.create_branch(&name, &br).unwrap();
+                    branches.insert(name, branches[&br].clone());
+                }
+                7 if br != "main" => {
+                    store.delete_branch(&br).unwrap();
+                    branches.remove(&br);
+                }
+                8 => {
+                    disks.clock.advance(1);
+                    store.vacuum().unwrap();
+                }
+                _ => {
+                    store.checkpoint().unwrap();
+                    drop(store);
+                    store = disks.open();
+                }
+            }
+            audit(&store, &ctx);
+            for (name, rows) in &branches {
+                same(&dump(&store, name), rows, &format!("{ctx} branch {name}"));
+            }
+        }
+    }
+}
