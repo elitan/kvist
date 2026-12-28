@@ -8106,18 +8106,22 @@ impl Session {
             known_rows,
         };
         let own_where = where_clause.as_deref();
+        let target = Target {
+            table: tbl,
+            alias,
+            names: &names,
+            types: &types,
+        };
         let known_where = match own_where {
             Some(wc) if !by_position => {
-                let target = Target {
-                    table: tbl,
-                    alias,
-                    names: &names,
-                    types: &types,
-                };
                 self.with_known_values(&planning, target, wc, ctes, true)?
             }
             _ => None,
         };
+        // An index could have used the value, but the table is read. All cores do that sooner than one
+        // that sends the rows in parts.
+        let is_known_for_key = known_where.is_some()
+            && own_where.is_some_and(|wc| known_values::has_operand(wc, target));
         let for_indexes = |c| self.condition_for_indexes((tbl, qual), c, params);
         let where_clause = (known_where.as_ref().or(own_where)).map(for_indexes);
         let where_clause = where_clause.as_deref();
@@ -8200,8 +8204,10 @@ impl Session {
             }
             _ => Ok(None),
         };
-        let offer =
-            (asked.and_then(|a| a.offer)).filter(|_| !by_position && !self.needs_ctid.get());
+        let offer = (asked.and_then(|a| a.offer)).filter(|_| {
+            let is_scan = matches!(base, ScanPlan::SeqScan { .. });
+            !by_position && !self.needs_ctid.get() && !(is_scan && is_known_for_key)
+        });
         // Only a large result is worth sending in parts.
         let few = match offer {
             Some(_) if limit.is_none() && stream::is_key_order(tbl, alias, order_by) => {
