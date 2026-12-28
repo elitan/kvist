@@ -3969,12 +3969,12 @@ impl Session {
         let shorten = shorten.as_ref().map(|s| s as &Shorten<'_>);
         let [start, end] = [start, end].map(|k| k.map(|k| self.scope_physical_key(&k)));
         let range = (start.as_deref(), end.as_deref());
-        match &self.tx {
+        let parts = match &self.tx {
             Some(tx) => {
                 tx.record_range(range.0, range.1);
                 let before = self.overlay_before();
                 let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                fold_rows_until(&tx.snapshot, overlay, range, shorten, 1, true, init, fold)
+                fold_rows_until(&tx.snapshot, overlay, range, shorten, 1, true, init, fold)?
             }
             None => {
                 let snap = self.statement_snapshot()?.0;
@@ -3987,9 +3987,12 @@ impl Session {
                     true,
                     init,
                     fold,
-                )
+                )?
             }
-        }
+        };
+        // A short scan may not hit `interrupt.tick()`'s check threshold.
+        self.interrupt.check()?;
+        Ok(parts)
     }
 
     /// Like [`Self::fold_keyed_range`], stopping a worker when `fold` returns `Ok(false)`.
@@ -4017,8 +4020,8 @@ impl Session {
         let range = (start.as_deref(), end.as_deref());
         let single_core =
             self.limits.tier == BranchTier::Standard && self.interrupt.is_protected_active();
-        if let Some(snap) = snapshot {
-            return fold_rows_until(
+        let parts = if let Some(snap) = snapshot {
+            fold_rows_until(
                 snap,
                 &OverlayMap::new(),
                 range,
@@ -4027,38 +4030,42 @@ impl Session {
                 single_core,
                 init,
                 fold,
-            );
-        }
-        match &self.tx {
-            Some(tx) => {
-                tx.record_range(range.0, range.1);
-                let before = self.overlay_before();
-                let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                fold_rows_until(
-                    &tx.snapshot,
-                    overlay,
-                    range,
-                    shorten,
-                    row_cost,
-                    single_core,
-                    init,
-                    fold,
-                )
+            )?
+        } else {
+            match &self.tx {
+                Some(tx) => {
+                    tx.record_range(range.0, range.1);
+                    let before = self.overlay_before();
+                    let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                    fold_rows_until(
+                        &tx.snapshot,
+                        overlay,
+                        range,
+                        shorten,
+                        row_cost,
+                        single_core,
+                        init,
+                        fold,
+                    )?
+                }
+                None => {
+                    let snap = self.statement_snapshot()?.0;
+                    fold_rows_until(
+                        &snap,
+                        &OverlayMap::new(),
+                        range,
+                        shorten,
+                        row_cost,
+                        single_core,
+                        init,
+                        fold,
+                    )?
+                }
             }
-            None => {
-                let snap = self.statement_snapshot()?.0;
-                fold_rows_until(
-                    &snap,
-                    &OverlayMap::new(),
-                    range,
-                    shorten,
-                    row_cost,
-                    single_core,
-                    init,
-                    fold,
-                )
-            }
-        }
+        };
+        // A thread with fewer rows than `WORK_PER_CHECK / WORK_PER_ROW` did not look.
+        self.interrupt.check()?;
+        Ok(parts)
     }
 
     /// Stream all rows of `table` in key order on this thread, stopping when `f` returns `false`.
@@ -7105,21 +7112,20 @@ impl Session {
             return Ok(None);
         }
         let where_c = match where_clause.as_deref() {
-            Some(_) if matches!(source, Some(AggSource::IndexCount(_))) => None,
+            Some(_) if matches!(source, Some(AggSource::IndexCount(_))) => Vec::new(),
             Some(wc) => {
                 let mut conjuncts = Vec::new();
                 split_and_conjuncts(wc, &mut conjuncts);
-                let all = (self
-                    .compile_conditions(conjuncts, &col_bindings, params, None)
-                    .into_iter())
-                .fold(None, |all, (_, c)| first_table::and(all, c.clone()));
-                let Some(c) = all.and_then(|wc| join_groups::row_expr(&wc, &col_bindings, params))
-                else {
-                    return Ok(None);
-                };
-                Some(c)
+                let mut checks = Vec::with_capacity(conjuncts.len());
+                for (_, c) in self.compile_conditions(conjuncts, &col_bindings, params, None) {
+                    let Some(check) = join_groups::row_expr(c, &col_bindings, params) else {
+                        return Ok(None);
+                    };
+                    checks.push(check);
+                }
+                checks
             }
-            None => None,
+            None => Vec::new(),
         };
         let mut group_c = Vec::with_capacity(group_by.len());
         for ge in &group_by {
@@ -7181,7 +7187,7 @@ impl Session {
 
         // Compute exact projection-pushdown column mask!
         let mut mask = vec![false; schema.columns.len()];
-        if let Some(wc) = &where_c {
+        for wc in &where_c {
             stream::mark_columns(&wc.1, &col_bindings, &mut mask);
         }
         for gc in &group_c {
@@ -7324,10 +7330,37 @@ impl Session {
             AggSource::Scan(_, keys) => {
                 let decoder = RowDecoder::new(&agg.schema);
                 let max_col = agg.mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
-                self.fold_key_range(keys.clone(), Some(&columns), init, |acc, raw| {
-                    decoder.decode_into_mask(raw, &agg.mask, max_col, row(acc))?;
-                    fold(acc)
-                })
+                let has_interpreted = agg.where_c.iter().any(|c| c.0.is_none())
+                    || agg.group_c.iter().any(|c| c.0.is_none())
+                    || agg
+                        .agg_args_c
+                        .iter()
+                        .any(|c| c.as_ref().is_some_and(|c| c.0.is_none()));
+                let row_cost = if has_interpreted {
+                    parallel_filter::ROW_COST
+                } else {
+                    1
+                };
+                let has_failed = std::sync::atomic::AtomicBool::new(false);
+                self.fold_keyed_range(
+                    keys.clone(),
+                    None,
+                    Some(&columns),
+                    row_cost,
+                    init,
+                    |acc, _, raw| {
+                        if has_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Err(SqlError::internal("another thread has failed"));
+                        }
+                        let res = decoder
+                            .decode_into_mask(raw, &agg.mask, max_col, row(acc))
+                            .and_then(|()| fold(acc));
+                        if res.is_err() {
+                            has_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        res
+                    },
+                )
             }
             AggSource::Lookup(plan, filter) => {
                 let view = self.base_view()?;
@@ -7385,11 +7418,17 @@ impl Session {
             ..empty_env
         };
         let num_cols = schema.columns.len();
-        let check_holds = |wc: &stream::Check, row: &[Value]| -> SqlResult<bool> {
-            match &wc.0 {
-                Some(compiled) => compiled.eval_bool(row),
-                None => Ok(join_groups::value_of(wc, row, &row_env)?.as_bool()? == Some(true)),
+        let where_holds = |row: &[Value]| -> SqlResult<bool> {
+            for wc in where_c {
+                let ok = match &wc.0 {
+                    Some(compiled) => compiled.eval_bool(row)?,
+                    None => join_groups::value_of(wc, row, &row_env)?.as_bool()? == Some(true),
+                };
+                if !ok {
+                    return Ok(false);
+                }
             }
+            Ok(true)
         };
 
         if group_c.is_empty() {
@@ -7398,7 +7437,6 @@ impl Session {
                 .iter()
                 .map(|ae| make_agg_state(ae, &empty_env))
                 .collect();
-            let where_ref = where_c.as_ref();
             let agg_args_ref = agg_args_c;
             let at_ends = match &agg.ends {
                 Some(ends) => self.read_ends(ends, schema, params, init_states.clone())?,
@@ -7434,15 +7472,13 @@ impl Session {
                     states
                 }
                 (None, Some(source)) => {
-                    let partials = self.fold_agg_source(
+                    let partials = match self.fold_agg_source(
                         (agg, source),
                         params,
                         || (row_not_loaded(schema.id, num_cols), init_states.clone()),
                         |(scratch, _)| scratch,
                         |(scratch, states)| {
-                            if let Some(wc) = where_ref
-                                && !check_holds(wc, scratch)?
-                            {
+                            if !where_holds(scratch)? {
                                 return Ok(());
                             }
                             for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
@@ -7462,7 +7498,15 @@ impl Session {
                             }
                             Ok(())
                         },
-                    )?;
+                    ) {
+                        Ok(p) => p,
+                        // Let the sequential general path raise the exact error of the first
+                        // failing row in table order (while propagating cancel/store/column bugs).
+                        Err(e) => {
+                            self.if_retry_may_help(e)?;
+                            return Ok(None);
+                        }
+                    };
                     let mut states = init_states;
                     for (_, p_states) in partials {
                         for (dst, src) in states.iter_mut().zip(p_states) {
@@ -7539,7 +7583,6 @@ impl Session {
             scratch: Vec<Value>,
             groups: join_groups::Groups,
         }
-        let where_ref = where_c.as_ref();
 
         // Early stop for `SELECT DISTINCT ... LIMIT k [OFFSET o]` without `ORDER BY`: probe the
         // first 4,096 rows sequentially and return as soon as `want` distinct groups are found.
@@ -7576,9 +7619,7 @@ impl Session {
                     }
                     acc.read += 1;
                     decoder.decode_into_mask(raw, &agg.mask, max_col, &mut acc.scratch)?;
-                    if let Some(wc) = where_ref
-                        && !check_holds(wc, &acc.scratch)?
-                    {
+                    if !where_holds(&acc.scratch)? {
                         return Ok(true);
                     }
                     acc.groups
@@ -7598,7 +7639,7 @@ impl Session {
         let mut groups = if let Some(found) = early_groups {
             found
         } else {
-            let partial_accs = self.fold_agg_source(
+            let partial_accs = match self.fold_agg_source(
                 (agg, source),
                 params,
                 || PartAcc {
@@ -7607,9 +7648,7 @@ impl Session {
                 },
                 |acc| &mut acc.scratch,
                 |acc| {
-                    if let Some(wc) = where_ref
-                        && !check_holds(wc, &acc.scratch)?
-                    {
+                    if !where_holds(&acc.scratch)? {
                         return Ok(());
                     }
                     let group = acc
@@ -7618,7 +7657,13 @@ impl Session {
                     acc.groups
                         .add_row(group, &aggregates, &acc.scratch, &row_env)
                 },
-            )?;
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.if_retry_may_help(e)?;
+                    return Ok(None);
+                }
+            };
 
             // Merge parts in table key order so discovery order and float sums stay deterministic.
             let mut parts = partial_accs.into_iter();
@@ -7894,6 +7939,7 @@ impl Session {
                 && !has_aggregates(sel)
         });
         if outer_aggs.is_empty()
+            && !(makes_set && !has_aggregates(sel))
             && let Some(agg) = self.plan_streaming_agg(sel, params, ctes, true)?
             && let Some(res) = self.run_streaming_agg(&agg, params, ctes, distinct_limit)?
         {
@@ -12647,7 +12693,7 @@ struct StreamingAgg<'a> {
     /// What to try first.
     ends: Option<ends::Ends>,
     agg_exprs: Vec<Expr>,
-    where_c: Option<stream::Check>,
+    where_c: Vec<stream::Check>,
     group_c: Vec<stream::Check>,
     agg_args_c: Vec<Option<stream::Check>>,
     /// Columns of each group's first row needed by the select list or HAVING.
