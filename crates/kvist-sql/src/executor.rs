@@ -10383,7 +10383,7 @@ impl Session {
             let e = rewrite_groupings(e, &grouping_funcs[..own_gfuncs]);
             rewrite_grouping_exprs(&e, &expr_slots, col_bindings)
         };
-        let having = sel.having.as_ref().map(&rewrite_expr);
+        let having = sel.having.as_ref().map(rewrite_expr);
 
         let mut ext_rows: Vec<Vec<Value>> = Vec::new();
         for set_indices in &expanded.sets {
