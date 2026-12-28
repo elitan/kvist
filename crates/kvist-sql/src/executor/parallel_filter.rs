@@ -262,6 +262,7 @@ impl Session {
         ctes: &CteMap,
         // Not if a few rows are enough: these may not be worth a set.
         may_have_sets: bool,
+        barrier_prefix: usize,
     ) -> SqlResult<Option<Matching>> {
         // A live query notes each key that it reads.
         if self.is_tracking_reads() {
@@ -269,7 +270,14 @@ impl Session {
         }
         let where_clause = where_clause.map(|w| self.fold_stable_session(w, params));
         let source = (table, names, types);
-        let check = self.row_check(source, where_clause.as_deref(), params, ctes, may_have_sets)?;
+        let check = self.row_check(
+            source,
+            where_clause.as_deref(),
+            params,
+            ctes,
+            may_have_sets,
+            barrier_prefix,
+        )?;
         let Some(check) = check else {
             return Ok(None);
         };
@@ -411,6 +419,7 @@ impl Session {
         params: &'a [Value],
         ctes: &CteMap,
         may_have_sets: bool,
+        barrier_prefix: usize,
     ) -> SqlResult<Option<RowCheck<'a>>> {
         let mut conjuncts = Vec::new();
         if let Some(where_clause) = where_clause {
@@ -423,7 +432,7 @@ impl Session {
         let may_have_sets = may_have_sets && self.outer().is_empty();
         // Those after it may have effects, or fail, for a row that it leaves out.
         let conditions: Vec<Check> =
-            (self.compile_conditions(conjuncts, names, params, Some(ctes)))
+            (self.compile_conditions_guarded(conjuncts, names, params, Some(ctes), barrier_prefix))
                 .into_iter()
                 .map_while(|(_, c)| Check::new(c, names, params, may_have_sets))
                 .collect();

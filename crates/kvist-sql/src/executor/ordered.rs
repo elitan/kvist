@@ -1050,6 +1050,7 @@ pub(super) struct Walked {
 /// The first rows that match `where_clause`, up to the limit. `None` if the scan does not pay off or could give a
 /// wrong order. With `ORDER BY`, the rows are those that come first, but not sorted yet, and rows
 /// that tie with the last one may follow.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     session: &Session,
     scan: &OrderedScan,
@@ -1058,6 +1059,7 @@ pub(super) fn run(
     alias: Option<&str>,
     where_clause: Option<&Expr>,
     params: &[Value],
+    barrier_prefix: usize,
 ) -> SqlResult<Option<Walked>> {
     let env = RowEnv::empty(params, &session.branch);
     let Some(ranges) = scan.ranges(schema, &env) else {
@@ -1079,7 +1081,8 @@ pub(super) fn run(
     if let Some(wc) = where_clause {
         split_and_conjuncts(wc, &mut conjuncts);
     }
-    let conditions = session.compile_conditions(conjuncts, &names, params, None);
+    let conditions =
+        session.compile_conditions_guarded(conjuncts, &names, params, None, barrier_prefix);
     let mut mask = Some(vec![false; names.len()]);
     for (compiled, _) in &conditions {
         mask = mask.zip(compiled.as_ref()).map(|(mut mask, c)| {
@@ -1549,7 +1552,7 @@ mod tests {
             )
             .unwrap();
             let view = Counting(&snap, Cell::new(0));
-            let res = run(&session, &scan, &view, &table, None, wc, &[]).unwrap();
+            let res = run(&session, &scan, &view, &table, None, wc, &[], 0).unwrap();
             let (case, reads) = (format!("{filter} LIMIT {limit}"), view.1.get());
             assert_eq!(res.is_some(), walks, "{case}");
             assert!(

@@ -12,6 +12,7 @@ pub(super) struct Ends {
     /// For each aggregate, a walk that ends at the first row, and the column to take from that.
     walks: Vec<(OrderedScan, usize)>,
     filter: Option<Expr>,
+    barrier_prefix: usize,
     alias: Option<String>,
 }
 
@@ -50,6 +51,7 @@ impl Session {
         &self,
         (table, alias): (&TableSchema, Option<&str>),
         filter: Option<&Expr>,
+        barrier_prefix: usize,
         aggregates: &[Expr],
         source: Option<&AggSource>,
     ) -> SqlResult<Option<Ends>> {
@@ -100,6 +102,7 @@ impl Session {
         Ok(Some(Ends {
             walks,
             filter: filter.cloned(),
+            barrier_prefix,
             alias: alias.map(str::to_string),
         }))
     }
@@ -117,7 +120,16 @@ impl Session {
             for ((walk, column), state) in ends.walks.iter().zip(&mut states) {
                 let (alias, filter) = (ends.alias.as_deref(), ends.filter.as_ref());
                 let walked = self.with_scan_view(|view| {
-                    ordered::run(self, walk, view, table, alias, filter, params)
+                    ordered::run(
+                        self,
+                        walk,
+                        view,
+                        table,
+                        alias,
+                        filter,
+                        params,
+                        ends.barrier_prefix,
+                    )
                 })?;
                 let Some(walked) = walked else {
                     return Ok(None);

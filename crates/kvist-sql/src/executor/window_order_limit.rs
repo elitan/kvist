@@ -934,7 +934,7 @@ impl Session {
                         None => view,
                     };
                     let Some(mut walked) =
-                        ordered::run(self, &scan, row_view, &table, alias, wc, params)?
+                        ordered::run(self, &scan, row_view, &table, alias, wc, params, 0)?
                     else {
                         return Ok(None);
                     };
