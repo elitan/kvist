@@ -283,3 +283,69 @@ fn unqualified_table_is_not_guessed_to_match_a_schema() {
         "42803"
     );
 }
+
+#[test]
+fn parenthesized_and_comma_joins_isolate_their_on_scope() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE SCHEMA s3;
+         CREATE TABLE s1.a (id int PRIMARY KEY);
+         CREATE TABLE s2.b (id int PRIMARY KEY);
+         CREATE TABLE s1.o (id int PRIMARY KEY);
+         CREATE TABLE s2.o (id int PRIMARY KEY);
+         CREATE TABLE s3.o (id int PRIMARY KEY);
+         INSERT INTO s1.a VALUES (1), (2), (3), (4);
+         INSERT INTO s2.b VALUES (1), (2), (3), (5);
+         INSERT INTO s1.o VALUES (1), (2), (3), (4);
+         INSERT INTO s2.o VALUES (1), (2), (3), (5);
+         INSERT INTO s3.o VALUES (1), (2), (4), (6);",
+    );
+    // `o.id` inside `(s1.a JOIN s2.b ON ...)` refers to outer `s2.o`, not sibling `s3.o`.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM s2.o
+             WHERE EXISTS (SELECT 1 FROM s3.o, (s1.a JOIN s2.b ON o.id = s2.b.id))
+             ORDER BY id",
+        ),
+        "1;2;3;5",
+    );
+    // `o.id` inside `(s3.o JOIN s1.a ON ...)` sees only `s3.o`, not sibling `s1.o`.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT s1.o.id, s3.o.id
+             FROM s1.o JOIN (s3.o JOIN s1.a ON o.id = s1.a.id) ON s1.o.id = s1.a.id
+             ORDER BY 1, 2",
+        ),
+        "1|1;2|2;4|4",
+    );
+    // Comma-separated join binds tighter than comma: `o.id` sees only `s2.o`, not `s3.o`.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT s3.o.id, s2.o.id, s1.a.id
+             FROM s3.o, s2.o JOIN s1.a ON o.id = s1.a.id
+             ORDER BY 1, 2, 3",
+        ),
+        "1|1|1;1|2|2;1|3|3;2|1|1;2|2|2;2|3|3;4|1|1;4|2|2;4|3|3;6|1|1;6|2|2;6|3|3",
+    );
+    // Duplicate table names across the group boundary are still rejected, and sibling tables
+    // before the group are not visible inside its `ON`.
+    assert_eq!(
+        code(&mut s, "SELECT 1 FROM s1.o, (s1.o JOIN s1.a ON true)"),
+        "42712"
+    );
+    assert_eq!(
+        code(&mut s, "SELECT 1 FROM s1.o AS o, (s2.o JOIN s1.a ON true)"),
+        "42712"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id FROM s1.o JOIN (s2.o JOIN s1.a ON s1.o.id = s1.a.id) ON true"
+        ),
+        "42P01",
+    );
+}

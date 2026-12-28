@@ -111,6 +111,9 @@ enum Of {
 struct Item {
     name: String,
     of: Of,
+    /// Whether this item cannot share a name with another in the same `FROM` unless their schemas
+    /// differ. False for unaliased functions.
+    must_be_unique: bool,
     /// What has its columns, and how many `WITH` queries that can read. Only if somebody could ask.
     source: Option<(TableFactor, usize)>,
     /// How the names in the settled statement call it.
@@ -470,7 +473,22 @@ impl Settler<'_> {
                 ..
             } => {
                 if is_joins && let SetExpr::Select(sel) = &mut query.body {
-                    return self.from(&mut sel.from, &mut sel.joins);
+                    // `ON` inside a parenthesized or comma-grouped join cannot see preceding
+                    // sibling tables, only tables in this group and enclosing queries.
+                    let before = self.scopes.pop();
+                    self.scopes.push(Vec::new());
+                    let res = self.from(&mut sel.from, &mut sel.joins);
+                    let group = self.scopes.pop().unwrap_or_default();
+                    if let Some(mut before) = before {
+                        if res.is_ok() {
+                            for item in &group {
+                                check_unique(&before, &item.name, &item.of, item.must_be_unique)?;
+                            }
+                        }
+                        before.extend(group);
+                        self.scopes.push(before);
+                    }
+                    return res;
                 }
                 // It does not see the tables next to it.
                 let own = match lateral {
@@ -507,20 +525,16 @@ impl Settler<'_> {
             | TableFactor::GenerateSeries { alias, .. }
             | TableFactor::Unnest { alias, .. } => alias.is_some(),
         };
-        if let Some(scope) = self.scopes.last()
-            && !name.is_empty()
-            && has_alias
-            && scope.iter().any(|i| i.is(&name))
-        {
-            return Err(double(&name));
+        if let Some(scope) = self.scopes.last() {
+            check_unique(scope, &name, &Of::Other, has_alias)?;
         }
-        self.other(&name, factor);
+        self.add(&name, Of::Other, has_alias, name.clone(), factor);
         Ok(())
     }
 
     /// Add something that is no table of a schema.
     fn other(&mut self, name: &str, factor: &TableFactor) {
-        self.add(name, Of::Other, name.to_string(), factor);
+        self.add(name, Of::Other, false, name.to_string(), factor);
     }
 
     fn target(
@@ -555,15 +569,8 @@ impl Settler<'_> {
             },
         };
         let visible = alias.clone().unwrap_or_else(|| name.to_string());
-        for other in self.scopes.last().into_iter().flatten() {
-            if !other.is(&visible) {
-                continue;
-            }
-            match (&other.of, &of) {
-                (Of::Unknown, _) | (_, Of::Unknown) => return Err(unknown()),
-                (Of::Schema(a), Of::Schema(b)) if a != b => {}
-                _ => return Err(double(&visible)),
-            }
+        if let Some(scope) = self.scopes.last() {
+            check_unique(scope, &visible, &of, true)?;
         }
         let mut new = visible.clone();
         if let Of::Schema(schema) = &of
@@ -572,11 +579,11 @@ impl Settler<'_> {
             new = format!("{name}{MARK}{schema}{MARK}");
             *alias = Some(new.clone());
         }
-        self.add(&visible, of, new, &table_named(schema, name));
+        self.add(&visible, of, true, new, &table_named(schema, name));
         Ok(())
     }
 
-    fn add(&mut self, name: &str, of: Of, new: String, source: &TableFactor) {
+    fn add(&mut self, name: &str, of: Of, must_be_unique: bool, new: String, source: &TableFactor) {
         if !self.is_ready {
             let seen = self.seen.entry(shown(name).to_ascii_lowercase());
             seen.or_default().insert(of.clone());
@@ -585,6 +592,7 @@ impl Settler<'_> {
         let item = Item {
             name: name.to_string(),
             of,
+            must_be_unique,
             source,
             new,
         };
@@ -770,6 +778,23 @@ impl Settler<'_> {
 
 /// Every table has them.
 const SYSTEM_COLUMNS: [&str; 6] = ["ctid", "tableoid", "xmin", "xmax", "cmin", "cmax"];
+
+fn check_unique(scope: &[Item], name: &str, of: &Of, must_be_unique: bool) -> SqlResult<()> {
+    if !must_be_unique || name.is_empty() {
+        return Ok(());
+    }
+    for other in scope {
+        if !other.is(name) {
+            continue;
+        }
+        match (&other.of, of) {
+            (Of::Unknown, _) | (_, Of::Unknown) => return Err(unknown()),
+            (Of::Schema(a), Of::Schema(b)) if a != b => {}
+            _ => return Err(double(name)),
+        }
+    }
+    Ok(())
+}
 
 fn double(name: &str) -> SqlError {
     SqlError::Pg {
