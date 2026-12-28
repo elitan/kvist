@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: main-f47, sha: f47c5811d00a580187d0330719ea1a449e3d8a91, with: "" }
-          - { name: pr368, sha: 37fb84a941b8cfe33882d8977a9d0fba45bdec3e, with: "" }
+          - { name: pr339b, sha: 5dda6eb1edd380d78c8c84fc1c2a537f57eb1467, with: "" }
+          - { name: pplan2, sha: 071c89d0a0f635508217b88b544235d2380138c9, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
