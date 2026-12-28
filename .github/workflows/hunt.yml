@@ -11,8 +11,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: late-offload, sha: f9a3f41ef2bf8d4fa0cd1af363ac60a5df5d5f7c, with: "" }
-          - { name: main-9a6b, sha: 9a6b27eafe7abd0206099dd226f260fd2004eecc, with: "" }
+          - { name: g0, sha: 4985fedb6b24877e0bab63b1e3043e9709761e42, with: "" }
+          - { name: g1, sha: b79241076300879375310579608ef0d4ff4679ae, with: "" }
+          - { name: g2, sha: 25f276a43f56dd920cecf62153d3da34eff47d5b, with: "" }
+          - { name: g3, sha: 793b817b41315b7ef31b2ce0224ef38da9f650a4, with: "" }
+          - { name: g4, sha: 704a9da703548830fae5eb44b67c5f847665c457, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
