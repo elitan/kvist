@@ -77,6 +77,8 @@ pub struct RowStream {
     pub(super) skip: usize,
     pub(super) limit: Option<usize>,
     pub(super) joined: Option<Box<Joined>>,
+    /// Did most rows of the last part meet the conditions?
+    keeps_most: bool,
     params: Vec<Value>,
     branch: String,
     now_us: i64,
@@ -136,7 +138,9 @@ impl RowStream {
             types: &self.types[own.clone()],
             ..env
         };
-        // The other columns are only decoded for rows that meet the conditions.
+        // The other columns are only decoded for rows that meet the conditions. If most of them do, it
+        // is faster to go through each row once.
+        let at_once = self.keeps_most;
         let mut checked = vec![false; self.wanted.len()];
         for (_, condition) in &self.conditions {
             mark_columns(condition, own_env.col_names, &mut checked);
@@ -144,10 +148,13 @@ impl RowStream {
         let others: Vec<bool> = (self.wanted.iter().zip(&checked))
             .map(|(wanted, checked)| *wanted && !checked)
             .collect();
+        let wanted_end = columns_end(&self.wanted);
         let checked_end = columns_end(&checked);
         let others_end = columns_end(&others);
         let max_bytes = PART_BYTES.load(Relaxed);
         let mut bytes = 0;
+        // Of one table: rows read, and those that meet the conditions.
+        let (mut seen, mut kept) = (0_usize, 0_usize);
         let mut row = match &mut self.joined {
             Some(joined) => std::mem::take(&mut joined.row),
             None => vec![Value::Null; self.names.len()],
@@ -189,14 +196,23 @@ impl RowStream {
                 0 => Ok(()),
                 end => (self.decoder).decode_into_mask(raw, &others, end, own_row),
             };
-            if checked_end > 0 {
+            // If that fails, it may be for a value of a row that is left out.
+            let has_all = at_once
+                && (self.decoder)
+                    .decode_into_mask(raw, &self.wanted, wanted_end, own_row)
+                    .is_ok();
+            if !has_all && checked_end > 0 {
                 (self.decoder).decode_into_mask(raw, &checked, checked_end, own_row)?;
             }
             let Some(joined) = &mut self.joined else {
+                seen += 1;
                 if !all_hold(&self.conditions, &row, &env)? {
                     return Ok(true);
                 }
-                decode_others(&mut row)?;
+                kept += 1;
+                if !has_all {
+                    decode_others(&mut row)?;
+                }
                 if give.row(&mut row, None)? > 0 {
                     bytes += raw.len();
                 }
@@ -252,6 +268,7 @@ impl RowStream {
             },
         };
         self.source = rest.filter(|_| self.limit != Some(0));
+        self.keeps_most = others_end > 0 && checked_end > 0 && 4 * kept > 3 * seen;
         if let Some(joined) = &mut self.joined {
             joined.row = row;
         }
@@ -1081,6 +1098,7 @@ impl Session {
             skip: 0,
             limit: None,
             joined: None,
+            keeps_most: false,
             params: params.to_vec(),
             branch: self.branch.clone(),
             // The clock of the statement, also outside of a transaction.
