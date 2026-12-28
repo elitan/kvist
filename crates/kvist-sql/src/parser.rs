@@ -34,8 +34,7 @@ pub fn parse_sql(sql: &str) -> SqlResult<Vec<Statement>> {
         Token::Param(n) => Some(*n),
         _ => None,
     });
-    let mut stmts = parse_tokens(tokens)?;
-    stmts.iter_mut().for_each(settle_certain);
+    let stmts = parse_tokens(tokens, true)?;
     match param {
         None => Ok(stmts),
         Some(n) => Err(SqlError::Pg {
@@ -45,7 +44,7 @@ pub fn parse_sql(sql: &str) -> SqlResult<Vec<Statement>> {
     }
 }
 
-fn parse_tokens(tokens: Vec<Token>) -> SqlResult<Vec<Statement>> {
+fn parse_tokens(tokens: Vec<Token>, settle: bool) -> SqlResult<Vec<Statement>> {
     let mut p = Parser {
         tokens,
         pos: 0,
@@ -56,6 +55,7 @@ fn parse_tokens(tokens: Vec<Token>) -> SqlResult<Vec<Statement>> {
         named_windows: false,
         order_by: None,
         select_into: None,
+        has_open_names: false,
     };
     let mut stmts = Vec::new();
     while !p.at_eof() {
@@ -63,7 +63,12 @@ fn parse_tokens(tokens: Vec<Token>) -> SqlResult<Vec<Statement>> {
         if p.at_eof() {
             break;
         }
-        stmts.push(p.parse_statement()?);
+        p.has_open_names = false;
+        let mut stmt = p.parse_statement()?;
+        if settle && p.has_open_names {
+            settle_certain(&mut stmt);
+        }
+        stmts.push(stmt);
         if !p.at_eof() {
             p.expect(&Token::Semi)?;
         }
@@ -74,6 +79,9 @@ fn parse_tokens(tokens: Vec<Token>) -> SqlResult<Vec<Statement>> {
 /// Settle the names in `stmt` once and not each time that it runs, if that does not take the tables.
 /// An error comes when it runs: it must not keep the statements before it from running.
 pub(crate) fn settle_certain(stmt: &mut Statement) {
+    if same_names::settle_single_table(stmt) {
+        return;
+    }
     if statement_uses_ctid(stmt).has_open_names {
         let mut settled = stmt.clone();
         if same_names::settle(&mut settled, &same_names::Unknown).is_ok() {
@@ -84,14 +92,16 @@ pub(crate) fn settle_certain(stmt: &mut Statement) {
 
 /// A single statement, which may have parameters.
 pub fn parse_one(sql: &str) -> SqlResult<Statement> {
-    let mut stmt = parse_unsettled(sql)?;
-    settle_certain(&mut stmt);
-    Ok(stmt)
+    parse_single(sql, true)
 }
 
 /// `parse_one` for a function: a name in it can also be that of a variable.
 pub(crate) fn parse_unsettled(sql: &str) -> SqlResult<Statement> {
-    let mut stmts = parse_tokens(tokenize(sql)?)?;
+    parse_single(sql, false)
+}
+
+fn parse_single(sql: &str, settle: bool) -> SqlResult<Statement> {
+    let mut stmts = parse_tokens(tokenize(sql)?, settle)?;
     match stmts.len() {
         0 => Ok(Statement::Empty),
         1 => Ok(stmts.remove(0)),
@@ -334,6 +344,9 @@ struct Parser {
     /// Target table of a top-level `SELECT ... INTO [TABLE] <name>`.
     /// `Some(None)` allows `INTO`, `Some(Some(_))` records it, `None` forbids it.
     select_into: Option<Option<ObjectName>>,
+    /// Whether the statement being parsed may have a schema-qualified name or multiple tables in
+    /// one `FROM` clause, so [`settle_certain`] should check it.
+    has_open_names: bool,
 }
 
 pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
@@ -651,14 +664,14 @@ pub(crate) fn reject_calls(expr: &Expr, place: &str) -> SqlResult<()> {
 }
 
 /// Whether all aggregates/grouping ops in `expr` are about tables that are neither in `from` nor `joins`.
-fn only_outer_aggregates(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> bool {
+pub(crate) fn only_outer_aggregates(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> bool {
     fn is_own(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> bool {
         let mut columns = 0;
         let mut outer = 0;
         for_each_name(expr, &mut |name| {
             columns += 1;
             let mut sources = from.iter().chain(joins.iter().map(|j| &j.right));
-            let is_outer = name.len() > 1 && !sources.any(|f| may_have(f, name));
+            let is_outer = name.len() > 1 && !sources.any(|f| definitely_has(f, name));
             outer += usize::from(is_outer);
         });
         columns == 0 || outer < columns
@@ -673,6 +686,33 @@ fn only_outer_aggregates(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> b
     all
 }
 
+/// Whether `name`, that of a column with its table, is known to be of `factor` without
+/// `search_path`. An unqualified table could be in another schema, so it does not match a
+/// schema-qualified name here.
+fn definitely_has(factor: &TableFactor, name: &[String]) -> bool {
+    if let Some((from, joins)) = factor.as_joins() {
+        return (from.iter())
+            .chain(joins.iter().map(|j| &j.right))
+            .any(|f| definitely_has(f, name));
+    }
+    let [schemas @ .., table, _] = name else {
+        return false;
+    };
+    may_be_named(factor, table)
+        && match (schemas.last(), factor) {
+            (
+                Some(schema),
+                TableFactor::Table {
+                    schema: Some(of),
+                    alias: None,
+                    ..
+                },
+            ) => of.eq_ignore_ascii_case(schema),
+            (Some(_), _) => false,
+            (None, _) => true,
+        }
+}
+
 /// Whether `name`, that of a column with its table, may be that of a column of `factor`.
 fn may_have(factor: &TableFactor, name: &[String]) -> bool {
     if let Some((from, joins)) = factor.as_joins() {
@@ -685,10 +725,16 @@ fn may_have(factor: &TableFactor, name: &[String]) -> bool {
     };
     may_be_named(factor, table)
         && match (schemas.last(), factor) {
-            (Some(schema), TableFactor::Table { schema: of, .. }) => {
-                of.as_ref().is_none_or(|of| of.eq_ignore_ascii_case(schema))
-            }
-            _ => true,
+            (
+                Some(schema),
+                TableFactor::Table {
+                    schema: of,
+                    alias: None,
+                    ..
+                },
+            ) => of.as_ref().is_none_or(|of| of.eq_ignore_ascii_case(schema)),
+            (Some(_), _) => false,
+            (None, _) => true,
         }
 }
 
@@ -4393,6 +4439,7 @@ impl Parser {
         let mut from = Vec::new();
         let mut from_joins = Vec::new();
         if self.eat_kw("FROM") {
+            self.has_open_names = true;
             let (first, joined) = self.parse_from_list()?;
             from.push(first);
             from_joins = joined;
@@ -4433,6 +4480,7 @@ impl Parser {
         let mut using = Vec::new();
         let mut using_joins = Vec::new();
         if self.eat_kw("USING") {
+            self.has_open_names = true;
             let (first, joined) = self.parse_from_list()?;
             using.push(first);
             using_joins = joined;
@@ -4463,6 +4511,7 @@ impl Parser {
     }
 
     fn parse_merge(&mut self, with: Vec<Cte>, recursive: bool) -> SqlResult<MergeStmt> {
+        self.has_open_names = true;
         self.expect_kw("INTO")?;
         let _ = self.eat_kw("ONLY");
         let (schema, table) = self.parse_object_name()?;
@@ -5388,10 +5437,16 @@ impl Parser {
             let has_name = |table: &TableFactor, joins: &[Join], name: &[String]| {
                 may_have(table, name) || joins.iter().any(|j| may_have(&j.right, name))
             };
+            let has_certain = |table: &TableFactor, joins: &[Join], name: &[String]| {
+                definitely_has(table, name) || joins.iter().any(|j| definitely_has(&j.right, name))
+            };
             let names_table_before = |on: &Expr| {
                 let mut found = false;
                 for_each_name(on, &mut |name| {
-                    found |= has_name(&first, &joins, name) && !has_name(&table, &own, name);
+                    // A schema-qualified name that definitely matches an explicit table after the
+                    // comma cannot refer to a table before it (a duplicate schema.table is 42712).
+                    found |= has_name(&first, &joins, name)
+                        && !(name.len() > 2 && has_certain(&table, &own, name));
                 });
                 found
             };
@@ -5430,6 +5485,9 @@ impl Parser {
             joins.extend(rest);
         }
         imply_lateral(&first, &mut joins);
+        if !joins.is_empty() {
+            self.has_open_names = true;
+        }
         Ok((first, joins))
     }
 
@@ -6381,6 +6439,9 @@ impl Parser {
             let schema = parts.pop();
             let qualified = schema.is_some();
             return self.parse_function_call_inner(function_name(schema, name), qualified);
+        }
+        if parts.len() > 2 {
+            self.has_open_names = true;
         }
         Ok(Expr::CompoundIdent(parts))
     }

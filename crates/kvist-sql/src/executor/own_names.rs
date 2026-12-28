@@ -37,6 +37,7 @@ impl Tables for Session {
 
     fn columns(&self, of: &TableFactor, ctes: &[(Cte, bool)]) -> SqlResult<Option<Vec<String>>> {
         let mut describer = Describer::new(self, None);
+        describer.check_catalog = true;
         describer.add_transitions();
         for (cte, recursive) in ctes {
             describer.add_cte(cte, *recursive, None);
@@ -65,8 +66,9 @@ impl Session {
             };
             // If there is no such table, the statement fails for that.
             if let Some(schema) = schema {
+                let db = self.database();
                 for e in exprs {
-                    settle_own(e, Some(&schema), &table)?;
+                    settle_own(e, Some(db), Some(&schema), &table)?;
                 }
             }
         }

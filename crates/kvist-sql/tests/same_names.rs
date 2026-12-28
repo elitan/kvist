@@ -225,3 +225,329 @@ fn stored_names_of_older_versions_still_work() {
     run(&mut s, "INSERT INTO c VALUES (1)");
     assert_eq!(code(&mut s, "INSERT INTO c VALUES (0)"), "23514");
 }
+
+#[test]
+fn unqualified_table_is_not_guessed_to_match_a_schema() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE SCHEMA s3;
+         CREATE TABLE s1.a (id int PRIMARY KEY);
+         CREATE TABLE s1.o (id int PRIMARY KEY, k int);
+         CREATE TABLE s2.o (id int PRIMARY KEY, k int);
+         CREATE TABLE s3.o (id int PRIMARY KEY, k int);
+         INSERT INTO s1.a VALUES (1), (2), (3), (4);
+         INSERT INTO s1.o VALUES (1, 10), (2, 20), (3, 10), (4, 30);
+         INSERT INTO s2.o VALUES (1, 10), (2, 30), (3, 20), (5, 10);
+         INSERT INTO s3.o VALUES (1, 20), (2, 10), (4, 10), (6, 30);",
+    );
+    // In `s2.o, o JOIN s1.a ON s2.o.id = s1.a.id`, `o` is `s3.o`, so `ON` cannot see the inner
+    // `s2.o` before the comma and must correlate with the outer `s2.o` (keeps id = 5).
+    run(&mut s, "SET search_path = s3, s1, s2");
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s2.o.id, s3.o.id, s1.a.id FROM s2.o, o JOIN s1.a ON s2.o.id = s1.a.id",
+        ),
+        "42P01",
+    );
+    run(
+        &mut s,
+        "DELETE FROM s2.o WHERE EXISTS (SELECT 1 FROM s2.o, o JOIN s1.a ON s2.o.id = s1.a.id)",
+    );
+    assert_eq!(q(&mut s, "SELECT id FROM s2.o ORDER BY id"), "5");
+
+    // Outer aggregate in `HAVING` when the inner table is unqualified (`o` is `s1.o`, not `s2.o`).
+    run(&mut s, "INSERT INTO s2.o VALUES (1, 10), (2, 30), (3, 20)");
+    run(&mut s, "SET search_path = s1, s2, s3");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT s2.o.k FROM s2.o GROUP BY s2.o.k
+             HAVING EXISTS (SELECT 1 FROM o WHERE o.id = count(s2.o.id)) ORDER BY 1",
+        ),
+        "10;20;30",
+    );
+    // When `o` resolves to `s2.o`, the aggregate belongs to the inner `WHERE` and must fail.
+    run(&mut s, "SET search_path = s2, s1, s3");
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s2.o.k FROM s2.o GROUP BY s2.o.k
+             HAVING EXISTS (SELECT 1 FROM o WHERE o.id = count(s2.o.id))",
+        ),
+        "42803",
+    );
+    assert_eq!(
+        code(&mut s, "SELECT 1 FROM o WHERE count(s2.o.id) > 0"),
+        "42803"
+    );
+}
+
+#[test]
+fn parenthesized_and_comma_joins_isolate_their_on_scope() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE SCHEMA s3;
+         CREATE TABLE s1.a (id int PRIMARY KEY);
+         CREATE TABLE s2.b (id int PRIMARY KEY);
+         CREATE TABLE s1.o (id int PRIMARY KEY);
+         CREATE TABLE s2.o (id int PRIMARY KEY);
+         CREATE TABLE s3.o (id int PRIMARY KEY);
+         INSERT INTO s1.a VALUES (1), (2), (3), (4);
+         INSERT INTO s2.b VALUES (1), (2), (3), (5);
+         INSERT INTO s1.o VALUES (1), (2), (3), (4);
+         INSERT INTO s2.o VALUES (1), (2), (3), (5);
+         INSERT INTO s3.o VALUES (1), (2), (4), (6);",
+    );
+    // `o.id` inside `(s1.a JOIN s2.b ON ...)` refers to outer `s2.o`, not sibling `s3.o`.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM s2.o
+             WHERE EXISTS (SELECT 1 FROM s3.o, (s1.a JOIN s2.b ON o.id = s2.b.id))
+             ORDER BY id",
+        ),
+        "1;2;3;5",
+    );
+    // `o.id` inside `(s3.o JOIN s1.a ON ...)` sees only `s3.o`, not sibling `s1.o`.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT s1.o.id, s3.o.id
+             FROM s1.o JOIN (s3.o JOIN s1.a ON o.id = s1.a.id) ON s1.o.id = s1.a.id
+             ORDER BY 1, 2",
+        ),
+        "1|1;2|2;4|4",
+    );
+    // Comma-separated join binds tighter than comma: `o.id` sees only `s2.o`, not `s3.o`.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT s3.o.id, s2.o.id, s1.a.id
+             FROM s3.o, s2.o JOIN s1.a ON o.id = s1.a.id
+             ORDER BY 1, 2, 3",
+        ),
+        "1|1|1;1|2|2;1|3|3;2|1|1;2|2|2;2|3|3;4|1|1;4|2|2;4|3|3;6|1|1;6|2|2;6|3|3",
+    );
+    // Duplicate table names across the group boundary are still rejected, and sibling tables
+    // before the group are not visible inside its `ON`.
+    assert_eq!(
+        code(&mut s, "SELECT 1 FROM s1.o, (s1.o JOIN s1.a ON true)"),
+        "42712"
+    );
+    assert_eq!(
+        code(&mut s, "SELECT 1 FROM s1.o AS o, (s2.o JOIN s1.a ON true)"),
+        "42712"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id FROM s1.o JOIN (s2.o JOIN s1.a ON s1.o.id = s1.a.id) ON true"
+        ),
+        "42P01",
+    );
+}
+
+#[test]
+fn table_ddl_accepts_database_qualified_own_columns() {
+    let mut s = sess(&store());
+    run(&mut s, "CREATE SCHEMA extra");
+    let db = s.database().to_string();
+    run(
+        &mut s,
+        &format!("CREATE TABLE extra.chk4 (id int CHECK ({db}.extra.chk4.id > 0))"),
+    );
+    run(
+        &mut s,
+        &format!("ALTER TABLE extra.chk4 ADD CHECK ({db}.extra.chk4.id < 10)"),
+    );
+    run(
+        &mut s,
+        &format!(
+            "CREATE INDEX chk4_idx ON extra.chk4 (({db}.extra.chk4.id + 1))
+             WHERE {db}.extra.chk4.id > 0"
+        ),
+    );
+    run(&mut s, "INSERT INTO extra.chk4 VALUES (1)");
+    assert_eq!(code(&mut s, "INSERT INTO extra.chk4 VALUES (0)"), "23514");
+    assert_eq!(code(&mut s, "INSERT INTO extra.chk4 VALUES (10)"), "23514");
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE TABLE extra.chk_other (id int CHECK (other_db.extra.chk_other.id > 0))",
+        ),
+        "0A000",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE TABLE extra.chk_five (id int CHECK (a.b.extra.chk_five.id > 0))",
+        ),
+        "42601",
+    );
+}
+
+#[test]
+fn whole_row_works_with_pg_catalog_table_in_from() {
+    let mut s = orders();
+    run(&mut s, "CREATE TABLE public.users (id int PRIMARY KEY)");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT orders::text
+             FROM sales.orders, pg_catalog.pg_class
+             WHERE pg_catalog.pg_class.relname = 'users'
+               AND pg_catalog.pg_class.relkind = 'r'
+               AND EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id)
+             ORDER BY sales.orders.id LIMIT 2",
+        ),
+        "(1,7,10,new);(2,3,20,new)",
+    );
+    // A bare name that matches a column of `pg_class` still resolves to that column, not a row.
+    run(
+        &mut s,
+        "CREATE TABLE sales.relname (id int); CREATE TABLE archive.relname (id int);
+         INSERT INTO sales.relname VALUES (1); INSERT INTO archive.relname VALUES (1);",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT relname
+             FROM sales.relname, pg_catalog.pg_class
+             WHERE pg_catalog.pg_class.relname = 'users'
+               AND pg_catalog.pg_class.relkind = 'r'
+               AND EXISTS (SELECT 1 FROM archive.relname WHERE archive.relname.id = sales.relname.id)",
+        ),
+        "users",
+    );
+}
+
+#[test]
+fn cte_in_subquery_does_not_hide_schema_qualified_optional_outer_row() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE SCHEMA sales; CREATE SCHEMA extra;
+         CREATE TABLE sales.t1 (a int, b int);
+         CREATE TABLE extra.other (id int PRIMARY KEY);
+         INSERT INTO sales.t1 VALUES (1, 2);
+         INSERT INTO extra.other VALUES (1);
+         SET search_path = sales;",
+    );
+    let res = s
+        .execute_sql(
+            "SELECT (WITH t1 AS (SELECT 1 AS a) SELECT to_jsonb(sales.t1.*) FROM t1 LIMIT 1)
+             FROM extra.other LEFT JOIN t1 ON t1.a = 77 LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(res[0].rows, [[Value::Null]]);
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (WITH t1 AS (SELECT 1 AS a) SELECT to_jsonb(t1.*) FROM t1 LIMIT 1)
+             FROM extra.other LEFT JOIN t1 ON t1.a = 77 LIMIT 1",
+        ),
+        "{\"a\": 1}",
+    );
+}
+
+#[test]
+fn lateral_and_functions_in_join_groups_keep_preceding_tables_visible() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE SCHEMA s3;
+         CREATE TABLE s1.a (id int PRIMARY KEY);
+         CREATE TABLE s1.o (id int PRIMARY KEY, v int);
+         CREATE TABLE s2.o (id int PRIMARY KEY, v int);
+         CREATE TABLE s3.o (id int PRIMARY KEY, v int);
+         INSERT INTO s1.a VALUES (1), (2);
+         INSERT INTO s1.o VALUES (1, 10), (2, 20);
+         INSERT INTO s2.o VALUES (1, 100), (2, 200);
+         INSERT INTO s3.o VALUES (1, 1000), (2, 2000);",
+    );
+    // LATERAL and functions inside a group see both preceding tables and tables in the group, so
+    // an unqualified `o` is ambiguous (42P09), while `ON` inside the group sees only the group.
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, z.q
+             FROM s1.o, (s2.o JOIN LATERAL (SELECT o.v AS q) z ON true)",
+        ),
+        "42P09",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, u
+             FROM s1.o, (s2.o JOIN unnest(ARRAY[o.v]) u ON true)",
+        ),
+        "42P09",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, g
+             FROM s1.o, (s2.o JOIN generate_series(1, o.id) g ON true)",
+        ),
+        "42P09",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, z.q
+             FROM s1.o, (s2.o JOIN LATERAL (SELECT s2.o.v AS q) z ON o.id = s2.o.id)
+             ORDER BY 1, 2",
+        ),
+        "1|1|100;1|2|200;2|1|100;2|2|200",
+    );
+    // Unqualified table before the comma: ambiguous inside parenthesized LATERAL, and works in a
+    // comma join when `ON` references an explicit schema-qualified table after the comma.
+    run(&mut s, "SET search_path = s1, s2, s3");
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, z.q
+             FROM o, (s2.o JOIN LATERAL (SELECT o.v AS q) z ON true)",
+        ),
+        "42P09",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, z.q
+             FROM o, s2.o JOIN LATERAL (SELECT s1.o.v AS q) z ON s2.o.id = 1
+             ORDER BY 1, 2",
+        ),
+        "1|1|10;2|1|20",
+    );
+    // Two-level nested groups: LATERAL sees all enclosing levels (42P09), while `ON` sees only
+    // its own group.
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, s3.o.id, z.q
+             FROM s1.o, (s2.o JOIN (s3.o JOIN LATERAL (SELECT o.v AS q) z ON true) ON true)",
+        ),
+        "42P09",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, s3.o.id
+             FROM s1.o, (s2.o JOIN (s3.o JOIN s1.a ON o.id = s1.a.id) ON s2.o.id = s1.a.id)
+             ORDER BY 1, 2, 3",
+        ),
+        "1|1|1;1|2|2;2|1|1;2|2|2",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id
+             FROM s1.o, (s2.o JOIN (s3.o JOIN s1.a ON s1.o.id = s1.a.id) ON true)",
+        ),
+        "42P01",
+    );
+}

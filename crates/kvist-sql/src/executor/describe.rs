@@ -67,7 +67,7 @@ pub(super) struct Describer<'a> {
     /// Look for operators that do not fit their operands, too. Needs the types of all parameters.
     check_types: bool,
     /// Report a catalog column that does not exist, too.
-    check_catalog: bool,
+    pub(super) check_catalog: bool,
     /// Only while an error is explained, see `Session::explain_column`.
     scopes: Option<Rc<Scopes>>,
     /// Tell enums and `varchar` from `text`.

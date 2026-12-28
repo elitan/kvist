@@ -1827,7 +1827,7 @@ pub(crate) fn read_table(raw: &[u8]) -> SqlResult<TableSchema> {
     let name = table.name.clone();
     for e in row_exprs(&mut table) {
         // One that is not of this table fails where it is used.
-        let _ = settle_own(e, None, &name);
+        let _ = settle_own(e, None, None, &name);
     }
     for fk in &mut table.foreign_keys {
         if fk.ref_schema.is_empty() {
