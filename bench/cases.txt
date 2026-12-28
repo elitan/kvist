@@ -1,0 +1,10 @@
+gb10_count|SELECT k10, count(*) FROM t GROUP BY k10
+gb10_sum|SELECT k10, sum(v), avg(v) FROM t GROUP BY k10
+gb10_text|SELECT s10, sum(v) FROM t GROUP BY s10
+gb1k_sum|SELECT k1k, sum(v) FROM t GROUP BY k1k
+gb100k_sum|SELECT k100k, sum(v) FROM t GROUP BY k100k
+distinct10|SELECT DISTINCT k10 FROM t
+sort_limit|SELECT id, v FROM t ORDER BY v, id LIMIT 100
+sum_all|SELECT sum(v), max(k100k) FROM t
+join10|SELECT d.name, sum(t.v) FROM t JOIN d ON d.id = t.k10 GROUP BY d.name
+pk|SELECT v FROM t WHERE id = 4711
