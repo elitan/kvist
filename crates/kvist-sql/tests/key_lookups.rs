@@ -1223,3 +1223,30 @@ fn pairs_for_update_lock_these_rows_only() {
         run(&mut s, "ROLLBACK");
     }
 }
+
+#[test]
+fn enum_primary_key_lookup_rejects_invalid_label() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TYPE status_e AS ENUM ('open', 'closed');
+         CREATE TABLE e_pk (id status_e PRIMARY KEY, v INT);
+         INSERT INTO e_pk VALUES ('open', 1), ('closed', 2);",
+    );
+    assert_eq!(q(&mut s, "SELECT v FROM e_pk WHERE id = 'open'"), "1");
+    assert_eq!(
+        code(&mut s, "SELECT v FROM e_pk WHERE id = 'bogus'"),
+        "22P02"
+    );
+
+    let stmt = parse_one("SELECT v FROM e_pk WHERE id = $1").unwrap();
+    let ok = s
+        .execute_stmt(&stmt, &[Value::Text("closed".into())])
+        .unwrap();
+    assert_eq!(ok.rows, vec![vec![Value::Int64(2)]]);
+    let err = s
+        .execute_stmt(&stmt, &[Value::Text("bogus".into())])
+        .unwrap_err();
+    assert_eq!(err.sqlstate(), "22P02");
+}

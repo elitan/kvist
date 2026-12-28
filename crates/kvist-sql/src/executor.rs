@@ -5781,6 +5781,10 @@ impl Session {
         }
         let pk_idx = schema.primary_key[0];
         let pk_col = &schema.columns[pk_idx];
+        // Named types (e.g. enums) need validation against their labels so invalid values error (`22P02`).
+        if pk_col.type_display.is_some() {
+            return Ok(None);
+        }
         let qual = alias.as_deref().unwrap_or(&schema.name);
 
         let is_pk_ref = |e: &Expr| match e {
