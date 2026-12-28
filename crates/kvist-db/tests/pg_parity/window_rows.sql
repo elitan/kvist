@@ -38,6 +38,16 @@ SELECT count(*) OVER () FROM w LIMIT 2
 SELECT id, count(*) OVER () FROM w ORDER BY id LIMIT 0
 SELECT id, row_number() OVER (ORDER BY id) FROM w WHERE false
 SELECT 1, count(*) OVER ()
+-- Constant OVER () aggregates, frames, NULLs, FILTER, pair aggregates, and errors.
+SELECT id, count(*) OVER (), count(g) OVER (), sum(v) OVER (), min(g) OVER (), max(g) OVER () FROM w ORDER BY id LIMIT 3
+SELECT id, count(*) FILTER (WHERE o > 1) OVER (), sum(o) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), sum(o) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), sum(o) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), sum(o) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM w WHERE id <= 4 ORDER BY id
+SELECT id, string_agg(g, '|') OVER (), string_agg(g, o::text) OVER (), jsonb_object_agg(id::text, g) OVER () FROM w WHERE id <= 6 ORDER BY id LIMIT 2
+SELECT id, count(g) OVER (), sum(o) OVER () FROM w WHERE g IS NULL ORDER BY id
+SELECT id, count(*) OVER (), sum(v) OVER () FROM w WHERE false
+SELECT max(d) FROM (SELECT sum(1 / (id - 10)) OVER () d FROM w) x
+SELECT max(d) FROM (SELECT count(*) FILTER (WHERE 1 / (id - 10) > 0) OVER () d FROM w) x
+SELECT g, count(*), count(*) OVER (), sum(count(*)) OVER () FROM w GROUP BY g ORDER BY g
+SELECT DISTINCT o, count(*) OVER () FROM w ORDER BY o
 -- Errors in the middle of the list and of the rows, and the same session after them.
 SELECT max(d) FROM (SELECT 1 / (id - 10) d, row_number() OVER (ORDER BY id) FROM w) x
 SELECT max(d) FROM (SELECT 1 / (row_number() OVER (ORDER BY id) - 10) d FROM w) x

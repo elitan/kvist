@@ -11094,7 +11094,7 @@ impl Session {
             let known = self.with_types(col_bindings, col_types, ctes, |env| {
                 static_type(&win_exprs[i], env)
             });
-            let sample = || wcol.iter().find(|v| !v.is_null()).map(Value::data_type);
+            let sample = || wcol.sample_type();
             ext_types.push(known.or_else(sample).unwrap_or(DataType::Text));
         }
         let rewritten_proj: Vec<SelectItem> = (items.iter())
