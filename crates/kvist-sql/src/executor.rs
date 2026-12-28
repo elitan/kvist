@@ -130,6 +130,7 @@ mod parallel_filter;
 mod procedures;
 #[cfg(test)]
 mod relation_name_tests;
+mod rls;
 #[cfg(test)]
 mod savepoint_tests;
 mod select;
@@ -1439,6 +1440,8 @@ pub struct Session {
     is_first_in_tx: bool,
     /// Views currently being expanded.
     view_depth: Cell<usize>,
+    /// Table IDs whose RLS policies are currently being evaluated (cycle detection -> `42P17`).
+    rls_active_tables: RefCell<Vec<u32>>,
     /// The catalog keys of the views whose columns are being looked up, see `visit_view`.
     visited_views: RefCell<HashSet<Vec<u8>>>,
     /// Views and subqueries in `FROM` run as they are written, see `derived.rs`.
@@ -1529,6 +1532,8 @@ fn default_setting(name: &str) -> Option<&'static str> {
         "default_transaction_isolation" => "read committed",
         "default_transaction_read_only" => "off",
         "default_text_search_config" => "pg_catalog.english",
+        "row_security" => "on",
+        "role" => "none",
         _ => return None,
     })
 }
@@ -1540,7 +1545,7 @@ fn fixed_setting(name: &str) -> Option<&'static str> {
         "server_encoding" => "UTF8",
         "datestyle" => "ISO, MDY",
         "intervalstyle" => "postgres",
-        "integer_datetimes" | "is_superuser" | "synchronous_commit" | "row_security" => "on",
+        "integer_datetimes" | "is_superuser" | "synchronous_commit" => "on",
         "in_hot_standby" => "off",
         "max_identifier_length" => "63",
         "max_connections" => "100",
@@ -1702,6 +1707,7 @@ impl Session {
             attempt: 1,
             is_first_in_tx: false,
             view_depth: Cell::new(0),
+            rls_active_tables: RefCell::default(),
             visited_views: RefCell::default(),
             as_written: Cell::new(false),
             keep_table_order: Cell::new(false),
@@ -2210,6 +2216,7 @@ impl Session {
             self.index_use.take();
             self.names_exist.take();
             self.view_depth.set(0);
+            self.rls_active_tables.borrow_mut().clear();
             *self.statement.get_mut() = StatementState::default();
             self.in_statement = true;
             let res = (self.interrupt.check())
@@ -3171,6 +3178,12 @@ impl Session {
                     } else {
                         "off".into()
                     }
+                } else if lower == "is_superuser" {
+                    if self.is_superuser() {
+                        "on".into()
+                    } else {
+                        "off".into()
+                    }
                 } else if is_capped_timeout(&lower) {
                     self.effective_timeout_display(
                         &lower,
@@ -3294,8 +3307,9 @@ impl Session {
             Statement::AlterTable {
                 schema,
                 name,
+                if_exists,
                 actions,
-            } => self.exec_alter_table(schema.as_deref(), name, actions, params),
+            } => self.exec_alter_table(schema.as_deref(), name, *if_exists, actions, params),
             Statement::CreateIndex(ci) => self.exec_create_index(ci),
             Statement::DropIndex {
                 schema,
@@ -3347,6 +3361,14 @@ impl Session {
                 table,
                 if_exists,
             } => self.exec_drop_trigger(name, (schema.as_deref(), table), *if_exists),
+            Statement::CreatePolicy(create) => self.exec_create_policy(create),
+            Statement::AlterPolicy(alter) => self.exec_alter_policy(alter),
+            Statement::DropPolicy {
+                name,
+                schema,
+                table,
+                if_exists,
+            } => self.exec_drop_policy(name, (schema.as_deref(), table), *if_exists),
             Statement::DropType {
                 schema,
                 name,
@@ -4315,13 +4337,15 @@ impl Session {
         }) {
             return Err(columns::write_to_generated(&schema.columns[c]));
         }
+        let rls_active = self.rls_enforced(schema)?;
         let only_new_rows = ins.on_conflict.is_none();
         let effects = || Effects {
             only_new_rows,
             ..Effects::on(schema)
         };
         let rules = self.row_rules(schema)?;
-        let is_plain = ins.on_conflict.is_none()
+        let is_plain = !rls_active
+            && ins.on_conflict.is_none()
             && ins.returning.is_empty()
             && default_cells.is_empty()
             && !defaults_only
@@ -5026,6 +5050,9 @@ impl Session {
         upd: &UpdateStmt,
         params: &[Value],
     ) -> SqlResult<Option<QueryResult>> {
+        if self.rls_enforced(schema)? {
+            return Ok(None);
+        }
         if !upd.from.is_empty()
             || !schema.has_pk_row_key()
             || schema.primary_key.len() != 1
@@ -5267,11 +5294,30 @@ impl Session {
             return Ok(qr);
         }
 
+        let table_qual = upd.alias.as_deref().unwrap_or(&schema.name);
+        let reads_target = rls::dml_reads_target_columns(
+            &schema,
+            table_qual,
+            upd.where_clause.as_ref(),
+            Some(&upd.assignments),
+            &upd.returning,
+            &upd.from,
+            &upd.from_joins,
+        );
+        let rls_sel = if reads_target {
+            self.rls_using_predicate(&schema, table_qual, rls::RlsCommand::Select)?
+        } else {
+            None
+        };
+        let rls_upd = self.rls_using_predicate(&schema, table_qual, rls::RlsCommand::Update)?;
+        let rls_filter = rls::combine_rls_and_where(rls_sel, rls_upd.as_ref());
+
         let mut targets = self.scan_targets(
             &schema,
             upd.alias.as_deref(),
             (&upd.from, &upd.from_joins),
             upd.where_clause.as_ref(),
+            rls_filter.as_ref(),
             params,
             ctes,
         )?;
@@ -5389,11 +5435,31 @@ impl Session {
         }
         let schema = self.write_target(del.schema.as_deref(), &del.table, TriggerEvent::Delete)?;
         self.lock_target_tables(&[schema.id])?;
+
+        let table_qual = del.alias.as_deref().unwrap_or(&schema.name);
+        let reads_target = rls::dml_reads_target_columns(
+            &schema,
+            table_qual,
+            del.where_clause.as_ref(),
+            None,
+            &del.returning,
+            &del.using,
+            &del.using_joins,
+        );
+        let rls_sel = if reads_target {
+            self.rls_using_predicate(&schema, table_qual, rls::RlsCommand::Select)?
+        } else {
+            None
+        };
+        let rls_del = self.rls_using_predicate(&schema, table_qual, rls::RlsCommand::Delete)?;
+        let rls_filter = rls::combine_rls_and_where(rls_sel, rls_del.as_ref());
+
         let mut targets = self.scan_targets(
             &schema,
             del.alias.as_deref(),
             (&del.using, &del.using_joins),
             del.where_clause.as_ref(),
+            rls_filter.as_ref(),
             params,
             ctes,
         )?;
@@ -5449,12 +5515,14 @@ impl Session {
     }
 
     /// Rows to update or delete, each followed by the first matching row of `FROM` / `USING`.
+    #[allow(clippy::too_many_arguments)]
     fn scan_targets(
         &self,
         schema: &TableSchema,
         alias: Option<&str>,
         (from, joins): (&[TableFactor], &[Join]),
         where_clause: Option<&Expr>,
+        rls_filter: Option<&Expr>,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Targets> {
@@ -5525,7 +5593,9 @@ impl Session {
         };
         let own_where = where_clause;
         let known_where = match where_clause {
-            Some(wc) if others.is_none() && !by_position && !is_view(schema) => {
+            Some(wc)
+                if rls_filter.is_none() && others.is_none() && !by_position && !is_view(schema) =>
+            {
                 let target = Target {
                     table: schema,
                     alias,
@@ -5542,7 +5612,25 @@ impl Session {
         // `condition_for_indexes` cannot see, so row evaluation must keep `where_clause`.
         let is_alone = others.is_none() && !by_position;
         let for_indexes = |c| self.condition_for_indexes((schema, table), c, params);
-        let scan_where = where_clause.filter(|_| is_alone).map(for_indexes);
+        let rls_for_plan = rls_filter
+            .filter(|p| !rls::rls_needs_eval_row(p))
+            .map(|p| self.resolve_condition(p, "POLICY", &names, &types, &CteMap::new()))
+            .transpose()?;
+        let combined_plan_where = match (rls_for_plan.as_deref(), where_clause.filter(|_| is_alone))
+        {
+            (Some(r), Some(w)) => Some(Expr::Binary {
+                left: Box::new(r.clone()),
+                op: BinaryOp::And,
+                right: Box::new(w.clone()),
+            }),
+            (Some(r), None) => Some(r.clone()),
+            (None, Some(w)) => Some(w.clone()),
+            (None, None) => None,
+        };
+        let scan_where = combined_plan_where
+            .as_ref()
+            .filter(|_| is_alone)
+            .map(for_indexes);
         let plan = match is_view(schema) {
             true => None,
             false => {
@@ -5559,7 +5647,7 @@ impl Session {
             }
         };
         let known_keys = match &plan {
-            Some(own) if !by_position => {
+            Some(own) if !by_position && rls_filter.is_none() => {
                 let others = others.as_ref().map(|(rows, equal)| OtherRows {
                     types: &types[types.len() - other_columns..],
                     rows,
@@ -5581,17 +5669,21 @@ impl Session {
             None => None,
         };
         let found = match (&by_key, &plan, scan_where.as_deref()) {
-            (None, Some(ScanPlan::SeqScan { .. }), Some(wc)) if !with_ctid => self.scan_matching(
-                (schema, &names, &types),
-                Some(wc),
-                None,
-                None,
-                None,
-                None,
-                params,
-                ctes,
-                true,
-            )?,
+            (None, Some(ScanPlan::SeqScan { .. }), Some(wc))
+                if !with_ctid && rls_filter.is_none() =>
+            {
+                self.scan_matching(
+                    (schema, &names, &types),
+                    Some(wc),
+                    None,
+                    None,
+                    None,
+                    None,
+                    params,
+                    ctes,
+                    true,
+                )?
+            }
             _ => None,
         };
         let is_checked = found.as_ref().is_some_and(|f| f.is_checked);
@@ -5678,7 +5770,9 @@ impl Session {
         // As in `filter_rows`, if all rows are in memory anyway.
         let is_lookup = |e: &Expr| is_exists(e) || in_lookup::positive_in_subquery(e).is_some();
         let first = conditions.iter().position(|(_, e)| is_lookup(e));
-        if let (None, Some(n @ 1..)) = (&parts, first) {
+        if let (None, Some(n @ 1..)) = (&parts, first)
+            && rls_filter.is_none()
+        {
             let rest = conditions.split_off(n);
             let mut left = Vec::new();
             for (rk, row) in candidates {
@@ -5719,6 +5813,11 @@ impl Session {
                 self.set_current_row(i, all);
             }
             if !is_unchanged(&rk) {
+                continue;
+            }
+            if let Some(pred) = rls_filter
+                && !self.eval_rls_row(schema, table, pred, &row, params)?
+            {
                 continue;
             }
             let Some((other_rows, _)) = &others else {
@@ -5788,6 +5887,9 @@ impl Session {
         let Some(schema) = self.load_table_cached(tbl_name)? else {
             return Ok(None);
         };
+        if self.rls_enforced(&schema)? {
+            return Ok(None);
+        }
         if !schema.has_pk_row_key() || schema.primary_key.len() != 1 {
             return Ok(None);
         }
@@ -6790,6 +6892,16 @@ impl Session {
         };
 
         let qual = alias.clone().unwrap_or_else(|| schema.name.clone());
+        let rls_pred = self.rls_using_predicate(&schema, &qual, rls::RlsCommand::Select)?;
+        // Bail out to `exec_select` -> `scan_table` if the RLS policy uses subqueries/UDFs OR if
+        // there is also a user `WHERE` clause (preserving strict security-barrier evaluation so
+        // leaky predicates like `1 / pin = 1` never run when RLS evaluates to false or NULL).
+        if rls_pred
+            .as_ref()
+            .is_some_and(|p| sel.where_clause.is_some() || rls::rls_needs_eval_row(p))
+        {
+            return Ok(None);
+        }
         let col_bindings: Vec<(Option<String>, String)> = schema
             .columns
             .iter()
@@ -6818,7 +6930,8 @@ impl Session {
             }
         }
 
-        let where_clause = match &sel.where_clause {
+        let combined_where = rls::combine_rls_and_where(rls_pred, sel.where_clause.as_ref());
+        let where_clause = match &combined_where {
             Some(wc) => {
                 Some(self.resolve_condition(wc, "WHERE", &col_bindings, &col_types, ctes)?)
             }
@@ -8692,7 +8805,7 @@ impl Session {
                     return Ok((names, types, qr.rows));
                 }
 
-                let Some(Named::Table(tbl)) = relation else {
+                let Some(Named::Table(mut tbl)) = relation else {
                     let Some(seq) = self.lookup_sequence(schema.as_deref(), name)? else {
                         return Err(SqlError::undefined_table(name));
                     };
@@ -8701,6 +8814,26 @@ impl Session {
                         .unzip();
                     return Ok((names, types, vec![self.sequence_row(&seq)?]));
                 };
+                if as_of.is_some() || self.is_as_of_pinned() {
+                    // Prevent time-travel queries from bypassing RLS enabled or tightened after
+                    // the historical snapshot: apply current branch HEAD's RLS flags and policies.
+                    let head_snap = self.store.read_branch(&self.branch)?;
+                    let head_view = DbScopedView {
+                        inner: &head_snap,
+                        prefix: &self.db_prefix,
+                    };
+                    if let Some(head_tbl) =
+                        load_table_in_schema(&head_view, &tbl.schema, &tbl.name)?
+                        && head_tbl.row_security_enabled
+                        && self.rls_enforced(&head_tbl)?
+                    {
+                        let mut merged = (*tbl).clone();
+                        merged.row_security_enabled = head_tbl.row_security_enabled;
+                        merged.row_security_forced = head_tbl.row_security_forced;
+                        merged.policies = head_tbl.policies;
+                        tbl = Arc::new(merged);
+                    }
+                }
                 let alias = alias.as_deref();
                 self.scan_table(
                     &scoped_view,
@@ -8763,13 +8896,52 @@ impl Session {
         let mode = self.scan_mode.take();
         let mut names = column_bindings(tbl, qual);
         let mut types = column_types(tbl);
-        let where_clause = match where_clause {
+        let rls_pred = self.rls_using_predicate(tbl, qual, rls::RlsCommand::Select)?;
+        let rls_active = rls_pred.is_some();
+        let rls_needs_eval = rls_pred.as_ref().is_some_and(rls::rls_needs_eval_row);
+        // Fast short-circuit for default-deny (`false`) when RLS is active with no permissive policy.
+        if matches!(rls_pred, Some(Expr::Literal(Value::Bool(false)))) {
+            if let Some(asked) = asked {
+                asked.where_done.set(true);
+            }
+            if self.needs_ctid.get() {
+                names.push((Some(qual.to_string()), "ctid".into()));
+                types.push(DataType::Text);
+            }
+            return Ok((names, types, Vec::new()));
+        }
+        // When RLS is active, keep all columns decoded so policy predicates never see pruned NULLs,
+        // and disable streaming (`offer`) so unfiltered rows are never streamed to the client.
+        let used = used.filter(|_| !rls_active);
+        // Security barrier: if BOTH RLS and a user WHERE are present (or RLS uses subqueries/UDFs),
+        // keep `user_where` out of per-row scan filters (still allow index planning!) and let
+        // `exec_select` run `user_where` AFTER RLS has filtered out hidden rows.
+        let barrier_split = rls_active && (where_clause.is_some() || rls_needs_eval);
+        let plan_where_owned = if !rls_needs_eval {
+            rls::combine_rls_and_where(rls_pred.clone(), where_clause)
+        } else {
+            where_clause.cloned()
+        };
+        let scan_filter_owned = if barrier_split {
+            rls_pred.as_ref().filter(|_| !rls_needs_eval).cloned()
+        } else {
+            plan_where_owned.clone()
+        };
+        let where_clause = match &plan_where_owned {
             Some(wc) => Some(self.resolve_condition(wc, "WHERE", &names, &types, ctes)?),
             None => None,
         };
+        let scan_filter_resolved = match &scan_filter_owned {
+            Some(wc) if barrier_split => {
+                Some(self.resolve_condition(wc, "WHERE", &names, &types, &CteMap::new())?)
+            }
+            _ => None,
+        };
         let limit_hint = limit_hint.filter(|_| {
-            let condition = where_clause.as_deref();
-            !self.limit_depends_on_time(condition, order_by, (tbl, alias), params)
+            !barrier_split && {
+                let condition = where_clause.as_deref();
+                !self.limit_depends_on_time(condition, order_by, (tbl, alias), params)
+            }
         });
         let by_position = self.has_positional_ctid(tbl, qual);
         let planning = Planning {
@@ -8842,6 +9014,15 @@ impl Session {
             false => (effective_where, order_by),
         };
         let mut base = plan(wc, order_by)?;
+        // HNSW's internal `NearestRows::passes` uses `eval_expr` without session state, so it
+        // cannot evaluate unfolded session functions (`current_user`, `current_setting`) or RLS
+        // subqueries/UDFs reliably; fall back to SeqScan when RLS is active on the table.
+        if rls_active && matches!(base, ScanPlan::HnswVectorScan { .. }) {
+            base = ScanPlan::SeqScan {
+                table: tbl.name.clone(),
+                limit_pushdown: None,
+            };
+        }
         let mut planned_where = where_clause;
         let own_where = (known_where.as_ref().and(own_where)).map(for_indexes);
         if let Some(own) = own_where.as_deref() {
@@ -8863,9 +9044,23 @@ impl Session {
         }
         // The rows that match, if all of the table has to be read for them. Conditions with values of
         // an enclosing query run later, which notes that the result depends on these.
-        let own_where = where_clause.filter(|_| !by_position);
+        let own_where = if barrier_split {
+            scan_filter_resolved
+                .as_deref()
+                .filter(|_| !by_position)
+                .map(|c| self.condition_for_indexes((tbl, qual), c, params))
+        } else {
+            where_clause.filter(|_| !by_position).map(Cow::Borrowed)
+        };
+        let own_where = own_where.as_deref();
         let select = (asked.and_then(|a| a.select))
-            .filter(|_| !by_position && !is_as_of && !self.needs_ctid.get() && outer.is_empty())
+            .filter(|_| {
+                !rls_active
+                    && !by_position
+                    && !is_as_of
+                    && !self.needs_ctid.get()
+                    && outer.is_empty()
+            })
             .and_then(|items| parallel_filter::Selected::new(items, &names));
         let matching = |max_bytes| match &base {
             ScanPlan::SeqScan {
@@ -8891,7 +9086,7 @@ impl Session {
         };
         let offer = (asked.and_then(|a| a.offer)).filter(|_| {
             let is_scan = matches!(base, ScanPlan::SeqScan { .. });
-            !by_position && !self.needs_ctid.get() && !(is_scan && is_known_for_key)
+            !rls_active && !by_position && !self.needs_ctid.get() && !(is_scan && is_known_for_key)
         });
         // Only a large result is worth sending in parts.
         let few = match offer {
@@ -8923,7 +9118,7 @@ impl Session {
         let tracks_reads = self.is_tracking_reads()
             || (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
         let walked = match &ordered {
-            _ if first_part.is_some() || few.is_some() => None,
+            _ if barrier_split || first_part.is_some() || few.is_some() => None,
             // Rows that are read before a walk gives up count as read, too.
             Some(scan) if !tracks_reads || scan.other.is_none() || scan.starts_at_lookup() => {
                 self.try_plan(|| ordered::run(self, scan, row_view, tbl, alias, wc, params))?
@@ -9046,8 +9241,11 @@ impl Session {
             // Rows that tie in `ORDER BY` stay in this order, whichever way they were found.
             scanned.sort_by(|(a, _), (b, _)| a.cmp(b));
         }
+        // Always enforce RLS before returning from `scan_table` unless `where_done` already checked
+        // the exact RLS predicate without a barrier split.
+        let rls_already_checked = where_done && !barrier_split && !rls_needs_eval;
         if let Some(asked) = asked {
-            asked.where_done.set(where_done);
+            asked.where_done.set(where_done && !barrier_split);
             asked.is_selected.set(is_selected);
         }
         if was_full_scan && self.is_tracking_reads() {
@@ -9055,19 +9253,29 @@ impl Session {
         }
         // Hardly any query uses it, and it would be a text for each row.
         if !self.needs_ctid.get() {
-            let rows = scanned.into_iter().map(|(_, r)| r).collect();
+            let mut rows = Vec::with_capacity(scanned.len());
+            for (_, r) in scanned {
+                if let Some(pred) = rls_pred.as_ref().filter(|_| !rls_already_checked)
+                    && !self.eval_rls_row(tbl, qual, pred, &r, params)?
+                {
+                    continue;
+                }
+                rows.push(r);
+            }
             return Ok((names, types, rows));
         }
         names.push((Some(qual.to_string()), "ctid".into()));
         types.push(DataType::Text);
-        let rows = scanned
-            .into_iter()
-            .enumerate()
-            .map(|(i, (rk, mut r))| {
-                r.push(ctid(&rk, has_rowid, i));
-                r
-            })
-            .collect();
+        let mut rows = Vec::with_capacity(scanned.len());
+        for (i, (rk, mut r)) in scanned.into_iter().enumerate() {
+            if let Some(pred) = rls_pred.as_ref().filter(|_| !rls_already_checked)
+                && !self.eval_rls_row(tbl, qual, pred, &r, params)?
+            {
+                continue;
+            }
+            r.push(ctid(&rk, has_rowid, i));
+            rows.push(r);
+        }
         Ok((names, types, rows))
     }
 
@@ -9977,9 +10185,12 @@ impl Session {
                         | "pg_get_serial_sequence"
                         | "format_type"
                         | "current_database"
+                        | "current_role"
                         | "current_schema"
                         | "current_schemas"
                         | "current_setting"
+                        | "current_user"
+                        | "session_user"
                         | "set_config"
                         | "set_limit"
                         | "pg_advisory_lock"
@@ -10056,6 +10267,13 @@ impl Session {
                         })
                     }
                     "current_database" => Ok(Value::Text(self.database.clone())),
+                    "current_user" | "current_role" => {
+                        if !self.settings_are_fixed() {
+                            count_volatile_call();
+                        }
+                        Ok(Value::Text(self.current_role()))
+                    }
+                    "session_user" => Ok(Value::Text("postgres".into())),
                     "current_schema" => {
                         if !self.settings_are_fixed() {
                             count_volatile_call();
@@ -10672,6 +10890,13 @@ impl Session {
                 .unwrap_or_else(|| "latest".into()),
             "kvist.track_reads" => {
                 if self.is_tracking_reads() {
+                    "on".into()
+                } else {
+                    "off".into()
+                }
+            }
+            "is_superuser" => {
+                if self.is_superuser() {
                     "on".into()
                 } else {
                     "off".into()
@@ -12036,12 +12261,23 @@ impl Session {
                 let tables = ExplainTables {
                     find: &|name| tables.get(&name.to_ascii_lowercase()).cloned(),
                     condition: &|table, name, condition| {
+                        let rls_pred =
+                            self.rls_using_predicate(table, name, rls::RlsCommand::Select)?;
+                        let combined = match rls_pred {
+                            Some(p) if !rls::rls_needs_eval_row(&p) => {
+                                rls::combine_rls_and_where(Some(p), condition)
+                            }
+                            _ => condition.cloned(),
+                        };
+                        let Some(condition) = combined else {
+                            return Ok(None);
+                        };
                         let names = column_bindings(table, name);
                         let types = column_types(table);
                         let resolved = self
-                            .resolve_condition(condition, "WHERE", &names, &types, &CteMap::new())
+                            .resolve_condition(&condition, "WHERE", &names, &types, &CteMap::new())
                             .ok();
-                        let condition = resolved.as_deref().unwrap_or(condition);
+                        let condition = resolved.as_deref().unwrap_or(&condition);
                         let known = self.with_view(|view| {
                             let planning = Planning {
                                 view,
@@ -12062,7 +12298,10 @@ impl Session {
                         let known = known.ok().flatten();
                         has_known.set(has_known.get() || known.is_some());
                         let condition = known.as_ref().unwrap_or(condition);
-                        (self.condition_for_indexes((table, name), condition, params)).into_owned()
+                        Ok(Some(
+                            (self.condition_for_indexes((table, name), condition, params))
+                                .into_owned(),
+                        ))
                     },
                     aggregate: &|sel| {
                         // Not if it would fail.
@@ -14366,9 +14605,12 @@ fn is_session_function(name: &str) -> bool {
             | "pg_get_serial_sequence"
             | "format_type"
             | "current_database"
+            | "current_role"
             | "current_schema"
             | "current_schemas"
             | "current_setting"
+            | "current_user"
+            | "session_user"
             | "set_config"
             | "set_limit"
             | "pg_advisory_lock"
@@ -14398,6 +14640,9 @@ pub(super) fn is_stable_session_function(name: &str) -> bool {
         || name.eq_ignore_ascii_case("current_schema")
         || name.eq_ignore_ascii_case("current_schemas")
         || name.eq_ignore_ascii_case("current_database")
+        || name.eq_ignore_ascii_case("current_user")
+        || name.eq_ignore_ascii_case("current_role")
+        || name.eq_ignore_ascii_case("session_user")
 }
 
 /// Whether `expr` calls one of the four stable session functions.

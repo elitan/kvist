@@ -760,6 +760,7 @@ fn sort_parts(t: &mut TableSchema) {
     t.foreign_keys.sort_by(|a, b| a.name.cmp(&b.name));
     t.indexes.sort_by(|a, b| a.name.cmp(&b.name));
     t.triggers.sort_by(|a, b| a.name.cmp(&b.name));
+    t.policies.sort_by(|a, b| a.name.cmp(&b.name));
 }
 
 fn json(entry: &impl Serialize) -> Json {
@@ -818,6 +819,16 @@ fn table_lines(t: &TableSchema, side: &Side<'_>) -> SqlResult<Vec<Line>> {
     let indexes = t.indexes.iter().filter(|i| !of_constraint(&i.name));
     lines.extend(indexes.map(|i| format!("{};", format_index_def(t, i)).into()));
     lines.extend(trigger_lines(&t.triggers, &t.schema, &t.name));
+    let rel = relation(&t.schema, &t.name);
+    if t.row_security_enabled {
+        lines.push(format!("ALTER TABLE {rel} ENABLE ROW LEVEL SECURITY;").into());
+    }
+    if t.row_security_forced {
+        lines.push(format!("ALTER TABLE {rel} FORCE ROW LEVEL SECURITY;").into());
+    }
+    for p in &t.policies {
+        lines.push(format!("{};", p.to_create_sql(&t.schema, &t.name)).into());
+    }
     Ok(lines)
 }
 
@@ -1632,6 +1643,14 @@ pub struct TriggerStateDiff {
     pub enabled: bool,
 }
 
+/// A row-level security policy definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyDiff {
+    pub name: String,
+    pub create_sql: String,
+    pub referenced_columns: Vec<String>,
+}
+
 /// A new table to create.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableCreateDiff {
@@ -1641,6 +1660,9 @@ pub struct TableCreateDiff {
     pub foreign_keys: Vec<ConstraintDiff>,
     pub indexes: Vec<IndexDiff>,
     pub triggers: Vec<TriggerDiff>,
+    pub row_security_enabled: bool,
+    pub row_security_forced: bool,
+    pub policies: Vec<PolicyDiff>,
 }
 
 /// A column-level alteration on an existing table.
@@ -1667,6 +1689,7 @@ pub struct TableAlterDiff {
     pub old_name: QualifiedName,
     pub new_name: QualifiedName,
     pub drop_triggers: Vec<String>,
+    pub drop_policies: Vec<String>,
     pub drop_foreign_keys: Vec<String>,
     pub drop_indexes: Vec<QualifiedName>,
     pub drop_constraints: Vec<String>,
@@ -1681,6 +1704,9 @@ pub struct TableAlterDiff {
     pub add_indexes: Vec<IndexDiff>,
     pub add_triggers: Vec<TriggerDiff>,
     pub trigger_states: Vec<TriggerStateDiff>,
+    pub row_security_enabled: Option<bool>,
+    pub row_security_forced: Option<bool>,
+    pub add_policies: Vec<PolicyDiff>,
 }
 
 /// A table to drop.
@@ -2316,6 +2342,7 @@ pub fn compute_schema_diff(
                         old_name: old_qn.clone(),
                         new_name: new_qn.clone(),
                         drop_triggers: Vec::new(),
+                        drop_policies: Vec::new(),
                         drop_foreign_keys: vec![cname],
                         drop_indexes: Vec::new(),
                         drop_constraints: Vec::new(),
@@ -2330,6 +2357,9 @@ pub fn compute_schema_diff(
                         add_indexes: Vec::new(),
                         add_triggers: Vec::new(),
                         trigger_states: Vec::new(),
+                        row_security_enabled: None,
+                        row_security_forced: None,
+                        add_policies: Vec::new(),
                     });
                 }
             }
@@ -2464,6 +2494,7 @@ pub fn compute_schema_diff(
                         old_name: tbl_qn.clone(),
                         new_name: QualifiedName::new(&new_t.schema, &new_t.name),
                         drop_triggers: vec![ot.name],
+                        drop_policies: Vec::new(),
                         drop_foreign_keys: Vec::new(),
                         drop_indexes: Vec::new(),
                         drop_constraints: Vec::new(),
@@ -2478,6 +2509,9 @@ pub fn compute_schema_diff(
                         add_indexes: Vec::new(),
                         add_triggers: vec![nt],
                         trigger_states: Vec::new(),
+                        row_security_enabled: None,
+                        row_security_forced: None,
+                        add_policies: Vec::new(),
                     });
                 }
             }
@@ -3058,6 +3092,62 @@ fn table_triggers(t: &TableSchema) -> Vec<TriggerDiff> {
         .collect()
 }
 
+fn table_policies(t: &TableSchema) -> Vec<PolicyDiff> {
+    t.policies
+        .iter()
+        .map(|p| {
+            let mut cols = BTreeSet::new();
+            if let Some(u) = &p.using_expr {
+                collect_column_names(u, &mut cols);
+            }
+            if let Some(wc) = &p.with_check_expr {
+                collect_column_names(wc, &mut cols);
+            }
+            PolicyDiff {
+                name: p.name.clone(),
+                create_sql: p.to_create_sql(&t.schema, &t.name),
+                referenced_columns: cols.into_iter().collect(),
+            }
+        })
+        .collect()
+}
+
+fn diff_policies(
+    old_policies: &[PolicyDiff],
+    new_policies: &[PolicyDiff],
+    type_changed_cols: &HashSet<String>,
+) -> (Vec<String>, Vec<PolicyDiff>) {
+    let old_map: BTreeMap<&str, &PolicyDiff> =
+        old_policies.iter().map(|p| (p.name.as_str(), p)).collect();
+    let new_map: BTreeMap<&str, &PolicyDiff> =
+        new_policies.iter().map(|p| (p.name.as_str(), p)).collect();
+
+    let mut drop_policies = Vec::new();
+    let mut add_policies = Vec::new();
+
+    for (name, op) in &old_map {
+        match new_map.get(name) {
+            None => drop_policies.push((*name).to_string()),
+            Some(np) => {
+                let touches_changed_col = op
+                    .referenced_columns
+                    .iter()
+                    .any(|c| type_changed_cols.contains(c));
+                if op.create_sql != np.create_sql || touches_changed_col {
+                    drop_policies.push((*name).to_string());
+                    add_policies.push((*np).clone());
+                }
+            }
+        }
+    }
+    for (name, np) in &new_map {
+        if !old_map.contains_key(name) {
+            add_policies.push((*np).clone());
+        }
+    }
+    (drop_policies, add_policies)
+}
+
 fn build_table_create(
     t: &TableSchema,
     side: &Side<'_>,
@@ -3084,6 +3174,9 @@ fn build_table_create(
         foreign_keys,
         indexes,
         triggers: table_triggers(t),
+        row_security_enabled: t.row_security_enabled,
+        row_security_forced: t.row_security_forced,
+        policies: table_policies(t),
     })
 }
 
@@ -3423,10 +3516,20 @@ fn build_table_alter(
         &table_triggers(new),
         &type_changed_cols,
     );
+    let (drop_policies, add_policies) = diff_policies(
+        &table_policies(old),
+        &table_policies(new),
+        &type_changed_cols,
+    );
+    let row_security_enabled =
+        (old.row_security_enabled != new.row_security_enabled).then_some(new.row_security_enabled);
+    let row_security_forced =
+        (old.row_security_forced != new.row_security_forced).then_some(new.row_security_forced);
 
     let renamed_table = old_name != new_name;
     let is_empty = !renamed_table
         && drop_triggers.is_empty()
+        && drop_policies.is_empty()
         && drop_foreign_keys.is_empty()
         && drop_indexes.is_empty()
         && drop_constraints.is_empty()
@@ -3440,7 +3543,10 @@ fn build_table_alter(
         && add_foreign_keys.is_empty()
         && add_indexes.is_empty()
         && add_triggers.is_empty()
-        && trigger_states.is_empty();
+        && trigger_states.is_empty()
+        && row_security_enabled.is_none()
+        && row_security_forced.is_none()
+        && add_policies.is_empty();
 
     if is_empty {
         return Ok(None);
@@ -3452,6 +3558,7 @@ fn build_table_alter(
             old_name,
             new_name,
             drop_triggers,
+            drop_policies,
             drop_foreign_keys,
             drop_indexes,
             drop_constraints,
@@ -3466,6 +3573,9 @@ fn build_table_alter(
             add_indexes,
             add_triggers,
             trigger_states,
+            row_security_enabled,
+            row_security_forced,
+            add_policies,
         },
         dropped_cols: drop_columns,
         added_identity_cols,
@@ -3959,11 +4069,14 @@ pub fn render_schema_diff_sql(diff: &SchemaDiff) -> Vec<String> {
 
     // ---- Phase 1: Drop dependent objects before altering/dropping tables
 
-    // 1. Drop removed/recreated triggers on modified tables and views
+    // 1. Drop removed/recreated triggers and policies on modified tables and views
     for t in &diff.tables_modified {
         let rel = t.old_name.to_sql();
         for tr in &t.drop_triggers {
             stmts.push(format!("DROP TRIGGER {} ON {rel};", pg_quote_ident(tr)));
+        }
+        for pol in &t.drop_policies {
+            stmts.push(format!("DROP POLICY {} ON {rel};", pg_quote_ident(pol)));
         }
     }
     for v in &diff.views_modified {
@@ -4548,6 +4661,15 @@ pub fn render_schema_diff_sql(diff: &SchemaDiff) -> Vec<String> {
                 ));
             }
         }
+        if t.row_security_enabled {
+            stmts.push(format!("ALTER TABLE {rel} ENABLE ROW LEVEL SECURITY;"));
+        }
+        if t.row_security_forced {
+            stmts.push(format!("ALTER TABLE {rel} FORCE ROW LEVEL SECURITY;"));
+        }
+        for pol in &t.policies {
+            stmts.push(format!("{};", pol.create_sql));
+        }
     }
     for t in &diff.tables_modified {
         let rel = t.new_name.to_sql();
@@ -4566,6 +4688,17 @@ pub fn render_schema_diff_sql(diff: &SchemaDiff) -> Vec<String> {
                 "ALTER TABLE {rel} {action} TRIGGER {};",
                 pg_quote_ident(&st.name)
             ));
+        }
+        if let Some(enabled) = t.row_security_enabled {
+            let action = if enabled { "ENABLE" } else { "DISABLE" };
+            stmts.push(format!("ALTER TABLE {rel} {action} ROW LEVEL SECURITY;"));
+        }
+        if let Some(forced) = t.row_security_forced {
+            let action = if forced { "FORCE" } else { "NO FORCE" };
+            stmts.push(format!("ALTER TABLE {rel} {action} ROW LEVEL SECURITY;"));
+        }
+        for pol in &t.add_policies {
+            stmts.push(format!("{};", pol.create_sql));
         }
     }
     for v in &diff.views_added {

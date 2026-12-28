@@ -86,6 +86,29 @@ pub fn trigger_oid(trigger_id: u32) -> i64 {
     200_000_000 + i64::from(trigger_id)
 }
 
+/// Deterministic OID for a row-level security policy.
+#[inline]
+pub fn policy_oid(policy_id: u32) -> i64 {
+    250_000_000 + i64::from(policy_id)
+}
+
+/// Deterministic OID for a role name (`0` for `PUBLIC`, `10` for `postgres`).
+pub fn role_oid(role: &str) -> i64 {
+    if role.eq_ignore_ascii_case("public") {
+        0
+    } else if role == "postgres" {
+        10
+    } else {
+        // Stable non-colliding positive OID in the user-defined range.
+        let mut h: u32 = 2_166_136_261;
+        for b in role.as_bytes() {
+            h ^= u32::from(*b);
+            h = h.wrapping_mul(16_777_619);
+        }
+        100_000 + i64::from(h % 900_000)
+    }
+}
+
 /// `pg_trigger.tgtype`
 fn trigger_type(trigger: &TriggerSchema) -> i64 {
     let events = &trigger.events;
@@ -619,6 +642,8 @@ struct ClassRow<'a> {
     checks: usize,
     has_index: bool,
     has_triggers: bool,
+    row_security: bool,
+    force_row_security: bool,
 }
 
 impl<'a> ClassRow<'a> {
@@ -635,6 +660,8 @@ impl<'a> ClassRow<'a> {
             checks: 0,
             has_index: false,
             has_triggers: false,
+            row_security: false,
+            force_row_security: false,
         }
     }
 
@@ -665,8 +692,8 @@ impl<'a> ClassRow<'a> {
             Value::Bool(is_view),
             Value::Bool(self.has_triggers),
             Value::Bool(false),
-            Value::Bool(false),
-            Value::Bool(false),
+            Value::Bool(self.row_security),
+            Value::Bool(self.force_row_security),
             Value::Bool(true),
             Value::Text(if is_table { "d" } else { "n" }.into()),
             Value::Bool(false),
@@ -1888,6 +1915,8 @@ pub(crate) fn resolve_virtual_table(
                             has_triggers: t.triggers > 0
                                 || !t.foreign_keys.is_empty()
                                 || fk_targets.contains(&table_key(&t.schema, &t.name)),
+                            row_security: t.row_security_enabled,
+                            force_row_security: t.row_security_forced,
                             ..row
                         };
                         rows.push(row.into_row());
@@ -2716,6 +2745,109 @@ pub(crate) fn resolve_virtual_table(
                     rows,
                 }));
             }
+            "pg_policy" => {
+                let cols = vec![
+                    col("oid", DataType::Int4),
+                    col("polname", DataType::Text),
+                    col("polrelid", DataType::Int4),
+                    col("polcmd", DataType::Text),
+                    col("polpermissive", DataType::Bool),
+                    col("polroles", DataType::Array(Box::new(DataType::Int4))),
+                    col("polqual", DataType::Text),
+                    col("polwithcheck", DataType::Text),
+                ];
+                let filter = reader.filter(&cols, &["polrelid"]);
+                let tables = reader.tables(
+                    filter,
+                    |t| t.policies.min(1),
+                    |t, _, _| Value::Int64(table_oid(t.id)),
+                )?;
+                let mut rows = Vec::new();
+                for t in &tables {
+                    let relid = table_oid(t.id);
+                    for p in &t.policies {
+                        let role_oids: Vec<Value> = if p.roles.is_empty() {
+                            vec![Value::Int64(0)]
+                        } else {
+                            p.roles.iter().map(|r| Value::Int64(role_oid(r))).collect()
+                        };
+                        rows.push(vec![
+                            Value::Int64(policy_oid(p.id)),
+                            Value::Text(p.name.clone()),
+                            Value::Int64(relid),
+                            Value::Text(p.command.pg_polcmd().into()),
+                            Value::Bool(p.permissive),
+                            Value::Array(role_oids),
+                            p.using_expr
+                                .as_ref()
+                                .map_or(Value::Null, |e| Value::Text(format_expr_sql(e))),
+                            p.with_check_expr
+                                .as_ref()
+                                .map_or(Value::Null, |e| Value::Text(format_expr_sql(e))),
+                        ]);
+                    }
+                }
+                return Ok(Some(VirtualTable {
+                    columns: cols,
+                    rows,
+                }));
+            }
+            "pg_policies" => {
+                let cols = vec![
+                    col("schemaname", DataType::Text),
+                    col("tablename", DataType::Text),
+                    col("policyname", DataType::Text),
+                    col("permissive", DataType::Text),
+                    col("roles", DataType::Array(Box::new(DataType::Text))),
+                    col("cmd", DataType::Text),
+                    col("qual", DataType::Text),
+                    col("with_check", DataType::Text),
+                ];
+                let filter = reader.filter(&cols, &["schemaname", "tablename"]);
+                let tables = reader.tables(
+                    filter,
+                    |t| t.policies.min(1),
+                    |t, _, col| match col {
+                        0 => Value::Text(t.schema.clone()),
+                        _ => Value::Text(t.name.clone()),
+                    },
+                )?;
+                let mut rows = Vec::new();
+                for t in &tables {
+                    for p in &t.policies {
+                        let roles: Vec<Value> = if p.roles.is_empty() {
+                            vec![Value::Text("public".into())]
+                        } else {
+                            p.roles.iter().map(|r| Value::Text(r.clone())).collect()
+                        };
+                        rows.push(vec![
+                            Value::Text(t.schema.clone()),
+                            Value::Text(t.name.clone()),
+                            Value::Text(p.name.clone()),
+                            Value::Text(
+                                if p.permissive {
+                                    "PERMISSIVE"
+                                } else {
+                                    "RESTRICTIVE"
+                                }
+                                .into(),
+                            ),
+                            Value::Array(roles),
+                            Value::Text(p.command.pg_name().into()),
+                            p.using_expr
+                                .as_ref()
+                                .map_or(Value::Null, |e| Value::Text(format_expr_sql(e))),
+                            p.with_check_expr
+                                .as_ref()
+                                .map_or(Value::Null, |e| Value::Text(format_expr_sql(e))),
+                        ]);
+                    }
+                }
+                return Ok(Some(VirtualTable {
+                    columns: cols,
+                    rows,
+                }));
+            }
             "pg_stat_user_indexes" | "pg_stat_all_indexes" => {
                 let cols = vec![
                     col("relid", DataType::Int4),
@@ -3202,26 +3334,6 @@ fn empty_catalog(name: &str) -> Option<Vec<ColumnInfo>> {
             col("opfname", DataType::Text),
             col("opfnamespace", DataType::Int4),
             col("opfowner", DataType::Int4),
-        ],
-        "pg_policies" => vec![
-            col("schemaname", DataType::Text),
-            col("tablename", DataType::Text),
-            col("policyname", DataType::Text),
-            col("permissive", DataType::Text),
-            col("roles", DataType::Array(Box::new(DataType::Text))),
-            col("cmd", DataType::Text),
-            col("qual", DataType::Text),
-            col("with_check", DataType::Text),
-        ],
-        "pg_policy" => vec![
-            col("oid", DataType::Int4),
-            col("polname", DataType::Text),
-            col("polrelid", DataType::Int4),
-            col("polcmd", DataType::Text),
-            col("polpermissive", DataType::Bool),
-            col("polroles", DataType::Array(Box::new(DataType::Int4))),
-            col("polqual", DataType::Text),
-            col("polwithcheck", DataType::Text),
         ],
         "pg_publication" => vec![
             col("oid", DataType::Int4),

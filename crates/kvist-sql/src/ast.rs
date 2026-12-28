@@ -113,6 +113,7 @@ pub enum Statement {
     AlterTable {
         schema: Option<String>,
         name: String,
+        if_exists: bool,
         actions: Vec<AlterTableAction>,
     },
     CreateIndex(CreateIndexStmt),
@@ -162,6 +163,14 @@ pub enum Statement {
     LockTables(LockTablesStmt),
     CreateTrigger(Box<CreateTriggerStmt>),
     DropTrigger {
+        name: String,
+        schema: Option<String>,
+        table: String,
+        if_exists: bool,
+    },
+    CreatePolicy(Box<CreatePolicyStmt>),
+    AlterPolicy(Box<AlterPolicyStmt>),
+    DropPolicy {
         name: String,
         schema: Option<String>,
         table: String,
@@ -920,6 +929,81 @@ pub enum AlterTableAction {
         target: TriggerTarget,
         enabled: bool,
     },
+    EnableRowLevelSecurity,
+    DisableRowLevelSecurity,
+    ForceRowLevelSecurity,
+    NoForceRowLevelSecurity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PolicyCommand {
+    #[default]
+    All,
+    Select,
+    Insert,
+    Update,
+    Delete,
+}
+
+impl PolicyCommand {
+    pub fn pg_name(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Select => "SELECT",
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+        }
+    }
+
+    pub fn pg_polcmd(self) -> &'static str {
+        match self {
+            Self::All => "*",
+            Self::Select => "r",
+            Self::Insert => "a",
+            Self::Update => "w",
+            Self::Delete => "d",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyRoleSpec {
+    Public,
+    CurrentRole,
+    CurrentUser,
+    SessionUser,
+    Named(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatePolicyStmt {
+    pub name: String,
+    pub schema: Option<String>,
+    pub table: String,
+    pub permissive: bool,
+    pub command: PolicyCommand,
+    pub roles: Vec<PolicyRoleSpec>,
+    pub using_expr: Option<Expr>,
+    pub with_check_expr: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AlterPolicyAction {
+    Rename(String),
+    Modify {
+        roles: Option<Vec<PolicyRoleSpec>>,
+        using_expr: Option<Box<Expr>>,
+        with_check_expr: Option<Box<Expr>>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct AlterPolicyStmt {
+    pub name: String,
+    pub schema: Option<String>,
+    pub table: String,
+    pub action: AlterPolicyAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -963,7 +1047,11 @@ impl AlterTableAction {
             | Self::AlterColumnDropExpression { .. }
             | Self::Nothing
             | Self::RenameConstraint { .. }
-            | Self::SetTriggerEnabled { .. } => false,
+            | Self::SetTriggerEnabled { .. }
+            | Self::EnableRowLevelSecurity
+            | Self::DisableRowLevelSecurity
+            | Self::ForceRowLevelSecurity
+            | Self::NoForceRowLevelSecurity => false,
         }
     }
 }

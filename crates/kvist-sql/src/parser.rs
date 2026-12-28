@@ -1899,6 +1899,14 @@ impl Parser {
         if self.eat_kw("TRIGGER") {
             return self.parse_create_trigger(or_replace);
         }
+        if self.eat_kw("POLICY") {
+            if or_replace {
+                return Err(SqlError::syntax(
+                    "OR REPLACE is not supported for CREATE POLICY",
+                ));
+            }
+            return self.parse_create_policy();
+        }
         if self.eat_kw("CONSTRAINT") {
             self.expect_kw("TRIGGER")?;
             return Err(SqlError::feature_not_supported("CREATE CONSTRAINT TRIGGER"));
@@ -3479,6 +3487,19 @@ impl Parser {
                 if_exists,
             });
         }
+        if self.eat_kw("POLICY") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.parse_ident()?;
+            self.expect_kw("ON")?;
+            let (schema, table) = self.parse_object_name()?;
+            let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
+            return Ok(Statement::DropPolicy {
+                name,
+                schema,
+                table,
+                if_exists,
+            });
+        }
         let kinds = [
             ("FUNCTION", Some(FunctionKind::Function)),
             ("PROCEDURE", Some(FunctionKind::Procedure)),
@@ -3560,6 +3581,9 @@ impl Parser {
                 new: self.parse_ident()?,
             });
         }
+        if self.eat_kw("POLICY") {
+            return self.parse_alter_policy();
+        }
         if self.eat_kw("DATABASE") || self.eat_kw("SCHEMA") {
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
                 self.next();
@@ -3567,7 +3591,7 @@ impl Parser {
             return Ok(Statement::Empty);
         }
         self.expect_kw("TABLE")?;
-        let _ = self.parse_if_exists()?;
+        let if_exists = self.parse_if_exists()?;
         let _ = self.eat_kw("ONLY");
         let (schema, name) = self.parse_object_name()?;
         let mut actions = Vec::new();
@@ -3580,6 +3604,7 @@ impl Parser {
         Ok(Statement::AlterTable {
             schema,
             name,
+            if_exists,
             actions,
         })
     }
@@ -3761,6 +3786,11 @@ impl Parser {
             return Ok(AlterTableAction::Nothing);
         }
         if self.eat_kw("DISABLE") {
+            if self.eat_kw("ROW") {
+                self.expect_kw("LEVEL")?;
+                self.expect_kw("SECURITY")?;
+                return Ok(AlterTableAction::DisableRowLevelSecurity);
+            }
             self.expect_kw("TRIGGER")?;
             return Ok(AlterTableAction::SetTriggerEnabled {
                 target: self.parse_trigger_target(true)?,
@@ -3768,6 +3798,11 @@ impl Parser {
             });
         }
         if self.eat_kw("ENABLE") {
+            if self.eat_kw("ROW") {
+                self.expect_kw("LEVEL")?;
+                self.expect_kw("SECURITY")?;
+                return Ok(AlterTableAction::EnableRowLevelSecurity);
+            }
             let mode_specific = self.eat_kw("ALWAYS") || self.eat_kw("REPLICA");
             self.expect_kw("TRIGGER")?;
             return Ok(AlterTableAction::SetTriggerEnabled {
@@ -3775,7 +3810,167 @@ impl Parser {
                 enabled: true,
             });
         }
+        if self.eat_kw("FORCE") {
+            self.expect_kw("ROW")?;
+            self.expect_kw("LEVEL")?;
+            self.expect_kw("SECURITY")?;
+            return Ok(AlterTableAction::ForceRowLevelSecurity);
+        }
+        if self.eat_kw("NO") {
+            self.expect_kw("FORCE")?;
+            self.expect_kw("ROW")?;
+            self.expect_kw("LEVEL")?;
+            self.expect_kw("SECURITY")?;
+            return Ok(AlterTableAction::NoForceRowLevelSecurity);
+        }
         Err(SqlError::syntax("unsupported ALTER TABLE action"))
+    }
+
+    fn parse_policy_roles(&mut self) -> SqlResult<Vec<PolicyRoleSpec>> {
+        let mut roles = Vec::new();
+        loop {
+            let role = if matches!(self.peek(), Token::QuotedIdent(_)) {
+                PolicyRoleSpec::Named(self.parse_ident()?)
+            } else if self.eat_kw("PUBLIC") {
+                PolicyRoleSpec::Public
+            } else if self.eat_kw("CURRENT_ROLE") {
+                PolicyRoleSpec::CurrentRole
+            } else if self.eat_kw("CURRENT_USER") {
+                PolicyRoleSpec::CurrentUser
+            } else if self.eat_kw("SESSION_USER") {
+                PolicyRoleSpec::SessionUser
+            } else {
+                PolicyRoleSpec::Named(self.parse_ident()?)
+            };
+            roles.push(role);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(roles)
+    }
+
+    fn parse_create_policy(&mut self) -> SqlResult<Statement> {
+        let name = self.parse_ident()?;
+        self.expect_kw("ON")?;
+        let (schema, table) = self.parse_object_name()?;
+        let permissive = if self.eat_kw("AS") {
+            if self.eat_kw("PERMISSIVE") {
+                true
+            } else if self.eat_kw("RESTRICTIVE") {
+                false
+            } else {
+                return Err(SqlError::syntax(
+                    "expected PERMISSIVE or RESTRICTIVE after AS in CREATE POLICY",
+                ));
+            }
+        } else {
+            true
+        };
+        let command = if self.eat_kw("FOR") {
+            if self.eat_kw("ALL") {
+                PolicyCommand::All
+            } else if self.eat_kw("SELECT") {
+                PolicyCommand::Select
+            } else if self.eat_kw("INSERT") {
+                PolicyCommand::Insert
+            } else if self.eat_kw("UPDATE") {
+                PolicyCommand::Update
+            } else if self.eat_kw("DELETE") {
+                PolicyCommand::Delete
+            } else {
+                return Err(SqlError::syntax(
+                    "expected ALL, SELECT, INSERT, UPDATE, or DELETE after FOR in CREATE POLICY",
+                ));
+            }
+        } else {
+            PolicyCommand::All
+        };
+        let roles = if self.eat_kw("TO") {
+            self.parse_policy_roles()?
+        } else {
+            vec![PolicyRoleSpec::Public]
+        };
+        let using_expr = if self.eat_kw("USING") {
+            self.expect(&Token::LParen)?;
+            let expr = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            Some(expr)
+        } else {
+            None
+        };
+        let with_check_expr = if self.eat_kw("WITH") {
+            self.expect_kw("CHECK")?;
+            self.expect(&Token::LParen)?;
+            let expr = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            Some(expr)
+        } else {
+            None
+        };
+        Ok(Statement::CreatePolicy(Box::new(CreatePolicyStmt {
+            name,
+            schema,
+            table,
+            permissive,
+            command,
+            roles,
+            using_expr,
+            with_check_expr,
+        })))
+    }
+
+    fn parse_alter_policy(&mut self) -> SqlResult<Statement> {
+        let name = self.parse_ident()?;
+        self.expect_kw("ON")?;
+        let (schema, table) = self.parse_object_name()?;
+        if self.eat_kw("RENAME") {
+            self.expect_kw("TO")?;
+            let new_name = self.parse_ident()?;
+            return Ok(Statement::AlterPolicy(Box::new(AlterPolicyStmt {
+                name,
+                schema,
+                table,
+                action: AlterPolicyAction::Rename(new_name),
+            })));
+        }
+        let roles = if self.eat_kw("TO") {
+            Some(self.parse_policy_roles()?)
+        } else {
+            None
+        };
+        let using_expr = if self.eat_kw("USING") {
+            self.expect(&Token::LParen)?;
+            let expr = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            Some(expr)
+        } else {
+            None
+        };
+        let with_check_expr = if self.eat_kw("WITH") {
+            self.expect_kw("CHECK")?;
+            self.expect(&Token::LParen)?;
+            let expr = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            Some(expr)
+        } else {
+            None
+        };
+        if roles.is_none() && using_expr.is_none() && with_check_expr.is_none() {
+            return Err(SqlError::syntax(
+                "ALTER POLICY requires RENAME TO, TO, USING, or WITH CHECK",
+            ));
+        }
+        Ok(Statement::AlterPolicy(Box::new(AlterPolicyStmt {
+            name,
+            schema,
+            table,
+            action: AlterPolicyAction::Modify {
+                roles,
+                using_expr: using_expr.map(Box::new),
+                with_check_expr: with_check_expr.map(Box::new),
+            },
+        })))
     }
 
     fn parse_trigger_target(&mut self, allow_all_user: bool) -> SqlResult<TriggerTarget> {
@@ -6359,10 +6554,14 @@ impl Parser {
         if self.eat_kw("CURRENT_SCHEMA") && !matches!(self.peek(), Token::LParen) {
             return Ok(Some(call("current_schema", Vec::new())));
         }
-        if (self.eat_kw("CURRENT_USER") || self.eat_kw("SESSION_USER"))
-            && !matches!(self.peek(), Token::LParen)
-        {
+        if self.eat_kw("CURRENT_USER") && !matches!(self.peek(), Token::LParen) {
             return Ok(Some(call("current_user", Vec::new())));
+        }
+        if self.eat_kw("CURRENT_ROLE") && !matches!(self.peek(), Token::LParen) {
+            return Ok(Some(call("current_role", Vec::new())));
+        }
+        if self.eat_kw("SESSION_USER") && !matches!(self.peek(), Token::LParen) {
+            return Ok(Some(call("session_user", Vec::new())));
         }
         if self.eat_kw("CURRENT_CATALOG") && !matches!(self.peek(), Token::LParen) {
             return Ok(Some(call("current_database", Vec::new())));

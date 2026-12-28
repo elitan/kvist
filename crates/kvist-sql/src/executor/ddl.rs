@@ -1369,11 +1369,18 @@ impl Session {
         &mut self,
         schema: Option<&str>,
         name: &str,
+        if_exists: bool,
         actions: &[AlterTableAction],
         params: &[Value],
     ) -> SqlResult<QueryResult> {
         let mut table = match (self.require_table(schema, name), actions) {
             (Err(e), [AlterTableAction::RenameTable(new)]) if e.sqlstate() == "42P01" => {
+                if if_exists
+                    && self.find_view(schema, name)?.is_none()
+                    && self.lookup_sequence(schema, name)?.is_none()
+                {
+                    return Ok(QueryResult::empty("ALTER TABLE"));
+                }
                 return self.rename_other(schema, name, new);
             }
             (Err(e), actions)
@@ -1383,7 +1390,24 @@ impl Session {
                         .iter()
                         .all(|a| matches!(a, AlterTableAction::SetTriggerEnabled { .. })) =>
             {
+                if if_exists && self.find_view(schema, name)?.is_none() {
+                    return Ok(QueryResult::empty("ALTER TABLE"));
+                }
                 return self.exec_alter_view_triggers(schema, name, actions);
+            }
+            (Err(e), _) if e.sqlstate() == "42P01" => {
+                if self.find_view(schema, name)?.is_some()
+                    || self.lookup_sequence(schema, name)?.is_some()
+                {
+                    return Err(SqlError::Pg {
+                        code: "42809",
+                        message: format!("\"{name}\" is not a table"),
+                    });
+                }
+                if if_exists {
+                    return Ok(QueryResult::empty("ALTER TABLE"));
+                }
+                return Err(e);
             }
             (table, _) => table?,
         };
@@ -1553,6 +1577,22 @@ impl Session {
                     target,
                     *enabled,
                 )
+            }
+            AlterTableAction::EnableRowLevelSecurity => {
+                schema.row_security_enabled = true;
+                Ok(())
+            }
+            AlterTableAction::DisableRowLevelSecurity => {
+                schema.row_security_enabled = false;
+                Ok(())
+            }
+            AlterTableAction::ForceRowLevelSecurity => {
+                schema.row_security_forced = true;
+                Ok(())
+            }
+            AlterTableAction::NoForceRowLevelSecurity => {
+                schema.row_security_forced = false;
+                Ok(())
             }
             AlterTableAction::AlterColumnSetNotNull(name) => {
                 let c = column(schema, name)?;
@@ -2771,6 +2811,7 @@ impl Session {
         let table = pg_quote_ident(&before.name);
         let what = format!("column {} of table {table}", pg_quote_ident(name));
         trigger_ddl::drop_triggers_using(schema, name, cascade, &what)?;
+        super::rls::drop_policies_using(schema, name, cascade, &what)?;
         self.drop_stale_references(wb, &before, schema, cascade, &what, &what)?;
 
         // Everything else refers to columns by position.
@@ -3101,6 +3142,7 @@ impl Session {
         spell_out_rows(schema);
         schema.columns[c].name = new.to_string();
         rename_in_triggers(schema, &old, new)?;
+        super::rls::rename_column_in_policies(schema, &old, new);
         let included = schema.indexes.iter_mut().map(|i| &mut i.include_columns);
         for column in included.chain([&mut schema.pk_include]).flatten() {
             if column.eq_ignore_ascii_case(&old) {
@@ -3150,6 +3192,7 @@ impl Session {
         self.rename_rows_in_functions(wb, schema, new)?;
         spell_out_rows(schema);
         let old = schema.name.clone();
+        super::rls::rename_table_in_policies(schema, &old, new);
         for_each_table_expr(schema, |parts| {
             if let [.., Json::String(table), _] = parts
                 && table.eq_ignore_ascii_case(&old)

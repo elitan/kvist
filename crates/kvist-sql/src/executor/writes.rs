@@ -109,6 +109,15 @@ impl<'a> Writes<'a> {
         row: Row,
         session: &Session,
     ) -> SqlResult<()> {
+        if self.returned.is_some() {
+            session.enforce_rls_using(
+                self.schema,
+                super::rls::RlsCommand::Select,
+                false,
+                &row,
+                self.params,
+            )?;
+        }
         let mut step = WriteBatch::new(&session.branch);
         step.put(key.clone(), encode_row(&row));
         insert_all_indexes(session, ov, &mut step, self.schema, &key, &row)?;
@@ -147,6 +156,13 @@ impl<'a> Writes<'a> {
         store_as_column_types(schema, &mut new);
         self.rules.apply(session, schema, Some(old), &mut new)?;
         validate_row(session, schema, &new, self.params)?;
+        session.enforce_rls_with_check(
+            schema,
+            super::rls::RlsCommand::Update,
+            &new,
+            self.params,
+            self.returned.is_some(),
+        )?;
         let (batch, effects, pending) =
             (&mut self.batch, &mut self.effects, &mut self.pending_unique);
         let new_key = replace_row(
@@ -240,6 +256,13 @@ impl Session {
         let schema = writes.schema;
         writes.rules.apply(self, schema, None, &mut row)?;
         validate_row(self, schema, &row, writes.params)?;
+        self.enforce_rls_with_check(
+            schema,
+            super::rls::RlsCommand::Insert,
+            &row,
+            writes.params,
+            false,
+        )?;
 
         // Compute row key (PK or implicit hidden rowid)
         let key = match primary_key_of(schema, &row) {
@@ -293,6 +316,13 @@ impl Session {
             .kv_get(&key)?
             .ok_or_else(|| SqlError::internal("conflicting row vanished"))?;
         let old = schema.decode_row(&old)?;
+        self.enforce_rls_using(
+            schema,
+            super::rls::RlsCommand::Update,
+            true,
+            &old,
+            writes.params,
+        )?;
         let values = [old.as_slice(), &row].concat();
         let env = RowEnv {
             col_names: &update.names,

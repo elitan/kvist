@@ -3368,6 +3368,7 @@ impl Session {
             attempt: 1,
             is_first_in_tx: false,
             view_depth: self.view_depth.clone(),
+            rls_active_tables: self.rls_active_tables.clone(),
             as_written: Cell::new(false),
             keep_table_order: Cell::new(false),
             joins_are_known: Cell::new(false),
@@ -3421,6 +3422,7 @@ impl Session {
         }
         fork.used_sequences.swap(&self.used_sequences);
         fork.earlier_locks.swap(&self.earlier_locks);
+        *fork.rls_active_tables.borrow_mut() = self.rls_active_tables.borrow().clone();
         fork.session_advisory_locks
             .set(self.session_advisory_locks.get());
         fork.changed_session_locks.set(false);

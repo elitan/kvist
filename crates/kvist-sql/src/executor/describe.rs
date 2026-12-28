@@ -689,6 +689,15 @@ impl<'a> Describer<'a> {
             own_oid: None,
         };
         if let Ok(Some(table)) = self.session.resolve_table_cached(schema, name) {
+            if table.row_security_enabled && !self.has_stable_session.get() {
+                let has_stable = table.policies.iter().any(|p| {
+                    p.using_expr.as_ref().is_some_and(uses_stable_session)
+                        || p.with_check_expr.as_ref().is_some_and(uses_stable_session)
+                });
+                if has_stable {
+                    self.has_stable_session.set(true);
+                }
+            }
             return table.columns.iter().map(info).chain([ctid()]).collect();
         }
         if let Ok(Some(mut columns)) = self.session.catalog_columns(schema, name) {
@@ -2397,6 +2406,22 @@ impl Session {
         resolve_condition(&mut condition.clone(), &env, "WHEN")
     }
 
+    /// Check a `USING` or `WITH CHECK` expression of a row-level security policy.
+    pub(super) fn check_policy_expr(
+        &self,
+        condition: &Expr,
+        clause_name: &str,
+        relation: &Relation,
+    ) -> SqlResult<()> {
+        reject_calls(condition, "policy expressions")?;
+        self.check_functions(condition)?;
+        self.check_names(condition, relation)?;
+        let describer = Describer::new(self, None);
+        let subquery = |q: &Query, env: &TypeEnv<'_>| describer.query_types_in(q, env);
+        let env = describer.env(relation, None, &subquery);
+        resolve_condition(&mut condition.clone(), &env, clause_name)
+    }
+
     /// Add the offset to the times in an expression that is stored, for the rows of `relation` or as
     /// the value of something with a type and a name.
     pub(super) fn pin_times(
@@ -2848,7 +2873,18 @@ impl SettingsCheck<'_> {
                         }
                         changes
                     }
-                    Ok(None) => false,
+                    Ok(None) => {
+                        if let Ok(Some(tbl)) =
+                            self.session.resolve_table_cached(schema.as_deref(), name)
+                            && tbl.row_security_enabled
+                        {
+                            return tbl.policies.iter().any(|p| {
+                                p.using_expr.as_ref().is_some_and(|e| self.expr(e))
+                                    || p.with_check_expr.as_ref().is_some_and(|e| self.expr(e))
+                            });
+                        }
+                        false
+                    }
                     Err(_) => true,
                 }
             }
@@ -2886,6 +2922,14 @@ impl SettingsCheck<'_> {
             }
         }
         if tbl.check_constraints.iter().any(|e| self.expr(e)) {
+            return true;
+        }
+        if tbl.row_security_enabled
+            && tbl.policies.iter().any(|p| {
+                p.using_expr.as_ref().is_some_and(|e| self.expr(e))
+                    || p.with_check_expr.as_ref().is_some_and(|e| self.expr(e))
+            })
+        {
             return true;
         }
         for idx in &tbl.indexes {

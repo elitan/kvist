@@ -1744,6 +1744,7 @@ fn is_plain_table(schema: &TableSchema) -> bool {
         && schema.foreign_keys.is_empty()
         && schema.check_constraints.is_empty()
         && !schema.has_row_rules()
+        && !schema.row_security_enabled
 }
 
 fn compile_pk_update(session: &Session, upd: &UpdateStmt) -> Option<PkUpdatePlan> {
@@ -1957,6 +1958,9 @@ fn compile_pk_select(
     let schema = session
         .resolve_table_cached(tbl_schema.as_deref(), tbl_name)
         .ok()??;
+    if schema.row_security_enabled {
+        return None;
+    }
     let qual = alias.as_deref().unwrap_or(&schema.name);
     let pk = int_pk_lookup(
         &schema,
@@ -4478,6 +4482,79 @@ mod tests {
             panic!("expected FastPlan::PkSelect when described matches");
         };
         assert!(plan.col_infos.is_none());
+    }
+
+    #[test]
+    fn fast_plan_skips_tables_with_row_level_security() {
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let clock = Arc::new(SystemClock);
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+        let mut session = Session::new(store.clone(), "main");
+        session
+            .execute_sql(
+                "CREATE SCHEMA s1;
+                 CREATE TABLE pk_t (id INT PRIMARY KEY, v INT);
+                 CREATE TABLE s1.pk_t (id INT PRIMARY KEY, v INT);
+                 CREATE TABLE keyless_t (a INT, b INT);
+                 CREATE DATABASE other_db;",
+            )
+            .unwrap();
+        let sel = parse_one("SELECT id, v FROM pk_t WHERE id = $1").unwrap();
+        let sel_orm = parse_one(
+            r#"SELECT "public"."pk_t"."id", "public"."pk_t"."v" FROM "public"."pk_t" WHERE ("public"."pk_t"."id" = $1 AND 1=1) LIMIT $2 OFFSET $3"#,
+        )
+        .unwrap();
+        let sel_s1 = parse_one(
+            r#"SELECT "t0".* FROM "s1"."pk_t" "t0" WHERE ("t0"."id" = $1 AND TRUE) LIMIT 1"#,
+        )
+        .unwrap();
+        let upd = parse_one("UPDATE pk_t SET v = $1 WHERE id = $2").unwrap();
+        let ins = parse_one("INSERT INTO keyless_t VALUES ($1, $2)").unwrap();
+
+        assert!(matches!(
+            FastPlan::compile(&session, &sel, None),
+            Some(FastPlan::PkSelect(_))
+        ));
+        assert!(matches!(
+            FastPlan::compile(&session, &sel_orm, None),
+            Some(FastPlan::PkSelect(_))
+        ));
+        assert!(matches!(
+            FastPlan::compile(&session, &sel_s1, None),
+            Some(FastPlan::PkSelect(_))
+        ));
+        assert!(matches!(
+            FastPlan::compile(&session, &upd, None),
+            Some(FastPlan::PkUpdate(_))
+        ));
+        assert!(matches!(
+            FastPlan::compile(&session, &ins, None),
+            Some(FastPlan::KeylessInsert(_))
+        ));
+
+        session
+            .execute_sql(
+                "ALTER TABLE pk_t ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE s1.pk_t ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE keyless_t ENABLE ROW LEVEL SECURITY;",
+            )
+            .unwrap();
+
+        assert!(FastPlan::compile(&session, &sel, None).is_none());
+        assert!(FastPlan::compile(&session, &sel_orm, None).is_none());
+        assert!(FastPlan::compile(&session, &sel_s1, None).is_none());
+        assert!(FastPlan::compile(&session, &upd, None).is_none());
+        assert!(FastPlan::compile(&session, &ins, None).is_none());
+
+        // Non-default database ORM lookup must also skip FastPlan when RLS is enabled.
+        let mut other = Session::new_for_database(store, "main", "other_db");
+        other
+            .execute_sql(
+                "CREATE TABLE pk_t (id INT PRIMARY KEY, v INT);
+                 ALTER TABLE pk_t ENABLE ROW LEVEL SECURITY;",
+            )
+            .unwrap();
+        assert!(FastPlan::compile(&other, &sel_orm, None).is_none());
     }
 
     #[test]

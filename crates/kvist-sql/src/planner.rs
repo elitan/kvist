@@ -1255,8 +1255,8 @@ const MAX_DEPTH: usize = 16;
 /// What `EXPLAIN` needs to know about tables.
 pub struct ExplainTables<'a> {
     pub find: &'a dyn Fn(&str) -> Option<TableSchema>,
-    /// The `WHERE` that a scan of a table gets, which goes by a name.
-    pub condition: &'a dyn Fn(&TableSchema, &str, &Expr) -> Expr,
+    /// The `WHERE` that a scan of a table gets, which goes by a name (including any active RLS).
+    pub condition: &'a ExplainConditionFn<'a>,
     /// The plan of a query that computes its aggregates while it reads a table.
     pub aggregate: &'a dyn Fn(&SelectStmt) -> SqlResult<Option<String>>,
     /// How a query with this order and limit reads its first table, if it joins only the first rows.
@@ -1270,6 +1270,9 @@ pub struct ExplainTables<'a> {
     /// How many of those queries the current one is inside of.
     pub depth: Cell<usize>,
 }
+
+pub type ExplainConditionFn<'a> =
+    dyn Fn(&TableSchema, &str, Option<&Expr>) -> SqlResult<Option<Expr>> + 'a;
 
 pub type MergeFn<'a> = dyn Fn(
         &SelectStmt,
@@ -1404,10 +1407,9 @@ fn format_explain_select(
                     desc
                 } else if let Some(schema) = (tables.find)(name) {
                     let alias = alias.as_deref();
-                    let condition = |wc| (tables.condition)(&schema, alias.unwrap_or(name), wc);
                     let of_joins = on_one_table(sel).into_iter().cloned();
                     let wc = of_joins.fold(sel.where_clause.clone(), and);
-                    let wc = wc.as_ref().map(condition);
+                    let wc = (tables.condition)(&schema, alias.unwrap_or(name), wc.as_ref())?;
                     let wc = wc.as_ref();
                     let lim_hint = lim_hint.filter(|_| sel.joins.is_empty());
                     let base = plan_table_scan(planning, &schema, alias, wc, &order_by, lim_hint)?;

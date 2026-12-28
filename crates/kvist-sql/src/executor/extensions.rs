@@ -124,7 +124,7 @@ impl Session {
                         if_exists: true,
                         cascade: true,
                     };
-                    self.exec_alter_table(Some(&schema), &table, &[drop], &[])?;
+                    self.exec_alter_table(Some(&schema), &table, false, &[drop], &[])?;
                 }
             }
         }

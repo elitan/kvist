@@ -271,6 +271,8 @@ impl Session {
         }
         let schema = self.resolve_merge_target(merge)?;
         self.lock_target_tables(&[schema.id])?;
+        // Check `row_security = off` before firing any BEFORE STATEMENT triggers.
+        let _ = self.rls_enforced(&schema)?;
 
         let target_qual = merge.alias.as_deref().unwrap_or(&schema.name);
         let with_ctid = self.needs_ctid.get();
@@ -374,7 +376,7 @@ impl Session {
 
         // Scan target table snapshot BEFORE any MERGE row mutations (newly inserted rows are never
         // matched by the same MERGE command, while BEFORE STATEMENT changes are visible).
-        let target_rows = self.scan_merge_target_rows(&schema, with_ctid)?;
+        let target_rows = self.scan_merge_target_rows(&schema, with_ctid, params)?;
         // Reset meddling baseline after BEFORE STATEMENT so BEFORE ROW checks only catch
         // changes made after target_rows was scanned.
         let mut meddling = Meddling::default();
@@ -638,7 +640,10 @@ impl Session {
         &self,
         schema: &TableSchema,
         with_ctid: bool,
+        params: &[Value],
     ) -> SqlResult<Vec<(Vec<u8>, Row)>> {
+        let rls_pred =
+            self.rls_using_predicate(schema, &schema.name, super::rls::RlsCommand::Select)?;
         let before = self.overlay_before();
         let mut base = self.base_view()?;
         if let (BaseSource::Tx(tx), Some(before)) = (&mut base.source, &before) {
@@ -652,6 +657,11 @@ impl Session {
         for (i, (rk, raw)) in raw_rows.into_iter().enumerate() {
             self.interrupt.tick()?;
             let mut row = schema.decode_row(&raw)?;
+            if let Some(pred) = &rls_pred
+                && !self.eval_rls_row(schema, &schema.name, pred, &row, params)?
+            {
+                continue;
+            }
             if with_ctid {
                 row.push(ctid(&rk, has_rowid, i));
             }
@@ -962,6 +972,13 @@ impl Session {
     ) -> SqlResult<()> {
         let width = ctx.schema.columns.len();
         let old_cols = old_target[..width].to_vec();
+        self.enforce_rls_using(
+            ctx.schema,
+            super::rls::RlsCommand::Update,
+            false,
+            &old_cols,
+            ctx.params,
+        )?;
         ctx.writes.update(ov, rk, old_cols, new_row, self)?;
         ctx.modified_targets.insert(ti);
         if ctx.scopes.has_returning {
@@ -1000,6 +1017,13 @@ impl Session {
     ) -> SqlResult<()> {
         let width = ctx.schema.columns.len();
         let old_cols = old_target[..width].to_vec();
+        self.enforce_rls_using(
+            ctx.schema,
+            super::rls::RlsCommand::Delete,
+            false,
+            &old_cols,
+            ctx.params,
+        )?;
         ctx.writes.delete(ov, rk.to_vec(), old_cols, self)?;
         ctx.modified_targets.insert(ti);
         if ctx.scopes.has_returning {
@@ -1053,6 +1077,13 @@ impl Session {
                 if ctx.modified_targets.contains(&ti) {
                     return Err(merge_cardinality_error());
                 }
+                self.enforce_rls_using(
+                    ctx.schema,
+                    super::rls::RlsCommand::Update,
+                    false,
+                    &both_vals[..width],
+                    ctx.params,
+                )?;
                 let env = RowEnv {
                     col_names: ctx.scopes.both_names,
                     values: both_vals,
@@ -1150,6 +1181,13 @@ impl Session {
                 if ctx.modified_targets.contains(&ti) {
                     return Err(merge_cardinality_error());
                 }
+                self.enforce_rls_using(
+                    ctx.schema,
+                    super::rls::RlsCommand::Update,
+                    false,
+                    &tgt[..width],
+                    ctx.params,
+                )?;
                 let env = RowEnv {
                     col_names: ctx.scopes.target_names,
                     values: tgt,
@@ -1205,6 +1243,13 @@ impl Session {
                 if ctx.modified_targets.contains(&ti) {
                     return Err(merge_cardinality_error());
                 }
+                self.enforce_rls_using(
+                    ctx.schema,
+                    super::rls::RlsCommand::Update,
+                    false,
+                    &both_vals[..width],
+                    ctx.params,
+                )?;
                 let env = RowEnv {
                     col_names: ctx.scopes.both_names,
                     values: both_vals,
@@ -1240,6 +1285,13 @@ impl Session {
                 if ctx.modified_targets.contains(&ti) {
                     return Err(merge_cardinality_error());
                 }
+                self.enforce_rls_using(
+                    ctx.schema,
+                    super::rls::RlsCommand::Delete,
+                    false,
+                    &both_vals[..width],
+                    ctx.params,
+                )?;
                 let event = (TriggerEvent::Delete, Vec::new());
                 if self
                     .fire_row(triggers, &event, Some(&both_vals[..width]), None)?
@@ -1350,6 +1402,13 @@ impl Session {
                 if ctx.modified_targets.contains(&ti) {
                     return Err(merge_cardinality_error());
                 }
+                self.enforce_rls_using(
+                    ctx.schema,
+                    super::rls::RlsCommand::Update,
+                    false,
+                    &tgt[..width],
+                    ctx.params,
+                )?;
                 let env = RowEnv {
                     col_names: ctx.scopes.target_names,
                     values: tgt,
@@ -1385,6 +1444,13 @@ impl Session {
                 if ctx.modified_targets.contains(&ti) {
                     return Err(merge_cardinality_error());
                 }
+                self.enforce_rls_using(
+                    ctx.schema,
+                    super::rls::RlsCommand::Delete,
+                    false,
+                    &tgt[..width],
+                    ctx.params,
+                )?;
                 let event = (TriggerEvent::Delete, Vec::new());
                 if self
                     .fire_row(triggers, &event, Some(&tgt[..width]), None)?
