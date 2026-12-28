@@ -11,7 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: syncs2, sha: 095c13f2da5c4c8fe951da22e814a0aa33234870, with: "" }
+          - { name: pr-runs3, sha: bbede61c2f4bda40f0dd6f1066aba0446c664415, with: "" }
+          - { name: pr-runs-base, sha: d56a1df951b36db9702ed19efce03c3ad335cffe, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
