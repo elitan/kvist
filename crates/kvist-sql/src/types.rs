@@ -1991,6 +1991,45 @@ pub fn decode_row_single(src: &[u8], target_idx: usize) -> SqlResult<Value> {
     decode_value(src, &mut pos)
 }
 
+/// Whether `target_idx` in an encoded (possibly shortened) row is stored as NULL, without
+/// decoding any column value. Missing trailing columns return `true`.
+#[inline]
+pub(crate) fn row_column_is_null(src: &[u8], target_idx: usize) -> SqlResult<bool> {
+    let (src, shortened) = split_shortened(src);
+    if src.len() < 2 {
+        return Err(SqlError::internal("corrupt row payload"));
+    }
+    let count = u16::from_le_bytes([src[0], src[1]]) as usize;
+    if target_idx >= count {
+        return Ok(true);
+    }
+    let mut pos = 2usize;
+    for _ in 0..target_idx {
+        if shortened.is_some() && skip_not_loaded(src, &mut pos) {
+            continue;
+        }
+        skip_value(src, &mut pos)?;
+    }
+    if let Some(table_id) = shortened
+        && skip_not_loaded(src, &mut pos)
+    {
+        return Err(SqlError::ColumnNotRead {
+            table_id,
+            column: target_idx as u16,
+        });
+    }
+    let tag = *src
+        .get(pos)
+        .ok_or_else(|| SqlError::internal("corrupt value: EOF"))?;
+    if tag == 0 {
+        return Ok(true);
+    }
+    if size_of_value(tag).is_none() {
+        return Err(SqlError::internal("unknown row tag"));
+    }
+    Ok(false)
+}
+
 /// Fails with SQLSTATE `22003` if `val` does not fit into an `INT2` or `INT4`.
 #[deny(clippy::wildcard_enum_match_arm)]
 pub fn check_int_range(val: i64, dt: &DataType) -> SqlResult<()> {
