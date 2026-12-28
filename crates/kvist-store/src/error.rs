@@ -60,4 +60,11 @@ pub enum StoreError {
 
     #[error("deadlock detected while waiting for row lock")]
     Deadlock,
+
+    #[error("branch \"{branch}\" exceeded storage quota ({used_bytes} / {limit_bytes} bytes)")]
+    QuotaExceeded {
+        branch: String,
+        used_bytes: u64,
+        limit_bytes: u64,
+    },
 }

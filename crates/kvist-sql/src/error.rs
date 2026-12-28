@@ -26,8 +26,15 @@ pub enum SqlError {
         column: u16,
     },
 
-    #[error("storage error: {0}")]
+    #[error("{}", format_store_error(.0))]
     Store(#[from] StoreError),
+}
+
+fn format_store_error(err: &StoreError) -> String {
+    match err {
+        StoreError::QuotaExceeded { .. } => err.to_string(),
+        other => format!("storage error: {other}"),
+    }
 }
 
 #[derive(Debug)]
@@ -386,6 +393,7 @@ impl SqlError {
                 StoreError::BranchAlreadyExists(_) | StoreError::SnapshotAlreadyExists(_),
             ) => "42P04",
             Self::Store(StoreError::KeyTooLarge { .. }) => "54000",
+            Self::Store(StoreError::QuotaExceeded { .. }) => "53100",
             Self::Store(StoreError::Poisoned(_)) => "58030",
             Self::Store(StoreError::HistoryPruned { .. }) => "72000",
             Self::Store(_) | Self::ColumnNotRead { .. } => "XX000",

@@ -18,7 +18,7 @@ Kvist: a Postgres-compatible database that branches instantly
 Start the server:
   kvistdb [--data-dir <DIR>] [--listen <HOST:PORT>] [--no-password]
           [--tls-cert <PEM> --tls-key <PEM>] [--retention-hours <N|forever>]
-          [--drain-timeout-secs <N>]
+          [--drain-timeout-secs <N>] [--max-branch-bytes <BYTES>]
 
 Manage branches of the running server:
   kvistdb branch create <NAME> [--from <BRANCH>] [--at <TIME>] [--ttl <DURATION>]
@@ -63,6 +63,9 @@ Options:
   --drain-timeout-secs <N>
                      How long open transactions may take to finish when the server
                      stops, or set KVIST_DRAIN_TIMEOUT_SECS. Default: 30
+  --max-branch-bytes <BYTES>
+                     Maximum CoW delta bytes per branch, or set KVIST_MAX_BRANCH_BYTES
+                     (0 or unset: unlimited)
   --from <BRANCH>    Branch to copy. Default: main
   --base <BRANCH>    Branch to compare with. Default: main
   --samples <N>      Changed rows to show of each table, up to 100. Default: 3
@@ -93,6 +96,8 @@ There, `reset` and `diff` use the parent of the branch instead of main";
 /// How long transactions and running statements may take to finish when a server stops.
 pub const DRAIN_TIMEOUT_VAR: &str = "KVIST_DRAIN_TIMEOUT_SECS";
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default per-branch CoW delta byte cap (`0` or unset means unlimited).
+pub const MAX_BRANCH_BYTES_VAR: &str = "KVIST_MAX_BRANCH_BYTES";
 
 #[derive(Debug)]
 pub struct ServeOptions {
@@ -104,6 +109,8 @@ pub struct ServeOptions {
     /// `None` keeps all history.
     pub retention: Option<Duration>,
     pub drain_timeout: Duration,
+    /// `None` allows unlimited CoW delta bytes per branch.
+    pub max_branch_bytes: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -200,6 +207,12 @@ pub fn parse_drain_timeout(value: &str) -> Option<Duration> {
     Some(limit.min(Duration::from_secs(u32::MAX.into())))
 }
 
+/// Whole bytes; `0` means unlimited (`None`).
+pub fn parse_max_branch_bytes(value: &str) -> Option<Option<u64>> {
+    let bytes: u64 = value.trim().parse().ok()?;
+    Some((bytes > 0).then_some(bytes))
+}
+
 fn default_data_dir(home: Option<OsString>) -> PathBuf {
     let local = PathBuf::from("kvistdb-data");
     match home {
@@ -222,6 +235,7 @@ pub fn parse_args(
     let mut key = None;
     let mut retention = None;
     let mut drain_timeout = None;
+    let mut max_branch_bytes = None;
     let mut from = None;
     let mut at = None;
     let mut ttl = None;
@@ -281,6 +295,11 @@ pub fn parse_args(
                 let limit = parse_drain_timeout(&value_str()?);
                 drain_timeout = Some(limit.ok_or_else(|| format!("{arg} needs a number"))?);
             }
+            "--max-branch-bytes" => {
+                let limit = parse_max_branch_bytes(&value_str()?);
+                max_branch_bytes =
+                    Some(limit.ok_or_else(|| format!("{arg} needs a whole number of bytes"))?);
+            }
             "--from" => from = Some(value_str()?),
             "--at" => at = Some(value_str()?),
             "--ttl" => ttl = Some(parse_ttl(&value_str()?)?),
@@ -329,6 +348,7 @@ pub fn parse_args(
             "--tls-key",
             "--retention-hours",
             "--drain-timeout-secs",
+            "--max-branch-bytes",
         ],
         ["mcp"] => &["--url", "--api-key", "--project"],
         ["verify"] => &["--json"],
@@ -453,6 +473,15 @@ pub fn parse_args(
                 None => DEFAULT_DRAIN_TIMEOUT,
             },
         };
+        let max_branch_bytes = match max_branch_bytes {
+            Some(limit) => limit,
+            None => match env_text(MAX_BRANCH_BYTES_VAR)? {
+                Some(bytes) => parse_max_branch_bytes(&bytes).ok_or_else(|| {
+                    format!("{MAX_BRANCH_BYTES_VAR} needs a whole number of bytes")
+                })?,
+                None => None,
+            },
+        };
         let tls = match (cert, key) {
             (Some(c), Some(k)) => Some((c, k)),
             (None, None) => None,
@@ -465,6 +494,7 @@ pub fn parse_args(
             tls,
             retention: retention.unwrap_or(Some(Duration::from_secs(168 * 3600))),
             drain_timeout,
+            max_branch_bytes,
         }));
     }
     if words == ["verify"] {
@@ -598,6 +628,18 @@ mod tests {
         assert_eq!(drain_timeout("", "7"), Ok(7000));
         assert_eq!(drain_timeout("--drain-timeout-secs 0.5", "7"), Ok(500));
         assert!(drain_timeout("", "soon").is_err());
+        let max_bytes = |s: &str, var: &str| match parse_with(s, &[(MAX_BRANCH_BYTES_VAR, var)]) {
+            Ok(Command::Serve(o)) => Ok(o.max_branch_bytes),
+            other => Err(format!("{other:?}")),
+        };
+        assert_eq!(max_bytes("", "262144"), Ok(Some(262_144)));
+        assert_eq!(
+            max_bytes("--max-branch-bytes 65536", "262144"),
+            Ok(Some(65_536))
+        );
+        assert_eq!(max_bytes("--max-branch-bytes 0", "262144"), Ok(None));
+        assert_eq!(max_bytes("", "0"), Ok(None));
+        assert!(max_bytes("", "nope").is_err());
         assert!(matches!(
             parse("branch diff a --base b --samples 9 --json"),
             Ok(Command::Branch { json: true, action: Action::Diff { name, base, samples: Some(9) }, .. })
@@ -623,6 +665,9 @@ mod tests {
             "--retention-hours -1",
             "--drain-timeout-secs -1",
             "branch list --drain-timeout-secs 1",
+            "--max-branch-bytes -1",
+            "--max-branch-bytes abc",
+            "branch list --max-branch-bytes 1024",
             "--tls-cert c",
             "--ttl 1h",
             "--json",

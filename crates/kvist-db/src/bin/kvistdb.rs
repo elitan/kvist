@@ -157,6 +157,7 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
     let config = StoreConfig {
         history_retention: opts.retention,
         history_policy: Some(history_policy),
+        max_branch_bytes: opts.max_branch_bytes,
         ..StoreConfig::default()
     };
     let db = KvistDb::open_with_config(&data_dir, config)?;

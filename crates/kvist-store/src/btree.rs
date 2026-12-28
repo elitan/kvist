@@ -2131,6 +2131,219 @@ pub fn collect_reachable_pages(
     Ok(())
 }
 
+/// Returns `true` if `target_pid` is a B+Tree internal or leaf page reachable from `base_root`
+/// along the search path for `probe_key`.
+fn base_contains_tree_page(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    base_root: PageId,
+    target_pid: PageId,
+    probe_key: &[u8],
+) -> Result<bool> {
+    if base_root == 0 {
+        return Ok(false);
+    }
+    let mut cur = base_root;
+    let mut depth = 0usize;
+    loop {
+        if cur == target_pid {
+            return Ok(true);
+        }
+        check_depth(cur, depth)?;
+        depth += 1;
+        let page = cache.get_without_caching(io, cur)?;
+        match page.kind() {
+            PageKind::Internal => {
+                let (_, child) = page.internal_find_child(probe_key);
+                cur = child;
+            }
+            PageKind::Leaf => return Ok(false),
+            other => {
+                return Err(corrupt(
+                    cur,
+                    format!("unexpected page kind {other:?} in base tree"),
+                ));
+            }
+        }
+    }
+}
+
+/// Returns `true` if `base_root` stores `key` with the exact same immutable overflow chain head
+/// `first_page`.
+fn base_has_overflow(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    base_root: PageId,
+    key: &[u8],
+    first_page: PageId,
+) -> Result<bool> {
+    if base_root == 0 {
+        return Ok(false);
+    }
+    let mut cur = base_root;
+    let mut depth = 0usize;
+    loop {
+        check_depth(cur, depth)?;
+        depth += 1;
+        let page = cache.get_without_caching(io, cur)?;
+        match page.kind() {
+            PageKind::Internal => {
+                let (_, child) = page.internal_find_child(key);
+                cur = child;
+            }
+            PageKind::Leaf => {
+                let Ok(idx) = page.leaf_search(key) else {
+                    return Ok(false);
+                };
+                return Ok(matches!(
+                    page.leaf_entry(idx).1,
+                    LeafValueRef::Overflow { first_page: fp, .. } if fp == first_page
+                ));
+            }
+            other => {
+                return Err(corrupt(
+                    cur,
+                    format!("unexpected page kind {other:?} in base tree"),
+                ));
+            }
+        }
+    }
+}
+
+/// Find a probe key inside the subtree rooted at `first_child` (used when a non-root internal page
+/// has `entry_count() == 0` and only a single `extra()` child).
+fn find_subtree_probe_key(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    staged: Option<&FxHashMap<PageId, Page>>,
+    first_child: PageId,
+) -> Result<Option<Vec<u8>>> {
+    let mut cur = first_child;
+    let mut depth = 0usize;
+    while cur != 0 {
+        check_depth(cur, depth)?;
+        depth += 1;
+        let page = if let Some(p) = staged.and_then(|s| s.get(&cur)) {
+            PageRef::Staged(p)
+        } else {
+            PageRef::Cached(cache.get_without_caching(io, cur)?)
+        };
+        match page.kind() {
+            PageKind::Internal => {
+                if page.entry_count() > 0 {
+                    return Ok(Some(page.internal_key(0).to_vec()));
+                }
+                cur = page.extra();
+            }
+            PageKind::Leaf => {
+                return Ok((page.entry_count() > 0).then(|| page.leaf_key(0).to_vec()));
+            }
+            other => {
+                return Err(corrupt(
+                    cur,
+                    format!("unexpected page kind {other:?} while probing subtree"),
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Count the exact number of pages reachable from `candidate_root` that are NOT reachable from
+/// `base_root`, pruning unmodified subtrees shared with `base_root` in O(delta * height) time.
+///
+/// When `staged` is `Some`, uncommitted B+Tree pages for `candidate_root` are read from `staged`
+/// first without flushing them into `cache`.
+pub(crate) fn btree_count_exclusive_pages(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    staged: Option<&FxHashMap<PageId, Page>>,
+    candidate_root: PageId,
+    base_root: PageId,
+) -> Result<u64> {
+    if candidate_root == 0 || candidate_root == base_root {
+        return Ok(0);
+    }
+    let read_candidate = |pid: PageId| -> Result<PageRef<'_>> {
+        if let Some(page) = staged.and_then(|s| s.get(&pid)) {
+            return Ok(PageRef::Staged(page));
+        }
+        Ok(PageRef::Cached(cache.get_without_caching(io, pid)?))
+    };
+
+    let mut visited: FxHashSet<PageId> = FxHashSet::with_hasher(FxBuildHasher);
+    let mut todo: Vec<PageId> = vec![candidate_root];
+    let mut exclusive: u64 = 0;
+
+    while let Some(pid) = todo.pop() {
+        if pid == 0 || pid == base_root || !visited.insert(pid) {
+            continue;
+        }
+        let page = read_candidate(pid)?;
+        match page.kind() {
+            PageKind::Internal => {
+                let n = page.entry_count();
+                if base_root != 0 {
+                    let is_shared = if n > 0 {
+                        base_contains_tree_page(io, cache, base_root, pid, page.internal_key(0))?
+                    } else if let Some(probe) =
+                        find_subtree_probe_key(io, cache, staged, page.extra())?
+                    {
+                        base_contains_tree_page(io, cache, base_root, pid, &probe)?
+                    } else {
+                        false
+                    };
+                    if is_shared {
+                        continue;
+                    }
+                }
+                exclusive += 1;
+                for i in 0..=n {
+                    todo.push(page.internal_child_at(i));
+                }
+            }
+            PageKind::Leaf => {
+                let n = page.entry_count();
+                if base_root != 0
+                    && n > 0
+                    && base_contains_tree_page(io, cache, base_root, pid, page.leaf_key(0))?
+                {
+                    continue;
+                }
+                exclusive += 1;
+                for i in 0..n {
+                    if let (key, LeafValueRef::Overflow { first_page, .. }) = page.leaf_entry(i) {
+                        if base_root != 0
+                            && base_has_overflow(io, cache, base_root, key, first_page)?
+                        {
+                            continue;
+                        }
+                        let mut ov = first_page;
+                        let mut ov_depth = 0usize;
+                        while ov != 0 {
+                            check_depth(ov, ov_depth)?;
+                            ov_depth += 1;
+                            if !visited.insert(ov) {
+                                break;
+                            }
+                            exclusive += 1;
+                            ov = read_candidate(ov)?.extra();
+                        }
+                    }
+                }
+            }
+            PageKind::Overflow => {
+                exclusive += 1;
+                todo.push(page.extra());
+            }
+            PageKind::Meta => {
+                return Err(corrupt(pid, "meta page referenced from B+Tree"));
+            }
+        }
+    }
+    Ok(exclusive)
+}
+
 /// Call `f` for every page that `page` refers to, and maybe for 0, which is none.
 pub(crate) fn linked_pages(page: &Page, mut f: impl FnMut(PageId)) {
     let n = page.entry_count();

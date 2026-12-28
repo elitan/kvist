@@ -346,6 +346,54 @@ impl DagState {
             .ok_or(StoreError::NoCommonAncestor(a.0, b.0))
     }
 
+    /// Discover the fork-base commit for `branch` purely from the Commit DAG.
+    ///
+    /// - The default branch has no fork ancestor (`None`), so its CoW delta is its full live tree.
+    /// - Any other branch returns the newest commit (`CommitId`) that is an ancestor of both
+    ///   `branch` (including an optional pending merge `second_parent`) and at least one older
+    ///   live branch (`other.id < branch.id`).
+    /// - Because [`Self::prune_to_keep`] never drops branch heads or fork/LCA points, this stays
+    ///   exact across restarts and history pruning/thinning.
+    pub(crate) fn find_fork_base(
+        &self,
+        branch: &BranchInfo,
+        second_parent: Option<CommitId>,
+    ) -> Option<CommitId> {
+        if branch.name == self.default_branch {
+            return None;
+        }
+        const BOTH: u8 = 0b11;
+        let mut queue = BinaryHeap::new();
+        queue.push((branch.head, 0b01u8));
+        if let Some(sp) = second_parent {
+            queue.push((sp, 0b01u8));
+        }
+        let mut has_older = false;
+        for other in self.branches.values() {
+            if other.id < branch.id || other.name == self.default_branch {
+                queue.push((other.head, 0b10u8));
+                has_older = true;
+            }
+        }
+        if !has_older {
+            return None;
+        }
+        while let Some((id, mut from)) = queue.pop() {
+            while let Some(&(_, side)) = queue.peek().filter(|(next, _)| *next == id) {
+                from |= side;
+                queue.pop();
+            }
+            if from == BOTH {
+                return Some(id);
+            }
+            if let Some(node) = self.commits.get(&id.0) {
+                let parents = [node.parent, node.second_parent].into_iter().flatten();
+                queue.extend(parents.map(|p| (p, from)));
+            }
+        }
+        None
+    }
+
     /// The LCA, and how many commits it took to find it.
     ///
     /// Commit ids only grow along parent links. So walking both histories together, largest id
