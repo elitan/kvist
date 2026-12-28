@@ -9,8 +9,8 @@
 
 use std::sync::OnceLock;
 
-use super::exists::{Exists, PART_TO_GUESS};
-use super::parallel_filter::{MAX_DEPTH, is_row_condition, is_row_expr};
+use super::exists::{Exists, KeySet, PART_TO_GUESS};
+use super::parallel_filter::{MAX_DEPTH, MIN_ROWS, is_row_condition, is_row_expr};
 use super::stream::{holds, mark_columns};
 use super::subquery::{InList, RowList};
 use super::*;
@@ -18,11 +18,6 @@ use crate::eval::eval_expr;
 use crate::typing::row_items;
 use crate::vectorized::kinds;
 
-/// In a table with fewer rows, finding out if one needs a subquery takes longer than it saves.
-#[cfg(not(test))]
-const MIN_ROWS: u64 = 2_000;
-#[cfg(test)]
-const MIN_ROWS: u64 = 200;
 /// How many of the first and of the last rows may tell if a subquery is needed.
 const LOOKED_AT: usize = 100;
 /// `EXISTS` runs for the first rows to find out if a lookup pays off. If it does for all rows, that is
@@ -71,7 +66,7 @@ pub(super) type FoundKinds = (u32, bool);
 pub(super) enum Found {
     List(Arc<InList>),
     Rows(Arc<RowList>),
-    Exists(Arc<HashSet<GroupKey>>),
+    Exists(Arc<KeySet>),
 }
 
 /// Whether a condition is true, or the subquery that has to run first.
@@ -270,9 +265,8 @@ impl KnownSet {
             Found::Exists(_) if has_null => Ok(Some(false)),
             Found::Exists(set) => {
                 let key = (wanted.iter().zip(&self.columns))
-                    .map(|(v, (_, as_float))| JoinKeys::for_hashes(*as_float).key(v))
-                    .collect();
-                Ok(Some(set.contains(&GroupKey(key))))
+                    .map(|(v, (_, as_float))| JoinKeys::for_hashes(*as_float).key(v));
+                Ok(Some(set.contains(key)))
             }
             Found::List(_) if has_null => Ok(None),
             Found::List(list) => Ok(list.find(&wanted[0])),
@@ -653,6 +647,88 @@ mod tests {
         }
     }
 
+    /// The threads read the inner table if it has enough rows, and only for a set.
+    #[test]
+    fn threads_read_what_becomes_a_set() {
+        let mut s = with_tables();
+        s.execute_sql("CREATE TABLE l (id INT PRIMARY KEY, n INT); INSERT INTO l SELECT g, g FROM generate_series(1, 1000) g; CREATE INDEX ON l (n)")
+            .unwrap();
+        for (list, want) in [
+            ("SELECT n FROM l", Some(1000)),
+            ("SELECT l.n FROM l WHERE abs(n) <= 400", Some(400)),
+            ("SELECT DISTINCT n FROM l", Some(1000)),
+            // The usual way.
+            ("SELECT n FROM few", None),
+            ("SELECT n FROM s", None),
+            ("SELECT n + 1 FROM l", None),
+            ("SELECT n FROM l LIMIT 900", None),
+            ("SELECT n FROM l ORDER BY id", None),
+            ("SELECT max(n) FROM l", None),
+            ("SELECT n FROM l WHERE n = 5", None),
+            ("SELECT n FROM (SELECT n FROM l OFFSET 0) l", None),
+        ] {
+            FOUND.take();
+            s.execute_sql(&format!("SELECT count(*) FROM few WHERE n IN ({list})"))
+                .unwrap();
+            assert_eq!(
+                FOUND.take(),
+                Vec::from_iter(want.map(|n| (n, true))),
+                "{list}"
+            );
+        }
+        FOUND.take();
+        s.execute_sql("SELECT n FROM l").unwrap();
+        assert_eq!(FOUND.take(), []);
+    }
+
+    /// The first attempt to make the set of an `EXISTS` must not stop close to its end, or else the
+    /// table is read again.
+    #[test]
+    fn exists_reads_its_table_once() {
+        let mut s = with_tables();
+        s.execute_sql(
+            "CREATE TABLE o (id INT PRIMARY KEY, n INT); INSERT INTO o SELECT g, g % 1000 FROM generate_series(1, 40000) g",
+        )
+        .unwrap();
+        for rows in [24000, 36000] {
+            s.execute_sql(&format!(
+                "DROP TABLE IF EXISTS k; CREATE TABLE k (id INT PRIMARY KEY, n INT);
+                 INSERT INTO k SELECT g, g FROM generate_series(1, {rows}) g; CREATE INDEX ON k (n)"
+            ))
+            .unwrap();
+            let k = s.load_table_cached("k").unwrap().unwrap().id;
+            // The threads only select the first one.
+            for key in ["k.n", "k.n + 0"] {
+                for condition in ["", "n < 50 AND "] {
+                    let sql = format!(
+                        "SELECT count(*) FROM o WHERE {condition}EXISTS (SELECT 1 FROM k WHERE {key} = o.id)"
+                    );
+                    subquery::READS.take();
+                    s.execute_sql(&sql).unwrap();
+                    let (found, scanned) = subquery::READS.take();
+                    let times = scanned.iter().filter(|table| **table == k).count();
+                    assert_eq!((found, times), (0, 1), "{rows} {sql}");
+                }
+            }
+        }
+        // Too many to start with, even if none of them is wanted. So it runs for rows first, and what
+        // the first attempt may read does not matter.
+        s.execute_sql("INSERT INTO k SELECT g, g FROM generate_series(36001, 60000) g")
+            .unwrap();
+        let k = s.load_table_cached("k").unwrap().unwrap().id;
+        for (key, tables) in [("k.n", 1), ("k.n + 0", 3)] {
+            let sql = format!(
+                "SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM k WHERE {key} = o.id AND abs(k.id) < 0)"
+            );
+            subquery::READS.take();
+            s.execute_sql(&sql).unwrap();
+            let (found, scanned) = subquery::READS.take();
+            let times = scanned.iter().filter(|table| **table == k).count();
+            let read = found + times * 60000;
+            assert!(read < tables * 60000 + 100, "{sql}: {read}");
+        }
+    }
+
     /// A run reads as much as 20 rows of a scan. So 10,000 of them read all of `m`, but for the first
     /// 100 that is not known yet.
     #[test]
@@ -684,7 +760,11 @@ mod tests {
             subquery::READS.take();
             let res = s.execute_sql(sql).unwrap();
             assert_eq!(res[0].rows[0][0], Value::Int64(want), "{sql}");
-            assert_eq!(FOUND.take(), Vec::from_iter(found), "{sql}");
+            // The threads read `m` for the set, too.
+            let of_l: Vec<_> = (FOUND.take().into_iter())
+                .filter(|f| *f != (160_000, true))
+                .collect();
+            assert_eq!(of_l, Vec::from_iter(found), "{sql}");
             let (rows, scanned) = subquery::READS.take();
             assert_eq!(scanned.contains(&m), found.is_some(), "{sql}");
             // Each run finds one row or none.

@@ -352,6 +352,8 @@ impl Session {
         let asked = Asked {
             offer: None,
             where_done: Cell::new(false),
+            select: None,
+            is_selected: Cell::new(false),
         };
         let rows = self.scan_in_mode(ScanMode::FirstRows(max_waste), || {
             self.scan_table_factor(

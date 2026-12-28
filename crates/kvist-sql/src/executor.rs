@@ -223,6 +223,10 @@ struct Asked<'a> {
     offer: Option<&'a Offer>,
     /// Set if the scan has checked all of the `WHERE` that it got.
     where_done: Cell<bool>,
+    /// The select list, if there is nothing left to do but this.
+    select: Option<&'a [SelectItem]>,
+    /// Set if that is done as well: the rows only have the columns that it selects.
+    is_selected: Cell<bool>,
 }
 
 /// What a table scan returns besides the rows that match.
@@ -1356,6 +1360,8 @@ pub struct Session {
     ctid_use: RefCell<CtidUse>,
     /// What the next table scan has to return.
     scan_mode: Cell<ScanMode>,
+    /// The result of the next query becomes a set, see [`Session::for_a_set`].
+    makes_set: Cell<bool>,
     /// How many rows the last scan for [`ScanMode::FirstRows`] read.
     first_rows_read: Cell<usize>,
     /// The running statement reads all columns, because it used one that was left out.
@@ -1584,6 +1590,7 @@ impl Session {
             needs_ctid: Cell::new(false),
             ctid_use: RefCell::default(),
             scan_mode: Cell::default(),
+            makes_set: Cell::default(),
             first_rows_read: Cell::default(),
             read_all_columns: Cell::new(false),
             changed_session_locks: Cell::new(false),
@@ -5186,7 +5193,8 @@ impl Session {
         let found = match (&by_key, &plan, scan_where.as_deref()) {
             (None, Some(ScanPlan::SeqScan { .. }), Some(wc)) if !with_ctid => self.scan_matching(
                 (schema, &names, &types),
-                wc,
+                Some(wc),
+                None,
                 None,
                 None,
                 None,
@@ -7044,6 +7052,7 @@ impl Session {
         offer: Option<&Offer>,
         first: FirstTable<'_>,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+        let makes_set = self.makes_set.take();
         let sel = self.with_enum_order(sel, params, ctes)?;
         let (sel, outer_aggs) = self.take_outer_aggregates(sel, ctes)?;
         let sel = &*sel;
@@ -7063,6 +7072,7 @@ impl Session {
         }
         let mut used_conjuncts = vec![false; conjuncts.len()];
 
+        let is_selected = Cell::new(false);
         // 1. Scan FROM + JOINs (with single-table predicate pushdown for Inner joins!)
         let (col_bindings, col_types, mut rows) = if sel.from.is_empty() {
             (Vec::new(), Vec::new(), vec![Vec::new()])
@@ -7087,6 +7097,14 @@ impl Session {
             let asked = Asked {
                 offer: offer.filter(|_| sel.joins.is_empty()),
                 where_done: Cell::new(false),
+                select: (makes_set
+                    && sel.joins.is_empty()
+                    && order_by.is_empty()
+                    && limit_hint.is_none()
+                    && outer_aggs.is_empty()
+                    && !has_aggregates(sel))
+                .then_some(&sel.projection),
+                is_selected: Cell::new(false),
             };
             // RIGHT and FULL joins make up rows for those that are missing on the left.
             let makes_rows = |j: &Join| matches!(j.join_type, JoinType::Right | JoinType::Full);
@@ -7143,6 +7161,7 @@ impl Session {
             if asked.where_done.get() && sel.joins.is_empty() {
                 used_conjuncts.fill(true);
             }
+            is_selected.set(asked.is_selected.get());
 
             if let Some(early) = early.as_ref().filter(|_| commas > 0) {
                 let mut tables = vec![(names, types, cur_rows)];
@@ -7318,6 +7337,11 @@ impl Session {
         if !outer_aggs.is_empty() || has_aggregates(sel) {
             let from = (col_bindings, col_types, rows);
             return self.group_rows(sel, &outer_aggs, &from, params, ctes);
+        }
+
+        if is_selected.get() {
+            let columns = self.select_columns(&sel.projection, &col_bindings, &col_types, ctes);
+            return Ok((settle_types(columns, &mut rows), apply_distinct(sel, rows)));
         }
 
         // 4. Window functions, set-returning functions and plain expressions
@@ -8345,20 +8369,21 @@ impl Session {
         // The rows that match, if all of the table has to be read for them. Conditions with values of
         // an enclosing query run later, which notes that the result depends on these.
         let own_where = where_clause.filter(|_| !by_position);
-        let matching = |max_bytes| match (&base, own_where) {
-            (
-                ScanPlan::SeqScan {
-                    limit_pushdown: None,
-                    ..
-                },
-                Some(wc),
-            ) => {
+        let select = (asked.and_then(|a| a.select))
+            .filter(|_| !by_position && !is_as_of && !self.needs_ctid.get() && outer.is_empty())
+            .and_then(|items| parallel_filter::Selected::new(items, &names));
+        let matching = |max_bytes| match &base {
+            ScanPlan::SeqScan {
+                limit_pushdown: None,
+                ..
+            } if own_where.is_some() || select.is_some() => {
                 let columns = columns_view.as_ref().map(|v| &v.columns);
                 let from = (tbl, &names[..], &types[..]);
                 let may_have_sets = !is_as_of && (limit.is_none() || !own_order_by.is_empty());
                 self.scan_matching(
                     from,
-                    wc,
+                    own_where,
+                    select.as_ref(),
                     columns,
                     snapshot,
                     max_bytes,
@@ -8411,6 +8436,7 @@ impl Session {
             _ => None,
         };
         let mut where_done = walked.is_some();
+        let mut is_selected = false;
         if matches!(mode, ScanMode::FirstRows(_)) {
             let Some(walked) = &walked else {
                 reads.not_used();
@@ -8490,6 +8516,7 @@ impl Session {
                     let rows = if let Some(found) = found {
                         was_full_scan = true;
                         where_done = found.is_checked;
+                        is_selected = found.is_selected;
                         found.rows
                     } else {
                         run_table_scan(
@@ -8526,6 +8553,7 @@ impl Session {
         }
         if let Some(asked) = asked {
             asked.where_done.set(where_done);
+            asked.is_selected.set(is_selected);
         }
         if was_full_scan && self.is_tracking_reads() {
             self.record_full_table_scan(&tbl.name);
