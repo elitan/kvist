@@ -37,18 +37,25 @@ struct Shared {
     /// Held while waiting for `file`, so that the next one in line gets it. A checkpoint takes
     /// `file` many times, and the background thread must not keep it for a long flush.
     next: Mutex<()>,
-    /// How many pages to write per sync, see [`next_part`].
+    /// How many pages to write per sync, and the count for [`next_part`]. `file` guards both.
     part: AtomicUsize,
+    count: AtomicUsize,
 }
 
-/// Follow the disk: small parts keep commits from waiting, as a sync of the WAL is slow for as
-/// long as one of the data file runs. But if each sync takes long, no matter how little it writes,
-/// and the disk does one at a time, many of them leave no time for the commits.
-fn next_part(part: usize, sync_took: Duration) -> usize {
-    match sync_took.as_micros() {
-        4_001.. => (part * 2).min(MAX_PAGES_PER_SYNC),
-        ..2_000 => (part / 2).max(PAGES_PER_SYNC),
-        _ => part,
+/// Small parts keep commits from waiting, as a sync of the WAL is slow for as long as one of the
+/// data file runs. But if each sync takes long, no matter how little it writes, and the disk does
+/// one at a time, many of them leave no time for the commits. So after 4 slow syncs in a row, make
+/// 32 of the largest size, and then try small ones again.
+/// `count` is the number of slow small syncs in a row, or of large ones. Returns the next of both.
+fn next_part(part: usize, count: usize, sync_took: Duration) -> (usize, usize) {
+    let large = part > PAGES_PER_SYNC;
+    if !large && sync_took <= Duration::from_millis(6) {
+        return (part, 0);
+    }
+    match (large, count + 1) {
+        (false, 4) => (MAX_PAGES_PER_SYNC, 0),
+        (true, 32) => (PAGES_PER_SYNC, 0),
+        (_, count) => (part, count),
     }
 }
 
@@ -66,8 +73,10 @@ impl Shared {
     fn flush(&self, go_on: impl Fn() -> bool) -> Result<()> {
         let part = self.part.load(Ordering::Relaxed);
         self.cache.flush_dirty(&*self.io, part, |sync_took| {
-            let part = next_part(self.part.load(Ordering::Relaxed), sync_took);
+            let [part, count] = [&self.part, &self.count].map(|n| n.load(Ordering::Relaxed));
+            let (part, count) = next_part(part, count, sync_took);
             self.part.store(part, Ordering::Relaxed);
+            self.count.store(count, Ordering::Relaxed);
             // Let waiting writers go on as soon as there is room.
             let _st = self.state.lock();
             self.done.notify_all();
@@ -126,6 +135,7 @@ impl Writeback {
                 file: Mutex::default(),
                 next: Mutex::default(),
                 part: AtomicUsize::new(PAGES_PER_SYNC),
+                count: AtomicUsize::new(0),
             }),
             thread: OnceLock::new(),
         }
@@ -226,7 +236,7 @@ mod tests {
         }
     }
 
-    const PAGES: usize = 3 * PAGES_PER_SYNC + 3;
+    const PAGES: usize = 2 * PAGES_PER_SYNC + 3;
 
     fn setup() -> (Arc<PageCache>, Arc<AsksIo>, Receiver<usize>, Sender<bool>) {
         let cache = Arc::new(PageCache::new(CacheBudget::new(1_000)));
@@ -252,7 +262,7 @@ mod tests {
         assert!(flush_all(&cache, &*io).is_err());
         assert_eq!(cache.dirty_count(), PAGES - PAGES_PER_SYNC);
 
-        [true, true, true]
+        [true, true]
             .into_iter()
             .for_each(|a| answer.send(a).unwrap());
         flush_all(&cache, &*io).unwrap();
@@ -262,10 +272,10 @@ mod tests {
         answer.send(true).unwrap();
         flush_all(&cache, &*io).unwrap();
         const N: usize = PAGES_PER_SYNC;
-        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [N, N, N, N, 3, 0]);
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [N, N, N, 3, 0]);
     }
 
-    /// Each sync takes 5 ms, and says how many pages were written before it.
+    /// Each sync takes 7 ms, and says how many pages were written before it.
     struct SlowIo(SimIo, Mutex<Vec<usize>>);
 
     impl StorageIo for SlowIo {
@@ -277,7 +287,7 @@ mod tests {
             self.0.write_at(o, b)
         }
         fn sync(&self) -> Result<()> {
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(7));
             self.1.lock().push(0);
             self.0.sync()
         }
@@ -299,7 +309,7 @@ mod tests {
         let io = Arc::new(SlowIo(SimIo::new(), Mutex::new(vec![0])));
         let writeback = Writeback::new(cache, io.clone(), 64 * N);
         writeback.flush(&writeback.pause().unwrap()).unwrap();
-        assert_eq!(*io.1.lock(), [N, 2 * N, 4 * N, 8 * N, 8 * N, 8 * N, N, 0]);
+        assert_eq!(*io.1.lock(), [N, N, N, N, 8 * N, 8 * N, 8 * N, 4 * N, 0]);
         // The thread does not start for less than that either.
         for id in 0..8 * N as u64 {
             assert!(!writeback.shared.is_due());
@@ -308,10 +318,12 @@ mod tests {
         }
         assert!(writeback.shared.is_due());
 
+        // One slow sync now and then changes nothing, and small parts get another try.
         let ms = Duration::from_millis;
-        assert_eq!(next_part(8 * N, ms(3)), 8 * N);
-        assert_eq!(next_part(8 * N, ms(1)), 4 * N);
-        assert_eq!(next_part(N, ms(1)), N);
+        assert_eq!(next_part(N, 3, ms(1)), (N, 0));
+        assert_eq!(next_part(N, 0, ms(7)), (N, 1));
+        assert_eq!(next_part(8 * N, 30, ms(1)), (8 * N, 31));
+        assert_eq!(next_part(8 * N, 31, ms(7)), (N, 0));
     }
 
     const SOON: Duration = Duration::from_secs(20);
@@ -378,8 +390,6 @@ mod tests {
             while !writeback.shared.next.is_locked() {
                 std::thread::yield_now();
             }
-            // Long enough for the next part to be larger.
-            std::thread::sleep(Duration::from_millis(5));
             answer.send(true).unwrap();
             let is_paused = paused.recv_timeout(SOON);
             let synced_too = asked.try_recv();
