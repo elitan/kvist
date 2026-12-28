@@ -1811,9 +1811,155 @@ impl Session {
             catalog: tables.iter().map(TableSchema::catalog_key).collect(),
             scanned: tables.iter().map(|t| t.id).collect(),
             rekeyed: tables.iter().map(|t| t.id).collect(),
+            all_changes_distinct: !restart_identity && self.has_clean_tx(),
             ..Effects::default()
         };
         self.commit_or_stage(wb, effects)
+    }
+
+    /// Whether the session has no prior uncommitted writes in an open transaction.
+    fn has_clean_tx(&self) -> bool {
+        self.tx
+            .as_ref()
+            .is_none_or(|tx| tx.overlay.is_empty() && tx.staged.is_empty())
+    }
+
+    /// Whether `expr` can run a subquery or a user function that writes or changes settings.
+    fn expr_may_write(&self, expr: &Expr) -> SqlResult<bool> {
+        match expr {
+            Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => Ok(true),
+            Expr::Function { name, args, .. } => {
+                if self.function_name_may_write(name)? {
+                    return Ok(true);
+                }
+                for a in args {
+                    if self.expr_may_write(a)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Expr::Binary { left, right, .. } => {
+                Ok(self.expr_may_write(left)? || self.expr_may_write(right)?)
+            }
+            Expr::AnyAll { expr, right, .. } => {
+                Ok(self.expr_may_write(expr)? || self.expr_may_write(right)?)
+            }
+            Expr::Subscript { expr, index } => {
+                Ok(self.expr_may_write(expr)? || self.expr_may_write(index)?)
+            }
+            Expr::Unary { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Field { expr, .. }
+            | Expr::IsNull { expr, .. } => self.expr_may_write(expr),
+            Expr::Between {
+                expr, low, high, ..
+            } => Ok(self.expr_may_write(expr)?
+                || self.expr_may_write(low)?
+                || self.expr_may_write(high)?),
+            Expr::InList { expr, list, .. } => {
+                if self.expr_may_write(expr)? {
+                    return Ok(true);
+                }
+                for item in list {
+                    if self.expr_may_write(item)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Expr::ArrayLiteral(items) => {
+                for item in items {
+                    if self.expr_may_write(item)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Expr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                if let Some(op) = operand
+                    && self.expr_may_write(op)?
+                {
+                    return Ok(true);
+                }
+                for (w, t) in when_then {
+                    if self.expr_may_write(w)? || self.expr_may_write(t)? {
+                        return Ok(true);
+                    }
+                }
+                else_expr
+                    .as_deref()
+                    .map_or(Ok(false), |e| self.expr_may_write(e))
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether executing `action` on `table` may evaluate a writing user function or subquery.
+    fn action_may_write_via_expr(
+        &self,
+        table: &TableSchema,
+        action: &AlterTableAction,
+    ) -> SqlResult<bool> {
+        let constraint_writes = |tc: &TableConstraint| -> SqlResult<bool> {
+            match tc {
+                TableConstraint::Check { expr, .. } => self.expr_may_write(expr),
+                _ => Ok(false),
+            }
+        };
+        let table_exprs_write = || -> SqlResult<bool> {
+            for col in &table.columns {
+                if let Some(e) = &col.generated_expr
+                    && self.expr_may_write(e)?
+                {
+                    return Ok(true);
+                }
+            }
+            for e in &table.check_constraints {
+                if self.expr_may_write(e)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        match action {
+            AlterTableAction::AddColumn {
+                col, constraints, ..
+            } => {
+                for e in [&col.default_expr, &col.generated_expr, &col.check_expr]
+                    .into_iter()
+                    .flatten()
+                {
+                    if self.expr_may_write(e)? {
+                        return Ok(true);
+                    }
+                }
+                for tc in constraints {
+                    if constraint_writes(tc)? {
+                        return Ok(true);
+                    }
+                }
+                table_exprs_write()
+            }
+            AlterTableAction::AddConstraint(tc) => constraint_writes(tc),
+            AlterTableAction::AlterColumnType { using, .. } => {
+                if let Some(e) = using
+                    && self.expr_may_write(e)?
+                {
+                    return Ok(true);
+                }
+                table_exprs_write()
+            }
+            AlterTableAction::AlterColumnSetExpression { expr, .. } => {
+                Ok(self.expr_may_write(expr)? || table_exprs_write()?)
+            }
+            AlterTableAction::ValidateConstraint(_) => table_exprs_write(),
+            _ => Ok(false),
+        }
     }
 
     /// The named tables, plus the ones referencing them if `cascade` is set.
@@ -1972,7 +2118,15 @@ impl Session {
         // PostgreSQL lets others write during this one.
         let concurrently =
             self.tx.is_none() && long.all(|a| matches!(a, AlterTableAction::ValidateConstraint(_)));
-        self.run_atomic_stmt(&message, |sess| {
+        // A single autocommit action commits one WriteBatch directly, avoiding a full-table
+        // `tx.overlay` BTreeMap + `statement.replaced` copy inside `run_atomic_stmt`, unless an
+        // expression can invoke a writing user function (which needs an enclosing transaction).
+        let direct = actions.len() == 1
+            && self.tx.is_none()
+            && !self.function_may_write.get()
+            && !self.action_may_write_via_expr(&table, &actions[0])?
+            && !crate::commit::force_full_commit_checks();
+        let mut run_actions = |sess: &mut Self| -> SqlResult<()> {
             if keep_out {
                 sess.keep_out_writers(table.id, concurrently)?;
             }
@@ -1998,7 +2152,18 @@ impl Session {
                 sess.commit_or_stage(wb, effects)?;
             }
             Ok(())
-        })?;
+        };
+        if direct {
+            if self.is_as_of_pinned() {
+                return Err(pinned_error());
+            }
+            if self.is_read_only_tx() {
+                return Err(read_only_error());
+            }
+            run_actions(self)?;
+        } else {
+            self.run_atomic_stmt(&message, run_actions)?;
+        }
         Ok(QueryResult::empty("ALTER TABLE"))
     }
 
@@ -2071,7 +2236,7 @@ impl Session {
             }
             AlterTableAction::RenameTable(new) => self.rename_table(wb, effects, schema, new),
             AlterTableAction::AddPrimaryKey(columns) => {
-                self.add_primary_key(wb, schema, None, columns, &[], false, false)
+                self.add_primary_key(wb, effects, schema, None, columns, &[], false, false)
             }
             AlterTableAction::AddConstraint(TableConstraint::PrimaryKey {
                 name,
@@ -2081,6 +2246,7 @@ impl Session {
                 initially_deferred,
             }) => self.add_primary_key(
                 wb,
+                effects,
                 schema,
                 name.clone(),
                 columns,
@@ -2494,6 +2660,14 @@ impl Session {
         } else {
             for (rk, row) in &rows {
                 wb.put(rk.clone(), encode_row(row));
+            }
+            if !has_pk_constraint
+                && constraints.is_empty()
+                && new.unique.is_empty()
+                && new.foreign_keys.is_empty()
+                && self.has_clean_tx()
+            {
+                effects.all_changes_distinct = true;
             }
         }
         for tc in constraints {
@@ -2970,12 +3144,15 @@ impl Session {
         rows: Option<&[(Vec<u8>, Vec<Value>)]>,
         added_null_col: Option<usize>,
     ) -> SqlResult<()> {
+        let single_simple_unique = rows.is_none() && new.unique.len() == 1;
+        let mut all_forgotten_empty = true;
         for constraint in new.unique {
             let id = self.alloc_object_id(wb, schema.next_index_id())?;
             let idx = IndexSchema::of_constraint(id, &constraint);
             match rows {
                 None if index_entries::is_simple(schema, &idx) => {
-                    self.start_index(wb, schema, &idx)?;
+                    let forgotten = self.start_index(wb, schema, &idx)?;
+                    all_forgotten_empty &= forgotten.is_empty();
                     self.add_index_entries(wb, schema, &idx)?;
                     schema.indexes.push(idx);
                 }
@@ -3030,10 +3207,13 @@ impl Session {
         schema.foreign_keys.extend(fks.iter().cloned());
         let validated_fks: Vec<ForeignKeyConstraint> =
             fks.into_iter().filter(|fk| fk.validated).collect();
-        save_table_to_batch(wb, schema)?;
         if validated_fks.is_empty() {
+            if single_simple_unique && all_forgotten_empty && self.has_clean_tx() {
+                effects.all_changes_distinct = true;
+            }
             return Ok(());
         }
+        save_table_to_batch(wb, schema)?;
         if let Some(rows) = rows {
             let mut added = schema.clone();
             added.foreign_keys = validated_fks;
@@ -3160,6 +3340,7 @@ impl Session {
     fn add_primary_key(
         &self,
         wb: &mut WriteBatch,
+        effects: &mut Effects,
         schema: &mut TableSchema,
         name: Option<String>,
         columns: &[String],
@@ -3209,12 +3390,14 @@ impl Session {
                 schema.pk_include.clone(),
                 initially_deferred,
             );
-            self.start_index(wb, schema, &idx)?;
+            let forgotten = self.start_index(wb, schema, &idx)?;
             self.add_index_entries_checked(wb, schema, &idx, true)?;
             schema.indexes.push(idx);
+            effects.all_changes_distinct = forgotten.is_empty() && self.has_clean_tx();
         } else {
             schema.pk_index_id = None;
-            self.rekey_primary_key(wb, schema)?;
+            let disjoint = self.rekey_primary_key(wb, schema)?;
+            effects.all_changes_distinct = disjoint && self.has_clean_tx();
         }
         Ok(())
     }
@@ -4288,16 +4471,18 @@ impl Session {
                 None => SqlError::feature_not_supported("rum indexes only cover tsvector values"),
             });
         }
+        let mut effects = Effects::redefining(&schema);
         if index_entries::is_simple(&schema, &idx) && self.use_parallel_index(&schema)? {
-            self.start_index(&mut wb, &schema, &idx)?;
+            let forgotten = self.start_index(&mut wb, &schema, &idx)?;
             self.add_index_entries(&mut wb, &schema, &idx)?;
             schema.indexes.push(idx);
+            effects.all_changes_distinct = forgotten.is_empty() && self.has_clean_tx();
         } else {
             let rows = self.table_rows(&schema)?;
             self.build_index(&mut wb, &mut schema, idx, &rows)?;
         }
         save_table_to_batch(&mut wb, &schema)?;
-        self.commit_or_stage(wb, Effects::redefining(&schema))?;
+        self.commit_or_stage(wb, effects)?;
         Ok(QueryResult::empty("CREATE INDEX"))
     }
 

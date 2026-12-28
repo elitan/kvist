@@ -33,6 +33,19 @@ const MAX_LOCKS: usize = 1_000;
 thread_local! {
     /// Makes `WriteSet::net_changes` do nothing, to compare the results.
     pub(crate) static KEEP_WHOLE_BATCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Disables bulk `WriteSet`/`net_changes` skips to test parity with the old path.
+    pub(crate) static FORCE_FULL_COMMIT_CHECKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn force_full_commit_checks() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_FULL_COMMIT_CHECKS.get()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// A lock on a row or table, which ends when the last copy of this is dropped.
@@ -178,6 +191,9 @@ pub(crate) struct Effects {
     pub changes_type: bool,
     /// All rows are new, so every write changes something.
     pub only_new_rows: bool,
+    /// Every op in the batch is a distinct key that actually changes `base`, so `net_changes` can
+    /// be skipped when committing this batch alone.
+    pub all_changes_distinct: bool,
     /// Where the tables have keys of older versions. Not an effect, but known for as long.
     pub old_keys: OddKeys,
 }
@@ -244,6 +260,10 @@ pub(crate) struct WriteSet {
     unread: Vec<(String, String)>,
     changes_type: bool,
     only_new_rows: bool,
+    /// True when `keys` omitted row keys of `scanned` tables because there were > `2 * MAX_LOCKS`
+    /// of them (guaranteeing > `MAX_LOCKS` distinct keys, so `is_bulk()` already holds).
+    scanned_bulk_rows: bool,
+    all_changes_distinct: bool,
 }
 
 impl WriteSet {
@@ -259,15 +279,39 @@ impl WriteSet {
                 .map(|k| [db_prefix, k.as_slice()].concat())
                 .collect()
         };
+        let force_full = force_full_commit_checks();
+        let scanned_row_ops =
+            if !force_full && !effects.scanned.is_empty() && batch.len() > 2 * MAX_LOCKS {
+                batch
+                    .ops()
+                    .iter()
+                    .filter(|op| {
+                        let k = strip_db_namespace(op_key(op));
+                        k.first() == Some(&PREFIX_ROW)
+                            && row_key_table_id(k).is_some_and(|id| effects.scanned.contains(&id))
+                    })
+                    .count()
+            } else {
+                0
+            };
+        let scanned_bulk_rows = scanned_row_ops > 2 * MAX_LOCKS;
         // B-Tree, full-text and GIN entries embed their row key, so checking the row is enough.
         // HNSW nodes and catalog entries are shared between rows.
+        // Row keys of `scanned` tables are already checked as a whole by `still_valid` and
+        // `locked_by_others`, so omitting them when > 2 * MAX_LOCKS skips a million-key BTreeSet.
         let keys = batch
             .ops()
             .iter()
             .map(op_key)
             .filter(|k| {
                 let k = strip_db_namespace(k);
-                matches!(k.first(), Some(&(0x01 | PREFIX_ROW | PREFIX_VEC))) && !is_counter_key(k)
+                match k.first() {
+                    Some(&PREFIX_ROW) if scanned_bulk_rows => {
+                        row_key_table_id(k).is_none_or(|id| !effects.scanned.contains(&id))
+                    }
+                    Some(&(0x01 | PREFIX_ROW | PREFIX_VEC)) => !is_counter_key(k),
+                    _ => false,
+                }
             })
             .cloned()
             .collect();
@@ -286,6 +330,8 @@ impl WriteSet {
             unread: effects.unread,
             changes_type: effects.changes_type,
             only_new_rows: effects.only_new_rows,
+            scanned_bulk_rows,
+            all_changes_distinct: effects.all_changes_distinct && !force_full,
         }
     }
 
@@ -306,6 +352,8 @@ impl WriteSet {
             unread: Vec::new(),
             changes_type: false,
             only_new_rows: true,
+            scanned_bulk_rows: false,
+            all_changes_distinct: false,
         }
     }
 
@@ -327,6 +375,10 @@ impl WriteSet {
 
     pub fn has_only_new_rows(&self) -> bool {
         self.only_new_rows
+    }
+
+    pub fn skips_net_changes(&self) -> bool {
+        self.all_changes_distinct
     }
 
     pub fn has_same_base(&self, other: &Self) -> bool {
@@ -360,7 +412,9 @@ impl WriteSet {
     }
 
     pub fn is_bulk(&self) -> bool {
-        self.keys.len() + self.unique.len() + self.deferrable.len() + self.locked.len() > MAX_LOCKS
+        self.scanned_bulk_rows
+            || self.keys.len() + self.unique.len() + self.deferrable.len() + self.locked.len()
+                > MAX_LOCKS
     }
 
     /// Must a bulk write wait, because someone locked one of its rows since `lock`?
@@ -374,9 +428,13 @@ impl WriteSet {
             .rows_locked_by_others(locker.branch_id, locker.owner);
         (locked.into_iter())
             .filter(|k| {
-                [&self.keys, &self.unique, &self.deferrable, &self.locked]
-                    .iter()
-                    .any(|set| set.contains(k))
+                (self.scanned_bulk_rows
+                    && k.strip_prefix(self.db_prefix.as_slice())
+                        .and_then(row_key_table_id)
+                        .is_some_and(|id| self.scanned.contains(&id)))
+                    || [&self.keys, &self.unique, &self.deferrable, &self.locked]
+                        .iter()
+                        .any(|set| set.contains(k))
             })
             .collect()
     }

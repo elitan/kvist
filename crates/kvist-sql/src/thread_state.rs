@@ -50,6 +50,7 @@ mod tests {
         "DISABLE_WINDOW_ORDER_LIMIT",
         "EARLY_PLANS",
         "FOLDED",
+        "FORCE_FULL_COMMIT_CHECKS",
         "FOUND",
         "GROUPED",
         "HASHED",
