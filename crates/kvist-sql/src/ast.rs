@@ -947,7 +947,8 @@ impl AlterTableAction {
             | Self::AlterColumnDropIdentity { .. }
             | Self::AlterColumnDropExpression { .. }
             | Self::Nothing
-            | Self::RenameConstraint { .. } => false,
+            | Self::RenameConstraint { .. }
+            | Self::SetTriggerEnabled { .. } => false,
         }
     }
 }
