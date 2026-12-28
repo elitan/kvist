@@ -148,6 +148,7 @@ mod used_once;
 mod view_binding;
 mod view_deps;
 mod window_limit;
+mod window_order_limit;
 mod windows;
 mod writes;
 
@@ -6331,6 +6332,19 @@ impl Session {
         let offer = offer.filter(|_| scan_order.is_some());
         let scan_order = scan_order.unwrap_or_default();
         if let Some(res) = self.try_exec_window_limit(
+            body,
+            &plan,
+            &query.order_by,
+            &scan_order,
+            &enum_keys,
+            (lim_val, off_val),
+            limit_hint,
+            params,
+            ctes,
+        )? {
+            return Ok(res);
+        }
+        if let Some(res) = self.try_exec_ordered_window_limit(
             body,
             &plan,
             &query.order_by,

@@ -36,6 +36,7 @@ mod tests {
     #[rustfmt::skip]
     const OWN: &[&str] = &[
         "ASKED",
+        "BEFORE_WINDOW_ORDER_SCAN",
         "BETWEEN_WINDOW_READS",
         "BUDGET",
         "CACHE",
@@ -44,6 +45,7 @@ mod tests {
         "DECODED_VIEWS",
         "DECODE_ALL",
         "DISABLE_WINDOW_LIMIT",
+        "DISABLE_WINDOW_ORDER_LIMIT",
         "EARLY_PLANS",
         "FOLDED",
         "FOUND",
@@ -68,6 +70,7 @@ mod tests {
         "VIEW_LOADS",
         "VOLATILE_CALLS",
         "WINDOW_LIMIT_HITS",
+        "WINDOW_ORDER_LIMIT_HITS",
         "WORK",
         "ZONED",
     ];
