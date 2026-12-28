@@ -909,7 +909,7 @@ impl WalFrameHub {
                     out.push(f.clone());
                     expected += 1;
                 }
-                if contiguous && (!out.is_empty() || store.current_lsn() == after_lsn) {
+                if contiguous && !out.is_empty() {
                     return Ok(Some(out));
                 }
             }
@@ -1643,6 +1643,8 @@ where
         } else {
             // Register wake-up notification BEFORE checking the ring buffer to prevent missed wakes.
             let notified = wal_hub.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let Some(fetched) = wal_hub.frames_after(&store, next_lsn)? else {
                 // Standby fell behind a checkpoint; close so it triggers 4KB page catch-up.
                 break;

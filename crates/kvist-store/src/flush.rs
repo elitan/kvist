@@ -191,19 +191,29 @@ impl Shared {
                 }
             });
             let mut st = self.state.lock();
-            let flushed_frames = match res {
+            match res {
                 Ok(()) => {
                     buf.clear();
                     // Let go of the memory of a huge record.
                     buf.shrink_to(WAL_GROW_BYTES as usize);
                     synced_allocated = synced_allocated.max(allocated);
-                    if st.fenced_term.is_none() {
-                        st.synced_lsn = st.synced_lsn.max(lsn);
-                        st.error = None;
-                        std::mem::take(&mut frames)
+                    if st.fenced_term.is_none() && st.generation == generation {
+                        // Notify WAL taps BEFORE advancing `synced_lsn` and waking `wait_durable`
+                        // waiters, so callers that observe durability (and immediately unregister a
+                        // tap or wait on downstream replication) are guaranteed to see the flushed
+                        // frames first. No extra lock acquisition when no taps are registered.
+                        if !frames.is_empty() {
+                            let flushed_frames = std::mem::take(&mut frames);
+                            drop(st);
+                            self.notify_taps(&flushed_frames);
+                            st = self.state.lock();
+                        }
+                        if st.fenced_term.is_none() && st.generation == generation {
+                            st.synced_lsn = st.synced_lsn.max(lsn);
+                            st.error = None;
+                        }
                     } else {
                         frames.clear();
-                        Vec::new()
                     }
                 }
                 Err(e) => {
@@ -212,13 +222,9 @@ impl Shared {
                     if st.fenced_term.is_none() {
                         st.error = Some((lsn, FlushError::Io(e.to_string())));
                     }
-                    Vec::new()
                 }
-            };
-            self.finish(st);
-            if !flushed_frames.is_empty() {
-                self.notify_taps(&flushed_frames);
             }
+            self.finish(st);
         }
     }
 }
