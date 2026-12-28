@@ -428,6 +428,8 @@ impl Session {
             }
         });
 
+        self.interrupt.check()?;
+
         // 3. Plan and run the streaming aggregate on the same pinned snapshot.
         let agg_sel = SelectStmt {
             distinct: false,
