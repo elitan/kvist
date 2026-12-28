@@ -38,7 +38,8 @@ impl<'a> UsedNames<'a> {
         used.order_by(order_by);
         used.exprs(taken_out);
         // A `*` in a subquery only stands for the tables of that subquery.
-        used.everything = (select.projection.iter()).any(|i| matches!(i, SelectItem::Wildcard));
+        used.everything = (select.projection.iter()).any(|i| matches!(i, SelectItem::Wildcard))
+            || select.joins.iter().any(|j| j.natural);
         used
     }
 
@@ -67,7 +68,8 @@ impl<'a> UsedNames<'a> {
         used.exprs(conditions);
         used.order_by(order_by);
         used.exprs(taken_out);
-        used.everything = (select.projection.iter()).any(|i| matches!(i, SelectItem::Wildcard));
+        used.everything = (select.projection.iter()).any(|i| matches!(i, SelectItem::Wildcard))
+            || select.joins[done..].iter().any(|j| j.natural);
         used
     }
 
@@ -219,6 +221,7 @@ impl<'a> UsedNames<'a> {
                 right,
                 on,
                 using,
+                natural: _,
             } = join;
             self.table(right);
             self.exprs(on);

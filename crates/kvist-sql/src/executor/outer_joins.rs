@@ -183,7 +183,7 @@ impl Session {
                 JoinType::Left if needed & right != 0 => JoinType::Inner,
                 // A merged column is that of the right table, or the one that is not NULL. `LATERAL`
                 // is an error.
-                t if !join.using.is_empty() || is_lateral(&join.right) => t,
+                t if join.has_using() || is_lateral(&join.right) => t,
                 JoinType::Right if needed & left != 0 => JoinType::Inner,
                 JoinType::Full => match (needed & left != 0, needed & right != 0) {
                     (true, true) => JoinType::Inner,
@@ -337,7 +337,8 @@ impl Finder<'_> {
 
     /// The table that a column belongs to, if exactly one has a column with this name.
     fn place_of(&self, table: Option<&str>, name: &str) -> Places {
-        let is_merged = |j: &Join| j.using.iter().any(|c| c.eq_ignore_ascii_case(name));
+        let is_merged =
+            |j: &Join| j.natural || j.using.iter().any(|c| c.eq_ignore_ascii_case(name));
         if table.is_none() && self.sel.joins.iter().any(is_merged) {
             return 0;
         }

@@ -272,13 +272,23 @@ fn format_grouping_element(elem: &GroupingElement) -> String {
 fn format_from(from: &[TableFactor], joins: &[Join]) -> String {
     let mut sql = list(from, ",\n    ", format_table);
     for join in joins {
-        sql.push_str(match join.join_type {
-            JoinType::Inner => "\n     JOIN ",
-            JoinType::Left => "\n     LEFT JOIN ",
-            JoinType::Right => "\n     RIGHT JOIN ",
-            JoinType::Full => "\n     FULL JOIN ",
-            JoinType::Cross => "\n     CROSS JOIN ",
-        });
+        if join.natural {
+            sql.push_str(match join.join_type {
+                JoinType::Inner => "\n     NATURAL JOIN ",
+                JoinType::Left => "\n     NATURAL LEFT JOIN ",
+                JoinType::Right => "\n     NATURAL RIGHT JOIN ",
+                JoinType::Full => "\n     NATURAL FULL JOIN ",
+                JoinType::Cross => "\n     CROSS JOIN ",
+            });
+        } else {
+            sql.push_str(match join.join_type {
+                JoinType::Inner => "\n     JOIN ",
+                JoinType::Left => "\n     LEFT JOIN ",
+                JoinType::Right => "\n     RIGHT JOIN ",
+                JoinType::Full => "\n     FULL JOIN ",
+                JoinType::Cross => "\n     CROSS JOIN ",
+            });
+        }
         sql.push_str(&format_table(&join.right));
         if !join.using.is_empty() {
             sql.push_str(&format!(" USING ({})", quoted_list(&join.using)));
@@ -469,6 +479,7 @@ pub(crate) fn format_call(
         None => pg_quote_ident(name),
     };
     let args = match args {
+        [_] if name.eq_ignore_ascii_case("mode") => String::new(),
         [_, fraction] if is_ordered_set(&name) => format_expr_sql(fraction),
         [Expr::Literal(Value::Text(sequence)), rest @ ..] if is_sequence_function(&name) => {
             let args = std::iter::once(regclass_literal(sequence));
@@ -524,6 +535,13 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
         ("__kvist_like_escape", [pattern, escape]) => {
             Some(format!("{} ESCAPE {}", sql(pattern), sql(escape)))
         }
+        ("__kvist_similar_to", [a, b]) => Some(format!("({} SIMILAR TO {})", sql(a), sql(b))),
+        ("__kvist_similar_to", [a, b, e]) => Some(format!(
+            "({} SIMILAR TO {} ESCAPE {})",
+            sql(a),
+            sql(b),
+            sql(e)
+        )),
         ("__kvist_slice", [array, from, to]) => {
             let to = match to {
                 Expr::Literal(Value::Int64(i64::MAX)) => String::new(),

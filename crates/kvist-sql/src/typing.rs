@@ -764,7 +764,8 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "starts_with"
         | "__kvist_distinct_from"
         | "__kvist_not_distinct_from"
-        | "__kvist_compare_rows" => T::Bool,
+        | "__kvist_compare_rows"
+        | "__kvist_similar_to" => T::Bool,
         "now"
         | "clock_timestamp"
         | "statement_timestamp"
@@ -1227,6 +1228,9 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                 "left" | "right" | "substring" | "substr" | "split_part" | "round" => {
                     let numbers = args.iter().skip(if name == "split_part" { 2 } else { 1 });
                     numbers.for_each(|e| expect_type(e, Some(T::Int4), env));
+                }
+                "__kvist_similar_to" => {
+                    args.iter().for_each(|e| expect_type(e, Some(T::Text), env));
                 }
                 "repeat" | "lpad" | "rpad" => {
                     for (i, e) in args.iter().enumerate() {
@@ -2133,6 +2137,27 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
                     && let Some(t) = nullif_type(&kids[0], &kids[1])
                 {
                     convert(a, &kids[0], &t);
+                }
+            }
+            if lname == "__kvist_similar_to" {
+                for (i, kid) in kids.iter().take(args.len()).enumerate() {
+                    if let Some(t) = kid
+                        && *t != T::Text
+                    {
+                        let other = kids
+                            .get(if i == 0 { 1 } else { 0 })
+                            .and_then(|o| o.as_ref())
+                            .unwrap_or(&T::Text);
+                        let (l, r) = if i == 0 { (t, other) } else { (other, t) };
+                        return Err(SqlError::Pg {
+                            code: "42883",
+                            message: format!(
+                                "operator does not exist: {} ~ {}",
+                                l.pg_display_name(),
+                                r.pg_display_name()
+                            ),
+                        });
+                    }
                 }
             }
             if let Some(f) = filter {

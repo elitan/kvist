@@ -329,33 +329,88 @@ fn is_merged_into(bindings: &Bindings, merged: usize, i: usize) -> bool {
 
 /// The columns that `*` stands for.
 pub(super) fn star_columns(bindings: &Bindings) -> Vec<usize> {
-    let merged = (bindings.iter())
-        .take_while(|(q, _)| merged_qualifiers(q.as_deref()).is_some())
-        .count();
+    let merged: Vec<usize> = (0..bindings.len())
+        .filter(|&i| merged_qualifiers(bindings[i].0.as_deref()).is_some())
+        .collect();
     (0..bindings.len())
         .filter(|&i| {
             bindings[i].1 != "ctid"
                 && !bindings[i].1.starts_with(PLACEHOLDER)
-                && (i < merged || !(0..merged).any(|m| is_merged_into(bindings, m, i)))
+                && (merged_qualifiers(bindings[i].0.as_deref()).is_some()
+                    || !merged.iter().any(|&m| is_merged_into(bindings, m, i)))
         })
         .collect()
+}
+
+/// Non-system visible column names shared by `left` and `right`, in left-table column order, for
+/// `NATURAL JOIN`. Fails with `42702` if a common column appears more than once on either side.
+pub(super) fn natural_common_columns(left: &Bindings, right: &Bindings) -> SqlResult<Vec<String>> {
+    let left_vis = star_columns(left);
+    let right_vis = star_columns(right);
+    let mut left_counts: HashMap<String, usize> = HashMap::new();
+    for &i in &left_vis {
+        *left_counts
+            .entry(left[i].1.to_ascii_lowercase())
+            .or_default() += 1;
+    }
+    let mut right_counts: HashMap<String, usize> = HashMap::new();
+    for &i in &right_vis {
+        *right_counts
+            .entry(right[i].1.to_ascii_lowercase())
+            .or_default() += 1;
+    }
+    let mut common = Vec::new();
+    for &i in &left_vis {
+        let name = &left[i].1;
+        let lower = name.to_ascii_lowercase();
+        let Some(&rcount) = right_counts.get(&lower) else {
+            continue;
+        };
+        if left_counts[&lower] > 1 {
+            return Err(SqlError::Pg {
+                code: "42702",
+                message: format!(
+                    "common column name \"{name}\" appears more than once in left table"
+                ),
+            });
+        }
+        if rcount > 1 {
+            return Err(SqlError::Pg {
+                code: "42702",
+                message: format!(
+                    "common column name \"{name}\" appears more than once in right table"
+                ),
+            });
+        }
+        common.push(name.clone());
+    }
+    Ok(common)
 }
 
 /// Put the columns of `JOIN ... USING` in front of the joined relation, as PostgreSQL does.
 /// `left_width` is the number of columns from the left side.
 pub(super) fn merge_using_columns(rel: Relation, join: &Join, left_width: usize) -> Relation {
+    merge_using_columns_for(rel, join.join_type, &join.using, left_width)
+}
+
+pub(super) fn merge_using_columns_for(
+    rel: Relation,
+    join_type: JoinType,
+    using: &[String],
+    left_width: usize,
+) -> Relation {
     let (names, types, rows) = rel;
     let find = |range: std::ops::Range<usize>, col: &str| {
         let mut range = range;
         range.find(|&i| names[i].1.eq_ignore_ascii_case(col))
     };
-    let pairs: Vec<(usize, usize)> = (join.using.iter())
+    let pairs: Vec<(usize, usize)> = (using.iter())
         .filter_map(|c| Some((find(0..left_width, c)?, find(left_width..names.len(), c)?)))
         .collect();
     let is_merged = |i: usize| merged_qualifiers(names[i].0.as_deref()).is_some();
     // Columns merged by an earlier join are replaced by the new ones.
     let kept: Vec<usize> = (0..names.len())
-        .filter(|&i| !(is_merged(i) && pairs.iter().any(|&(l, _)| l == i)))
+        .filter(|&i| !(is_merged(i) && pairs.iter().any(|&(l, r)| l == i || r == i)))
         .collect();
 
     let mut new_names = Vec::with_capacity(names.len() + pairs.len());
@@ -372,7 +427,7 @@ pub(super) fn merge_using_columns(rel: Relation, join: &Join, left_width: usize)
     let new_rows = rows
         .into_iter()
         .map(|row| {
-            let value = |&(l, r): &(usize, usize)| match join.join_type {
+            let value = |&(l, r): &(usize, usize)| match join_type {
                 JoinType::Right => row[r].clone(),
                 JoinType::Full if row[l].is_null() => row[r].clone(),
                 _ => row[l].clone(),

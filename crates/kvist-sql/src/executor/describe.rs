@@ -511,9 +511,21 @@ impl<'a> Describer<'a> {
             let (names, types) = self.factor(&join.right, &relation, parent);
             relation.0.extend(names);
             relation.1.extend(types);
-            if !join.using.is_empty() {
-                let (names, types, _) =
-                    merge_using_columns((relation.0, relation.1, Vec::new()), join, left);
+            let natural_cols;
+            let using_cols: &[String] = if join.natural {
+                natural_cols = natural_common_columns(&relation.0[..left], &relation.0[left..])
+                    .unwrap_or_default();
+                &natural_cols
+            } else {
+                &join.using
+            };
+            if !using_cols.is_empty() {
+                let (names, types, _) = merge_using_columns_for(
+                    (relation.0, relation.1, Vec::new()),
+                    join.join_type,
+                    using_cols,
+                    left,
+                );
                 relation = (names, types);
             }
         }
@@ -790,7 +802,7 @@ impl<'a> Describer<'a> {
                 .find(|(n, _)| n.eq_ignore_ascii_case(name))
                 .and_then(|(_, column)| column.clone())
         };
-        let merges = select.joins.iter().any(|j| !j.using.is_empty());
+        let merges = select.joins.iter().any(Join::has_using);
         let mut out = Sources::new();
         for item in &select.projection {
             match item {

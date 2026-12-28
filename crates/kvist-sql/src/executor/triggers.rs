@@ -82,7 +82,8 @@ pub(super) fn is_view(table: &TableSchema) -> bool {
 pub(super) fn updated_columns(table: &TableSchema, mut columns: Vec<usize>) -> Vec<usize> {
     // These may change any column.
     let has_before = (table.triggers.iter()).any(|t| {
-        t.time == TriggerTime::Before
+        t.enabled
+            && t.time == TriggerTime::Before
             && t.level == TriggerLevel::Row
             && t.events.includes(TriggerEvent::Update)
     });
@@ -119,7 +120,8 @@ impl Triggers {
             (self.table.col_index(name)).is_some_and(|column| updated.contains(&column))
         };
         let matches = |t: &TriggerSchema| {
-            t.time == time
+            t.enabled
+                && t.time == time
                 && t.level == level
                 && t.events.includes(event)
                 && (event != TriggerEvent::Update
@@ -229,8 +231,9 @@ impl Session {
         let view = self
             .find_view(schema, name)?
             .ok_or_else(|| SqlError::undefined_table(name))?;
-        let is_instead =
-            |t: &TriggerSchema| t.time == TriggerTime::InsteadOf && t.events.includes(event);
+        let is_instead = |t: &TriggerSchema| {
+            t.enabled && t.time == TriggerTime::InsteadOf && t.events.includes(event)
+        };
         if !view.triggers.iter().any(is_instead) {
             let (doing, what) = match event {
                 TriggerEvent::Insert => ("insert into", "INSERT"),
@@ -318,7 +321,7 @@ impl Session {
             return Ok(());
         }
         let fires = match self.resolve_table_cached(schema, name)? {
-            Some(table) if !table.triggers.is_empty() => true,
+            Some(table) if table.triggers.iter().any(|t| t.enabled) => true,
             Some(table) => {
                 let is_key = |c: &usize| {
                     table.primary_key.contains(c)
@@ -331,7 +334,8 @@ impl Session {
                 };
                 may_cascade && self.references()?.reaches_triggers(&table)
             }
-            None => (self.find_view(schema, name)?).is_some_and(|v| !v.triggers.is_empty()),
+            None => (self.find_view(schema, name)?)
+                .is_some_and(|v| v.triggers.iter().any(|t| t.enabled)),
         };
         if fires {
             self.function_may_write.set(true);
@@ -346,7 +350,9 @@ impl Session {
         table: &TableSchema,
         events: &[Event],
     ) -> SqlResult<Option<Arc<Triggers>>> {
-        let matters = |t: &TriggerSchema| events.iter().any(|(event, _)| t.events.includes(*event));
+        let matters = |t: &TriggerSchema| {
+            t.enabled && events.iter().any(|(event, _)| t.events.includes(*event))
+        };
         if !table.triggers.iter().any(matters) {
             return Ok(None);
         }

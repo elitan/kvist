@@ -567,6 +567,19 @@ impl Binder<'_> {
             let (names, types) = self.factor(d, &mut join.right, &relation, scope, outer)?;
             relation.0.extend(names);
             relation.1.extend(types);
+            if join.natural {
+                let common = natural_common_columns(&relation.0[..width], &relation.0[width..])?;
+                join.natural = false;
+                if common.is_empty() {
+                    if join.join_type == JoinType::Inner {
+                        join.join_type = JoinType::Cross;
+                    } else {
+                        join.on = Some(Expr::Literal(Value::Bool(true)));
+                    }
+                } else {
+                    join.using = common;
+                }
+            }
             if !join.using.is_empty() {
                 let (names, types, _) =
                     merge_using_columns((relation.0, relation.1, Vec::new()), join, width);

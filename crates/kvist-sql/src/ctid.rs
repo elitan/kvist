@@ -374,6 +374,7 @@ impl<'a> Finder<'a> {
             right,
             on,
             using,
+            natural: _,
         } in joins
         {
             self.table(right);

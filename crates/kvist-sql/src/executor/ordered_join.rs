@@ -539,6 +539,9 @@ impl Session {
         let max_cost = first.max_cost(1.0) as u64;
         let types = |t: &TableSchema| t.columns.iter().map(|c| c.data_type.clone()).collect();
         let mut left: Vec<Relation> = vec![(names, types(table), Vec::new())];
+        if early.sel.joins.iter().any(|j| j.natural) {
+            return Ok(false);
+        }
         for join in &early.sel.joins {
             // These run once for each row anyway.
             if is_lateral(&join.right) {

@@ -169,9 +169,10 @@ use select::{
     ExpandedGroupingSets, Grouping, JoinLimit, OutputPlan, SortKey, active_columns_for_set,
     canonical, check_unambiguous, collect_aggregates, collect_groupings, collect_srfs,
     collect_windows, column_of, contains_srf, expand_grouping_sets, has_aggregates,
-    has_grouping_funcs, is_grouping_call, merge_using_columns, placeholder, resolve_group_by,
-    rewrite_aggregates, rewrite_grouping_exprs, rewrite_groupings, rewrite_srfs, rewrite_windows,
-    rows_limit, scan_limit, star_columns,
+    has_grouping_funcs, is_grouping_call, merge_using_columns, merge_using_columns_for,
+    natural_common_columns, placeholder, resolve_group_by, rewrite_aggregates,
+    rewrite_grouping_exprs, rewrite_groupings, rewrite_srfs, rewrite_windows, rows_limit,
+    scan_limit, star_columns,
 };
 pub(crate) use select::{
     contains_aggregate, contains_grouping, contains_window, for_each_child, for_each_child_mut,
@@ -3927,7 +3928,7 @@ impl Session {
             && ins.returning.is_empty()
             && default_cells.is_empty()
             && !defaults_only
-            && schema.triggers.is_empty()
+            && !schema.triggers.iter().any(|t| t.enabled)
             && schema.indexes.is_empty()
             && schema.unique_constraints.is_empty()
             && schema.foreign_keys.is_empty()
@@ -7194,7 +7195,7 @@ impl Session {
 
                 let can_filter = join.join_type == JoinType::Inner
                     && !has_later_right_or_full
-                    && join.using.is_empty();
+                    && !join.has_using();
                 let left = [(names, types, cur_rows)];
                 let (rnames, rtypes, rrows) = match read.take(join_idx + 1) {
                     Some(right) => right,
@@ -7216,7 +7217,7 @@ impl Session {
                 let mut extra_equal: Vec<usize> = Vec::new();
                 if matches!(join.join_type, JoinType::Inner | JoinType::Cross)
                     && !has_later_right_or_full
-                    && join.using.is_empty()
+                    && !join.has_using()
                 {
                     for (ci, c_expr) in conjuncts.iter().enumerate() {
                         if used_conjuncts[ci] {
@@ -7239,9 +7240,8 @@ impl Session {
                     }
                 }
                 let right = (rnames, rtypes, rrows);
-                let is_plain = |j: &Join| {
-                    j.join_type == JoinType::Inner && j.on.is_some() && j.using.is_empty()
-                };
+                let is_plain =
+                    |j: &Join| j.join_type == JoinType::Inner && j.on.is_some() && !j.has_using();
                 let next = match (sel.joins.get(join_idx + 1)).zip(early.as_ref()) {
                     Some((next, early))
                         if is_plain(join)
@@ -7550,10 +7550,17 @@ impl Session {
         let (names, types, cur_rows) = &mut left;
         let (rnames, rtypes, rrows) = &mut right;
 
-        // Synthesize ON expression for `JOIN ... USING (c1, c2)`
-        let synth_using_on: Option<Expr> = if !join.using.is_empty() {
+        // Synthesize ON expression for `JOIN ... USING (c1, c2)` and `NATURAL JOIN`
+        let natural_cols;
+        let using_cols: &[String] = if join.natural {
+            natural_cols = natural_common_columns(names, rnames)?;
+            &natural_cols
+        } else {
+            &join.using
+        };
+        let synth_using_on: Option<Expr> = if !using_cols.is_empty() {
             let mut cond: Option<Expr> = None;
-            for ucol in &join.using {
+            for ucol in using_cols {
                 let find = |side: &str, cols: &[(Option<String>, String)]| {
                     let found = cols.iter().position(|(_, c)| c.eq_ignore_ascii_case(ucol));
                     found.ok_or_else(|| SqlError::Pg {
@@ -7731,9 +7738,9 @@ impl Session {
         #[cfg(test)]
         joins::MOST_ROWS.set(joins::MOST_ROWS.get().max(cur_rows.len()));
         let joined = (names, types, cur_rows);
-        Ok(match join.using.is_empty() {
+        Ok(match using_cols.is_empty() {
             true => joined,
-            false => merge_using_columns(joined, join, lwidth),
+            false => merge_using_columns_for(joined, join.join_type, using_cols, lwidth),
         })
     }
 
@@ -7786,7 +7793,7 @@ impl Session {
     ) -> SqlResult<Relation> {
         let (left_names, left_types) = (&left_names[..], &left_types[..]);
         let outer = self.outer();
-        if !join.using.is_empty() {
+        if join.has_using() {
             return Err(SqlError::feature_not_supported(
                 "JOIN LATERAL ... USING: use ON",
             ));
@@ -13312,6 +13319,7 @@ pub(crate) fn is_agg_name(name: &str) -> bool {
             | "bit_xor"
             | "percentile_cont"
             | "percentile_disc"
+            | "mode"
             | "array_agg"
             | "string_agg"
             | "json_agg"
@@ -13331,7 +13339,7 @@ pub(crate) fn fraction_argument(call: &Expr) -> Option<&Expr> {
 
 /// Aggregates with `WITHIN GROUP`. The parser puts the expression to sort by before the others.
 pub(crate) fn is_ordered_set(name: &str) -> bool {
-    ["percentile_cont", "percentile_disc"]
+    ["percentile_cont", "percentile_disc", "mode"]
         .iter()
         .any(|n| name.eq_ignore_ascii_case(n))
 }

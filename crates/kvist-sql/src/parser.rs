@@ -859,7 +859,7 @@ fn imply_lateral(first: &TableFactor, joins: &mut [Join]) {
         let (before, rest) = joins.split_at_mut(i);
         let join = &mut rest[0];
         let on_the_right = matches!(join.join_type, JoinType::Right | JoinType::Full);
-        if on_the_right || !join.using.is_empty() {
+        if on_the_right || join.has_using() {
             continue;
         }
         // Columns of an outer query do not need it, and joins are faster without.
@@ -3669,7 +3669,42 @@ impl Parser {
             self.parse_ident()?;
             return Ok(AlterTableAction::Nothing);
         }
+        if self.eat_kw("DISABLE") {
+            self.expect_kw("TRIGGER")?;
+            return Ok(AlterTableAction::SetTriggerEnabled {
+                target: self.parse_trigger_target(true)?,
+                enabled: false,
+            });
+        }
+        if self.eat_kw("ENABLE") {
+            let mode_specific = self.eat_kw("ALWAYS") || self.eat_kw("REPLICA");
+            self.expect_kw("TRIGGER")?;
+            return Ok(AlterTableAction::SetTriggerEnabled {
+                target: self.parse_trigger_target(!mode_specific)?,
+                enabled: true,
+            });
+        }
         Err(SqlError::syntax("unsupported ALTER TABLE action"))
+    }
+
+    fn parse_trigger_target(&mut self, allow_all_user: bool) -> SqlResult<TriggerTarget> {
+        if self.eat_kw("ALL") {
+            if !allow_all_user {
+                return Err(SqlError::syntax(
+                    "ENABLE ALWAYS/REPLICA TRIGGER requires a trigger name",
+                ));
+            }
+            return Ok(TriggerTarget::All);
+        }
+        if self.eat_kw("USER") {
+            if !allow_all_user {
+                return Err(SqlError::syntax(
+                    "ENABLE ALWAYS/REPLICA TRIGGER requires a trigger name",
+                ));
+            }
+            return Ok(TriggerTarget::User);
+        }
+        Ok(TriggerTarget::Named(self.parse_ident()?))
     }
 
     /// `[(option ...)]` of an identity column.
@@ -5321,7 +5356,7 @@ impl Parser {
             };
             let is_group = (own.iter()).any(|j| {
                 matches!(j.join_type, JoinType::Right | JoinType::Full)
-                    || !j.using.is_empty()
+                    || j.has_using()
                     || j.on.as_ref().is_some_and(names_table_before)
             });
             let (right, rest) = match is_group {
@@ -5336,6 +5371,7 @@ impl Parser {
                 right,
                 on: None,
                 using: Vec::new(),
+                natural: false,
             });
             joins.extend(rest);
         }
@@ -5344,6 +5380,7 @@ impl Parser {
     }
 
     fn try_parse_join(&mut self) -> SqlResult<Option<Join>> {
+        let natural = self.eat_kw("NATURAL");
         let join_type = if self.eat_kw("JOIN") {
             JoinType::Inner
         } else if self.eat_kw("INNER") {
@@ -5362,8 +5399,15 @@ impl Parser {
             self.expect_kw("JOIN")?;
             JoinType::Full
         } else if self.eat_kw("CROSS") {
+            if natural {
+                return Err(SqlError::syntax(
+                    "CROSS JOIN cannot be combined with NATURAL",
+                ));
+            }
             self.expect_kw("JOIN")?;
             JoinType::Cross
+        } else if natural {
+            return Err(SqlError::syntax("expected JOIN after NATURAL"));
         } else {
             return Ok(None);
         };
@@ -5371,23 +5415,30 @@ impl Parser {
         let right = self.parse_table_factor()?;
         let mut on = None;
         let mut using = Vec::new();
-        if self.eat_kw("ON") {
-            on = Some(self.parse_expr()?);
-        } else if self.eat_kw("USING") {
-            using = self.parse_ident_list()?;
-        }
-        if (join_type == JoinType::Cross) != (on.is_none() && using.is_empty()) {
-            let message = match join_type {
-                JoinType::Cross => "CROSS JOIN takes no condition",
-                _ => "a join needs ON or USING",
-            };
-            return Err(SqlError::syntax(message));
+        if natural {
+            if self.is_kw("ON") || self.is_kw("USING") {
+                return Err(SqlError::syntax("NATURAL JOIN cannot have ON or USING"));
+            }
+        } else {
+            if self.eat_kw("ON") {
+                on = Some(self.parse_expr()?);
+            } else if self.eat_kw("USING") {
+                using = self.parse_ident_list()?;
+            }
+            if (join_type == JoinType::Cross) != (on.is_none() && using.is_empty()) {
+                let message = match join_type {
+                    JoinType::Cross => "CROSS JOIN takes no condition",
+                    _ => "a join needs ON or USING",
+                };
+                return Err(SqlError::syntax(message));
+            }
         }
         Ok(Some(Join {
             join_type,
             right,
             on,
             using,
+            natural,
         }))
     }
 
@@ -5396,12 +5447,7 @@ impl Parser {
             return Ok(Some(self.parse_ident()?));
         }
         match self.peek() {
-            // Would otherwise turn into an alias and a join without a condition.
-            Token::Ident(s) if s.eq_ignore_ascii_case("NATURAL") => {
-                Err(SqlError::feature_not_supported(
-                    "NATURAL JOIN is not supported: use JOIN ... USING (columns)",
-                ))
-            }
+            Token::Ident(s) if s.eq_ignore_ascii_case("NATURAL") => Ok(None),
             Token::Ident(s) => {
                 // `CREATE` starts the next element of a `CREATE SCHEMA`.
                 if (stop_kws.iter().chain(&["CREATE", "GRANT"]))
@@ -5507,17 +5553,19 @@ impl Parser {
                 continue;
             }
 
-            // `[NOT] IN (...)`, `[NOT] BETWEEN a AND b`, `[NOT] LIKE / ILIKE`
+            // `[NOT] IN (...)`, `[NOT] BETWEEN a AND b`, `[NOT] LIKE / ILIKE / SIMILAR TO`
             if min_bp <= 34
                 && (self.is_kw("IN")
                     || self.is_kw("BETWEEN")
                     || self.is_kw("LIKE")
                     || self.is_kw("ILIKE")
+                    || (self.is_kw("SIMILAR") && self.is_kw_at(1, "TO"))
                     || (self.is_kw("NOT")
                         && (self.is_kw_at(1, "IN")
                             || self.is_kw_at(1, "BETWEEN")
                             || self.is_kw_at(1, "LIKE")
-                            || self.is_kw_at(1, "ILIKE"))))
+                            || self.is_kw_at(1, "ILIKE")
+                            || (self.is_kw_at(1, "SIMILAR") && self.is_kw_at(2, "TO")))))
             {
                 lhs = self.parse_in_between_like(lhs)?;
                 continue;
@@ -5806,6 +5854,22 @@ impl Parser {
                 negated,
             };
             return Ok(lhs);
+        }
+        if self.eat_kw("SIMILAR") {
+            self.expect_kw("TO")?;
+            let rhs = self.parse_expr_bp(35)?;
+            let mut args = vec![lhs, rhs];
+            if self.eat_kw("ESCAPE") {
+                args.push(self.parse_expr_bp(35)?);
+            }
+            let mut e = call("__kvist_similar_to", args);
+            if negated {
+                e = Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(e),
+                };
+            }
+            return Ok(e);
         }
         let is_ilike = self.eat_kw("ILIKE");
         if !is_ilike {
@@ -6663,11 +6727,26 @@ impl Parser {
             && matches!(self.peek_at(1), Token::Ident(w) if w.eq_ignore_ascii_case("group"));
         if within_group {
             (args, order_by) = self.parse_within_group(&name, distinct, args, order_by)?;
-        } else if is_ordered_set && args.len() > 1 {
-            return Err(SqlError::Pg {
-                code: "42809",
-                message: format!("WITHIN GROUP is required for ordered-set aggregate {name}"),
-            });
+        } else if is_ordered_set {
+            if name.eq_ignore_ascii_case("mode") {
+                if args.is_empty() {
+                    return Err(SqlError::Pg {
+                        code: "42809",
+                        message: format!(
+                            "WITHIN GROUP is required for ordered-set aggregate {name}"
+                        ),
+                    });
+                }
+                return Err(SqlError::Pg {
+                    code: "42883",
+                    message: format!("function {name}(...) does not exist"),
+                });
+            } else if args.len() > 1 {
+                return Err(SqlError::Pg {
+                    code: "42809",
+                    message: format!("WITHIN GROUP is required for ordered-set aggregate {name}"),
+                });
+            }
         }
 
         let filter = if self.eat_kw("FILTER") {
@@ -6743,6 +6822,13 @@ impl Parser {
                 ),
                 false => problem("42883", format!("function {name}() does not exist")),
             };
+        }
+        if name.eq_ignore_ascii_case("mode") {
+            if !args.is_empty() || order_by.len() != 1 {
+                return problem("42883", format!("function {name}() does not exist"));
+            }
+            args.push(order_by[0].expr.clone());
+            return Ok((args, order_by));
         }
         let sorted = order_by.iter().map(|ob| ob.expr.clone());
         match (args.len(), order_by.len()) {

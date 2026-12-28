@@ -249,7 +249,7 @@ impl Session {
         let schema = self
             .resolve_table_cached(copy.schema.as_deref(), &copy.table)?
             .ok_or_else(|| SqlError::undefined_table(&copy.table))?;
-        if !schema.triggers.is_empty() && self.tx.is_none() {
+        if schema.triggers.iter().any(|t| t.enabled) && self.tx.is_none() {
             return self.run_atomic_stmt("COPY", |s| s.insert_copied(copy));
         }
         let target_cols = insert_columns(&schema, &copy.columns)?;
