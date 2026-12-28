@@ -63,6 +63,17 @@ impl Session {
             *name = Some(enum_name(&found));
             return Ok(());
         }
+        if let Some(found) = self.lookup_domain(schema, base)? {
+            *name = Some(found.column_type_name());
+            *data_type = if matches!(data_type, DataType::Array(_))
+                && !matches!(found.base_type, DataType::Array(_))
+            {
+                DataType::Array(Box::new(found.base_type))
+            } else {
+                found.base_type
+            };
+            return Ok(());
+        }
         let Some(found) = self.lookup_composite(schema, base)? else {
             return Err(undefined_type(given));
         };
@@ -119,7 +130,8 @@ impl Session {
     pub(super) fn check_new_type(&self, schema: &str, name: &str) -> SqlResult<()> {
         let is_taken = self.with_view(|v| {
             Ok(load_enum_in_schema(v, schema, name)?.is_some()
-                || load_composite(v, schema, name)?.is_some())
+                || load_composite(v, schema, name)?.is_some()
+                || load_domain(v, schema, name)?.is_some())
         })?;
         match is_taken {
             false => Ok(()),
@@ -247,6 +259,20 @@ impl Session {
             if let Some(changed) = edit.apply(&ty)?.filter(|_| !is_it) {
                 let key = composite_catalog_key(&changed.schema, &changed.name);
                 wb.put(key, to_json(&changed)?);
+            }
+        }
+        for mut dom in self.with_view(|v| list_domains(v))? {
+            let before = to_json(&dom)?;
+            if let Some((old_names, new_name)) = &edit.names
+                && let Some(base) = &mut dom.base_type_name
+                && old_names.iter().any(|o| o.eq_ignore_ascii_case(base))
+            {
+                *base = new_name.clone();
+            }
+            dom = edit.apply(&dom)?.unwrap_or(dom);
+            let after = to_json(&dom)?;
+            if after != before {
+                wb.put(domain_catalog_key(&dom.schema, &dom.name), after);
             }
         }
         if let Some(ty) = change.composite {

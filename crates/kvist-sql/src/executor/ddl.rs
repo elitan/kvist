@@ -554,6 +554,9 @@ impl Session {
         composites.retain(|t| t.schema.eq_ignore_ascii_case(&name));
         // A type can only be in one that was made later.
         composites.sort_by_key(|t| std::cmp::Reverse(t.id));
+        let mut domains = self.with_view(|v| list_domains(v))?;
+        domains.retain(|d| d.schema.eq_ignore_ascii_case(&name));
+        domains.sort_by_key(|d| std::cmp::Reverse(d.id));
         let mut extensions = self.with_view(|v| list_extensions(v))?;
         extensions.retain(|e| e.schema.eq_ignore_ascii_case(&name));
         let is_empty = tables.is_empty()
@@ -562,6 +565,7 @@ impl Session {
             && sequences.is_empty()
             && functions.is_empty()
             && composites.is_empty()
+            && domains.is_empty()
             && extensions.is_empty();
         if !cascade && !is_empty {
             return Err(SqlError::Pg {
@@ -604,6 +608,11 @@ impl Session {
             sess.exec_drop_sequences(&names, false, true)?;
             for t in &composites {
                 sess.drop_composite(t, true)?;
+            }
+            for d in &domains {
+                if sess.lookup_domain(Some(&d.schema), &d.name)?.is_some() {
+                    sess.drop_domain(d, true)?;
+                }
             }
             for e in &enums {
                 sess.exec_drop_type(Some(&e.schema), &e.name, false, true)?;
@@ -708,9 +717,22 @@ impl Session {
 
     // ---- Tables ----
 
-    /// Find the enum or composite type that a column has, and write out its schema.
+    /// Find the enum, domain, or composite type that a column has, and write out its schema.
     fn resolve_column_type(&self, col: &mut ColumnDef) -> SqlResult<()> {
-        self.resolve_named_type(&mut col.type_display, &mut col.data_type)
+        let was_array = matches!(col.data_type, DataType::Array(_));
+        col.is_domain = false;
+        self.resolve_named_type(&mut col.type_display, &mut col.data_type)?;
+        if let Some(disp) = col.type_display.as_deref()
+            && let Some(dom) = self.find_domain(disp)?
+        {
+            col.is_domain = true;
+            if !was_array {
+                col.char_max_length = col.char_max_length.or(dom.char_max_length);
+                col.numeric_precision = col.numeric_precision.or(dom.numeric_precision);
+                col.numeric_scale = col.numeric_scale.or(dom.numeric_scale);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn lookup_enum(
@@ -932,6 +954,7 @@ impl Session {
                     numeric_precision: src_col.numeric_precision,
                     numeric_scale: src_col.numeric_scale,
                     type_display: src_col.type_display.clone(),
+                    is_domain: src_col.is_domain,
                     char_max_length: src_col.char_max_length,
                     generated_expr,
                     identity,
@@ -2540,7 +2563,12 @@ impl Session {
             false => self.default_sequence(schema, c)?,
         };
         let col = &schema.columns[c];
-        let is_null_only = sequence.is_none()
+        let domain = match col.type_display.as_deref() {
+            Some(disp) => self.find_domain(disp)?,
+            None => None,
+        };
+        let is_null_only = domain.is_none()
+            && sequence.is_none()
             && col.identity.is_none()
             && col.generated_expr.is_none()
             && col.default_expr.as_ref().is_none_or(is_null_default);
@@ -2665,7 +2693,14 @@ impl Session {
         }
         compute_generated(self, schema, rows.iter_mut().map(|(_, r)| r))?;
         let is_primary = col.primary_key;
-        for (_, row) in &rows {
+        let is_domain_array = domain.as_ref().is_some_and(|dom| {
+            matches!(col.data_type, DataType::Array(_))
+                && !matches!(dom.base_type, DataType::Array(_))
+        });
+        for (_, row) in &mut rows {
+            if let Some(dom) = &domain {
+                row[c] = self.check_domain_value(row[c].clone(), dom, is_domain_array)?;
+            }
             if !col.nullable && row[c].is_null() {
                 return Err(SqlError::contains_nulls(schema, &col.name));
             }
@@ -4255,7 +4290,11 @@ impl Session {
                         active_branch: &self.branch,
                         outer: &[],
                     };
-                    eval_expr(expr, &env)?
+                    if contains_subquery(expr) {
+                        self.eval_expr_full(expr, &env, &none)?
+                    } else {
+                        eval_expr(expr, &env)?
+                    }
                 }
                 None => row[c].clone(),
             };
@@ -4940,6 +4979,10 @@ impl Session {
         let Some(ty) = self.lookup_enum(schema, name)? else {
             if let Some(ty) = self.lookup_composite(schema, name)? {
                 self.drop_composite(&ty, cascade)?;
+                return done();
+            }
+            if let Some(dom) = self.lookup_domain(schema, name)? {
+                self.drop_domain(&dom, cascade)?;
                 return done();
             }
             if if_exists {

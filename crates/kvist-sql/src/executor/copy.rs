@@ -513,7 +513,10 @@ fn copied_row(
         };
         let text = match field {
             Field::Default => {
-                if column.default_expr.is_none() && !column.auto_increment {
+                if column.default_expr.is_none()
+                    && !column.auto_increment
+                    && !rules.has_domain_default(c)
+                {
                     return Err(wrong("unexpected default marker in COPY data".into())
                         .with_detail(format!("Column \"{}\" has no default value.", column.name)));
                 }

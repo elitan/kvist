@@ -14,9 +14,9 @@ use std::sync::Arc;
 
 use kvist_sql::ast::Expr;
 use kvist_sql::catalog::{
-    PREFIX_CAT_COMPOSITE, PREFIX_CAT_DB, PREFIX_CAT_ENUM, PREFIX_CAT_FUNCTION, PREFIX_CAT_META,
-    PREFIX_CAT_SCHEMA, PREFIX_CAT_SEQ, PREFIX_CAT_SEQUENCE, PREFIX_CAT_STAT, PREFIX_CAT_TABLE,
-    PREFIX_CAT_VIEW,
+    PREFIX_CAT_COMPOSITE, PREFIX_CAT_DB, PREFIX_CAT_DOMAIN, PREFIX_CAT_ENUM, PREFIX_CAT_FUNCTION,
+    PREFIX_CAT_META, PREFIX_CAT_SCHEMA, PREFIX_CAT_SEQ, PREFIX_CAT_SEQUENCE, PREFIX_CAT_STAT,
+    PREFIX_CAT_TABLE, PREFIX_CAT_VIEW,
 };
 use kvist_sql::diff::{
     CATALOG_DIFF_IGNORED, CATALOG_DIFF_KINDS, DiffOptions, branch_diff, schema_differs,
@@ -338,6 +338,7 @@ fn prefix_bytes_for_const_name(name: &str) -> &'static [u8] {
         "PREFIX_CAT_VIEW" => PREFIX_CAT_VIEW,
         "PREFIX_CAT_ENUM" => PREFIX_CAT_ENUM,
         "PREFIX_CAT_COMPOSITE" => PREFIX_CAT_COMPOSITE,
+        "PREFIX_CAT_DOMAIN" => PREFIX_CAT_DOMAIN,
         "PREFIX_CAT_FUNCTION" => PREFIX_CAT_FUNCTION,
         "PREFIX_CAT_SCHEMA" => PREFIX_CAT_SCHEMA,
         "PREFIX_CAT_DB" => PREFIX_CAT_DB,
@@ -393,6 +394,7 @@ fn every_catalog_prefix_is_accounted_for_in_branch_diff() {
         ),
         ("enum", "CREATE TYPE diff_enum AS ENUM ('a', 'b')"),
         ("composite type", "CREATE TYPE diff_comp AS (a INT, b TEXT)"),
+        ("domain", "CREATE DOMAIN diff_dom AS INT CHECK (VALUE > 0)"),
         ("sequence", "CREATE SEQUENCE diff_seq"),
         ("schema", "CREATE SCHEMA diff_schema"),
         ("extension", "CREATE EXTENSION pg_trgm"),

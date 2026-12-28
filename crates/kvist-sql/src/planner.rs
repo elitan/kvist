@@ -860,7 +860,12 @@ fn is_rounded_constant(constant: &Expr, dt: &DataType, env: &RowEnv<'_>) -> bool
 pub(crate) fn is_const_or_param(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Param(_) => true,
-        Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => is_const_or_param(expr),
+        Expr::Cast {
+            expr,
+            is_domain: false,
+            ..
+        }
+        | Expr::Unary { expr, .. } => is_const_or_param(expr),
         _ => false,
     }
 }
@@ -869,7 +874,12 @@ pub(crate) fn is_const_or_param(expr: &Expr) -> bool {
 fn is_same_for_all_rows(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Param(_) => true,
-        Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => is_same_for_all_rows(expr),
+        Expr::Cast {
+            expr,
+            is_domain: false,
+            ..
+        }
+        | Expr::Unary { expr, .. } => is_same_for_all_rows(expr),
         Expr::Binary { left, right, .. } => {
             is_same_for_all_rows(left) && is_same_for_all_rows(right)
         }
@@ -1157,8 +1167,11 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
             numeric_scale,
             type_name,
             implicit: false,
+            is_domain,
         } => match (&**inner, data_type) {
-            (literal @ Expr::Literal(Value::Text(_)), DataType::Text) => literal.clone(),
+            (literal @ Expr::Literal(Value::Text(_)), DataType::Text) if !*is_domain => {
+                literal.clone()
+            }
             _ => Expr::Cast {
                 expr: Box::new(simplify(inner)),
                 data_type: data_type.clone(),
@@ -1166,6 +1179,7 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
                 numeric_scale: *numeric_scale,
                 type_name: type_name.clone(),
                 implicit: false,
+                is_domain: *is_domain,
             },
         },
         Expr::Function { name, args, .. }

@@ -898,5 +898,6 @@ fn typed(literal: Value, (data_type, type_name): NamedType) -> Expr {
         numeric_scale: None,
         type_name,
         implicit: false,
+        is_domain: false,
     }
 }

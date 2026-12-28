@@ -80,6 +80,11 @@ pub(crate) trait UserFunctions {
     fn is_enum(&self, _name: &str) -> bool {
         false
     }
+
+    /// Underlying base type of a domain with this name, if one exists.
+    fn domain_base_type(&self, _name: &str) -> Option<DataType> {
+        None
+    }
 }
 
 /// Finds the types that only the description of a result has.
@@ -333,12 +338,21 @@ impl TypeEnv<'_> {
             DataType::Array(item) => item,
             scalar => scalar,
         };
+        let is_array = matches!(data_type, DataType::Array(_));
         // Those of enums stay texts.
         let named = type_name.filter(|_| *item == DataType::Text);
-        match named.and_then(|name| self.functions.named_type(name)) {
-            Some(ty) => composite_type(ty, matches!(data_type, DataType::Array(_))),
-            None => data_type.clone(),
+        if let Some(name) = named {
+            if let Some(ty) = self.functions.named_type(name) {
+                return composite_type(ty, is_array);
+            }
+            if let Some(base) = self.functions.domain_base_type(name) {
+                return match (is_array, &base) {
+                    (true, DataType::Array(_)) | (false, _) => base,
+                    (true, _) => DataType::Array(Box::new(base)),
+                };
+            }
         }
+        data_type.clone()
     }
 }
 
@@ -1644,6 +1658,7 @@ fn wrap(expr: &mut Expr, data_type: &T) {
         numeric_scale: None,
         type_name: None,
         implicit: true,
+        is_domain: false,
     };
 }
 
@@ -2270,15 +2285,20 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
         Expr::Cast {
             data_type: to,
             type_name,
+            is_domain,
             ..
         } => {
-            if type_name.is_some() {
-                *to = env.cast_type(to, type_name.as_ref());
+            if let Some(name) = type_name.as_ref() {
+                *to = env.cast_type(to, Some(name));
+                if env.functions.domain_base_type(name).is_some() {
+                    *is_domain = true;
+                }
             }
             // Only a string can become an enum; a composite can cast to neither an enum nor an
             // unknown type.
             if let (Some(from @ T::Composite(_)), Some(name)) = (&kids[0], &type_name)
                 && to.composite().is_none()
+                && !*is_domain
                 && matches!(to, T::Text | T::Array(_))
             {
                 if env.functions.is_enum(name) {

@@ -358,6 +358,7 @@ pub fn compile_expr(
             data_type,
             numeric_precision: None,
             numeric_scale: None,
+            type_name: None,
             ..
         } => {
             // `indkey::text` is `1 2`, not `{1,2}`.

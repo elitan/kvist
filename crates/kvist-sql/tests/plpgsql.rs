@@ -761,10 +761,7 @@ fn declarations() {
             "DECLARE x y%TYPE; BEGIN END",
             "42704: variable \"y\" does not exist",
         ),
-        (
-            "DECLARE x CURSOR FOR SELECT 1; BEGIN END",
-            "0A000: cursors are not supported in PL/pgSQL",
-        ),
+        ("DECLARE x CURSOR FOR SELECT 1; BEGIN END", ""),
         (
             "DECLARE begin int; BEGIN END",
             "42601: syntax error at or near \"int\"",
@@ -1046,7 +1043,7 @@ fn loops_over_queries() {
         // The rows are those from before the loop.
         ("DECLARE r record; BEGIN FOR r IN SELECT id FROM t LOOP INSERT INTO t VALUES (r.id + 10); END LOOP; RAISE NOTICE '%', (SELECT count(*) FROM t); END", "4"),
         ("BEGIN FOR r IN SELECT 1 LOOP NULL; END LOOP; END", "42601: loop variable of loop over rows must be a record variable or list of scalar variables"),
-        ("DECLARE r record; BEGIN FOR r IN c LOOP NULL; END LOOP; END", "0A000: cursors are not supported in PL/pgSQL"),
+        ("DECLARE r record; BEGIN FOR r IN c LOOP NULL; END LOOP; END", "42601: \"c\" is not a known variable"),
     ]);
 }
 
@@ -1818,10 +1815,7 @@ fn syntax_errors() {
         ),
         ("BEGIN /* /* */ END", "42601: unterminated /* comment"),
         ("BEGIN ELSE END", "42601: syntax error at or near \"ELSE\""),
-        (
-            "BEGIN OPEN c; END",
-            "0A000: cursors are not supported in PL/pgSQL",
-        ),
+        ("BEGIN OPEN c; END", "42601: \"c\" is not a known variable"),
     ]);
     // SQL is checked too, even if it would never run.
     for code in [

@@ -182,6 +182,17 @@ pub enum Statement {
         if_exists: bool,
         cascade: bool,
     },
+    CreateDomain(Box<CreateDomainStmt>),
+    AlterDomain {
+        schema: Option<String>,
+        name: String,
+        action: AlterDomainAction,
+    },
+    DropDomains {
+        names: Vec<(Option<String>, String)>,
+        if_exists: bool,
+        cascade: bool,
+    },
     CreateFunction(Box<CreateFunctionStmt>),
     Call(CallStmt),
     Do(DoStmt),
@@ -591,6 +602,47 @@ pub enum EnumPosition {
     After(String),
 }
 
+#[derive(Debug, Clone)]
+pub struct CreateDomainStmt {
+    pub schema: Option<String>,
+    pub name: String,
+    pub base_type: DataType,
+    pub base_type_name: Option<String>,
+    pub char_max_length: Option<u32>,
+    pub numeric_precision: Option<u16>,
+    pub numeric_scale: Option<u16>,
+    pub default_expr: Option<Expr>,
+    pub not_null: bool,
+    pub checks: Vec<(Option<String>, Expr)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AlterDomainAction {
+    SetDefault(Expr),
+    DropDefault,
+    SetNotNull,
+    DropNotNull,
+    AddCheck {
+        name: Option<String>,
+        expr: Expr,
+        not_valid: bool,
+    },
+    ValidateConstraint(String),
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+        cascade: bool,
+    },
+    RenameConstraint {
+        old_name: String,
+        new_name: String,
+    },
+    RenameTo(String),
+    SetSchema(String),
+    /// No-op actions like `OWNER TO`.
+    Nothing,
+}
+
 impl Statement {
     /// True if running this can never change data, schema, settings of others, locks or the live
     /// queries of clients. Data-modifying CTEs are only allowed at the top level of a query.
@@ -776,6 +828,9 @@ pub struct ColumnDef {
     pub numeric_scale: Option<u16>,
     #[serde(default)]
     pub type_display: Option<String>,
+    /// True when `type_display` names a user-defined `DOMAIN` type.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_domain: bool,
     #[serde(default)]
     pub char_max_length: Option<u32>,
     /// `GENERATED ALWAYS AS (...) STORED`
@@ -1873,6 +1928,10 @@ pub enum Expr {
         /// Added by `typing::resolve` (such as narrow arithmetic overflow checks), not written in SQL.
         #[serde(skip)]
         implicit: bool,
+        /// Set by `typing::resolve` / `qualify_type` when `type_name` resolves to a domain so
+        /// planners do not bypass domain `CHECK` / `NOT NULL` validation.
+        #[serde(skip)]
+        is_domain: bool,
     },
     Case {
         operand: Option<Box<Expr>>,

@@ -10,10 +10,10 @@ use kvist_store::{SequenceState, next_prefix};
 
 use crate::ast::{ColumnDef, Expr, ForeignKeyAction, Identity, IndexMethod};
 use crate::catalog::{
-    ColumnInfo, EnumSchema, ForeignKeyConstraint, KvView, SequenceSchema, TableHead, TableSchema,
-    TriggerSchema, ViewSchema, collect_column_names, encode_numeric_typmod, format_expr_sql,
-    is_trigram_class, list_composites, list_databases, list_enums, list_functions, list_schemas,
-    row_prefix, schema_oid,
+    ColumnInfo, DomainSchema, EnumSchema, ForeignKeyConstraint, KvView, SequenceSchema, TableHead,
+    TableSchema, TriggerSchema, ViewSchema, collect_column_names, encode_numeric_typmod,
+    format_expr_sql, is_trigram_class, list_composites, list_databases, list_domains, list_enums,
+    list_functions, list_schemas, row_prefix, schema_oid,
 };
 use crate::catalog_reader::{
     CatalogReader, RowFilter, count_indexes, index_name, index_names, index_oid,
@@ -176,24 +176,54 @@ pub fn enum_type_oid(idx: usize) -> i64 {
     500_000 + idx as i64
 }
 
+/// Deterministic OID for a user domain (`600000 + domain.id`).
+#[inline]
+pub fn domain_type_oid(id: u32) -> i64 {
+    600_000 + i64::from(id)
+}
+
 /// Deterministic OID for the array type of a user enum.
 #[inline]
 pub fn enum_array_type_oid(idx: usize) -> i64 {
     700_000 + idx as i64
 }
 
-pub fn is_enum_oid(oid: i64) -> bool {
-    (enum_type_oid(0)..enum_array_type_oid(0)).contains(&oid)
+/// Deterministic OID for the array type of a user domain (`800000 + domain.id`).
+#[inline]
+pub fn domain_array_type_oid(id: u32) -> i64 {
+    800_000 + i64::from(id)
 }
 
-/// The type of the items of an array of an enum or of `varchar`, or of an `int2vector` or `oidvector`.
+/// Base OID for domain `CHECK` constraints in `pg_constraint`.
+pub(crate) const DOMAIN_CONSTRAINT_OID_BASE: i64 = 900_000;
+
+/// Deterministic OID for a domain `CHECK` constraint.
+#[inline]
+pub fn domain_constraint_oid(domain_id: u32, idx: usize) -> i64 {
+    DOMAIN_CONSTRAINT_OID_BASE + i64::from(domain_id) * 100 + idx as i64
+}
+
+pub fn is_enum_oid(oid: i64) -> bool {
+    (enum_type_oid(0)..domain_type_oid(0)).contains(&oid)
+}
+
+/// Whether `oid` lies in the domain or domain-array OID ranges.
+pub fn may_be_domain_oid(oid: i64) -> bool {
+    (domain_type_oid(0)..enum_array_type_oid(0)).contains(&oid)
+        || (domain_array_type_oid(0)..DOMAIN_CONSTRAINT_OID_BASE).contains(&oid)
+}
+
+/// The type of the items of an array of an enum, domain, or of `varchar`, or of an `int2vector` or `oidvector`.
 pub fn own_item_oid(array: i64) -> Option<i64> {
     match array {
         1015 => Some(1043),
         22 => Some(21),
         30 => Some(26),
-        oid if (enum_array_type_oid(0)..1_000_000).contains(&oid) => {
+        oid if (enum_array_type_oid(0)..domain_array_type_oid(0)).contains(&oid) => {
             Some(enum_type_oid((oid - enum_array_type_oid(0)) as usize))
+        }
+        oid if (domain_array_type_oid(0)..DOMAIN_CONSTRAINT_OID_BASE).contains(&oid) => {
+            Some(domain_type_oid((oid - domain_array_type_oid(0)) as u32))
         }
         _ => None,
     }
@@ -231,7 +261,7 @@ const GEOGRAPHY_OID: i64 = 499_002;
 
 /// The built-in types: OID, name, length, category, element type and array type. The array types
 /// follow from these.
-const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 45] = [
+const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 46] = [
     (16, "bool", 1, "B", 0, 1000),
     (17, "bytea", -1, "U", 0, 1001),
     (18, "char", 1, "S", 0, 1002),
@@ -258,6 +288,7 @@ const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 45] = [
     (1186, "interval", 16, "T", 0, 1187),
     (1266, "timetz", 12, "D", 0, 1270),
     (1700, "numeric", -1, "N", 0, 1231),
+    (1790, "refcursor", -1, "U", 0, 2201),
     (2202, "regprocedure", 4, "N", 0, 2207),
     (2203, "regoper", 4, "N", 0, 2208),
     (2204, "regoperator", 4, "N", 0, 2209),
@@ -306,13 +337,31 @@ fn enum_of_column(c: &ColumnDef, enums: &[EnumSchema]) -> Option<usize> {
         .position(|e| e.schema.eq_ignore_ascii_case(schema) && e.name.eq_ignore_ascii_case(name))
 }
 
+/// The domain that a column has as its type, if any.
+fn domain_of_column<'a>(c: &ColumnDef, domains: &'a [DomainSchema]) -> Option<&'a DomainSchema> {
+    let display = c.type_display.as_deref()?;
+    let (schema, name) = display.split_once('.').unwrap_or(("public", display));
+    domains
+        .iter()
+        .find(|d| d.schema.eq_ignore_ascii_case(schema) && d.name.eq_ignore_ascii_case(name))
+}
+
 /// `atttypid` and `atttypmod` of a column.
-fn column_type(c: &ColumnDef, enums: &[EnumSchema]) -> (i64, i64) {
+fn column_type(c: &ColumnDef, enums: &[EnumSchema], domains: &[DomainSchema]) -> (i64, i64) {
     let (is_array, item) = match &c.data_type {
         DataType::Array(item) => (true, &**item),
         scalar => (false, scalar),
     };
     let pick = |scalar: i64, array: i64| if is_array { array } else { scalar };
+    if let Some(d) = domain_of_column(c, domains) {
+        let is_domain_array = is_array && !matches!(d.base_type, DataType::Array(_));
+        let oid = if is_domain_array {
+            domain_array_type_oid(d.id)
+        } else {
+            domain_type_oid(d.id)
+        };
+        return (oid, -1);
+    }
     if let Some(i) = enum_of_column(c, enums) {
         return (pick(enum_type_oid(i), enum_array_type_oid(i)), -1);
     }
@@ -724,6 +773,10 @@ struct TypeRow<'a> {
     category: &'static str,
     element: i64,
     array: i64,
+    basetype: i64,
+    typmod: i64,
+    notnull: bool,
+    default: Option<String>,
     collation: i64,
     /// The table or view whose rows have this type.
     relation: i64,
@@ -739,6 +792,10 @@ impl<'a> TypeRow<'a> {
             category: "U",
             element: 0,
             array: 0,
+            basetype: 0,
+            typmod: -1,
+            notnull: false,
+            default: None,
             collation: 0,
             relation: 0,
         }
@@ -758,7 +815,14 @@ impl<'a> TypeRow<'a> {
     /// `functions`: whether those that read and write its values are wanted.
     fn into_row(self, namespace: i64, functions: bool) -> Vec<Value> {
         let [input, output, receive, send] = match functions {
-            true => functions::type_functions(self.oid, self.name, self.category).map(Value::Text),
+            true => {
+                let func_oid = if self.kind == "d" {
+                    self.basetype
+                } else {
+                    self.oid
+                };
+                functions::type_functions(func_oid, self.name, self.category).map(Value::Text)
+            }
             false => [const { Value::Null }; 4],
         };
         vec![
@@ -775,10 +839,10 @@ impl<'a> TypeRow<'a> {
             output,
             receive,
             send,
-            Value::Int64(0),
-            Value::Int64(-1),
-            Value::Bool(false),
-            Value::Null,
+            Value::Int64(self.basetype),
+            Value::Int64(self.typmod),
+            Value::Bool(self.notnull),
+            self.default.map_or(Value::Null, Value::Text),
             Value::Int64(self.collation),
             Value::Bool(true),
             Value::Int64(0),
@@ -1304,7 +1368,7 @@ pub(crate) fn resolve_virtual_table(
                             (DataType::Text, None, None) => Value::Int64(1 << 30),
                             _ => Value::Null,
                         };
-                        let built_in = || match (column_type(c, &enums).0, &c.data_type) {
+                        let built_in = || match (column_type(c, &enums, &[]).0, &c.data_type) {
                             (1043, _) => ("character varying".to_string(), "varchar".to_string()),
                             (1015, _) => ("ARRAY".into(), "_varchar".into()),
                             (_, DataType::Array(_)) => ("ARRAY".into(), c.data_type.pg_name()),
@@ -1668,6 +1732,153 @@ pub(crate) fn resolve_virtual_table(
                             Value::Text(t.schema.clone()),
                             Value::Text(t.check_constraint_name(ci)),
                             Value::Text(format_expr_sql(chk)),
+                        ]);
+                    }
+                }
+                return Ok(Some(VirtualTable {
+                    columns: cols,
+                    rows,
+                }));
+            }
+            "domains" => {
+                let cols = vec![
+                    col("domain_catalog", DataType::Text),
+                    col("domain_schema", DataType::Text),
+                    col("domain_name", DataType::Text),
+                    col("data_type", DataType::Text),
+                    col("character_maximum_length", DataType::Int4),
+                    col("character_octet_length", DataType::Int4),
+                    col("character_set_catalog", DataType::Text),
+                    col("character_set_schema", DataType::Text),
+                    col("character_set_name", DataType::Text),
+                    col("collation_catalog", DataType::Text),
+                    col("collation_schema", DataType::Text),
+                    col("collation_name", DataType::Text),
+                    col("numeric_precision", DataType::Int4),
+                    col("numeric_precision_radix", DataType::Int4),
+                    col("numeric_scale", DataType::Int4),
+                    col("datetime_precision", DataType::Int4),
+                    col("interval_type", DataType::Text),
+                    col("interval_precision", DataType::Int4),
+                    col("domain_default", DataType::Text),
+                    col("udt_catalog", DataType::Text),
+                    col("udt_schema", DataType::Text),
+                    col("udt_name", DataType::Text),
+                    col("scope_catalog", DataType::Text),
+                    col("scope_schema", DataType::Text),
+                    col("scope_name", DataType::Text),
+                    col("maximum_cardinality", DataType::Int4),
+                    col("dtd_identifier", DataType::Text),
+                ];
+                let rows = list_domains(view)?
+                    .into_iter()
+                    .map(|d| {
+                        let (data_type, udt_name) = match (&d.base_type, d.char_max_length) {
+                            (DataType::Text, Some(_)) => {
+                                ("character varying".to_string(), "varchar".to_string())
+                            }
+                            (DataType::Array(_), _) => ("ARRAY".into(), d.base_type.pg_name()),
+                            (ty @ (DataType::Spatial(_) | DataType::Composite(_)), _) => {
+                                ("USER-DEFINED".into(), ty.pg_name())
+                            }
+                            (ty, _) => (ty.pg_display_name(), ty.pg_name()),
+                        };
+                        let char_max = match d.base_type {
+                            DataType::Text => d.char_max_length.map(|n| Value::Int64(n.into())),
+                            _ => None,
+                        }
+                        .unwrap_or(Value::Null);
+                        let char_octet = match (&d.base_type, d.char_max_length) {
+                            (DataType::Text, Some(n)) => Value::Int64(i64::from(n) * 4),
+                            (DataType::Text, None) => Value::Int64(1 << 30),
+                            _ => Value::Null,
+                        };
+                        let (num_prec, num_radix, num_scale) = match d.base_type {
+                            DataType::Int2 => (Value::Int64(16), Value::Int64(2), Value::Int64(0)),
+                            DataType::Int4 => (Value::Int64(32), Value::Int64(2), Value::Int64(0)),
+                            DataType::Int8 => (Value::Int64(64), Value::Int64(2), Value::Int64(0)),
+                            DataType::Float4 => (Value::Int64(24), Value::Int64(2), Value::Null),
+                            DataType::Float8 => (Value::Int64(53), Value::Int64(2), Value::Null),
+                            DataType::Numeric => (
+                                d.numeric_precision
+                                    .map_or(Value::Null, |p| Value::Int64(p.into())),
+                                Value::Int64(10),
+                                d.numeric_scale
+                                    .map_or(Value::Null, |s| Value::Int64(s.into())),
+                            ),
+                            _ => (Value::Null, Value::Null, Value::Null),
+                        };
+                        let dt_prec = match d.base_type {
+                            DataType::Timestamp
+                            | DataType::Timestamptz
+                            | DataType::Time
+                            | DataType::Timetz => Value::Int64(6),
+                            DataType::Date => Value::Int64(0),
+                            _ => Value::Null,
+                        };
+                        let default = d
+                            .default_expr
+                            .as_ref()
+                            .map_or(Value::Null, |e| Value::Text(format_expr_sql(e)));
+                        vec![
+                            Value::Text(active_database.to_string()),
+                            Value::Text(d.schema),
+                            Value::Text(d.name),
+                            Value::Text(data_type),
+                            char_max,
+                            char_octet,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            num_prec,
+                            num_radix,
+                            num_scale,
+                            dt_prec,
+                            Value::Null,
+                            Value::Null,
+                            default,
+                            Value::Text(active_database.to_string()),
+                            Value::Text(type_schema(&d.base_type).into()),
+                            Value::Text(udt_name),
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Text("1".into()),
+                        ]
+                    })
+                    .collect();
+                return Ok(Some(VirtualTable {
+                    columns: cols,
+                    rows,
+                }));
+            }
+            "domain_constraints" => {
+                let cols = vec![
+                    col("constraint_catalog", DataType::Text),
+                    col("constraint_schema", DataType::Text),
+                    col("constraint_name", DataType::Text),
+                    col("domain_catalog", DataType::Text),
+                    col("domain_schema", DataType::Text),
+                    col("domain_name", DataType::Text),
+                    col("is_deferrable", DataType::Text),
+                    col("initially_deferred", DataType::Text),
+                ];
+                let mut rows = Vec::new();
+                for d in list_domains(view)? {
+                    for c in d.constraints {
+                        rows.push(vec![
+                            Value::Text(active_database.to_string()),
+                            Value::Text(d.schema.clone()),
+                            Value::Text(c.name),
+                            Value::Text(active_database.to_string()),
+                            Value::Text(d.schema.clone()),
+                            Value::Text(d.name.clone()),
+                            Value::Text("NO".into()),
+                            Value::Text("NO".into()),
                         ]);
                     }
                 }
@@ -2151,6 +2362,7 @@ pub(crate) fn resolve_virtual_table(
                     col("attoptions", DataType::Array(Box::new(DataType::Text))),
                 ];
                 let enums = list_enums(view)?;
+                let domains = list_domains(view)?;
                 let mut rows = Vec::new();
                 let of_composites = composites_with_fields(
                     &list_composites(view)?,
@@ -2161,7 +2373,7 @@ pub(crate) fn resolve_virtual_table(
                     relations_with_columns(reader, filter, |oid, _, _, _| Value::Int64(oid))?;
                 for relation in relations.into_iter().chain(of_composites) {
                     for (i, c) in relation.columns().iter().enumerate() {
-                        let (typid, typmod) = column_type(c, &enums);
+                        let (typid, typmod) = column_type(c, &enums, &domains);
                         let is_enum = enum_of_column(c, &enums).is_some();
                         let ndims = if matches!(c.data_type, DataType::Array(_)) {
                             1
@@ -2391,17 +2603,48 @@ pub(crate) fn resolve_virtual_table(
                     };
                     add(schema_oid(view, schema), None, ty);
                 }
-                for t in list_composites(view)? {
+                let all_enums = list_enums(view)?;
+                let all_composites = list_composites(view)?;
+                for t in &all_composites {
                     let namespace = schema_oid(view, &t.schema);
                     let (name, oid) = (t.name.clone(), table_oid(t.id));
                     let ty = TypeRow {
                         kind: "c",
                         category: "C",
                         relation: oid,
-                        array: composite_array_type_oid(&RowType::named(t)),
+                        array: composite_array_type_oid(&RowType::named(t.clone())),
                         ..TypeRow::new(oid, &name)
                     };
                     add(namespace, Some(format!("_{name}")), ty);
+                }
+                let all_domains = list_domains(view)?;
+                for d in &all_domains {
+                    let namespace = schema_oid(view, &d.schema);
+                    let oid = domain_type_oid(d.id);
+                    let array_oid = domain_array_type_oid(d.id);
+                    let basetype =
+                        domain_immediate_base_oid(d, &all_enums, &all_composites, &all_domains);
+                    let typmod = match (&d.base_type, d.char_max_length) {
+                        (DataType::Text, Some(n)) => i64::from(n) + 4,
+                        (DataType::Numeric, _) => {
+                            encode_numeric_typmod(d.numeric_precision, d.numeric_scale).into()
+                        }
+                        _ => -1,
+                    };
+                    let category = domain_category(&d.base_type);
+                    let ty = TypeRow {
+                        length: i64::from(d.base_type.pg_type_size()),
+                        kind: "d",
+                        category,
+                        array: array_oid,
+                        basetype,
+                        typmod,
+                        notnull: d.not_null,
+                        default: d.default_expr.as_ref().map(format_expr_sql),
+                        collation: if category == "S" { 100 } else { 0 },
+                        ..TypeRow::new(oid, &d.name)
+                    };
+                    add(namespace, Some(format!("_{}", d.name)), ty);
                 }
                 let rows = types;
                 return Ok(Some(VirtualTable {
@@ -2800,13 +3043,14 @@ pub(crate) fn resolve_virtual_table(
                     col("confdelsetcols", DataType::Array(Box::new(DataType::Int2))),
                     col("conbin", DataType::Text),
                 ];
+                let mut domain_filter = reader.filter(&cols, &["conrelid"]);
                 let filter = reader.filter(&cols, &["conrelid"]);
                 let oid = |t: &TableHead, _, _| Value::Int64(table_oid(t.id));
                 let mut resolved = Vec::new();
                 for t in &reader.tables(filter, |_| 1, oid)? {
                     resolved.extend(reader.catalog.constraints(view, t)?);
                 }
-                let rows = resolved
+                let mut rows: Vec<Vec<Value>> = resolved
                     .into_iter()
                     .map(|c| {
                         vec![
@@ -2835,6 +3079,38 @@ pub(crate) fn resolve_virtual_table(
                         ]
                     })
                     .collect();
+                if domain_filter.may_pass(|_| Value::Int64(0)) {
+                    for d in list_domains(view)? {
+                        let ns = schema_oid(view, &d.schema);
+                        let typid = domain_type_oid(d.id);
+                        for (ci, c) in d.constraints.iter().enumerate() {
+                            rows.push(vec![
+                                Value::Int64(domain_constraint_oid(d.id, ci)),
+                                Value::Text(c.name.clone()),
+                                Value::Int64(ns),
+                                Value::Text("c".into()),
+                                Value::Bool(false),
+                                Value::Bool(false),
+                                Value::Bool(c.validated),
+                                Value::Int64(0),
+                                Value::Int64(typid),
+                                Value::Int64(0),
+                                Value::Int64(0),
+                                Value::Int64(0),
+                                Value::Text(" ".into()),
+                                Value::Text(" ".into()),
+                                Value::Text(" ".into()),
+                                Value::Bool(true),
+                                Value::Int64(0),
+                                Value::Bool(false),
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                                Value::Text(format!("CHECK ({})", format_expr_sql(&c.expr))),
+                            ]);
+                        }
+                    }
+                }
                 return Ok(Some(VirtualTable {
                     columns: cols,
                     rows,
@@ -3704,5 +3980,76 @@ fn col(name: &str, data_type: DataType) -> ColumnInfo {
         name: name.to_string(),
         data_type,
         own_oid: None,
+    }
+}
+
+fn domain_immediate_base_oid(
+    d: &DomainSchema,
+    enums: &[EnumSchema],
+    composites: &[CompositeSchema],
+    domains: &[DomainSchema],
+) -> i64 {
+    let is_array = matches!(d.base_type, DataType::Array(_));
+    if let Some(bname) = d.base_type_name.as_deref() {
+        let (bs, bn) = bname.split_once('.').unwrap_or(("public", bname));
+        if let Some(parent) = domains
+            .iter()
+            .find(|p| p.schema.eq_ignore_ascii_case(bs) && p.name.eq_ignore_ascii_case(bn))
+        {
+            return if is_array && !matches!(parent.base_type, DataType::Array(_)) {
+                domain_array_type_oid(parent.id)
+            } else {
+                domain_type_oid(parent.id)
+            };
+        }
+        if let Some(i) = enums
+            .iter()
+            .position(|e| e.schema.eq_ignore_ascii_case(bs) && e.name.eq_ignore_ascii_case(bn))
+        {
+            return if is_array {
+                enum_array_type_oid(i)
+            } else {
+                enum_type_oid(i)
+            };
+        }
+        if let Some(c) = composites
+            .iter()
+            .find(|c| c.schema.eq_ignore_ascii_case(bs) && c.name.eq_ignore_ascii_case(bn))
+        {
+            return if is_array {
+                composite_array_type_oid(&RowType::named(c.clone()))
+            } else {
+                table_oid(c.id)
+            };
+        }
+    }
+    match (&d.base_type, d.char_max_length) {
+        (DataType::Text, Some(_)) => 1043,
+        (DataType::Array(inner), Some(_)) if **inner == DataType::Text => 1015,
+        (dt, _) => i64::from(dt.pg_oid()),
+    }
+}
+
+fn domain_category(dt: &DataType) -> &'static str {
+    match dt {
+        DataType::Bool => "B",
+        DataType::Int2
+        | DataType::Int4
+        | DataType::Int8
+        | DataType::Float4
+        | DataType::Float8
+        | DataType::Numeric
+        | DataType::Oid => "N",
+        DataType::Text => "S",
+        DataType::Date
+        | DataType::Time
+        | DataType::Timetz
+        | DataType::Timestamp
+        | DataType::Timestamptz => "D",
+        DataType::Interval => "T",
+        DataType::Inet | DataType::Cidr => "I",
+        DataType::Array(_) => "A",
+        DataType::Composite(_) => "C",
+        _ => "U",
     }
 }

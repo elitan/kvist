@@ -270,6 +270,7 @@ impl Session {
             numeric_precision: None,
             numeric_scale: None,
             type_display: None,
+            is_domain: false,
             char_max_length: None,
             generated_expr: None,
             identity: None,

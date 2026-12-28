@@ -295,6 +295,7 @@ enum CatalogKind {
     Function,
     Enum,
     Composite,
+    Domain,
     Sequence,
     Schema,
     Extension,
@@ -309,6 +310,7 @@ impl CatalogKind {
             Self::Function => PREFIX_CAT_FUNCTION,
             Self::Enum => PREFIX_CAT_ENUM,
             Self::Composite => PREFIX_CAT_COMPOSITE,
+            Self::Domain => PREFIX_CAT_DOMAIN,
             Self::Sequence => PREFIX_CAT_SEQUENCE,
             Self::Schema => PREFIX_CAT_SCHEMA,
             Self::Extension => PREFIX_CAT_EXTENSION,
@@ -323,6 +325,7 @@ impl CatalogKind {
             Self::Function => "function",
             Self::Enum => "enum",
             Self::Composite => "composite type",
+            Self::Domain => "domain",
             Self::Sequence => "sequence",
             Self::Schema => "schema",
             Self::Extension => "extension",
@@ -336,6 +339,7 @@ impl CatalogKind {
             Self::Table
             | Self::Enum
             | Self::Composite
+            | Self::Domain
             | Self::Sequence
             | Self::Schema
             | Self::Extension
@@ -345,12 +349,13 @@ impl CatalogKind {
 }
 
 impl CatalogPrefix {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Object(CatalogKind::Table),
         Self::Object(CatalogKind::View),
         Self::Object(CatalogKind::Function),
         Self::Object(CatalogKind::Enum),
         Self::Object(CatalogKind::Composite),
+        Self::Object(CatalogKind::Domain),
         Self::Object(CatalogKind::Sequence),
         Self::Object(CatalogKind::Schema),
         Self::Object(CatalogKind::Extension),
@@ -389,6 +394,7 @@ pub const CATALOG_DIFF_KINDS: &[(&[u8], &str)] = &[
         CatalogKind::Composite.prefix(),
         CatalogKind::Composite.label(),
     ),
+    (CatalogKind::Domain.prefix(), CatalogKind::Domain.label()),
     (
         CatalogKind::Sequence.prefix(),
         CatalogKind::Sequence.label(),
@@ -715,6 +721,16 @@ fn object_of(kind: CatalogKind, raw: &[u8], side: &Side<'_>) -> SqlResult<Object
             object.lines = block(format!("CREATE TYPE {name} AS ("), fields.collect(), ");");
             object.stored = json(&c);
         }
+        CatalogKind::Domain => {
+            let d: DomainSchema = from_json(raw)?;
+            object.name = label(&d.schema, &d.name);
+            object.id = Some(d.id);
+            object.lines = domain_create_statements(&d)
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            object.stored = json(&d);
+        }
         CatalogKind::Sequence => {
             let s: SequenceSchema = from_json(raw)?;
             object.name = label(&s.schema, &s.name);
@@ -814,10 +830,29 @@ fn matview_lines(t: &TableSchema) -> Vec<Line> {
     lines
 }
 
+fn type_sql_in_view(c: &ColumnDef, view: &dyn KvView) -> String {
+    if let (DataType::Array(_), Some(disp)) = (&c.data_type, c.type_display.as_deref()) {
+        let (schema, name) = disp.split_once('.').unwrap_or(("public", disp));
+        if let Ok(Some(dom)) = load_domain(view, schema, name)
+            && matches!(dom.base_type, DataType::Array(_))
+        {
+            return match disp.split_once('.') {
+                Some((s, n)) => relation(s, n),
+                None => pg_quote_ident(disp),
+            };
+        }
+    }
+    type_sql(c)
+}
+
 fn table_lines(t: &TableSchema, side: &Side<'_>) -> SqlResult<Vec<Line>> {
     let mut items: Vec<String> = Vec::new();
     for (i, c) in t.columns.iter().enumerate() {
-        let mut item = format!("{} {}", pg_quote_ident(&c.name), type_sql(c));
+        let mut item = format!(
+            "{} {}",
+            pg_quote_ident(&c.name),
+            type_sql_in_view(c, &side.view)
+        );
         if !c.nullable {
             item.push_str(" NOT NULL");
         }
@@ -1810,6 +1845,32 @@ pub struct FunctionModification {
 }
 
 /// Structured schema differences between two snapshots of a single database.
+/// A domain `CHECK` constraint for schema diffing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainConstraintDiff {
+    pub name: String,
+    pub expr_sql: String,
+    pub validated: bool,
+}
+
+/// A domain type definition for schema diffing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainDiff {
+    pub name: QualifiedName,
+    pub parent: Option<QualifiedName>,
+    pub base_type_sql: String,
+    pub create_sql: String,
+    pub post_create_sql: Vec<String>,
+}
+
+/// Modifications to an existing domain type, rendered as `ALTER DOMAIN` statements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainModification {
+    pub old_name: QualifiedName,
+    pub new_name: QualifiedName,
+    pub statements: Vec<String>,
+}
+
 /// Pass to [`render_schema_diff_sql`] to emit dependency-ordered PostgreSQL DDL.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SchemaDiff {
@@ -1824,6 +1885,9 @@ pub struct SchemaDiff {
     pub composites_added: Vec<CompositeDiff>,
     pub composites_modified: Vec<CompositeDiff>,
     pub composites_removed: Vec<CompositeDiff>,
+    pub domains_added: Vec<DomainDiff>,
+    pub domains_modified: Vec<DomainModification>,
+    pub domains_removed: Vec<DomainDiff>,
     pub sequences_added: Vec<SequenceDiff>,
     pub sequences_modified: Vec<SequenceModification>,
     pub sequences_removed: Vec<QualifiedName>,
@@ -1852,6 +1916,9 @@ impl SchemaDiff {
             && self.composites_added.is_empty()
             && self.composites_modified.is_empty()
             && self.composites_removed.is_empty()
+            && self.domains_added.is_empty()
+            && self.domains_modified.is_empty()
+            && self.domains_removed.is_empty()
             && self.sequences_added.is_empty()
             && self.sequences_modified.is_empty()
             && self.sequences_removed.is_empty()
@@ -2011,6 +2078,7 @@ pub fn compute_schema_diff(
         Vec::new();
     let mut raw_enums: Vec<(Option<EnumSchema>, Option<EnumSchema>)> = Vec::new();
     let mut raw_composites: Vec<(Option<CompositeSchema>, Option<CompositeSchema>)> = Vec::new();
+    let mut raw_domains: Vec<(Option<DomainSchema>, Option<DomainSchema>)> = Vec::new();
     let mut raw_sequences: Vec<(Option<SequenceSchema>, Option<SequenceSchema>)> = Vec::new();
     let mut raw_tables: Vec<(Option<TableSchema>, Option<TableSchema>)> = Vec::new();
     let mut raw_views: Vec<(Option<ViewSchema>, Option<ViewSchema>)> = Vec::new();
@@ -2079,6 +2147,17 @@ pub fn compute_schema_diff(
                     .transpose()?;
                 raw_composites.push((o, n));
             }
+            CatalogKind::Domain => {
+                let o = old_raw
+                    .as_deref()
+                    .map(from_json::<DomainSchema>)
+                    .transpose()?;
+                let n = new_raw
+                    .as_deref()
+                    .map(from_json::<DomainSchema>)
+                    .transpose()?;
+                raw_domains.push((o, n));
+            }
             CatalogKind::Sequence => {
                 let o = old_raw
                     .as_deref()
@@ -2137,6 +2216,7 @@ pub fn compute_schema_diff(
     join_by_id(&mut raw_tables, |t| t.id);
     join_by_id(&mut raw_sequences, |s| s.id);
     join_by_id(&mut raw_composites, |c| c.id);
+    join_by_id(&mut raw_domains, |d| d.id);
 
     // 1. Schemas
     for (old_s, new_s) in raw_schemas {
@@ -2213,6 +2293,24 @@ pub fn compute_schema_diff(
     diff.composites_added.sort_by(|a, b| a.name.cmp(&b.name));
     diff.composites_modified.sort_by(|a, b| a.name.cmp(&b.name));
     diff.composites_removed.sort_by(|a, b| a.name.cmp(&b.name));
+
+    // 4b. Domains
+    for (old_d, new_d) in raw_domains {
+        match (old_d, new_d) {
+            (None, Some(d)) => diff.domains_added.push(domain_diff(&d)),
+            (Some(d), None) => diff.domains_removed.push(domain_diff(&d)),
+            (Some(o), Some(n)) => {
+                if let Some(modification) = diff_domain(&o, &n) {
+                    diff.domains_modified.push(modification);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    diff.domains_added.sort_by(|a, b| a.name.cmp(&b.name));
+    diff.domains_modified
+        .sort_by(|a, b| a.new_name.cmp(&b.new_name));
+    diff.domains_removed.sort_by(|a, b| a.name.cmp(&b.name));
 
     // Index new-side sequences by (table_id, column_name) so identity columns can include custom options.
     let new_seqs_by_owner: HashMap<(u32, String), SequenceSchema> = new_side
@@ -2983,9 +3081,10 @@ fn format_column_def(
     t: &TableSchema,
     col_idx: usize,
     seqs_by_owner: &HashMap<(u32, String), SequenceSchema>,
+    view: &dyn KvView,
 ) -> String {
     let c = &t.columns[col_idx];
-    let mut item = format!("{} {}", pg_quote_ident(&c.name), type_sql(c));
+    let mut item = format!("{} {}", pg_quote_ident(&c.name), type_sql_in_view(c, view));
     if !c.nullable {
         item.push_str(" NOT NULL");
     }
@@ -3190,7 +3289,7 @@ fn build_table_create(
     seqs_by_owner: &HashMap<(u32, String), SequenceSchema>,
 ) -> SqlResult<TableCreateDiff> {
     let columns = (0..t.columns.len())
-        .map(|i| format_column_def(t, i, seqs_by_owner))
+        .map(|i| format_column_def(t, i, seqs_by_owner, &side.view))
         .collect();
     let constraints = resolve_table_constraints(t, side)?;
     let indexes = non_constraint_indexes(t, &constraints);
@@ -3365,7 +3464,7 @@ fn build_table_alter(
                 let oc = &old.columns[oi];
                 oc.generated_expr.is_none()
                     && nc.generated_expr.is_none()
-                    && type_sql(oc) == type_sql(nc)
+                    && type_sql_in_view(oc, &old_side.view) == type_sql_in_view(nc, &new_side.view)
             })?;
             Some(gone.remove(pos))
         });
@@ -3377,7 +3476,7 @@ fn build_table_alter(
             if nc.identity.is_some() {
                 added_identity_cols.push(nc.name.clone());
             }
-            let def = format_column_def(new, ni, new_seqs_by_owner);
+            let def = format_column_def(new, ni, new_seqs_by_owner, &new_side.view);
             if nc.generated_expr.is_some() {
                 add_generated_columns.push(def);
             } else {
@@ -3408,8 +3507,8 @@ fn build_table_alter(
     for (oi, ni) in matched {
         let oc = &old.columns[oi];
         let nc = &new.columns[ni];
-        let old_type = type_sql(oc);
-        let new_type = type_sql(nc);
+        let old_type = type_sql_in_view(oc, &old_side.view);
+        let new_type = type_sql_in_view(nc, &new_side.view);
         let old_gen = oc.generated_expr.as_ref().map(format_expr_sql);
         let new_gen = nc.generated_expr.as_ref().map(format_expr_sql);
 
@@ -3424,7 +3523,12 @@ fn build_table_alter(
             changed_cols_for_views.push(oc.name.clone());
             alter_columns.push(ColumnAlterDiff {
                 name: nc.name.clone(),
-                drop_and_readd_sql: Some(format_column_def(new, ni, new_seqs_by_owner)),
+                drop_and_readd_sql: Some(format_column_def(
+                    new,
+                    ni,
+                    new_seqs_by_owner,
+                    &new_side.view,
+                )),
                 drop_expression: false,
                 drop_identity: false,
                 drop_default_before_type: false,
@@ -4352,6 +4456,21 @@ pub fn render_schema_diff_sql(diff: &SchemaDiff) -> Vec<String> {
         ));
     }
 
+    // 11b. Domains (modifications via ALTER DOMAIN, additions topologically sorted parents first)
+    for m in &diff.domains_modified {
+        stmts.extend(m.statements.iter().cloned());
+    }
+    let dom_add_order = topo_sort(
+        &diff.domains_added,
+        |d| d.name.clone(),
+        |d| d.parent.iter().cloned().collect(),
+    );
+    for i in dom_add_order {
+        let d = &diff.domains_added[i];
+        stmts.push(d.create_sql.clone());
+        stmts.extend(d.post_create_sql.iter().cloned());
+    }
+
     // 12. Rename/alter existing sequences BEFORE creating new sequences (avoids rename+create name collisions)
     for s in &diff.sequences_modified {
         let mut cur_name = s.old_name.clone();
@@ -4801,6 +4920,19 @@ pub fn render_schema_diff_sql(diff: &SchemaDiff) -> Vec<String> {
         ));
     }
 
+    // 21c2. Drop removed domains (children before parents)
+    let dom_drop_order = topo_sort(
+        &diff.domains_removed,
+        |d| d.name.clone(),
+        |d| d.parent.iter().cloned().collect(),
+    );
+    for i in dom_drop_order.into_iter().rev() {
+        stmts.push(format!(
+            "DROP DOMAIN {};",
+            diff.domains_removed[i].name.to_sql()
+        ));
+    }
+
     // 21d. Drop removed enums
     for en in &diff.enums_removed {
         stmts.push(format!("DROP TYPE {};", en.to_sql()));
@@ -4829,4 +4961,201 @@ fn render_drop_function(f: &FunctionDropDiff) -> String {
         f.name.to_sql(),
         f.input_types.join(", ")
     )
+}
+
+fn domain_base_type_sql(d: &DomainSchema) -> String {
+    if let Some(bname) = &d.base_type_name {
+        let quoted = match bname.split_once('.') {
+            Some((s, n)) => relation(s, n),
+            None => pg_quote_ident(bname),
+        };
+        if d.base_is_array {
+            format!("{quoted}[]")
+        } else {
+            quoted
+        }
+    } else {
+        match (
+            &d.base_type,
+            d.char_max_length,
+            d.numeric_precision,
+            d.numeric_scale,
+        ) {
+            (DataType::Text, Some(n), _, _) => format!("character varying({n})"),
+            (DataType::Numeric, _, Some(p), Some(s)) => format!("numeric({p},{s})"),
+            (DataType::Numeric, _, Some(p), None) => format!("numeric({p})"),
+            (dt, _, _, _) => dt.pg_display_name(),
+        }
+    }
+}
+
+fn domain_create_statements(d: &DomainSchema) -> Vec<String> {
+    let mut sql = format!(
+        "CREATE DOMAIN {} AS {}",
+        relation(&d.schema, &d.name),
+        domain_base_type_sql(d)
+    );
+    if let Some(def) = &d.default_expr {
+        sql.push_str(&format!(" DEFAULT {}", format_expr_sql(def)));
+    }
+    if d.not_null {
+        sql.push_str(" NOT NULL");
+    }
+    let mut post = Vec::new();
+    for c in &d.constraints {
+        if c.validated {
+            sql.push_str(&format!(
+                " CONSTRAINT {} CHECK ({})",
+                pg_quote_ident(&c.name),
+                format_expr_sql(&c.expr)
+            ));
+        } else {
+            post.push(format!(
+                "ALTER DOMAIN {} ADD CONSTRAINT {} CHECK ({}) NOT VALID;",
+                relation(&d.schema, &d.name),
+                pg_quote_ident(&c.name),
+                format_expr_sql(&c.expr)
+            ));
+        }
+    }
+    sql.push(';');
+    let mut out = vec![sql];
+    out.extend(post);
+    out
+}
+
+fn domain_parent_name(d: &DomainSchema) -> Option<QualifiedName> {
+    let bname = d.base_type_name.as_deref()?;
+    let (s, n) = bname.split_once('.').unwrap_or(("public", bname));
+    Some(QualifiedName::new(s.to_string(), n.to_string()))
+}
+
+fn domain_diff(d: &DomainSchema) -> DomainDiff {
+    let mut stmts = domain_create_statements(d);
+    let create_sql = stmts.remove(0);
+    DomainDiff {
+        name: QualifiedName::new(d.schema.clone(), d.name.clone()),
+        parent: domain_parent_name(d),
+        base_type_sql: domain_base_type_sql(d),
+        create_sql,
+        post_create_sql: stmts,
+    }
+}
+
+fn diff_domain(old: &DomainSchema, new: &DomainSchema) -> Option<DomainModification> {
+    let old_name = QualifiedName::new(old.schema.clone(), old.name.clone());
+    let new_name = QualifiedName::new(new.schema.clone(), new.name.clone());
+    let mut stmts = Vec::new();
+    let mut cur_name = old_name.clone();
+
+    // Base type change requires recreate (cannot be altered in place).
+    if domain_base_type_sql(old) != domain_base_type_sql(new) {
+        stmts.push(format!("DROP DOMAIN {};", old_name.to_sql()));
+        stmts.extend(domain_create_statements(new));
+        return Some(DomainModification {
+            old_name,
+            new_name,
+            statements: stmts,
+        });
+    }
+
+    if cur_name.schema != new_name.schema {
+        stmts.push(format!(
+            "ALTER DOMAIN {} SET SCHEMA {};",
+            cur_name.to_sql(),
+            pg_quote_ident(&new_name.schema)
+        ));
+        cur_name.schema = new_name.schema.clone();
+    }
+    if cur_name.name != new_name.name {
+        stmts.push(format!(
+            "ALTER DOMAIN {} RENAME TO {};",
+            cur_name.to_sql(),
+            pg_quote_ident(&new_name.name)
+        ));
+        cur_name.name = new_name.name.clone();
+    }
+
+    let dom_sql = cur_name.to_sql();
+    let old_def = old.default_expr.as_ref().map(format_expr_sql);
+    let new_def = new.default_expr.as_ref().map(format_expr_sql);
+    if old_def != new_def {
+        match new_def {
+            Some(expr) => stmts.push(format!("ALTER DOMAIN {dom_sql} SET DEFAULT {expr};")),
+            None => stmts.push(format!("ALTER DOMAIN {dom_sql} DROP DEFAULT;")),
+        }
+    }
+
+    if old.not_null != new.not_null {
+        if new.not_null {
+            stmts.push(format!("ALTER DOMAIN {dom_sql} SET NOT NULL;"));
+        } else {
+            stmts.push(format!("ALTER DOMAIN {dom_sql} DROP NOT NULL;"));
+        }
+    }
+
+    let old_checks: HashMap<String, (String, bool)> = old
+        .constraints
+        .iter()
+        .map(|c| (c.name.clone(), (format_expr_sql(&c.expr), c.validated)))
+        .collect();
+    let new_checks: HashMap<String, (String, bool)> = new
+        .constraints
+        .iter()
+        .map(|c| (c.name.clone(), (format_expr_sql(&c.expr), c.validated)))
+        .collect();
+
+    // Drop removed or expression-changed constraints first.
+    for c in &old.constraints {
+        match new_checks.get(&c.name) {
+            None => stmts.push(format!(
+                "ALTER DOMAIN {dom_sql} DROP CONSTRAINT {};",
+                pg_quote_ident(&c.name)
+            )),
+            Some((new_expr, _)) if *new_expr != format_expr_sql(&c.expr) => {
+                stmts.push(format!(
+                    "ALTER DOMAIN {dom_sql} DROP CONSTRAINT {};",
+                    pg_quote_ident(&c.name)
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    // Add new/re-added constraints, or validate previously NOT VALID constraints.
+    for c in &new.constraints {
+        let new_expr = format_expr_sql(&c.expr);
+        match old_checks.get(&c.name) {
+            Some((old_expr, old_valid)) if *old_expr == new_expr => {
+                if !old_valid && c.validated {
+                    stmts.push(format!(
+                        "ALTER DOMAIN {dom_sql} VALIDATE CONSTRAINT {};",
+                        pg_quote_ident(&c.name)
+                    ));
+                } else if *old_valid && !c.validated {
+                    stmts.push(format!(
+                        "ALTER DOMAIN {dom_sql} DROP CONSTRAINT {};",
+                        pg_quote_ident(&c.name)
+                    ));
+                    stmts.push(format!(
+                        "ALTER DOMAIN {dom_sql} ADD CONSTRAINT {} CHECK ({new_expr}) NOT VALID;",
+                        pg_quote_ident(&c.name)
+                    ));
+                }
+            }
+            _ => {
+                let suffix = if c.validated { "" } else { " NOT VALID" };
+                stmts.push(format!(
+                    "ALTER DOMAIN {dom_sql} ADD CONSTRAINT {} CHECK ({new_expr}){suffix};",
+                    pg_quote_ident(&c.name)
+                ));
+            }
+        }
+    }
+
+    (!stmts.is_empty()).then_some(DomainModification {
+        old_name,
+        new_name,
+        statements: stmts,
+    })
 }
