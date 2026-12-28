@@ -50,6 +50,7 @@ impl Disks {
             max_replay_steps: 1_000,
             history_retention: Some(Duration::ZERO),
             history_policy: None,
+            max_branch_bytes: None,
         };
         KvistStore::open_with_io(
             self.data.clone(),

@@ -672,4 +672,160 @@ mod tests {
             Some(b"ok".to_vec())
         );
     }
+
+    #[test]
+    fn exclusive_page_count_matches_naive_set_difference() {
+        use std::collections::HashSet;
+
+        use btree::{
+            PageAlloc, btree_count_exclusive_pages, btree_delete, btree_put,
+            collect_reachable_pages,
+        };
+
+        let io = SimIo::new();
+        let cache = cache::PageCache::new(cache::CacheBudget::new(2048));
+        let mut next_page_id = FIRST_DATA_PAGE;
+        let mut free_pages = Vec::new();
+
+        // Build a base tree with multiple levels and overflow blobs.
+        let base_root = {
+            let mut alloc = PageAlloc::new(&io, &cache, &mut next_page_id, &mut free_pages, 1);
+            let mut root = 0;
+            for i in 0..400u32 {
+                let val = if i % 40 == 0 {
+                    vec![(i & 0xFF) as u8; 10_000]
+                } else {
+                    vec![0xAA; 200]
+                };
+                root = btree_put(&mut alloc, root, format!("k:{i:04}").as_bytes(), &val).unwrap();
+            }
+            alloc.finish_batch(root).unwrap();
+            root
+        };
+
+        let mut base_pages = HashSet::new();
+        collect_reachable_pages(&io, &cache, base_root, &mut base_pages).unwrap();
+
+        let assert_exact =
+            |cand_root: PageId, staged: Option<&cache::FxHashMap<PageId, page::Page>>| {
+                let fast =
+                    btree_count_exclusive_pages(&io, &cache, staged, cand_root, base_root).unwrap();
+                if staged.is_none() {
+                    let mut cand_pages = HashSet::new();
+                    collect_reachable_pages(&io, &cache, cand_root, &mut cand_pages).unwrap();
+                    let naive = cand_pages.difference(&base_pages).count() as u64;
+                    assert_eq!(fast, naive, "exclusive page count mismatch");
+                }
+                fast
+            };
+
+        // Identical root -> 0 exclusive pages.
+        assert_exact(base_root, None);
+
+        // Diverge with inserts, updates (including replacing/keeping overflow), and deletes.
+        let mut alloc = PageAlloc::new(&io, &cache, &mut next_page_id, &mut free_pages, 2);
+        alloc.skip_hashes = true;
+        let mut cand = base_root;
+        // Update inline key in a leaf that also holds an unchanged overflow key (k:0000).
+        cand = btree_put(&mut alloc, cand, b"k:0001", &vec![0xBB; 250]).unwrap();
+        // Replace one overflow key with a new overflow value.
+        cand = btree_put(&mut alloc, cand, b"k:0040", &vec![0xCC; 12_000]).unwrap();
+        // Insert new keys and a new overflow key.
+        for i in 400..460u32 {
+            cand = btree_put(
+                &mut alloc,
+                cand,
+                format!("k:{i:04}").as_bytes(),
+                &vec![0xDD; 300],
+            )
+            .unwrap();
+        }
+        cand = btree_put(&mut alloc, cand, b"k:9999", &vec![0xEE; 15_000]).unwrap();
+        // Delete some keys from the base tree (triggers leaf edits & rebalancing).
+        for i in 100..220u32 {
+            cand = btree_delete(&mut alloc, cand, format!("k:{i:04}").as_bytes())
+                .unwrap()
+                .0;
+        }
+        // Check while still staged (before finish_batch).
+        let staged_count = assert_exact(cand, Some(&alloc.staged));
+        alloc.finish_batch(cand).unwrap();
+        let flushed_count = assert_exact(cand, None);
+        assert_eq!(staged_count, flushed_count);
+        assert!(flushed_count > 0);
+    }
+
+    #[test]
+    fn exclusive_page_count_prunes_shared_zero_entry_internal_pages() {
+        use std::collections::HashSet;
+
+        use btree::{btree_count_exclusive_pages, collect_reachable_pages};
+        use page::{LeafValueOwned, Page};
+
+        let io = SimIo::new();
+        let cache = cache::PageCache::new(cache::CacheBudget::new(64));
+        let key = |i: u32| i.to_be_bytes().to_vec();
+
+        // Build a 3-level base tree where child 0 of the root is a 0-entry internal page (pid 12)
+        // pointing via `extra()` to leaf pid 10 (keys 0..10), and child 1 is leaf pid 11 (keys 100..110).
+        let leaf0: Vec<_> = (0..10u32)
+            .map(|i| (key(i), LeafValueOwned::Inline(vec![1])))
+            .collect();
+        let leaf1: Vec<_> = (100..110u32)
+            .map(|i| (key(i), LeafValueOwned::Inline(vec![2])))
+            .collect();
+        cache.put_dirty(10, Page::rebuild_leaf(1, &leaf0));
+        cache.put_dirty(11, Page::rebuild_leaf(1, &leaf1));
+        cache.put_dirty(12, Page::rebuild_internal(1, &[], 10)); // 0-entry internal page!
+        cache.put_dirty(13, Page::rebuild_internal(1, &[], 11));
+        let base_root = 14;
+        cache.put_dirty(base_root, Page::rebuild_internal(1, &[(key(100), 12)], 13));
+
+        // Candidate modifies only the right leaf (new leaf 20, new internal 21, new root 22),
+        // keeping the 0-entry internal page 12 (and leaf 10) shared with base_root.
+        let mut leaf1_mod = leaf1.clone();
+        leaf1_mod.push((key(110), LeafValueOwned::Inline(vec![3])));
+        cache.put_dirty(20, Page::rebuild_leaf(2, &leaf1_mod));
+        cache.put_dirty(21, Page::rebuild_internal(2, &[], 20));
+        let cand_root = 22;
+        cache.put_dirty(cand_root, Page::rebuild_internal(2, &[(key(100), 12)], 21));
+
+        let mut base_pages = HashSet::new();
+        collect_reachable_pages(&io, &cache, base_root, &mut base_pages).unwrap();
+        let mut cand_pages = HashSet::new();
+        collect_reachable_pages(&io, &cache, cand_root, &mut cand_pages).unwrap();
+        let naive = cand_pages.difference(&base_pages).count() as u64;
+
+        let fast = btree_count_exclusive_pages(&io, &cache, None, cand_root, base_root).unwrap();
+        assert_eq!(fast, 3, "only pages 20, 21, 22 should be exclusive");
+        assert_eq!(fast, naive);
+    }
+
+    #[test]
+    fn find_fork_base_handles_legacy_branch_id_ordering() {
+        use dag::DagState;
+
+        let mut dag = DagState::initial(1_000);
+        let c2 = dag.add_commit(Some(CommitId(1)), None, 10, 2_000, "seed".into());
+        dag.branches.get_mut("main").unwrap().head = c2;
+        // Simulate legacy pre-`branch_id` decode where alphabetically earlier `"agent"` got id=1
+        // and default branch `"main"` got id=2.
+        dag.branches.get_mut("main").unwrap().id = 2;
+        dag.branches.insert(
+            "agent".into(),
+            BranchInfo {
+                name: "agent".into(),
+                head: c2,
+                created_at_ms: 2_000,
+                id: 1,
+                catalog: CatalogVersion::default(),
+            },
+        );
+        dag.next_branch_id = 3;
+
+        let agent = dag.branch("agent").unwrap();
+        assert_eq!(dag.find_fork_base(agent, None), Some(c2));
+        let main = dag.branch("main").unwrap();
+        assert_eq!(dag.find_fork_base(main, None), None);
+    }
 }

@@ -87,6 +87,22 @@ impl KvistDb {
         self.store.list_branches()
     }
 
+    pub fn set_default_branch_quota(&self, max_bytes: Option<u64>) {
+        self.store.set_default_branch_quota(max_bytes);
+    }
+
+    pub fn set_branch_quota(
+        &self,
+        branch: &str,
+        max_bytes: Option<u64>,
+    ) -> kvist_store::Result<()> {
+        self.store.set_branch_quota(branch, max_bytes)
+    }
+
+    pub fn branch_delta_bytes(&self, branch: &str) -> kvist_store::Result<u64> {
+        self.store.branch_delta_bytes(branch)
+    }
+
     pub fn create_snapshot(&self, name: &str, branch: &str) -> kvist_store::Result<CommitId> {
         self.store.create_snapshot(name, branch)
     }

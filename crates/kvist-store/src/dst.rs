@@ -98,6 +98,7 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
         background_checkpoints: false,
         history_retention: Some(HISTORY_RETENTION),
         history_policy: None,
+        max_branch_bytes: None,
         online_checkpoint: OnlineCheckpoint::EARLY,
         max_replay_steps: 150,
     };
@@ -515,6 +516,7 @@ pub fn run_fsyncgate_dst(seed: u64, rounds: usize) -> FsyncgateDstReport {
         background_checkpoints: false,
         history_retention: Some(HISTORY_RETENTION),
         history_policy: None,
+        max_branch_bytes: None,
         online_checkpoint: OnlineCheckpoint::EARLY,
         max_replay_steps: 100,
     };

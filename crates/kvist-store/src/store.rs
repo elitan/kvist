@@ -13,11 +13,12 @@ use parking_lot::{Mutex, MutexGuard, ReentrantMutex, RwLock, RwLockReadGuard};
 
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, Difference, MergeConflict, PageAlloc, Shorten,
-    TreeCheck, btree_bulk_put_sorted, btree_collect_range_subtrees, btree_delete, btree_diff,
-    btree_estimate_range, btree_flatten_if_high, btree_for_each_difference, btree_for_each_range,
-    btree_for_each_range_rev, btree_get, btree_get_with, btree_is_short_scan, btree_put,
-    btree_range_limit, btree_range_rev_limit, btree_rough_range_size, btree_split_keys,
-    btree_three_way_merge, collect_reachable_pages, read_meta_blob,
+    TreeCheck, btree_bulk_put_sorted, btree_collect_range_subtrees, btree_count_exclusive_pages,
+    btree_delete, btree_diff, btree_estimate_range, btree_flatten_if_high,
+    btree_for_each_difference, btree_for_each_range, btree_for_each_range_rev, btree_get,
+    btree_get_with, btree_is_short_scan, btree_put, btree_range_limit, btree_range_rev_limit,
+    btree_rough_range_size, btree_split_keys, btree_three_way_merge, collect_reachable_pages,
+    read_meta_blob,
 };
 use crate::cache::{CacheBudget, FxHashMap, PageCache};
 use crate::checkpoint::{ChainStart, Checkpointer, MetaWriter};
@@ -91,6 +92,10 @@ pub struct StoreConfig {
     /// Optional rich history retention policy (e.g. [`HistoryPolicy::Tiered`]). When `Some`,
     /// takes precedence over [`Self::history_retention`].
     pub history_policy: Option<HistoryPolicy>,
+    /// Optional default per-branch CoW delta byte limit (`None` = unlimited).
+    ///
+    /// Enforced atomically before WAL append on branches without an explicit per-branch override.
+    pub max_branch_bytes: Option<u64>,
     #[doc(hidden)]
     pub online_checkpoint: OnlineCheckpoint,
     /// Run an automatic checkpoint after this many [`WriteState::replay_steps`], or later if the
@@ -122,6 +127,7 @@ impl Default for StoreConfig {
             background_checkpoints: true,
             history_retention: None,
             history_policy: None,
+            max_branch_bytes: None,
             online_checkpoint: OnlineCheckpoint::default(),
             max_replay_steps: 100_000, // About a second
         }
@@ -672,6 +678,66 @@ impl StoreShared {
     }
 }
 
+/// In-memory per-branch CoW delta quota limits and upper-bound delta byte estimates.
+///
+/// Keyed by immutable [`BranchInfo::id`] so deleted/recreated branches never inherit stale state,
+/// with zero on-disk format changes.
+#[derive(Default)]
+struct BranchQuotas {
+    /// Default limit for branches without an explicit override (`None` = unlimited).
+    default_limit: Option<u64>,
+    /// Per-branch overrides keyed by `BranchInfo::id`.
+    /// `Some(Some(limit))` enforces `limit`; `Some(None)` explicitly exempts the branch.
+    overrides: HashMap<u64, Option<u64>>,
+    /// Upper-bound estimate of exclusive CoW delta bytes per `BranchInfo::id`.
+    /// Absent (`None`) means uninitialized and lazily recomputed on the slow path.
+    estimated_delta: HashMap<u64, u64>,
+}
+
+impl BranchQuotas {
+    fn new(default_limit: Option<u64>) -> Self {
+        Self {
+            default_limit,
+            overrides: HashMap::new(),
+            estimated_delta: HashMap::new(),
+        }
+    }
+
+    fn effective_limit(&self, branch_id: u64) -> Option<u64> {
+        match self.overrides.get(&branch_id) {
+            Some(&override_limit) => override_limit,
+            None => self.default_limit,
+        }
+    }
+
+    /// Invalidate cached estimates for `min_branch_id` and any younger branches whose fork base
+    /// could depend on it (or all branches when `is_default_branch` is true, covering legacy
+    /// pre-`branch_id` checkpoints where `default_branch` may have an ID > 1).
+    fn invalidate_dependents(
+        &mut self,
+        branch_id: u64,
+        is_default_branch: bool,
+        include_self: bool,
+    ) {
+        if is_default_branch {
+            if include_self {
+                self.estimated_delta.clear();
+            } else {
+                self.estimated_delta.retain(|&id, _| id == branch_id);
+            }
+        } else if include_self {
+            self.estimated_delta.retain(|&id, _| id < branch_id);
+        } else {
+            self.estimated_delta.retain(|&id, _| id <= branch_id);
+        }
+    }
+
+    fn on_branch_deleted(&mut self, branch_id: u64) {
+        self.overrides.remove(&branch_id);
+        self.invalidate_dependents(branch_id, false, true);
+    }
+}
+
 /// Shared immutable/concurrent resources enabling lock-free parallel MVCC reads!
 struct StoreCore {
     /// Dropped first: these finish writing before `_dir_lock` lets another process in.
@@ -735,6 +801,8 @@ struct StoreCore {
     branch_deletes: AtomicU64,
     /// In-memory Convex-style ReadSet registry shared across all sessions on this store.
     reactive: Arc<ReactiveRegistry>,
+    /// In-memory per-branch CoW delta storage quotas and fast-path byte estimates (leaf lock).
+    quotas: Mutex<BranchQuotas>,
 }
 
 impl StoreCore {
@@ -889,6 +957,53 @@ impl StoreCore {
         }
     }
 
+    /// Check `branch`'s CoW delta quota for a candidate `new_root` before publishing or WAL append.
+    ///
+    /// Fast path: O(1) when `estimated_delta + commit_bytes <= limit`.
+    /// Slow path: O(delta * height) exact exclusive page count relative to the branch's fork base.
+    /// Returns `Ok(Some(new_estimate))` when a quota is active and satisfied, `Ok(None)` when
+    /// unlimited, or `Err(StoreError::QuotaExceeded { .. })` if the candidate exceeds the limit.
+    #[allow(clippy::too_many_arguments)]
+    fn check_branch_quota(
+        &self,
+        branch: &str,
+        branch_id: u64,
+        new_root: PageId,
+        staged: Option<&FxHashMap<PageId, Page>>,
+        commit_bytes: u64,
+        use_fast_path: bool,
+        base_root_fn: impl FnOnce() -> Result<PageId>,
+    ) -> Result<Option<u64>> {
+        let (limit, cached_estimate) = {
+            let quotas = self.quotas.lock();
+            (
+                quotas.effective_limit(branch_id),
+                quotas.estimated_delta.get(&branch_id).copied(),
+            )
+        };
+        let Some(limit_bytes) = limit else {
+            return Ok(None);
+        };
+        if use_fast_path && let Some(est) = cached_estimate {
+            let projected = est.saturating_add(commit_bytes);
+            if projected <= limit_bytes {
+                return Ok(Some(projected));
+            }
+        }
+        let base_root = base_root_fn()?;
+        let exact_pages =
+            btree_count_exclusive_pages(&*self.data_io, &self.cache, staged, new_root, base_root)?;
+        let used_bytes = exact_pages.saturating_mul(PAGE_SIZE as u64);
+        if used_bytes > limit_bytes {
+            return Err(StoreError::QuotaExceeded {
+                branch: branch.to_string(),
+                used_bytes,
+                limit_bytes,
+            });
+        }
+        Ok(Some(used_bytes))
+    }
+
     /// Apply a batch of writes to `branch`. Readers are only held up while the new root is
     /// published, not while the tree changes: pages in use are never modified.
     fn apply_batch(
@@ -898,15 +1013,17 @@ impl StoreCore {
         second_parent: Option<CommitId>,
         timestamp_ms: u64,
         message: &str,
+        enforce_quota: bool,
     ) -> Result<CommitId> {
         // Only the holder of `write_state` changes the DAG, so the head stays the same.
-        let (head, mut root) = {
+        let (branch_id, head, mut root) = {
             let dag = self.dag.read();
             if let Some(p) = second_parent {
                 dag.commit(p)?;
             }
-            let head = dag.branch(branch)?.head;
-            (head, dag.commit(head)?.root_page)
+            let b = dag.branch(branch)?;
+            let head = b.head;
+            (b.id, head, dag.commit(head)?.root_page)
         };
         let tx_id = ws.next_tx_id;
         ws.next_tx_id += 1;
@@ -919,7 +1036,7 @@ impl StoreCore {
             tx_id,
         );
         alloc.skip_hashes = true;
-        let mut applied = Self::apply_ops(&mut alloc, root, ops);
+        let mut applied = Self::apply_ops_staged(&mut alloc, root, ops);
         if let Err(StoreError::CorruptPage { .. }) = applied {
             alloc.rollback();
             // Maybe nothing is wrong except that the tree is too high.
@@ -929,13 +1046,47 @@ impl StoreCore {
             if let Ok(flat) = btree_flatten_if_high(&mut alloc, root, keys)
                 && flat != root
             {
-                applied = Self::apply_ops(&mut alloc, flat, ops);
+                applied = Self::apply_ops_staged(&mut alloc, flat, ops);
             }
         }
         if applied.is_err() {
             alloc.rollback();
         }
         root = applied?;
+
+        let new_estimate = if enforce_quota {
+            let commit_bytes = (alloc.owned_in_tx.len() as u64).saturating_mul(PAGE_SIZE as u64);
+            let checked = self.check_branch_quota(
+                branch,
+                branch_id,
+                root,
+                Some(&alloc.staged),
+                commit_bytes,
+                second_parent.is_none(),
+                || {
+                    let dag = self.dag.read();
+                    let b = dag.branch(branch)?;
+                    Ok(dag
+                        .find_fork_base(b, second_parent)
+                        .and_then(|cid| dag.commits.get(&cid.0))
+                        .map_or(0, |c| c.root_page))
+                },
+            );
+            match checked {
+                Ok(est) => est,
+                Err(e) => {
+                    alloc.rollback();
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Err(e) = alloc.finish_batch(root) {
+            alloc.rollback();
+            return Err(e);
+        }
 
         let touches_schema = ops.iter().any(|kv| match kv {
             KvOp::Put { key, .. } | KvOp::Delete { key } => is_schema_key(key),
@@ -955,13 +1106,32 @@ impl StoreCore {
                 b.catalog.bump();
             }
         }
+        {
+            let mut quotas = self.quotas.lock();
+            if second_parent.is_some() {
+                quotas.invalidate_dependents(branch_id, branch == dag.default_branch, false);
+            }
+            match new_estimate {
+                Some(est) => {
+                    quotas.estimated_delta.insert(branch_id, est);
+                }
+                None => {
+                    quotas.estimated_delta.remove(&branch_id);
+                }
+            }
+        }
         self.sync_main_root(&dag);
         ws.superblock.commit_seq = cid.0;
         Ok(cid)
     }
 
-    /// Returns the new root.
-    fn apply_ops(alloc: &mut PageAlloc<'_>, mut root: PageId, ops: &[KvOp]) -> Result<PageId> {
+    /// Apply `ops` into `alloc.staged` and return the candidate new root without flushing staged
+    /// pages into the shared cache yet.
+    fn apply_ops_staged(
+        alloc: &mut PageAlloc<'_>,
+        mut root: PageId,
+        ops: &[KvOp],
+    ) -> Result<PageId> {
         if ops.len() >= 128 && ops.iter().all(|o| matches!(o, KvOp::Put { .. })) {
             let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(ops.len());
             for kv in ops {
@@ -987,7 +1157,6 @@ impl StoreCore {
                 };
             }
         }
-        alloc.finish_batch(root)?;
         Ok(root)
     }
 
@@ -1005,7 +1174,14 @@ impl StoreCore {
                 message,
             } => {
                 return self
-                    .apply_batch(ws, (branch, ops), None, *timestamp_ms, message)
+                    .apply_batch(
+                        ws,
+                        (branch, ops),
+                        None,
+                        *timestamp_ms,
+                        message,
+                        validate_conflicts,
+                    )
                     .map(Some);
             }
             WalOp::CommitMergeBatch {
@@ -1017,7 +1193,14 @@ impl StoreCore {
             } => {
                 let parent = Some(*second_parent);
                 return self
-                    .apply_batch(ws, (branch, ops), parent, *timestamp_ms, message)
+                    .apply_batch(
+                        ws,
+                        (branch, ops),
+                        parent,
+                        *timestamp_ms,
+                        message,
+                        validate_conflicts,
+                    )
                     .map(Some);
             }
             _ => {}
@@ -1057,9 +1240,10 @@ impl StoreCore {
                 if name == &dag.default_branch {
                     return Err(StoreError::CannotDeleteDefaultBranch(name.clone()));
                 }
-                if dag.branches.remove(name).is_none() {
+                let Some(removed) = dag.branches.remove(name) else {
                     return Err(StoreError::BranchNotFound(name.clone()));
-                }
+                };
+                self.quotas.lock().on_branch_deleted(removed.id);
                 self.sequences.lock().remove(name);
                 // Prune reactive subscriptions while `write_state` + `dag` write
                 // lock are held so a concurrently recreated branch with the same slug cannot lose
@@ -1070,12 +1254,17 @@ impl StoreCore {
             }
             WalOp::ResetBranch { name, to_commit } => {
                 let _ = dag.commit(*to_commit)?;
+                let is_default = name == &dag.default_branch;
                 let b = dag
                     .branches
                     .get_mut(name)
                     .ok_or_else(|| StoreError::BranchNotFound(name.clone()))?;
+                let bid = b.id;
                 b.head = *to_commit;
                 b.catalog.bump();
+                self.quotas
+                    .lock()
+                    .invalidate_dependents(bid, is_default, true);
                 self.sequences.lock().remove(name);
                 Ok(Some(*to_commit))
             }
@@ -1113,12 +1302,17 @@ impl StoreCore {
                     .get(snapshot)
                     .ok_or_else(|| StoreError::SnapshotNotFound(snapshot.clone()))?
                     .commit;
+                let is_default = target_branch == &dag.default_branch;
                 let b = dag
                     .branches
                     .get_mut(target_branch)
                     .ok_or_else(|| StoreError::BranchNotFound(target_branch.clone()))?;
+                let bid = b.id;
                 b.head = snap_commit;
                 b.catalog.bump();
+                self.quotas
+                    .lock()
+                    .invalidate_dependents(bid, is_default, true);
                 self.sequences.lock().remove(target_branch);
                 Ok(Some(snap_commit))
             }
@@ -1129,7 +1323,9 @@ impl StoreCore {
                 timestamp_ms,
             } => {
                 let src_head = dag.branch(source)?.head;
-                let tgt_head = dag.branch(target)?.head;
+                let tgt_branch = dag.branch(target)?;
+                let tgt_branch_id = tgt_branch.id;
+                let tgt_head = tgt_branch.head;
                 let lca = dag.find_lca(tgt_head, src_head)?;
                 let base_root = dag.commit(lca)?.root_page;
                 let tgt_root = dag.commit(tgt_head)?.root_page;
@@ -1154,10 +1350,39 @@ impl StoreCore {
                     && !outcome.conflicts.is_empty()
                     && *strategy == MergeStrategy::AbortOnConflict
                 {
+                    alloc.rollback();
                     return Err(StoreError::MergeConflict {
                         count: outcome.conflicts.len(),
                     });
                 }
+                let new_estimate = if validate_conflicts {
+                    let commit_bytes =
+                        (alloc.owned_in_tx.len() as u64).saturating_mul(PAGE_SIZE as u64);
+                    let checked = self.check_branch_quota(
+                        target,
+                        tgt_branch_id,
+                        outcome.merged_root,
+                        None,
+                        commit_bytes,
+                        false,
+                        || {
+                            let b = dag.branch(target)?;
+                            Ok(dag
+                                .find_fork_base(b, Some(src_head))
+                                .and_then(|cid| dag.commits.get(&cid.0))
+                                .map_or(0, |c| c.root_page))
+                        },
+                    );
+                    match checked {
+                        Ok(est) => est,
+                        Err(e) => {
+                            alloc.rollback();
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
                 let cid = dag.add_commit(
                     Some(tgt_head),
                     Some(src_head),
@@ -1165,9 +1390,22 @@ impl StoreCore {
                     *timestamp_ms,
                     format!("merge {source} into {target}"),
                 );
+                let is_default = target == &dag.default_branch;
                 let b = dag.branches.get_mut(target).unwrap();
                 b.head = cid;
                 b.catalog.bump();
+                {
+                    let mut quotas = self.quotas.lock();
+                    quotas.invalidate_dependents(tgt_branch_id, is_default, false);
+                    match new_estimate {
+                        Some(est) => {
+                            quotas.estimated_delta.insert(tgt_branch_id, est);
+                        }
+                        None => {
+                            quotas.estimated_delta.remove(&tgt_branch_id);
+                        }
+                    }
+                }
                 ws.superblock.commit_seq = cid.0;
                 Ok(Some(cid))
             }
@@ -1201,12 +1439,17 @@ impl StoreCore {
                     cid
                 } else {
                     let old_head = dag.branch(target)?.head;
+                    let is_default = target == &dag.default_branch;
                     let parent = if *keep_parent { Some(old_head) } else { None };
                     let cid =
                         dag.add_commit(parent, None, src_root, *timestamp_ms, message.clone());
                     let b = dag.branches.get_mut(target).unwrap();
+                    let bid = b.id;
                     b.head = cid;
                     b.catalog.bump();
+                    self.quotas
+                        .lock()
+                        .invalidate_dependents(bid, is_default, true);
                     cid
                 };
                 self.sequences.lock().remove(target);
@@ -1219,7 +1462,12 @@ impl StoreCore {
                 timestamp_ms,
                 message,
             } => {
+                let is_default = branch == &dag.default_branch;
+                let bid = dag.branch(branch)?.id;
                 let cid = dag.add_restore(branch, *commit, *timestamp_ms, message.clone())?;
+                self.quotas
+                    .lock()
+                    .invalidate_dependents(bid, is_default, true);
                 self.sequences.lock().remove(branch);
                 ws.superblock.commit_seq = cid.0;
                 Ok(Some(cid))
@@ -2469,6 +2717,7 @@ impl KvistStore {
             cache_pages.min(MAX_DIRTY_PAGES),
         );
         let history_policy = config.effective_history_policy();
+        let default_branch_quota = config.max_branch_bytes;
         let core = Arc::new(StoreCore {
             flusher,
             writeback,
@@ -2503,6 +2752,7 @@ impl KvistStore {
             branch_delete_listeners: RwLock::new(Vec::new()),
             branch_deletes: AtomicU64::new(0),
             reactive: Arc::new(ReactiveRegistry::new()),
+            quotas: Mutex::new(BranchQuotas::new(default_branch_quota)),
         });
         let shared = Arc::new(StoreShared {
             checkpointer: Checkpointer::default(),
@@ -3737,6 +3987,67 @@ impl KvistStore {
     /// Change the active [`HistoryPolicy`] on an open store.
     pub fn set_history_policy(&self, policy: HistoryPolicy) {
         *self.shared.history_policy.write() = policy;
+    }
+
+    /// Set the default per-branch CoW delta byte quota for branches without an explicit override.
+    /// `None` disables the default quota (unlimited).
+    pub fn set_default_branch_quota(&self, max_bytes: Option<u64>) {
+        self.shared.quotas.lock().default_limit = max_bytes;
+    }
+
+    /// Set an explicit per-branch CoW delta byte quota override for `branch`.
+    ///
+    /// `Some(bytes)` enforces `bytes` for `branch`; `None` explicitly exempts `branch` from the
+    /// default quota (unlimited). Cleaned up automatically when `branch` is deleted.
+    pub fn set_branch_quota(&self, branch: &str, max_bytes: Option<u64>) -> Result<()> {
+        let dag = self.shared.dag.read();
+        let branch_id = dag.branch(branch)?.id;
+        self.shared
+            .quotas
+            .lock()
+            .overrides
+            .insert(branch_id, max_bytes);
+        Ok(())
+    }
+
+    /// Return the exact CoW delta bytes currently allocated by live writes on `branch` relative to
+    /// its fork base (or total live tree bytes for the default branch).
+    pub fn branch_delta_bytes(&self, branch: &str) -> Result<u64> {
+        let (branch_id, head, base_cid, head_snap, base_snap) = {
+            let dag = self.shared.dag.read();
+            let b = dag.branch(branch)?;
+            let head_snap = self.shared.pin(&dag, b.head)?;
+            let base_cid = dag.find_fork_base(b, None);
+            let base_snap = match base_cid {
+                Some(cid) => Some(self.shared.pin(&dag, cid)?),
+                None => None,
+            };
+            (b.id, b.head, base_cid, head_snap, base_snap)
+        };
+        let base_root = base_snap.as_ref().map_or(0, ReadSnapshot::root_page);
+        let exact_pages = btree_count_exclusive_pages(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            None,
+            head_snap.root_page,
+            base_root,
+        )?;
+        let exact_bytes = exact_pages.saturating_mul(PAGE_SIZE as u64);
+        {
+            let dag = self.shared.dag.read();
+            if let Some(b) = dag.branches.get(branch)
+                && b.id == branch_id
+                && b.head == head
+                && dag.find_fork_base(b, None) == base_cid
+            {
+                self.shared
+                    .quotas
+                    .lock()
+                    .estimated_delta
+                    .insert(branch_id, exact_bytes);
+            }
+        }
+        Ok(exact_bytes)
     }
 
     /// Return the active [`HistoryPolicy`] of this store.
