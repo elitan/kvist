@@ -18,7 +18,9 @@ use kvist_core::{
     BranchLifecycleState, ComputeHandle, KvistError, PhaseTimings, Result, StorageUsage,
 };
 use kvist_sql::{BranchDiff, DiffOptions, SqlError};
-use kvist_store::{CommitId, KvistStore, StoreConfig, StoreError, VacuumReport};
+use kvist_store::{
+    CommitId, HistoryPolicy, KvistStore, StoreConfig, StoreError, TieredRetention, VacuumReport,
+};
 use kvist_wire::{AuthMode, Drain, NotifyHub, PgWireServer, PinnedBranchResolver};
 use tokio::io::DuplexStream;
 use tokio::sync::watch;
@@ -107,6 +109,12 @@ pub struct KvistDbBenchStep {
 
 pub type ManagerCommitHook = Arc<dyn Fn(&str, &str, kvist_store::CommitId) + Send + Sync>;
 
+#[derive(Debug, Clone, Copy)]
+struct LastVacuum {
+    at: Instant,
+    commits: usize,
+}
+
 pub struct KvistDbManager {
     root_dir: PathBuf,
     stores: DashMap<String, KvistStore>,
@@ -120,8 +128,8 @@ pub struct KvistDbManager {
     running: DashMap<String, RunningBranch>,
     /// What was already read of the history of each project's branches.
     histories: DashMap<String, Arc<BranchHistory>>,
-    /// `project_id` -> when its store was last vacuumed
-    last_vacuum: DashMap<String, Instant>,
+    /// `project_id` -> when its store was last vacuumed and its commit count then
+    last_vacuum: DashMap<String, LastVacuum>,
     /// Projects that were deleted. Ids are never reused, so a late request for one of them must
     /// not create its directory again.
     deleted_projects: DashSet<String>,
@@ -833,28 +841,38 @@ impl KvistDbManager {
         Ok(round4(t0.elapsed().as_secs_f64() * 1000.0))
     }
 
-    /// Apply a project's history retention and vacuum it if the last time was a while ago.
+    /// Apply a project's tiered history retention and vacuum it if the interval has elapsed or
+    /// enough new commits have accumulated since the last vacuum.
     /// Returns `None` when it was not due yet. Blocks, possibly for long on large projects.
     pub fn maintain_history(
         &self,
         project_id: &str,
         retention: Duration,
     ) -> Result<Option<VacuumReport>> {
-        const VACUUM_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+        const VACUUM_INTERVAL: Duration = Duration::from_secs(300);
+        const EARLY_VACUUM_COMMIT_DELTA: usize = 10_000;
         let store = self.get_or_open_store(project_id)?;
-        store.set_history_retention(Some(retention));
-        if self
-            .last_vacuum
-            .get(project_id)
-            .is_some_and(|t| t.elapsed() < VACUUM_INTERVAL)
-        {
+        let policy = HistoryPolicy::Tiered(TieredRetention::for_window(retention));
+        store.set_history_policy(policy);
+        let current_commits = store.total_commit_count();
+        if self.last_vacuum.get(project_id).is_some_and(|last| {
+            last.at.elapsed() < VACUUM_INTERVAL
+                && current_commits.saturating_sub(last.commits) < EARLY_VACUUM_COMMIT_DELTA
+        }) {
             return Ok(None);
         }
         let report = store
             .vacuum()
             .map_err(|e| KvistError::Storage(e.to_string()))?;
-        self.last_vacuum
-            .insert(project_id.to_string(), Instant::now());
+        if !self.deleted_projects.contains(project_id) {
+            self.last_vacuum.insert(
+                project_id.to_string(),
+                LastVacuum {
+                    at: Instant::now(),
+                    commits: store.total_commit_count(),
+                },
+            );
+        }
         Ok(Some(report))
     }
 

@@ -1,11 +1,144 @@
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, StoreError};
 use crate::page::PageId;
+
+/// One resolution tier in a [`TieredRetention`] policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionTier {
+    /// Commits up to this age are covered by this tier (unless covered by `full_window` or a
+    /// younger tier).
+    pub max_age: Duration,
+    /// Target spacing between kept recovery points inside this tier.
+    pub interval: Duration,
+}
+
+/// Tiered PITR recovery-point retention policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TieredRetention {
+    /// Keep every reachable commit newer than this age at full resolution.
+    pub full_window: Duration,
+    /// Progressively coarser recovery-point tiers for commits older than `full_window`.
+    pub tiers: Vec<RetentionTier>,
+    /// Keep DDL / schema-change commits within the retention window even outside `full_window`.
+    pub preserve_ddl: bool,
+}
+
+impl TieredRetention {
+    const DEFAULT_FULL_WINDOW: Duration = Duration::from_secs(5 * 60);
+    const ONE_MINUTE: Duration = Duration::from_secs(60);
+    const ONE_HOUR: Duration = Duration::from_secs(3600);
+    const ONE_DAY: Duration = Duration::from_secs(24 * 3600);
+    const SEVEN_DAYS: Duration = Duration::from_secs(7 * 24 * 3600);
+
+    /// Default PITR tiered retention:
+    /// - Full resolution for the last 5 minutes
+    /// - 1-minute resolution from 5 minutes up to 24 hours
+    /// - 1-hour resolution from 24 hours up to 7 days
+    /// - Preserve DDL commits within the 7-day window
+    pub fn default_pitr() -> Self {
+        Self::for_window(Self::SEVEN_DAYS)
+    }
+
+    /// Scale a tiered retention policy cleanly to any maximum retention window:
+    /// - `max_age <= 5 min`: full resolution up to `max_age`
+    /// - `5 min < max_age <= 24 h`: full for 5 min, 1-minute resolution up to `max_age`
+    /// - `max_age > 24 h`: full for 5 min, 1-minute up to 24 h, 1-hour resolution up to `max_age`
+    pub fn for_window(max_age: Duration) -> Self {
+        if max_age <= Self::DEFAULT_FULL_WINDOW {
+            Self {
+                full_window: max_age,
+                tiers: Vec::new(),
+                preserve_ddl: true,
+            }
+        } else if max_age <= Self::ONE_DAY {
+            Self {
+                full_window: Self::DEFAULT_FULL_WINDOW,
+                tiers: vec![RetentionTier {
+                    max_age,
+                    interval: Self::ONE_MINUTE,
+                }],
+                preserve_ddl: true,
+            }
+        } else {
+            Self {
+                full_window: Self::DEFAULT_FULL_WINDOW,
+                tiers: vec![
+                    RetentionTier {
+                        max_age: Self::ONE_DAY,
+                        interval: Self::ONE_MINUTE,
+                    },
+                    RetentionTier {
+                        max_age,
+                        interval: Self::ONE_HOUR,
+                    },
+                ],
+                preserve_ddl: true,
+            }
+        }
+    }
+
+    /// The maximum commit age retained by this policy.
+    pub fn max_age(&self) -> Duration {
+        self.tiers
+            .iter()
+            .map(|t| t.max_age)
+            .max()
+            .unwrap_or(Duration::ZERO)
+            .max(self.full_window)
+    }
+
+    /// Normalized `(full_window_ms, sorted_tiers_ms, max_age_ms)` where each tier is
+    /// `(tier_max_age_ms, tier_interval_ms)` sorted by strictly increasing `tier_max_age_ms`
+    /// with all `tier_max_age_ms > full_window_ms`.
+    pub(crate) fn normalized_ms(&self) -> (u64, Vec<(u64, u64)>, u64) {
+        let to_ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let full_ms = to_ms(self.full_window);
+        let mut tiers: Vec<(u64, u64)> = self
+            .tiers
+            .iter()
+            .map(|t| (to_ms(t.max_age), to_ms(t.interval)))
+            .filter(|&(max_age, _)| max_age > full_ms)
+            .collect();
+        tiers.sort_unstable();
+        tiers.dedup_by_key(|t| t.0);
+        let max_age_ms = tiers.last().map_or(full_ms, |&(m, _)| m);
+        (full_ms, tiers, max_age_ms)
+    }
+}
+
+/// History retention policy applied by [`crate::KvistStore::vacuum`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HistoryPolicy {
+    /// Keep all reachable history forever (still reclaims unreachable deleted branches).
+    #[default]
+    KeepAll,
+    /// Flat retention window: keep every reachable commit within this age.
+    Window(Duration),
+    /// Tiered recovery-point retention: full resolution for recent commits, progressively
+    /// coarser recovery points for older commits.
+    Tiered(TieredRetention),
+}
+
+/// Returns `true` when a commit message represents a DDL / schema-change commit.
+pub fn is_ddl_message(message: &str) -> bool {
+    let trimmed = message.trim_start();
+    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("DDL:") {
+        return true;
+    }
+    let Some(first) = trimmed.split_ascii_whitespace().next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("CREATE")
+        || first.eq_ignore_ascii_case("ALTER")
+        || first.eq_ignore_ascii_case("DROP")
+        || first.eq_ignore_ascii_case("TRUNCATE")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CommitId(pub u64);
@@ -280,6 +413,35 @@ impl DagState {
         live
     }
 
+    /// Return all commits reachable from live branches, snapshots, and pinned reader commits,
+    /// following only `undone` edges whose restore commit is newer than `min_restore_ms`.
+    fn reachable_commits_after(
+        &self,
+        pinned: &[CommitId],
+        min_restore_ms: u64,
+    ) -> HashSet<CommitId> {
+        let mut live = self.ancestors(
+            self.branches
+                .values()
+                .map(|b| b.head)
+                .chain(self.snapshots.values().map(|s| s.commit))
+                .chain(pinned.iter().copied()),
+        );
+        // Newest first: what a restore undid can contain older restores.
+        for (restore, head) in self.undone.iter().rev() {
+            if live.contains(restore)
+                && !live.contains(head)
+                && self
+                    .commits
+                    .get(&restore.0)
+                    .is_some_and(|n| n.timestamp_ms > min_restore_ms)
+            {
+                live.extend(self.ancestors([*head]));
+            }
+        }
+        live
+    }
+
     /// Forget history older than `cutoff_ms` and return how many commits were dropped.
     ///
     /// Kept are: all commits since the cutoff, every branch head, snapshot and pinned commit, the
@@ -287,12 +449,16 @@ impl DagState {
     /// last group keeps [`Self::find_lca`] exact: a dropped commit always has one parent and one
     /// child, so whatever descends from it also descends from that child.
     pub fn prune_history(&mut self, cutoff_ms: u64, pinned: &[CommitId]) -> usize {
-        let before = self.commits.len();
         // Exclude commits that no live branch, snapshot, or pinned reader can reach so deleted
         // branches reclaim space immediately instead of waiting for retention expiry (and a
         // damaged page in unreachable history never blocks GC).
-        let reachable = self.reachable_commits(pinned);
-        let undone_before_reachable = self.undone.keys().filter(|r| reachable.contains(r)).count();
+        let reachable_before = self.reachable_commits(pinned);
+        let undone_before_reachable = self
+            .undone
+            .keys()
+            .filter(|r| reachable_before.contains(r))
+            .count();
+        let reachable = self.reachable_commits_after(pinned, cutoff_ms);
         let mut keep: HashSet<CommitId> = self
             .commits
             .values()
@@ -303,21 +469,210 @@ impl DagState {
             .chain(pinned.iter().copied())
             .collect();
 
-        // `commit_at(branch, cutoff_ms)` for every branch. Lineages overlap; walk each part once.
+        self.keep_cutoff_anchors(cutoff_ms, &mut keep);
+        self.prune_to_keep(cutoff_ms, &reachable_before, undone_before_reachable, &keep)
+    }
+
+    /// Thin history according to a [`TieredRetention`] policy at `now_ms` and return how many
+    /// commits were dropped.
+    ///
+    /// Always preserves:
+    /// - Every live branch head, named snapshot, and pinned reader commit
+    /// - `commit_at(branch, oldest_cutoff_ms)` for every branch (retaining the retention edge)
+    /// - Every reachable commit inside `policy.full_window`
+    /// - Every reachable DDL commit within the retention window when `policy.preserve_ddl` is set
+    /// - Live restore (`undone`) endpoints within the retention window
+    /// - The latest commit in each time bucket along every branch lineage for each tier
+    /// - Fork and merge LCA points (via the linear-stretch collapse invariant)
+    pub fn prune_history_tiered(
+        &mut self,
+        now_ms: u64,
+        policy: &TieredRetention,
+        pinned: &[CommitId],
+    ) -> usize {
+        let (full_window_ms, tiers, max_age_ms) = policy.normalized_ms();
+        let oldest_cutoff_ms = now_ms.saturating_sub(max_age_ms);
+        let full_cutoff_ms = now_ms.saturating_sub(full_window_ms);
+
+        let reachable_before = self.reachable_commits(pinned);
+        let undone_before_reachable = self
+            .undone
+            .keys()
+            .filter(|r| reachable_before.contains(r))
+            .count();
+        let reachable = self.reachable_commits_after(pinned, oldest_cutoff_ms);
+
+        let mut keep: HashSet<CommitId> = self
+            .commits
+            .values()
+            .filter(|c| c.timestamp_ms >= full_cutoff_ms && reachable.contains(&c.id))
+            .map(|c| c.id)
+            .chain(self.branches.values().map(|b| b.head))
+            .chain(self.snapshots.values().map(|s| s.commit))
+            .chain(pinned.iter().copied())
+            .collect();
+
+        if policy.preserve_ddl {
+            for c in self.commits.values() {
+                if c.timestamp_ms >= oldest_cutoff_ms
+                    && reachable.contains(&c.id)
+                    && is_ddl_message(&c.message)
+                {
+                    keep.insert(c.id);
+                }
+            }
+        }
+
+        // Keep live restore edges within the retention window so time travel across a restore
+        // never silently breaks when the restore and its pre-restore head share a tier bucket.
+        for (&restore, &head) in &self.undone {
+            if reachable.contains(&restore)
+                && self
+                    .commits
+                    .get(&restore.0)
+                    .is_some_and(|n| n.timestamp_ms > oldest_cutoff_ms)
+            {
+                keep.insert(restore);
+                if reachable.contains(&head) {
+                    keep.insert(head);
+                }
+            }
+        }
+
+        // Keep `commit_at(branch, oldest_cutoff_ms)` for every branch.
+        self.keep_cutoff_anchors(oldest_cutoff_ms, &mut keep);
+
+        // Tier bucketing: along each branch lineage, keep the latest commit in each tier bucket.
+        // When timestamps along `previous` are monotonic (the normal case), deduplicate shared
+        // ancestry across branches via `visited_clean` so many branches sharing a long history
+        // stay O(unique commits) under `dag.write()`.
+        if !tiers.is_empty() {
+            let is_monotonic = self.commits.values().all(|c| {
+                self.previous(c)
+                    .and_then(|p| self.commits.get(&p.0))
+                    .is_none_or(|parent| parent.timestamp_ms <= c.timestamp_ms)
+            });
+            let mut visited_clean: HashSet<CommitId> = HashSet::new();
+            for b in self.branches.values() {
+                let mut buckets: HashMap<(usize, u64), (u64, CommitId)> = HashMap::new();
+                let mut cur = Some(b.head);
+                while let Some(node) = cur.and_then(|c| self.commits.get(&c.0)) {
+                    if node.timestamp_ms <= oldest_cutoff_ms {
+                        break;
+                    }
+                    if is_monotonic && visited_clean.contains(&node.id) {
+                        break;
+                    }
+                    if node.timestamp_ms < full_cutoff_ms {
+                        let age_ms = now_ms.saturating_sub(node.timestamp_ms);
+                        let tier_idx =
+                            tiers.partition_point(|&(tier_max_age_ms, _)| age_ms > tier_max_age_ms);
+                        if let Some(&(_, interval_ms)) = tiers.get(tier_idx) {
+                            let Some(bucket) = node.timestamp_ms.checked_div(interval_ms) else {
+                                keep.insert(node.id);
+                                if is_monotonic {
+                                    visited_clean.insert(node.id);
+                                }
+                                cur = self.previous(node);
+                                continue;
+                            };
+                            let key = (tier_idx, bucket);
+                            let candidate = (node.timestamp_ms, node.id);
+                            let is_new_bucket = !buckets.contains_key(&key);
+                            buckets
+                                .entry(key)
+                                .and_modify(|best| {
+                                    if candidate > *best {
+                                        *best = candidate;
+                                    }
+                                })
+                                .or_insert(candidate);
+                            if is_monotonic && is_new_bucket {
+                                visited_clean.insert(node.id);
+                            }
+                        }
+                    }
+                    cur = self.previous(node);
+                }
+                keep.extend(buckets.values().map(|&(_, id)| id));
+            }
+        }
+
+        self.prune_to_keep(
+            oldest_cutoff_ms,
+            &reachable_before,
+            undone_before_reachable,
+            &keep,
+        )
+    }
+
+    /// Earliest wall-clock `future_now > now_ms` at which any surviving commit or `undone` edge
+    /// could cross a tier or retention boundary under `policy` (assuming no new commits).
+    pub(crate) fn next_tiered_expiry_ms(&self, now_ms: u64, policy: &TieredRetention) -> u64 {
+        let (full_window_ms, tiers, max_age_ms) = policy.normalized_ms();
+        let mut next = u64::MAX;
+        let mut consider = |t: u64| {
+            if t > now_ms && t < next {
+                next = t;
+            }
+        };
+        for c in self.commits.values() {
+            let ts = c.timestamp_ms;
+            consider(ts.saturating_add(full_window_ms).saturating_add(1));
+            for &(tier_max_age_ms, _) in &tiers {
+                consider(ts.saturating_add(tier_max_age_ms).saturating_add(1));
+            }
+            // Branch anchors (`ts <= oldest_cutoff_ms`) and `undone` edges (`ts > oldest_cutoff_ms`)
+            // flip at `ts + max_age_ms`.
+            consider(ts.saturating_add(max_age_ms));
+            consider(ts.saturating_add(max_age_ms).saturating_add(1));
+        }
+        next
+    }
+
+    /// Insert `commit_at(branch, cutoff_ms)` for every branch into `keep`.
+    fn keep_cutoff_anchors(&self, cutoff_ms: u64, keep: &mut HashSet<CommitId>) {
         let mut walked = HashSet::new();
         for b in self.branches.values() {
             let mut cur = Some(b.head);
+            let mut last = None;
+            let mut hit_walked = false;
             while let Some(node) = cur.and_then(|c| self.commits.get(&c.0)) {
                 if !walked.insert(node.id) {
+                    hit_walked = true;
                     break;
                 }
+                last = Some(node.id);
                 if node.timestamp_ms <= cutoff_ms {
-                    keep.insert(node.id);
                     break;
                 }
                 cur = self.previous(node);
             }
+            if !hit_walked && let Some(anchor) = last {
+                keep.insert(anchor);
+            }
         }
+    }
+
+    /// Retain `keep` (plus ancestors needed for LCA/merge validity), collapse linear stretches of
+    /// non-kept commits, prune expired `undone` edges, and advance `history_floor_ms` when
+    /// reachable history before `oldest_cutoff_ms` was pruned.
+    fn prune_to_keep(
+        &mut self,
+        oldest_cutoff_ms: u64,
+        reachable: &HashSet<CommitId>,
+        undone_before_reachable: usize,
+        keep: &HashSet<CommitId>,
+    ) -> usize {
+        let before = self.commits.len();
+        let reachable_before_cutoff = reachable
+            .iter()
+            .filter(|id| {
+                self.commits
+                    .get(&id.0)
+                    .is_some_and(|c| c.timestamp_ms < oldest_cutoff_ms)
+            })
+            .count();
 
         let live = self.ancestors(keep.iter().copied());
         self.commits.retain(|id, _| live.contains(&CommitId(*id)));
@@ -365,14 +720,22 @@ impl DagState {
         let commits = &self.commits;
         self.undone.retain(|restore, head| {
             let node = commits.get(&restore.0);
-            node.is_some_and(|n| n.timestamp_ms > cutoff_ms) && commits.contains_key(&head.0)
+            node.is_some_and(|n| n.timestamp_ms > oldest_cutoff_ms) && commits.contains_key(&head.0)
         });
 
+        let kept_before_cutoff = self
+            .commits
+            .values()
+            .filter(|c| c.timestamp_ms < oldest_cutoff_ms)
+            .count();
         let removed = before - self.commits.len();
-        // Only advance `history_floor_ms` when reachable history (or a reachable `undone` edge)
-        // was pruned, not when only unreachable deleted-branch commits were removed.
-        if self.commits.len() < reachable.len() || self.undone.len() < undone_before_reachable {
-            self.history_floor_ms = self.history_floor_ms.max(cutoff_ms);
+        // Only advance `history_floor_ms` when reachable history older than `oldest_cutoff_ms`
+        // (or a reachable `undone` edge) was pruned, not when only unreachable deleted-branch
+        // commits or in-window thinned commits were removed.
+        if kept_before_cutoff < reachable_before_cutoff
+            || self.undone.len() < undone_before_reachable
+        {
+            self.history_floor_ms = self.history_floor_ms.max(oldest_cutoff_ms);
         }
         removed
     }
@@ -947,5 +1310,555 @@ mod tests {
         assert_eq!(removed, 0);
         assert!(dag.undone.is_empty());
         assert_eq!(dag.history_floor_ms, 300);
+    }
+
+    #[test]
+    fn tiered_retention_for_window_scales_cleanly() {
+        let min = Duration::from_secs(60);
+        let hour = Duration::from_secs(3600);
+        let day = Duration::from_secs(24 * 3600);
+
+        let zero = TieredRetention::for_window(Duration::ZERO);
+        assert_eq!(zero.full_window, Duration::ZERO);
+        assert!(zero.tiers.is_empty());
+        assert_eq!(zero.max_age(), Duration::ZERO);
+
+        let short = TieredRetention::for_window(Duration::from_secs(120));
+        assert_eq!(short.full_window, Duration::from_secs(120));
+        assert!(short.tiers.is_empty());
+        assert_eq!(short.max_age(), Duration::from_secs(120));
+
+        let mid = TieredRetention::for_window(6 * hour);
+        assert_eq!(mid.full_window, 5 * min);
+        assert_eq!(mid.tiers.len(), 1);
+        assert_eq!(mid.tiers[0].max_age, 6 * hour);
+        assert_eq!(mid.tiers[0].interval, min);
+        assert_eq!(mid.max_age(), 6 * hour);
+
+        let def = TieredRetention::default_pitr();
+        assert_eq!(def.full_window, 5 * min);
+        assert_eq!(def.tiers.len(), 2);
+        assert_eq!(
+            def.tiers[0],
+            RetentionTier {
+                max_age: day,
+                interval: min
+            }
+        );
+        assert_eq!(
+            def.tiers[1],
+            RetentionTier {
+                max_age: 7 * day,
+                interval: hour,
+            }
+        );
+        assert!(def.preserve_ddl);
+        assert_eq!(def.max_age(), 7 * day);
+
+        // Unsorted and duplicate tiers normalize deterministically, keeping the finest interval.
+        let messy = TieredRetention {
+            full_window: 5 * min,
+            tiers: vec![
+                RetentionTier {
+                    max_age: 7 * day,
+                    interval: hour,
+                },
+                RetentionTier {
+                    max_age: 2 * min,
+                    interval: Duration::from_secs(10),
+                },
+                RetentionTier {
+                    max_age: day,
+                    interval: 5 * min,
+                },
+                RetentionTier {
+                    max_age: day,
+                    interval: min,
+                },
+            ],
+            preserve_ddl: true,
+        };
+        let (full_ms, tiers, max_ms) = messy.normalized_ms();
+        assert_eq!(full_ms, 5 * 60_000);
+        assert_eq!(
+            tiers,
+            vec![(24 * 3_600_000, 60_000), (7 * 24 * 3_600_000, 3_600_000)]
+        );
+        assert_eq!(max_ms, 7 * 24 * 3_600_000);
+    }
+
+    #[test]
+    fn is_ddl_message_identifies_schema_changes() {
+        for ddl in [
+            "CREATE TABLE public.orders",
+            "ALTER TABLE orders",
+            "ALTER TYPE",
+            "DROP INDEX idx_orders",
+            "DROP SEQUENCE",
+            "TRUNCATE TABLE",
+            "DDL: custom migration",
+            "  create view v",
+        ] {
+            assert!(is_ddl_message(ddl), "expected DDL: {ddl}");
+        }
+        for non_ddl in [
+            "",
+            "INSERT",
+            "INSERT INTO orders",
+            "UPDATE",
+            "DELETE FROM orders",
+            "COMMIT",
+            "initial commit",
+            "restore main",
+            "reset main",
+            "merge dev into main",
+            "sequences",
+        ] {
+            assert!(!is_ddl_message(non_ddl), "expected non-DDL: {non_ddl}");
+        }
+    }
+
+    #[test]
+    fn prune_history_tiered_exact_thinning_and_preservations() {
+        const SEC: u64 = 1_000;
+        const MIN: u64 = 60 * SEC;
+        const HOUR: u64 = 60 * MIN;
+        const DAY: u64 = 24 * HOUR;
+
+        // Place `now_ms` at an exact hour boundary 10 days after epoch base.
+        let base = 1_700_000_000_000u64 - (1_700_000_000_000u64 % HOUR);
+        let now_ms = base + 10 * DAY;
+        let mut dag = DagState::initial(base);
+        let add = |dag: &mut DagState, head: &mut CommitId, ts: u64, msg: &str| {
+            let id = dag.add_commit(Some(*head), None, 0, ts, msg.to_string());
+            *head = id;
+            id
+        };
+        let mut head = CommitId(1);
+
+        // 1. Days 0..8 (10d ago .. 2d ago): 1 commit per hour (192 commits).
+        let mut snapshot_commit = CommitId(1);
+        let mut pinned_commit = CommitId(1);
+        let mut feat_fork = CommitId(1);
+        for h in 1..=(8 * 24) {
+            let ts = base + h * HOUR;
+            let id = add(&mut dag, &mut head, ts, "INSERT");
+            if h == 24 {
+                // 9 days old -> pinned reader
+                pinned_commit = id;
+            }
+            if h == 48 {
+                // 8 days old -> named snapshot
+                snapshot_commit = id;
+            }
+            if h == 7 * 24 {
+                // 3 days old -> branch fork LCA
+                feat_fork = id;
+            }
+        }
+
+        // Insert a DDL commit inside the 1h tier (2 days + 15 min ago, mid-bucket).
+        let ddl_ts = now_ms - 2 * DAY + 15 * MIN;
+        let ddl_commit = add(&mut dag, &mut head, ddl_ts, "CREATE TABLE public.audit_log");
+
+        // 2. Last 48 hours (48h ago .. 10m ago): 1 commit per minute.
+        let mut restore_target = CommitId(1);
+        let mut restore_id = CommitId(1);
+        let mut restore_undone = CommitId(1);
+        for m in 1..(48 * 60 - 10) {
+            let ts = (now_ms - 48 * HOUR) + m * MIN;
+            if ts <= ddl_ts {
+                continue;
+            }
+            let id = add(&mut dag, &mut head, ts, "UPDATE");
+            if m == 35 * 60 {
+                restore_target = id;
+            }
+            if m == 36 * 60 {
+                // 12 hours ago: restore `main` back to `restore_target`.
+                dag.branches.get_mut("main").unwrap().head = id;
+                restore_undone = id;
+                restore_id = dag
+                    .add_restore("main", restore_target, ts + 500, "restore main".into())
+                    .unwrap();
+                head = restore_id;
+            }
+        }
+
+        // 3. Last 10 minutes: 1 commit per second (600 commits).
+        for s in 1..=600 {
+            let ts = (now_ms - 10 * MIN) + s * SEC;
+            add(&mut dag, &mut head, ts, "INSERT");
+        }
+        let main_head = head;
+        dag.branches.get_mut("main").unwrap().head = main_head;
+
+        // Add snapshot, secondary branch `feat` with its own commits in the 1h tier, and an
+        // unreachable deleted-branch commit inside `full_window`.
+        dag.snapshots.insert(
+            "old_snap".into(),
+            SnapshotInfo {
+                name: "old_snap".into(),
+                commit: snapshot_commit,
+                created_at_ms: base + 48 * HOUR,
+            },
+        );
+        let feat_c1 = dag.add_commit(
+            Some(feat_fork),
+            None,
+            0,
+            now_ms - 2 * DAY + 5 * MIN,
+            "INSERT".into(),
+        );
+        let feat_c2 = dag.add_commit(
+            Some(feat_c1),
+            None,
+            0,
+            now_ms - 2 * DAY + 40 * MIN,
+            "INSERT".into(),
+        );
+        let feat_head = dag.add_commit(Some(feat_c2), None, 0, now_ms - 30 * HOUR, "INSERT".into());
+        dag.branches.insert(
+            "feat".into(),
+            BranchInfo {
+                name: "feat".into(),
+                head: feat_head,
+                created_at_ms: now_ms - 3 * DAY,
+                id: 2,
+                catalog: CatalogVersion::default(),
+            },
+        );
+        let unreachable_recent =
+            dag.add_commit(Some(main_head), None, 0, now_ms - 10 * SEC, "INSERT".into());
+
+        let policy = TieredRetention::default_pitr();
+        let oldest_cutoff = now_ms - 7 * DAY;
+        let expected_anchor = dag.commit_at("main", oldest_cutoff).unwrap();
+        let lca_before = dag.find_lca(main_head, feat_head).unwrap();
+        assert_eq!(lca_before, feat_fork);
+
+        let before_count = dag.commits.len();
+        let removed = dag.prune_history_tiered(now_ms, &policy, &[pinned_commit]);
+        assert!(
+            removed > 1_500,
+            "expected heavy thinning, removed {removed} of {before_count}"
+        );
+
+        // Must immediately drop unreachable commits even inside `full_window`.
+        assert!(!dag.commits.contains_key(&unreachable_recent.0));
+
+        // Always-kept invariants:
+        assert!(dag.commits.contains_key(&main_head.0));
+        assert!(dag.commits.contains_key(&feat_head.0));
+        assert!(dag.commits.contains_key(&snapshot_commit.0));
+        assert!(dag.commits.contains_key(&pinned_commit.0));
+        assert!(dag.commits.contains_key(&feat_fork.0));
+        assert!(dag.commits.contains_key(&ddl_commit.0));
+        assert!(dag.commits.contains_key(&restore_id.0));
+        assert!(dag.commits.contains_key(&restore_undone.0));
+        assert!(dag.commits.contains_key(&expected_anchor.0));
+        assert_eq!(
+            dag.commit_at("main", oldest_cutoff).unwrap(),
+            expected_anchor
+        );
+        assert_eq!(dag.find_lca(main_head, feat_head).unwrap(), lca_before);
+        assert_eq!(dag.history_floor_ms, oldest_cutoff);
+
+        // Verify per-zone commit counts on `main`:
+        let main_ts: Vec<u64> = dag
+            .commits
+            .values()
+            .filter(|c| c.id != feat_c2 && c.id != feat_head)
+            .map(|c| c.timestamp_ms)
+            .collect();
+        let full_window_count = main_ts.iter().filter(|&&t| t >= now_ms - 5 * MIN).count();
+        let tier_1m_count = main_ts
+            .iter()
+            .filter(|&&t| t >= now_ms - DAY && t < now_ms - 5 * MIN)
+            .count();
+        let tier_1h_count = main_ts
+            .iter()
+            .filter(|&&t| t >= now_ms - 7 * DAY && t < now_ms - DAY)
+            .count();
+        let expired_count = main_ts.iter().filter(|&&t| t < now_ms - 7 * DAY).count();
+
+        // Full window: all 301 commits from [now - 5m ..= now].
+        assert_eq!(full_window_count, 301);
+        // 1-minute tier (5m .. 24h): ~1,435 minutes (+1 for restore/undone pair).
+        assert!(
+            (1_430..=1_445).contains(&tier_1m_count),
+            "tier_1m_count={tier_1m_count}"
+        );
+        // 1-hour tier (24h .. 7d): 6 * 24 = 144 hours (+DDL + LCA + anchor).
+        assert!(
+            (143..=150).contains(&tier_1h_count),
+            "tier_1h_count={tier_1h_count}"
+        );
+        // Beyond 7d: only snapshot + pinned (anchor is at exact 7d boundary).
+        assert_eq!(expired_count, 2, "only snapshot + pinned should remain >7d");
+
+        // Idempotence: a second run at the same `now_ms` removes 0 commits.
+        assert_eq!(
+            dag.prune_history_tiered(now_ms, &policy, &[pinned_commit]),
+            0
+        );
+
+        // When `preserve_ddl = false`, the mid-bucket DDL commit IS thinned out.
+        let mut no_ddl_policy = policy.clone();
+        no_ddl_policy.preserve_ddl = false;
+        dag.prune_history_tiered(now_ms, &no_ddl_policy, &[pinned_commit]);
+        assert!(!dag.commits.contains_key(&ddl_commit.0));
+    }
+
+    #[test]
+    fn prune_history_tiered_randomized_dag_invariants() {
+        use rand::{Rng, SeedableRng, rngs::StdRng, seq::IteratorRandom};
+
+        for seed in 0..200 {
+            let mut rng = StdRng::seed_from_u64(seed ^ 0x5EED_71E2);
+            let mut dag = DagState::initial(1_000);
+            let mut now_ms = 1_000u64;
+            let mut names = 0u32;
+            let mut snap_n = 0u32;
+
+            for step in 1..rng.random_range(40..220) {
+                let what = format!("seed {seed} step {step}");
+                // Advance time mostly forward (sometimes small steps, sometimes big jumps), with
+                // occasional backwards clock skew.
+                match rng.random_range(0..20) {
+                    0 => now_ms = now_ms.saturating_sub(rng.random_range(1..15)),
+                    1..4 => now_ms += rng.random_range(20..80),
+                    _ => now_ms += rng.random_range(0..6),
+                }
+
+                let any_commit = CommitId(*dag.commits.keys().choose(&mut rng).unwrap());
+                let mut pick = || dag.branches.values().choose(&mut rng).unwrap().clone();
+                let (x, y) = (pick(), pick());
+                let msg = if rng.random_bool(0.08) {
+                    "CREATE TABLE t".to_string()
+                } else {
+                    "INSERT".to_string()
+                };
+
+                let new_head = match rng.random_range(0..100) {
+                    0..45 => Some(dag.add_commit(Some(x.head), None, 0, now_ms, msg)),
+                    45..62 => Some(dag.add_commit(Some(x.head), Some(y.head), 0, now_ms, msg)),
+                    62..66 => {
+                        let restored =
+                            dag.add_restore(&x.name, any_commit, now_ms, "restore".into());
+                        Some(restored.unwrap())
+                    }
+                    66..74 => {
+                        names += 1;
+                        let name = format!("b{names}");
+                        dag.branches.insert(
+                            name.clone(),
+                            BranchInfo {
+                                name,
+                                head: any_commit,
+                                created_at_ms: now_ms,
+                                id: u64::from(names) + 1,
+                                catalog: CatalogVersion::default(),
+                            },
+                        );
+                        None
+                    }
+                    74..78 => {
+                        if x.name != "main" {
+                            dag.branches.remove(&x.name);
+                        }
+                        None
+                    }
+                    78..82 => {
+                        snap_n += 1;
+                        let sname = format!("s{snap_n}");
+                        dag.snapshots.insert(
+                            sname.clone(),
+                            SnapshotInfo {
+                                name: sname,
+                                commit: any_commit,
+                                created_at_ms: now_ms,
+                            },
+                        );
+                        None
+                    }
+                    82..84 => {
+                        if let Some(k) = dag.snapshots.keys().choose(&mut rng).cloned() {
+                            dag.snapshots.remove(&k);
+                        }
+                        None
+                    }
+                    84..96 => {
+                        let policy = TieredRetention {
+                            full_window: Duration::from_millis(rng.random_range(0..=30)),
+                            tiers: vec![
+                                RetentionTier {
+                                    max_age: Duration::from_millis(rng.random_range(10..=120)),
+                                    interval: Duration::from_millis(rng.random_range(5..=25)),
+                                },
+                                RetentionTier {
+                                    max_age: Duration::from_millis(rng.random_range(60..=300)),
+                                    interval: Duration::from_millis(rng.random_range(20..=60)),
+                                },
+                            ],
+                            preserve_ddl: rng.random_bool(0.5),
+                        };
+                        let pinned = vec![any_commit];
+                        let heads: Vec<CommitId> = dag.branches.values().map(|b| b.head).collect();
+                        let bases = |d: &DagState| -> Vec<Option<CommitId>> {
+                            heads
+                                .iter()
+                                .flat_map(|a| heads.iter().map(move |b| (a, b)))
+                                .map(|(a, b)| d.find_lca(*a, *b).ok())
+                                .collect()
+                        };
+                        let lca_before = bases(&dag);
+
+                        dag.prune_history_tiered(now_ms, &policy, &pinned);
+
+                        assert_eq!(lca_before, bases(&dag), "{what}: tiered prune moved LCA");
+                        assert_parents_are_older(&dag, &what);
+
+                        // Every branch head, snapshot, and pinned commit must survive.
+                        for b in dag.branches.values() {
+                            assert!(dag.commits.contains_key(&b.head.0), "{what}: missing head");
+                        }
+                        for s in dag.snapshots.values() {
+                            assert!(
+                                dag.commits.contains_key(&s.commit.0),
+                                "{what}: missing snapshot"
+                            );
+                        }
+                        for p in &pinned {
+                            assert!(dag.commits.contains_key(&p.0), "{what}: missing pinned");
+                        }
+                        // No dangling parent or undone links.
+                        for c in dag.commits.values() {
+                            if let Some(p) = c.parent {
+                                assert!(dag.commits.contains_key(&p.0), "{what}: dangling parent");
+                            }
+                            if let Some(p2) = c.second_parent {
+                                assert!(
+                                    dag.commits.contains_key(&p2.0),
+                                    "{what}: dangling second_parent"
+                                );
+                            }
+                        }
+                        for (r, h) in &dag.undone {
+                            assert!(
+                                dag.commits.contains_key(&r.0) && dag.commits.contains_key(&h.0),
+                                "{what}: dangling undone"
+                            );
+                        }
+
+                        // Idempotence at the same `now_ms`.
+                        let undone_len = dag.undone.len();
+                        let second = dag.prune_history_tiered(now_ms, &policy, &pinned);
+                        assert_eq!(second, 0, "{what}: not idempotent");
+                        assert_eq!(
+                            dag.undone.len(),
+                            undone_len,
+                            "{what}: undone not idempotent"
+                        );
+
+                        // Soundness of `next_tiered_expiry_ms`: advancing to any time strictly
+                        // before `next_expiry` must remove 0 commits and 0 undone edges!
+                        let next_expiry = dag.next_tiered_expiry_ms(now_ms, &policy);
+                        if next_expiry > now_ms + 1 && next_expiry < u64::MAX {
+                            let probe = next_expiry - 1;
+                            let mut cloned = dag.clone();
+                            let probe_removed =
+                                cloned.prune_history_tiered(probe, &policy, &pinned);
+                            assert_eq!(
+                                probe_removed, 0,
+                                "{what}: next_tiered_expiry_ms={next_expiry} unsound at {probe} (now={now_ms})"
+                            );
+                            assert_eq!(
+                                cloned.undone.len(),
+                                dag.undone.len(),
+                                "{what}: undone dropped before next_tiered_expiry_ms={next_expiry} at {probe}"
+                            );
+                        }
+                        None
+                    }
+                    _ => {
+                        dag = DagState::decode(&dag.encode()).unwrap();
+                        None
+                    }
+                };
+                if let Some(head) = new_head {
+                    dag.branches.get_mut(&x.name).unwrap().head = head;
+                }
+                assert_parents_are_older(&dag, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn prune_history_tiered_deduplicated_multi_branch_matches_exact_buckets() {
+        const SEC: u64 = 1_000;
+        const MIN: u64 = 60 * SEC;
+
+        let base = 1_700_000_000_000u64 - (1_700_000_000_000u64 % MIN);
+        let mut dag = DagState::initial(base);
+        let mut head = CommitId(1);
+        // 60 minutes of shared monotonic history (4 commits per minute = 240 commits).
+        let mut fork_mid_bucket = CommitId(1);
+        for m in 0..60u64 {
+            for q in 0..4u64 {
+                let ts = base + m * MIN + q * 15 * SEC;
+                head = dag.add_commit(Some(head), None, 0, ts, "INSERT".into());
+                if m == 20 && q == 1 {
+                    fork_mid_bucket = head;
+                }
+            }
+        }
+        dag.branches.get_mut("main").unwrap().head = head;
+
+        // Fork 60 preview branches from both the shared tip and a mid-bucket commit.
+        for i in 0..60u64 {
+            let parent = if i % 2 == 0 { head } else { fork_mid_bucket };
+            let b_head = dag.add_commit(
+                Some(parent),
+                None,
+                0,
+                base + 60 * MIN + i * SEC,
+                "INSERT".into(),
+            );
+            let name = format!("preview_{i:02}");
+            dag.branches.insert(
+                name.clone(),
+                BranchInfo {
+                    name,
+                    head: b_head,
+                    created_at_ms: base + 60 * MIN,
+                    id: i + 2,
+                    catalog: CatalogVersion::default(),
+                },
+            );
+        }
+
+        let now_ms = base + 90 * MIN;
+        let policy = TieredRetention {
+            full_window: Duration::from_secs(5 * 60),
+            tiers: vec![RetentionTier {
+                max_age: Duration::from_secs(24 * 3600),
+                interval: Duration::from_secs(60),
+            }],
+            preserve_ddl: true,
+        };
+
+        let removed = dag.prune_history_tiered(now_ms, &policy, &[]);
+        assert!(
+            removed >= 170,
+            "expected shared linear history thinned: {removed}"
+        );
+        // Fork point + all 61 branch heads + 1 winner per minute on shared prefix survive.
+        assert!(dag.commits.contains_key(&fork_mid_bucket.0));
+        for b in dag.branches.values() {
+            assert!(dag.commits.contains_key(&b.head.0));
+        }
+        // Idempotent on second call.
+        assert_eq!(dag.prune_history_tiered(now_ms, &policy, &[]), 0);
     }
 }

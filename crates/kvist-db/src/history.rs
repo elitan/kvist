@@ -132,6 +132,7 @@ struct Timeline {
     /// The next older commit, or `None` if there is none.
     next: Option<CommitNode>,
     floor_ms: u64,
+    prune_epoch: u64,
 }
 
 /// One look at a branch.
@@ -141,6 +142,7 @@ struct Walk<'a> {
     /// Changes with every reset and restore of the branch, and with changes to its schema.
     version: u64,
     floor_ms: u64,
+    prune_epoch: u64,
     /// Commits that were walked to answer one question, in this look and the ones before.
     walked: &'a Cell<usize>,
     /// How far `walked` may go in this look.
@@ -171,6 +173,7 @@ impl<'a> Walk<'a> {
             branch: store.branch_info(name)?,
             version,
             floor_ms: floor_ms(store),
+            prune_epoch: store.history_prune_epoch(),
             walked,
             turn: walked.get() + TURN,
         })
@@ -231,12 +234,22 @@ impl<'a> Walk<'a> {
 impl Timeline {
     /// Take in what happened on the branch since the last time.
     fn sync(&mut self, walk: &Walk<'_>) -> Walked<()> {
+        if self.prune_epoch != walk.prune_epoch {
+            *self = Self {
+                floor_ms: walk.floor_ms,
+                prune_epoch: walk.prune_epoch,
+                next: Some(walk.store.commit_node(walk.branch.head)?),
+                ..Self::default()
+            };
+            return Ok(());
+        }
         if self.floor_ms != walk.floor_ms {
             self.prune(walk)?;
         }
         let known = self.points.back().map(|p| p.id);
         let mut fresh = Self {
             floor_ms: walk.floor_ms,
+            prune_epoch: walk.prune_epoch,
             next: Some(walk.store.commit_node(walk.branch.head)?),
             ..Self::default()
         };
@@ -475,7 +488,9 @@ impl BranchHistory {
                 )) => {
                     failures += 1;
                     // Pruned since the walk began. If not, what is known is wrong.
-                    if timeline.floor_ms == floor_ms(&self.store) {
+                    if timeline.floor_ms == floor_ms(&self.store)
+                        && timeline.prune_epoch == self.store.history_prune_epoch()
+                    {
                         *timeline = Timeline::default();
                     }
                 }

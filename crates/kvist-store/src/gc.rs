@@ -9,19 +9,24 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use crate::btree::linked_pages;
 use crate::cache::{FxHashMap, PageCache};
-use crate::dag::CommitId;
+use crate::dag::{CommitId, TieredRetention};
 use crate::error::{Result, StoreError};
 use crate::io::StorageIo;
 use crate::page::PageId;
 
 /// Which commits to forget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Prune {
     Nothing,
     /// Those that no branch, snapshot or reader can reach.
     Unreachable,
     /// Those before this time. See [`crate::dag::DagState::prune_history`].
     Before(u64),
+    /// Tiered recovery-point thinning at `now_ms`. See [`crate::dag::DagState::prune_history_tiered`].
+    Tiered {
+        now_ms: u64,
+        policy: TieredRetention,
+    },
 }
 
 /// The state after the last time that commits were pruned.
@@ -32,15 +37,32 @@ pub(crate) struct Pruned {
     /// Commits that may only have been kept because someone was reading them.
     pub pinned: Vec<CommitId>,
     /// For [`Prune::Before`]: the time of the oldest commit that was too young.
+    /// For [`Prune::Tiered`]: the earliest wall-clock `now_ms` at which any surviving commit
+    /// could cross a tier or retention boundary.
     pub next_expiry_ms: u64,
 }
 
 impl Pruned {
     /// Whether pruning again is sure to remove nothing.
-    fn covers(&self, how: Prune, lsn: u64, pinned: &FxHashMap<CommitId, usize>) -> bool {
-        let same_or_less = match (self.how, how) {
-            (Prune::Unreachable | Prune::Before(_), Prune::Unreachable) => true,
-            (Prune::Before(last), Prune::Before(now)) => now <= last || now < self.next_expiry_ms,
+    fn covers(&self, how: &Prune, lsn: u64, pinned: &FxHashMap<CommitId, usize>) -> bool {
+        let same_or_less = match (&self.how, how) {
+            (Prune::Unreachable | Prune::Before(_) | Prune::Tiered { .. }, Prune::Unreachable) => {
+                true
+            }
+            (Prune::Before(last), Prune::Before(now)) => {
+                *now <= *last || *now < self.next_expiry_ms
+            }
+            (
+                Prune::Tiered {
+                    now_ms: last_now,
+                    policy: last_policy,
+                },
+                Prune::Tiered { now_ms, policy },
+            ) => {
+                last_policy == policy
+                    && (*now_ms == *last_now
+                        || (*now_ms > *last_now && *now_ms < self.next_expiry_ms))
+            }
             _ => false,
         };
         same_or_less && self.lsn == lsn && self.pinned.iter().all(|c| pinned.contains_key(c))
@@ -60,8 +82,8 @@ pub(crate) struct GcState {
 }
 
 impl GcState {
-    pub fn can_skip(&self, how: Prune, lsn: u64, pinned: &FxHashMap<CommitId, usize>) -> bool {
-        how == Prune::Nothing
+    pub fn can_skip(&self, how: &Prune, lsn: u64, pinned: &FxHashMap<CommitId, usize>) -> bool {
+        *how == Prune::Nothing
             || (self.pruned.as_ref()).is_some_and(|last| last.covers(how, lsn, pinned))
     }
 }

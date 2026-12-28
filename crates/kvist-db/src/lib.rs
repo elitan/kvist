@@ -32,8 +32,8 @@ pub use kvist_sql::{
     Session, SqlError, SqlResult, TableDiff, Value,
 };
 pub use kvist_store::{
-    BranchInfo, CommitId, DiffEntry, PAGE_SIZE, SnapshotInfo, StoreConfig, StoreError,
-    share_part_of_memory,
+    BranchInfo, CommitId, DiffEntry, HistoryPolicy, PAGE_SIZE, RetentionTier, SnapshotInfo,
+    StoreConfig, StoreError, TieredRetention, share_part_of_memory,
 };
 pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};
 pub use kvist_wire::{Drain, redact_sql, server_runtime};

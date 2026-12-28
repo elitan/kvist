@@ -327,3 +327,26 @@ fn a_batch_of_objects_that_fails_leaves_nothing_incomplete() {
     }
     assert_eq!((files("a"), files("b")), (1, 2));
 }
+
+#[tokio::test]
+async fn manager_maintain_history_uses_tiered_policy_and_cadence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = KvistDbManager::new(dir.path()).unwrap();
+    mgr.create_root_branch(P, "main").await.unwrap();
+    let store = mgr.get_or_open_store(P).unwrap();
+
+    let retention = Duration::from_secs(7 * 24 * 3600);
+    let first = mgr.maintain_history(P, retention).unwrap();
+    assert!(first.is_some(), "first maintain_history call should vacuum");
+    assert_eq!(
+        store.history_policy(),
+        kvist_db::HistoryPolicy::Tiered(kvist_db::TieredRetention::for_window(retention))
+    );
+
+    // Immediately calling again within the 5-minute interval and < 10,000 new commits skips.
+    let second = mgr.maintain_history(P, retention).unwrap();
+    assert!(
+        second.is_none(),
+        "second immediate maintain_history call should skip"
+    );
+}

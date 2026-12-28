@@ -22,7 +22,8 @@ use crate::btree::{
 use crate::cache::{CacheBudget, FxHashMap, PageCache};
 use crate::checkpoint::{ChainStart, Checkpointer, MetaWriter};
 use crate::dag::{
-    BranchInfo, CatalogVersion, CommitId, CommitNode, DagState, MergeStrategy, SnapshotInfo,
+    BranchInfo, CatalogVersion, CommitId, CommitNode, DagState, HistoryPolicy, MergeStrategy,
+    SnapshotInfo,
 };
 use crate::error::{Result, StoreError};
 use crate::flush::Flusher;
@@ -83,13 +84,32 @@ pub struct StoreConfig {
     /// How far back time travel reaches after a [`KvistStore::vacuum`]. `None` keeps all
     /// reachable history forever while still reclaiming deleted unreachable branches.
     /// Snapshots and branch heads are always kept.
+    ///
+    /// Ignored when [`Self::history_policy`] is `Some`.
     pub history_retention: Option<Duration>,
+    /// Optional rich history retention policy (e.g. [`HistoryPolicy::Tiered`]). When `Some`,
+    /// takes precedence over [`Self::history_retention`].
+    pub history_policy: Option<HistoryPolicy>,
     #[doc(hidden)]
     pub online_checkpoint: OnlineCheckpoint,
     /// Run an automatic checkpoint after this many [`WriteState::replay_steps`], or later if the
     /// history is long. Not a setting: tests make it lower.
     #[doc(hidden)]
     pub max_replay_steps: u64,
+}
+
+impl StoreConfig {
+    /// Resolve the active [`HistoryPolicy`] from [`Self::history_policy`] and
+    /// [`Self::history_retention`].
+    pub fn effective_history_policy(&self) -> HistoryPolicy {
+        if let Some(policy) = &self.history_policy {
+            policy.clone()
+        } else if let Some(duration) = self.history_retention {
+            HistoryPolicy::Window(duration)
+        } else {
+            HistoryPolicy::KeepAll
+        }
+    }
 }
 
 impl Default for StoreConfig {
@@ -100,6 +120,7 @@ impl Default for StoreConfig {
             auto_checkpoint_wal_bytes: 128 * 1024 * 1024, // 128 MB WAL auto-checkpoint
             background_checkpoints: true,
             history_retention: None,
+            history_policy: None,
             online_checkpoint: OnlineCheckpoint::default(),
             max_replay_steps: 100_000, // About a second
         }
@@ -120,6 +141,10 @@ pub struct StoreStats {
     pub wal_bytes: u64,
     pub wal_lsn: u64,
     pub checkpoint_generation: u64,
+    /// Earliest timestamp (ms) that time travel can reach after pruning.
+    pub history_floor_ms: u64,
+    /// Active history retention / thinning policy.
+    pub history_policy: HistoryPolicy,
     /// Checkpoints that wrote the commit history without locking out writers.
     #[doc(hidden)]
     pub online_checkpoints: u64,
@@ -151,10 +176,8 @@ pub struct PageAudit {
 /// does not raise it: dirty pages can't be dropped, and the next sync has to write all of them.
 const MAX_DIRTY_PAGES: usize = 65_536;
 
-fn retention_ms(keep: Option<Duration>) -> u64 {
-    keep.map_or(u64::MAX, |d| {
-        u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-    })
+fn duration_ms(keep: Duration) -> u64 {
+    u64::try_from(keep.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Pages get allocated before they are written, but never by far this many.
@@ -671,8 +694,11 @@ struct StoreCore {
     /// `write_state`.
     checkpoint_lock: Mutex<()>,
     online_checkpoints: AtomicU64,
-    /// [`StoreConfig::history_retention`] in milliseconds; `u64::MAX` keeps everything.
-    history_retention_ms: AtomicU64,
+    /// Active history retention / thinning policy applied by [`KvistStore::vacuum`].
+    history_policy: RwLock<HistoryPolicy>,
+    /// Incremented whenever tiered thinning drops commits or `undone` edges, so cached branch
+    /// timelines refresh cleanly even when `history_floor_ms` did not move.
+    history_prune_epoch: AtomicU64,
     /// Serialized write/checkpoint coordinator.
     write_state: Mutex<WriteState>,
     /// Lock-free cached B+Tree root PageId for `"main"` (1ns Acquire read, zero RwLock contention!).
@@ -1562,14 +1588,16 @@ impl StoreCore {
     ) -> Vec<(u64, PageId)> {
         let pinned: Vec<CommitId> = {
             let pins = self.pinned_readers.lock();
-            if gc.can_skip(prune, lsn, &pins) {
+            if gc.can_skip(&prune, lsn, &pins) {
                 return Vec::new();
             }
             pins.keys().copied().collect()
         };
         let mut dropped = roots(dag);
+        let floor_before = dag.history_floor_ms;
+        let undone_before = dag.undone.len();
         let mut next_expiry_ms = u64::MAX;
-        match prune {
+        match &prune {
             Prune::Nothing => {}
             Prune::Unreachable => {
                 let live = dag.reachable_commits(&pinned);
@@ -1579,13 +1607,23 @@ impl StoreCore {
                     commits.contains_key(&restore.0) && commits.contains_key(&head.0)
                 });
             }
-            Prune::Before(cutoff) => {
+            &Prune::Before(cutoff) => {
                 dag.prune_history(cutoff, &pinned);
                 let times = dag.commits.values().map(|c| c.timestamp_ms);
                 next_expiry_ms = times.filter(|&t| t >= cutoff).min().unwrap_or(u64::MAX);
             }
+            Prune::Tiered { now_ms, policy } => {
+                dag.prune_history_tiered(*now_ms, policy, &pinned);
+                next_expiry_ms = dag.next_tiered_expiry_ms(*now_ms, policy);
+            }
         }
         dropped.retain(|(id, _)| !dag.commits.contains_key(id));
+        if (!dropped.is_empty() || dag.undone.len() != undone_before)
+            && (matches!(prune, Prune::Tiered { .. })
+                || (matches!(prune, Prune::Before(_)) && dag.history_floor_ms == floor_before))
+        {
+            self.history_prune_epoch.fetch_add(1, Ordering::Release);
+        }
         gc.pruned = Some(Pruned {
             how: prune,
             lsn,
@@ -2431,13 +2469,15 @@ impl KvistStore {
             Arc::clone(&data_io),
             cache_pages.min(MAX_DIRTY_PAGES),
         );
+        let history_policy = config.effective_history_policy();
         let core = Arc::new(StoreCore {
             flusher,
             writeback,
             data_io,
             wal_io,
             clock,
-            history_retention_ms: AtomicU64::new(retention_ms(config.history_retention)),
+            history_policy: RwLock::new(history_policy),
+            history_prune_epoch: AtomicU64::new(0),
             config,
             cache,
             dag: RwLock::new(dag),
@@ -3688,18 +3728,48 @@ impl KvistStore {
 
     /// Change [`StoreConfig::history_retention`] on an open store.
     pub fn set_history_retention(&self, keep: Option<Duration>) {
-        self.shared
-            .history_retention_ms
-            .store(retention_ms(keep), Ordering::Relaxed);
+        let policy = match keep {
+            Some(duration) => HistoryPolicy::Window(duration),
+            None => HistoryPolicy::KeepAll,
+        };
+        self.set_history_policy(policy);
     }
 
-    /// Drop history older than the configured retention and make its pages reusable.
+    /// Change the active [`HistoryPolicy`] on an open store.
+    pub fn set_history_policy(&self, policy: HistoryPolicy) {
+        *self.shared.history_policy.write() = policy;
+    }
+
+    /// Return the active [`HistoryPolicy`] of this store.
+    pub fn history_policy(&self) -> HistoryPolicy {
+        self.shared.history_policy.read().clone()
+    }
+
+    /// Total number of commits currently in the DAG (cheap shared lock, never blocks on `write_state`).
+    pub fn total_commit_count(&self) -> usize {
+        self.shared.dag.read().commits.len()
+    }
+
+    /// Monotonic counter bumped whenever tiered thinning drops commits or restore edges.
+    pub fn history_prune_epoch(&self) -> u64 {
+        self.shared.history_prune_epoch.load(Ordering::Acquire)
+    }
+
+    /// Drop history according to the active [`HistoryPolicy`] and make its pages reusable.
     pub fn vacuum(&self) -> Result<VacuumReport> {
-        let keep_ms = self.shared.history_retention_ms.load(Ordering::Relaxed);
-        self.shared.collect_garbage(match keep_ms {
-            u64::MAX => Prune::Unreachable,
-            keep_ms => Prune::Before(self.shared.clock.now_ms().saturating_sub(keep_ms)),
-        })
+        let policy = self.history_policy();
+        let prune = match policy {
+            HistoryPolicy::KeepAll => Prune::Unreachable,
+            HistoryPolicy::Window(keep) => {
+                let keep_ms = duration_ms(keep);
+                Prune::Before(self.shared.clock.now_ms().saturating_sub(keep_ms))
+            }
+            HistoryPolicy::Tiered(tiered) => Prune::Tiered {
+                now_ms: self.shared.clock.now_ms(),
+                policy: tiered,
+            },
+        };
+        self.shared.collect_garbage(prune)
     }
 
     /// Write a checkpoint, if there is anything new, and read it for a backup or a replica.
@@ -3793,10 +3863,16 @@ impl KvistStore {
                 ws.free_pages.len() + ws.freed_meta.len(),
             )
         };
-        let (branches, snapshots, commits) = {
+        let (branches, snapshots, commits, history_floor_ms) = {
             let dag = self.shared.dag.read();
-            (dag.branches.len(), dag.snapshots.len(), dag.commits.len())
+            (
+                dag.branches.len(),
+                dag.snapshots.len(),
+                dag.commits.len(),
+                dag.history_floor_ms,
+            )
         };
+        let history_policy = self.history_policy();
         let (cache_hits, cache_misses, cached_pages) = self.shared.cache.stats();
         StoreStats {
             branches,
@@ -3811,6 +3887,8 @@ impl KvistStore {
             wal_bytes,
             wal_lsn,
             checkpoint_generation,
+            history_floor_ms,
+            history_policy,
             online_checkpoints: self.shared.online_checkpoints.load(Ordering::Relaxed),
         }
     }

@@ -36,7 +36,10 @@ pub use btree::{
     ValueReader,
 };
 pub use cache::{Hit, share_part_of_memory};
-pub use dag::{BranchInfo, CatalogVersion, CommitId, CommitNode, MergeStrategy, SnapshotInfo};
+pub use dag::{
+    BranchInfo, CatalogVersion, CommitId, CommitNode, HistoryPolicy, MergeStrategy, RetentionTier,
+    SnapshotInfo, TieredRetention, is_ddl_message,
+};
 pub use error::{Result, StoreError};
 pub use io::{
     Clock, DirLock, OsFileIo, SimClock, SimFaultConfig, SimFaultStats, SimIo, StorageIo,
