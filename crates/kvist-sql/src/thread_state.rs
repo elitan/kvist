@@ -60,6 +60,7 @@ mod tests {
         "FORCE_FULL_COMMIT_CHECKS",
         "FORCE_OLD_RLS_EVAL",
         "FORCE_PER_KEY_DELETE_RANGE",
+        "FORCE_UPDATE_ALL_INDEXES",
         "FOUND",
         "GROUPED",
         "HASHED",
