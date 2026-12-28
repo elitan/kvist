@@ -2,7 +2,7 @@
 
 use super::parallel_filter::needs_table_check;
 use super::*;
-use crate::key_lookup::{KnownRows, estimate_cost};
+use crate::key_lookup::{KnownRows, estimate_cost, has_single_unique_lookup};
 
 /// Up to which cost looking up rows of a table of this size is faster than reading it on all cores.
 pub(super) fn max_lookup_cost(rows: u64) -> u64 {
@@ -84,7 +84,19 @@ impl Session {
                 let bound = (condition.as_ref().filter(|_| use_outer))
                     .map(|c| bind_outer_refs(c, &table, Some(qual), &early.outer, &reads));
                 let bound = bound.as_ref().or(condition.as_ref());
-                let max_cost = max_lookup_cost(self.rough_rows(&table)?);
+                let single_unique = bound.is_some_and(|c| {
+                    has_single_unique_lookup(
+                        &table,
+                        Some(qual),
+                        c,
+                        &RowEnv::empty(params, &self.branch),
+                    )
+                });
+                let max_cost = if single_unique {
+                    FEW_LOOKUPS
+                } else {
+                    max_lookup_cost(self.rough_rows(&table)?)
+                };
                 let plan = match self.plan_early_scan(&table, qual, bound, params, max_cost, &[]) {
                     Ok(plan) => {
                         // Each way to read the table notes itself what it uses the values for.

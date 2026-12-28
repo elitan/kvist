@@ -810,10 +810,33 @@ impl Session {
         types: Vec<Option<DataType>>,
         check: impl Fn(&Session) -> SqlResult<()>,
     ) -> SqlResult<(QueryResult, Option<(RowStream, ClientWait)>)> {
+        *self.param_types.get_mut() = types;
+        self.execute_in_parts_inner(stmt, params, None, check)
+    }
+
+    /// [`Self::execute_in_parts`] reusing a per-prepared-statement [`StatementCheckCache`].
+    pub fn execute_in_parts_cached(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        types: &[Option<DataType>],
+        cache: &StatementCheckCache,
+        check: impl Fn(&Session) -> SqlResult<()>,
+    ) -> SqlResult<(QueryResult, Option<(RowStream, ClientWait)>)> {
+        self.set_param_types(types);
+        self.execute_in_parts_inner(stmt, params, Some(cache), check)
+    }
+
+    fn execute_in_parts_inner(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        check_cache: Option<&StatementCheckCache>,
+        check: impl Fn(&Session) -> SqlResult<()>,
+    ) -> SqlResult<(QueryResult, Option<(RowStream, ClientWait)>)> {
         self.check_not_aborted()?;
         // Before the statement, so that no cancel gets lost between two parts.
         let running = self.wait_for_client()?;
-        *self.param_types.get_mut() = types;
         self.channel_actions.clear();
         let (first, rest) = self.run_statement(|s| {
             s.check_tables(&check)?;
@@ -822,7 +845,7 @@ impl Session {
                 return Err(SqlError::internal("only a query can be read in parts"));
             };
             s.read_first_part(query, params, |s, offer| {
-                s.execute_offering(stmt, params, offer)
+                s.execute_offering(stmt, params, offer, check_cache)
             })
         })?;
         Ok((first, rest.map(|rest| (rest, running))))

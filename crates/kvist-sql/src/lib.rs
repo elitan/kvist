@@ -73,7 +73,7 @@ pub use diff::{
 pub use error::{ErrorFields, SqlError, SqlResult};
 pub use executor::{
     ChannelAction, CompiledFor, CopyIn, CopyOut, JOIN_MEMORY, PART_BYTES, PkUpdate, QueryResult,
-    RowLockWait, RowStream, Session,
+    RowLockWait, RowStream, Session, StatementCheckCache,
 };
 pub use interrupt::{
     BranchTier, ClientWait, Interrupt, QueuedWaitGuard, SESSION_TERMINATED, SessionLimits,

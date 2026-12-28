@@ -166,7 +166,7 @@ impl Session {
         left: &[Relation],
         conjuncts: &[&Expr],
         (names, types): (&Bindings, &[DataType]),
-        max_rows: u64,
+        mut max_rows: impl FnMut() -> SqlResult<u64>,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Vec<(usize, Relation)>> {
@@ -180,7 +180,7 @@ impl Session {
                 continue;
             };
             let (left_names, left_types, rows) = &left[a.0];
-            if column_of(a.1, left_names).is_some() || rows.len() as u64 > max_rows {
+            if column_of(a.1, left_names).is_some() || rows.len() as u64 > max_rows()? {
                 continue;
             }
             // How the side is computed can depend on the type of the other one.

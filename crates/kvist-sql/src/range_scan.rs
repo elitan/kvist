@@ -594,4 +594,204 @@ mod tests {
             assert_eq!(view.1.get(), estimates, "{sql}");
         }
     }
+
+    #[test]
+    fn unique_non_null_point_lookups_skip_rough_size_but_nulls_partial_and_deferrable_do_not() {
+        let io = || Arc::new(SimIo::new());
+        let config = StoreConfig::default();
+        let store = KvistStore::open_with_io(io(), io(), Arc::new(SystemClock), config).unwrap();
+        let mut s = Session::new(store.clone(), "main");
+        s.execute_sql(
+            "CREATE TABLE u (
+                 a INT,
+                 b INT,
+                 email TEXT,
+                 u1 INT,
+                 u2 INT,
+                 p_code TEXT,
+                 d_code TEXT,
+                 active BOOLEAN,
+                 grp INT,
+                 PRIMARY KEY (a, b),
+                 CONSTRAINT u_d_code UNIQUE (d_code) DEFERRABLE
+             );
+             CREATE UNIQUE INDEX u_email_uniq ON u (email);
+             CREATE UNIQUE INDEX u_comp_uniq ON u (u1, u2);
+             CREATE UNIQUE INDEX u_partial_uniq ON u (p_code) WHERE active;
+             CREATE INDEX u_grp_idx ON u (grp);
+             INSERT INTO u
+             SELECT i, i,
+                    CASE WHEN i <= 200 THEN NULL ELSE 'user_' || i || '.invalid.test' END,
+                    i % 50,
+                    CASE WHEN i <= 200 THEN NULL ELSE i END,
+                    'p_' || i,
+                    'd_' || i,
+                    true,
+                    i % 10
+             FROM generate_series(1, 1000) i;",
+        )
+        .unwrap();
+        let snapshot = store.read_branch("main").unwrap();
+        let table = load_table(&snapshot, "u").unwrap().unwrap();
+
+        let count_estimates = |sql: &str| -> u32 {
+            let Statement::Query(query) = parse_one(sql).unwrap() else {
+                panic!("{sql}");
+            };
+            let SetExpr::Select(select) = &query.body else {
+                panic!("{sql}");
+            };
+            let view = Estimates(&snapshot, Default::default());
+            let planning = Planning {
+                view: &view,
+                env: &RowEnv::empty(&[], "main"),
+                interrupt: &Default::default(),
+                max_lookup_cost: u64::MAX,
+                known_rows: &[],
+            };
+            let filter = select.where_clause.as_ref();
+            let plan =
+                plan_table_scan(&planning, &table, None, filter, &query.order_by, None).unwrap();
+            // Also verify `estimate_cost` (called by `plan_early_scan`) does not probe rough_size.
+            let _ = crate::key_lookup::estimate_cost(&planning, &table, &plan, false).unwrap();
+            view.1.get()
+        };
+
+        // Full non-NULL equality on PK, composite PK, single unique index, composite unique index,
+        // and small PK IN list must skip `kv_rough_size`.
+        for sql in [
+            "SELECT * FROM u WHERE a = 10 AND b = 10",
+            "SELECT * FROM u WHERE email = 'user_500.invalid.test'",
+            "SELECT * FROM u WHERE u1 = 5 AND u2 = 505",
+            "SELECT * FROM u WHERE (a, b) IN ((1, 1), (2, 2), (3, 3))",
+        ] {
+            assert_eq!(count_estimates(sql), 0, "expected 0 rough_size for: {sql}");
+        }
+
+        // NULL keys in unique indexes can match many rows and MUST NOT skip `kv_rough_size`.
+        // Partial unique, deferrable unique, composite unique prefix, and non-unique indexes
+        // MUST also keep running `kv_rough_size`.
+        for sql in [
+            "SELECT * FROM u WHERE email IS NULL",
+            "SELECT * FROM u WHERE u1 = 1 AND u2 IS NULL",
+            "SELECT * FROM u WHERE p_code = 'p_500' AND active",
+            "SELECT * FROM u WHERE d_code = 'd_500'",
+            "SELECT * FROM u WHERE u1 = 5",
+            "SELECT * FROM u WHERE grp = 7",
+        ] {
+            assert!(
+                count_estimates(sql) > 0,
+                "expected >0 rough_size for: {sql}"
+            );
+        }
+
+        // Verify NULL unique index queries return all 200 matching rows.
+        let null_rows = s
+            .execute_sql("SELECT count(*) FROM u WHERE email IS NULL")
+            .unwrap();
+        assert_eq!(null_rows[0].rows, vec![vec![crate::Value::Int64(200)]]);
+        let comp_null_rows = s
+            .execute_sql("SELECT count(*) FROM u WHERE u1 = 1 AND u2 IS NULL")
+            .unwrap();
+        assert_eq!(comp_null_rows[0].rows, vec![vec![crate::Value::Int64(4)]]);
+    }
+
+    #[test]
+    fn has_single_unique_lookup_never_evaluates_volatile_or_writing_functions() {
+        let io = || Arc::new(SimIo::new());
+        let config = StoreConfig::default();
+        let store = KvistStore::open_with_io(io(), io(), Arc::new(SystemClock), config).unwrap();
+        let mut s = Session::new(store.clone(), "main");
+        s.execute_sql(
+            "CREATE SEQUENCE seq_probe START 1;
+             CREATE TABLE log_calls (id SERIAL PRIMARY KEY);
+             CREATE TABLE a (id INT PRIMARY KEY, v INT);
+             CREATE TABLE b (id INT PRIMARY KEY, a_id INT);
+             INSERT INTO a VALUES (1, 10), (2, 20), (3, 30);
+             INSERT INTO b VALUES (1, 1), (2, 2), (3, 3);
+             CREATE FUNCTION f_with_insert() RETURNS INT LANGUAGE SQL AS $$
+                 INSERT INTO log_calls DEFAULT VALUES;
+                 SELECT 2;
+             $$;",
+        )
+        .unwrap();
+
+        // `Predicates::of` only collects `is_const_or_param`, so `has_single_unique_lookup`
+        // must return false without evaluating `nextval` or `f_with_insert`.
+        let snapshot = store.read_branch("main").unwrap();
+        let table_a = load_table(&snapshot, "a").unwrap().unwrap();
+        for sql in [
+            "SELECT * FROM a WHERE id = nextval('seq_probe')",
+            "SELECT * FROM a WHERE id = f_with_insert()",
+        ] {
+            let Statement::Query(Query {
+                body: SetExpr::Select(sel),
+                ..
+            }) = parse_one(sql).unwrap()
+            else {
+                panic!("{sql}");
+            };
+            let filter = sel.where_clause.unwrap();
+            assert!(
+                !crate::key_lookup::has_single_unique_lookup(
+                    &table_a,
+                    None,
+                    &filter,
+                    &RowEnv::empty(&[], "main"),
+                ),
+                "volatile expression must not match has_single_unique_lookup: {sql}"
+            );
+        }
+
+        // Compare execution counts in a JOIN (which runs `scan_first_table` ->
+        // `has_single_unique_lookup`) against a single-table scan (which does not).
+        s.execute_sql("SELECT a.id FROM a WHERE a.id = nextval('seq_probe')")
+            .unwrap();
+        let seq_after_single = s
+            .execute_sql("SELECT currval('seq_probe')")
+            .unwrap()
+            .pop()
+            .unwrap()
+            .rows[0][0]
+            .clone();
+
+        s.execute_sql("ALTER SEQUENCE seq_probe RESTART WITH 1")
+            .unwrap();
+        s.execute_sql(
+            "SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id WHERE a.id = nextval('seq_probe')",
+        )
+        .unwrap();
+        let seq_after_join = s
+            .execute_sql("SELECT currval('seq_probe')")
+            .unwrap()
+            .pop()
+            .unwrap()
+            .rows[0][0]
+            .clone();
+        assert_eq!(seq_after_join, seq_after_single);
+
+        s.execute_sql("SELECT a.id FROM a WHERE a.id = f_with_insert()")
+            .unwrap();
+        let calls_after_single = s
+            .execute_sql("SELECT count(*) FROM log_calls")
+            .unwrap()
+            .pop()
+            .unwrap()
+            .rows[0][0]
+            .clone();
+
+        s.execute_sql("DELETE FROM log_calls").unwrap();
+        s.execute_sql(
+            "SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id WHERE a.id = f_with_insert()",
+        )
+        .unwrap();
+        let calls_after_join = s
+            .execute_sql("SELECT count(*) FROM log_calls")
+            .unwrap()
+            .pop()
+            .unwrap()
+            .rows[0][0]
+            .clone();
+        assert_eq!(calls_after_join, calls_after_single);
+    }
 }

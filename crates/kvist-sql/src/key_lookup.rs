@@ -286,10 +286,16 @@ pub fn find_key_lookup(
     find(true)
 }
 
+/// Encoded keys for one column, and whether any came from `IS NULL`.
+struct EncodedValues {
+    keys: Vec<Vec<u8>>,
+    has_null: bool,
+}
+
 /// The values of the next column of a key.
 enum Next<'a> {
     /// All of these for each key.
-    List(&'a [Vec<u8>]),
+    List(&'a EncodedValues),
     /// Those in the known rows that start with the key, see [`next_in_rows`].
     Rows(Vec<(usize, Vec<KeyRows<'a>>)>),
 }
@@ -331,16 +337,26 @@ fn cheapest_key(
     known_rows: &[&KnownRows],
     candidates: &[Candidate<'_>],
     other: &ScanPlan,
-    values: &mut HashMap<usize, Option<Vec<Vec<u8>>>>,
+    values: &mut HashMap<usize, Option<EncodedValues>>,
     count_all: bool,
 ) -> SqlResult<Option<KeyLookup>> {
     let is_scan = matches!(other, ScanPlan::SeqScan { .. });
-    // If this fails, `other` reports why.
-    let mut limit = estimate_cost(planning, schema, other, count_all).unwrap_or(0);
-    if is_scan {
-        limit = limit.max(FEW_LOOKUPS);
-    }
-    let limit = limit.min(planning.max_lookup_cost);
+    let floor = FEW_LOOKUPS.min(planning.max_lookup_cost);
+    // Defer `estimate_cost(other)`: a single-key full PK / unique non-partial non-deferrable
+    // non-NULL lookup (or a small `SeqScan` replacement within `floor`) needs no rough-size probe.
+    let cached_limit = std::cell::Cell::new(None::<u64>);
+    let get_limit = || -> u64 {
+        if let Some(limit) = cached_limit.get() {
+            return limit;
+        }
+        let mut limit = estimate_cost(planning, schema, other, count_all).unwrap_or(0);
+        if is_scan {
+            limit = limit.max(FEW_LOOKUPS);
+        }
+        let limit = limit.min(planning.max_lookup_cost);
+        cached_limit.set(Some(limit));
+        limit
+    };
     let mut best: Option<KeyLookup> = None;
     // Rows first: they give fewer keys than all combinations of their values.
     let ways = known_rows.iter().map(|k| Some(*k)).chain([None]);
@@ -351,36 +367,52 @@ fn cheapest_key(
             continue;
         }
         // Use the first `matched` columns, if that is cheaper than what is known so far.
-        let mut consider = |keys: Cow<'_, [KeyRows<'_, Vec<u8>>]>, matched: usize| {
-            let max = best.as_ref().map_or(Some(limit), |b| b.cost.checked_sub(1));
-            let key_columns = index.map_or(&schema.primary_key, |i| &i.columns);
-            let whole_row_key = index.is_none() && matched == key_columns.len();
-            if matched > 0
-                && let Some(max) = max
-                && let Some(cost) = lookup_cost(
-                    planning,
-                    &keys,
-                    index.is_none(),
-                    whole_row_key,
-                    max,
-                    count_all,
-                )?
-            {
-                best = Some(KeyLookup {
-                    table: schema.name.clone(),
-                    index: index.map(|i| (i.name.clone(), i.id)),
-                    columns: (cols[..matched].iter())
-                        .map(|&c| schema.columns[c].name.clone())
-                        .collect(),
-                    keys: (keys.into_owned().into_iter())
-                        .map(|(key, _)| key)
-                        .collect(),
-                    whole_row_key,
-                    cost,
-                });
-            }
-            Ok::<_, SqlError>(())
-        };
+        let mut consider =
+            |keys: Cow<'_, [KeyRows<'_, Vec<u8>>]>, matched: usize, has_null: bool| {
+                let key_columns = index.map_or(&schema.primary_key, |i| &i.columns);
+                let whole_row_key = index.is_none() && matched == key_columns.len();
+                let unique_non_null = !has_null
+                    && index.is_some_and(|i| {
+                        i.is_unique_key() && !i.deferrable && matched == i.columns.len()
+                    });
+                let at_most_one_row = whole_row_key || unique_non_null;
+                let per_key = if index.is_none() { 1u64 } else { 2u64 };
+                let max = match &best {
+                    Some(b) => b.cost.checked_sub(1),
+                    None if at_most_one_row
+                        && (keys.len() == 1 && per_key <= floor
+                            || is_scan && (keys.len() as u64).saturating_mul(per_key) <= floor) =>
+                    {
+                        Some(floor)
+                    }
+                    None => Some(get_limit()),
+                };
+                if matched > 0
+                    && let Some(max) = max
+                    && let Some(cost) = lookup_cost(
+                        planning,
+                        &keys,
+                        index.is_none(),
+                        at_most_one_row,
+                        max,
+                        count_all,
+                    )?
+                {
+                    best = Some(KeyLookup {
+                        table: schema.name.clone(),
+                        index: index.map(|i| (i.name.clone(), i.id)),
+                        columns: (cols[..matched].iter())
+                            .map(|&c| schema.columns[c].name.clone())
+                            .collect(),
+                        keys: (keys.into_owned().into_iter())
+                            .map(|(key, _)| key)
+                            .collect(),
+                        whole_row_key,
+                        cost,
+                    });
+                }
+                Ok::<_, SqlError>(())
+            };
         // The known rows in the order of the key, so that those that start with the same values are
         // next to each other.
         let places: Vec<usize> = cols.iter().filter_map(|&c| place(c)).collect();
@@ -397,6 +429,7 @@ fn cheapest_key(
         // Each key, and which of `rows` start with it.
         let mut keys = vec![(start, 0..rows.len())];
         let mut matched = 0;
+        let mut has_null = false;
         for &col in cols {
             let list = match conditions.get(&col) {
                 None => None,
@@ -408,26 +441,30 @@ fn cheapest_key(
                         for c in conditions {
                             lists.extend(encoded_values(c, dt, planning)?);
                         }
-                        e.insert(lists.into_iter().min_by_key(Vec::len)).as_ref()
+                        e.insert(lists.into_iter().min_by_key(|v| (v.keys.len(), v.has_null)))
+                            .as_ref()
                     }
                 },
             };
             let next = match (place(col), list) {
-                (Some(place), list) => {
-                    Next::Rows(next_in_rows(&rows, &keys, place, list.map(Vec::as_slice)))
-                }
-                (None, Some(list)) => Next::List(list.as_slice()),
+                (Some(place), list) => Next::Rows(next_in_rows(
+                    &rows,
+                    &keys,
+                    place,
+                    list.map(|v| v.keys.as_slice()),
+                )),
+                (None, Some(list)) => Next::List(list),
                 (None, None) => break,
             };
             let combinations = match &next {
                 Next::Rows(next) => next.iter().map(|(keys, n)| keys * n.len()).sum(),
-                Next::List(list) => keys.len().saturating_mul(list.len()),
+                Next::List(list) => keys.len().saturating_mul(list.keys.len()),
             };
             if combinations > keys.len() && combinations as u64 > FEW_LOOKUPS {
                 // Reading more rows for each of fewer keys may be cheaper.
-                consider(Cow::Borrowed(&keys), matched)?;
+                consider(Cow::Borrowed(&keys), matched, has_null)?;
                 let max = MAX_COMBINATIONS.max(rows.len());
-                if combinations as u64 > limit || keys.len() > 1 && combinations > max {
+                if combinations as u64 > get_limit() || keys.len() > 1 && combinations > max {
                     keys.clear();
                     matched = 0;
                     break;
@@ -449,8 +486,9 @@ fn cheapest_key(
                     }
                 }
                 Next::List(list) => {
+                    has_null |= list.has_null;
                     for (key, rows) in &keys {
-                        for value in list {
+                        for value in &list.keys {
                             add(key, value, rows)?;
                         }
                     }
@@ -459,7 +497,7 @@ fn cheapest_key(
             keys = longer;
             matched += 1;
         }
-        consider(Cow::Owned(keys), matched)?;
+        consider(Cow::Owned(keys), matched, has_null)?;
         if best.as_ref().is_some_and(|b| b.cost == 0) {
             // No row can match.
             break;
@@ -473,7 +511,7 @@ fn lookup_cost(
     planning: &Planning<'_>,
     keys: &[KeyRows<'_, Vec<u8>>],
     primary_key: bool,
-    whole_row_key: bool,
+    at_most_one_row: bool,
     max: u64,
     count_all: bool,
 ) -> SqlResult<Option<u64>> {
@@ -484,7 +522,7 @@ fn lookup_cost(
         (2, 1)
     };
     let mut cost = keys.len() as u64 * per_key;
-    if !whole_row_key {
+    if !at_most_one_row {
         let mut ahead = ReadAhead::default();
         for (i, (key, _)) in keys.iter().enumerate() {
             if cost > max {
@@ -562,6 +600,15 @@ pub(crate) fn work_of(
             }
             if key.has_other_keys() {
                 all_rows()
+            } else if idx.is_some_and(|i| {
+                i.is_unique_key() && !i.deferrable && 1 + next_keys.len() == i.columns.len()
+            }) && next_keys
+                .iter()
+                .all(|v| !v.is_null() && !v.has_other_keys())
+            {
+                // All columns of a unique, non-partial, non-deferrable B-Tree index are bound by
+                // non-NULL equality, so at most one row can match.
+                return Ok(Work::Lookups(2));
             } else {
                 let prefix = index_scan_prefix(schema.id, *index_id, key, next_keys);
                 (prefix_range(prefix), 1)
@@ -854,7 +901,7 @@ fn encoded_values(
     condition: &Expr,
     dt: &DataType,
     planning: &Planning<'_>,
-) -> SqlResult<Option<Vec<Vec<u8>>>> {
+) -> SqlResult<Option<EncodedValues>> {
     let mut values = Vec::new();
     if constants(condition, dt, planning, &mut values).is_err() {
         // Unless the statement has to stop.
@@ -862,10 +909,14 @@ fn encoded_values(
         return Ok(None);
     }
     let mut keys = BTreeSet::new();
+    let mut has_null = false;
     for v in values {
         planning.interrupt.tick()?;
         let found = match v {
-            Value::Null => Equal::One(v),
+            Value::Null => {
+                has_null = true;
+                Equal::One(v)
+            }
             v => equal_value(v, dt),
         };
         match found {
@@ -878,7 +929,10 @@ fn encoded_values(
             }
         }
     }
-    Ok(Some(keys.into_iter().collect()))
+    Ok(Some(EncodedValues {
+        keys: keys.into_iter().collect(),
+        has_null,
+    }))
 }
 
 enum Equal {
@@ -944,6 +998,45 @@ fn equal_value(v: Value, dt: &DataType) -> Equal {
 pub(crate) fn has_one_key(constant: &Expr, dt: &DataType, env: &RowEnv<'_>) -> bool {
     eval_expr(constant, env)
         .is_ok_and(|v| v.is_null() || !matches!(equal_value(v, dt), Equal::Unknown))
+}
+
+/// True when `filter` binds all columns of the primary key or of a unique, non-partial,
+/// non-deferrable B-Tree index by equality to non-NULL values with a single key encoding each,
+/// so at most one row can match.
+pub(crate) fn has_single_unique_lookup(
+    schema: &TableSchema,
+    alias: Option<&str>,
+    filter: &Expr,
+    env: &RowEnv<'_>,
+) -> bool {
+    let found = crate::planner::Predicates::of(filter, schema, alias);
+    if found.eq.is_empty() {
+        return false;
+    }
+    let is_bound = |col_idx: usize| -> bool {
+        let col = &schema.columns[col_idx];
+        if !has_one_key_per_value(&col.data_type) {
+            return false;
+        }
+        found.eq.iter().any(|(name, expr)| {
+            name.eq_ignore_ascii_case(&col.name)
+                && eval_expr(expr, env).is_ok_and(|v| {
+                    !v.is_null() && matches!(equal_value(v, &col.data_type), Equal::One(_))
+                })
+        })
+    };
+    if schema.has_pk_row_key()
+        && !schema.primary_key.is_empty()
+        && schema.primary_key.iter().all(|&c| is_bound(c))
+    {
+        return true;
+    }
+    schema.indexes.iter().any(|idx| {
+        idx.is_unique_key()
+            && !idx.deferrable
+            && !idx.columns.is_empty()
+            && idx.columns.iter().all(|&c| is_bound(c))
+    })
 }
 
 #[cfg(test)]
