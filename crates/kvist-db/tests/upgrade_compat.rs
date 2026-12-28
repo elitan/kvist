@@ -4703,3 +4703,52 @@ fn v0_1_0_fixture_cli_check_inspect_and_time_travel() {
     let audit = db.store().audit().unwrap();
     assert!(audit.leaked.is_empty(), "leaked pages: {:?}", audit.leaked);
 }
+
+#[test]
+fn check_column_reads_after_add_column_on_old_and_large_rows() {
+    // Old database (numeric-as-float, timestamp-as-timestamptz, fast-insert tag 14, old short rows)
+    // altered with no-rewrite ADD COLUMN.
+    let (_dir, db) = old_database();
+    for table in ["orders", "prices", "merged"] {
+        db.execute(&format!("ALTER TABLE {table} ADD COLUMN added_null INT"))
+            .unwrap();
+        check_column_reads(&db, "main", table);
+        assert_eq!(
+            on(
+                &db,
+                "main",
+                &format!("SELECT count(added_null) FROM {table}")
+            ),
+            "0"
+        );
+    }
+
+    // v0.1.0 fixture (enums, nested composites, arrays, exact numeric, jsonb).
+    let (_dir2, db2) = v0_1_0_database();
+    db2.execute("ALTER TABLE items ADD COLUMN added_null INT")
+        .unwrap();
+    check_column_reads(&db2, "main", "items");
+    assert_eq!(on(&db2, "main", "SELECT count(added_null) FROM items"), "0");
+
+    // Fresh table with large overflow rows and multiple stored row widths after ADD COLUMN.
+    let db = KvistDb::open_in_memory().unwrap();
+    let big = "x".repeat(12_000);
+    db.execute(&format!(
+        "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT, n INT);
+         INSERT INTO docs VALUES (1, '{big}', 10), (2, 'small', 20), (3, '{big}', 30);
+         ALTER TABLE docs ADD COLUMN a INT;
+         UPDATE docs SET a = 7 WHERE id = 2;
+         ALTER TABLE docs ADD COLUMN b TEXT DEFAULT NULL;
+         INSERT INTO docs VALUES (4, '{big}', 40, 8, 'hi');"
+    ))
+    .unwrap();
+    check_column_reads(&db, "main", "docs");
+    check(
+        &db,
+        "main",
+        &[(
+            "SELECT id, length(body), a, b FROM docs ORDER BY id",
+            "1|12000|NULL|NULL 2|5|7|NULL 3|12000|NULL|NULL 4|12000|8|hi",
+        )],
+    );
+}

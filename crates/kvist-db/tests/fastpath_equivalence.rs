@@ -938,3 +938,138 @@ async fn multi_statement_simple_matches_individual_extended_and_binary_params() 
             .await
     );
 }
+
+#[tokio::test]
+async fn fastpath_reads_and_writes_short_rows_after_add_column() {
+    let h_ref = WireHarness::start().await;
+    let h_ext = WireHarness::start().await;
+    let mut c_ref = h_ref.connect().await;
+    let mut c_ext = h_ext.connect().await;
+
+    let setup = "
+        CREATE TABLE pkv (id INT4 PRIMARY KEY, val INT8 NOT NULL);
+        INSERT INTO pkv VALUES (1, 10), (2, 20), (3, 30);
+        ALTER TABLE pkv ADD COLUMN extra INT8;
+        ALTER TABLE pkv ADD COLUMN note TEXT DEFAULT NULL;
+        CREATE TABLE phist (aid INT4 NOT NULL, delta INT8);
+        INSERT INTO phist VALUES (1, 5);
+        ALTER TABLE phist ADD COLUMN extra INT8;
+    ";
+    c_ref.simple(setup).await;
+    c_ext.simple(setup).await;
+
+    let p_id1 = 1i32.to_be_bytes();
+    let p_id2 = 2i32.to_be_bytes();
+    let p_id3 = 3i32.to_be_bytes();
+    let d5 = 5i64.to_be_bytes();
+    let v77 = 77i64.to_be_bytes();
+
+    // 1. Prepared single-col and multi-col PkSelect on short rows (NULL in added columns).
+    let opts = |result_format| ExtOpts {
+        result_format,
+        close_after_execute: false,
+        split_sync: false,
+    };
+    for fmt in [0i16, 1] {
+        let ext_one = c_ext
+            .extended(
+                &format!("sel_one_{fmt}"),
+                "SELECT extra FROM pkv WHERE id = $1",
+                &[23],
+                &[1],
+                &[Some(&p_id1)],
+                opts(fmt),
+            )
+            .await;
+        let ref_one = c_ref
+            .simple_in_tx("SELECT extra FROM pkv WHERE id = 1", false)
+            .await;
+        assert_eq!(ext_one, ref_one);
+
+        let ext_multi = c_ext
+            .extended(
+                &format!("sel_multi_{fmt}"),
+                "SELECT id, val, extra, note FROM pkv WHERE id = $1",
+                &[23],
+                &[1],
+                &[Some(&p_id2)],
+                opts(fmt),
+            )
+            .await;
+        let ref_multi = c_ref
+            .simple_in_tx("SELECT id, val, extra, note FROM pkv WHERE id = 2", false)
+            .await;
+        assert_eq!(ext_multi, ref_multi);
+    }
+
+    // 2. Prepared PkUpdate on an existing column (keeps row short) and on the added column
+    //    (falls back from patch_row_i64 and writes full row), plus KeylessInsert after ADD COLUMN.
+    c_ref
+        .simple_in_tx(
+            "UPDATE pkv SET val = val + 5 WHERE id = 1;
+             UPDATE pkv SET extra = 77 WHERE id = 2;
+             INSERT INTO phist VALUES (2, 5, 77);
+             INSERT INTO phist VALUES (3, 5, NULL);",
+            false,
+        )
+        .await;
+
+    c_ext
+        .extended(
+            "upd_old_col",
+            "UPDATE pkv SET val = val + $1 WHERE id = $2",
+            &[20, 23],
+            &[1, 1],
+            &[Some(&d5), Some(&p_id1)],
+            opts(0),
+        )
+        .await;
+    c_ext
+        .extended(
+            "upd_new_col",
+            "UPDATE pkv SET extra = $1 WHERE id = $2",
+            &[20, 23],
+            &[1, 1],
+            &[Some(&v77), Some(&p_id2)],
+            opts(0),
+        )
+        .await;
+    c_ext
+        .extended(
+            "ins_keyless_1",
+            "INSERT INTO phist VALUES ($1, $2, $3)",
+            &[23, 20, 20],
+            &[1, 1, 1],
+            &[Some(&p_id2), Some(&d5), Some(&v77)],
+            opts(0),
+        )
+        .await;
+    c_ext
+        .extended(
+            "ins_keyless_2",
+            "INSERT INTO phist VALUES ($1, $2, $3)",
+            &[23, 20, 20],
+            &[1, 1, 1],
+            &[Some(&p_id3), Some(&d5), None],
+            opts(0),
+        )
+        .await;
+
+    // Read updated short row (id=1), updated full row (id=2), untouched short row (id=3).
+    assert_eq!(
+        c_ext
+            .simple("SELECT id, val, extra, note FROM pkv ORDER BY id")
+            .await,
+        c_ref
+            .simple("SELECT id, val, extra, note FROM pkv ORDER BY id")
+            .await
+    );
+    assert_eq!(
+        c_ext
+            .simple("SELECT aid, delta, extra FROM phist ORDER BY aid")
+            .await,
+        c_ref
+            .simple("SELECT aid, delta, extra FROM phist ORDER BY aid")
+            .await
+    );
+}

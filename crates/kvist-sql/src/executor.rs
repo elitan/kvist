@@ -71,6 +71,8 @@ use crate::vectorized::{
     AggState, GroupKey, HashableValue, JoinKeys, joined_row, kinds, vectorized_hash_join_multi,
 };
 
+#[cfg(test)]
+mod add_column_tests;
 mod any_of;
 #[cfg(test)]
 mod catalog_filter_tests;

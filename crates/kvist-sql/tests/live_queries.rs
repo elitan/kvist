@@ -172,7 +172,9 @@ fn write(rng: &mut StdRng) -> String {
             "CREATE VIEW extra AS SELECT id FROM a WHERE k = 1",
             "DROP VIEW extra",
             "ALTER TABLE a ADD COLUMN added INT DEFAULT 7",
+            "ALTER TABLE a ADD COLUMN added_null INT",
             "ALTER TABLE a DROP COLUMN added",
+            "ALTER TABLE a DROP COLUMN added_null",
             "ALTER TABLE b RENAME TO b2",
             "ALTER TABLE b2 RENAME TO b",
             "ALTER TABLE a RENAME COLUMN v TO w",
@@ -184,7 +186,7 @@ fn write(rng: &mut StdRng) -> String {
             "TRUNCATE c",
             "CREATE OR REPLACE VIEW va AS SELECT a.id, b.n FROM a JOIN b ON b.a_id = a.id",
             "CREATE OR REPLACE VIEW va AS SELECT a.id, b.n FROM a LEFT JOIN b ON b.a_id = a.id",
-        ][rng.random_range(0..17)]
+        ][rng.random_range(0..19)]
         .to_string(),
     }
 }
@@ -460,4 +462,28 @@ fn a_filter_on_the_second_table_is_enough_to_know_what_to_read() {
         assert!(reads.keys < 50, "{write}: {reads:?}");
         shown = now;
     }
+}
+
+/// Catalog-only `ADD COLUMN` writes no row keys, but live queries on the table still re-run
+/// because the catalog key is in their read set.
+#[test]
+fn add_column_without_rewrite_still_invalidates_live_queries() {
+    let (st, named) = setup();
+    let mut s = sess(&st);
+    let q_star = "SELECT * FROM a WHERE id = 3";
+    let q_idx = "SELECT id, v FROM a WHERE k = 2 ORDER BY id";
+    let before_star = load(&mut s, "star", q_star).0.unwrap();
+    let _before_idx = load(&mut s, "idx", q_idx).0.unwrap();
+    named.lock().unwrap().clear();
+
+    run(&mut s, "ALTER TABLE a ADD COLUMN extra INT");
+    let invalidated = named.lock().unwrap().clone();
+    assert!(invalidated.contains("star"), "SELECT * query must re-run");
+    assert!(invalidated.contains("idx"), "indexed query must re-run");
+
+    let after_star = load(&mut s, "star", q_star).0.unwrap();
+    assert_ne!(
+        before_star, after_star,
+        "SELECT * result now includes extra"
+    );
 }
