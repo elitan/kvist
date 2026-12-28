@@ -72,6 +72,10 @@ impl Exists {
 /// of them. That is still much less work than checking the outer rows.
 const SCANNED_ROWS_PER_STEP: u64 = 20;
 
+/// How often a row of a table counts as a step until it is in the result: when it is read, checked,
+/// and selected.
+const STEPS_PER_FOUND_ROW: u64 = 3;
+
 /// What running a subquery without the outer row may cost before a row needs it.
 #[derive(Clone, Copy)]
 pub(super) struct EarlyCost {
@@ -87,7 +91,8 @@ impl EarlyCost {
     fn steps(self, cost: Option<u64>) -> Option<(u64, u64)> {
         match cost {
             Some(cost) if cost <= self.known => {
-                Some((self.known * SCANNED_ROWS_PER_LOOKUP, u64::MAX))
+                let rows = self.known * SCANNED_ROWS_PER_LOOKUP;
+                Some((rows * STEPS_PER_FOUND_ROW, u64::MAX))
             }
             Some(_) => None,
             None if self.unknown == 0 => None,
@@ -96,9 +101,41 @@ impl EarlyCost {
     }
 }
 
-/// The rows that a subquery found, but for those with a NULL. For each column, whether its keys are
-/// floats.
-type KeySet = (Vec<bool>, Arc<HashSet<GroupKey>>);
+/// The rows that a subquery found, but for those with a NULL.
+pub(super) enum KeySet {
+    /// Of a single column.
+    Values(HashSet<HashableValue>),
+    Rows(HashSet<Vec<HashableValue>>),
+}
+
+impl KeySet {
+    fn new(found: &[Vec<Value>], keys: &[JoinKeys], interrupt: &Interrupt) -> SqlResult<Self> {
+        let mut set = match keys {
+            [_] => Self::Values(HashSet::with_capacity(found.len())),
+            _ => Self::Rows(HashSet::with_capacity(found.len())),
+        };
+        for row in found {
+            interrupt.tick()?;
+            if row.iter().any(Value::is_null) {
+                continue;
+            }
+            match &mut set {
+                Self::Values(set) => set.insert(keys[0].key(&row[0])),
+                Self::Rows(set) => {
+                    set.insert(keys.iter().zip(row).map(|(k, v)| k.key(v)).collect())
+                }
+            };
+        }
+        Ok(set)
+    }
+
+    pub fn contains(&self, mut key: impl Iterator<Item = HashableValue>) -> bool {
+        match self {
+            Self::Values(set) => key.next().is_some_and(|key| set.contains(&key)),
+            Self::Rows(set) => set.contains(&key.collect::<Vec<_>>()),
+        }
+    }
+}
 
 /// An `EXISTS` that is a lookup.
 pub(super) struct HashedExists {
@@ -110,7 +147,8 @@ pub(super) struct HashedExists {
     pub found: Arc<QueryResult>,
     /// The `kinds` of all values in each column of `found`.
     pub kinds: Vec<u32>,
-    sets: Mutex<Vec<KeySet>>,
+    /// With whether the keys of each column are floats.
+    sets: Mutex<Vec<(Vec<bool>, Arc<KeySet>)>>,
 }
 
 /// A subquery taken apart.
@@ -153,28 +191,16 @@ impl HashedExists {
             key.push(keys.key(value));
         }
         let set = self.set(floats, &session.interrupt)?;
-        Ok(Some(set.contains(&GroupKey(key))))
+        Ok(Some(set.contains(key.into_iter())))
     }
 
-    pub fn set(
-        &self,
-        floats: Vec<bool>,
-        interrupt: &Interrupt,
-    ) -> SqlResult<Arc<HashSet<GroupKey>>> {
+    pub fn set(&self, floats: Vec<bool>, interrupt: &Interrupt) -> SqlResult<Arc<KeySet>> {
         let mut sets = self.sets.lock().unwrap();
         if let Some((_, set)) = sets.iter().find(|(known, _)| *known == floats) {
             return Ok(Arc::clone(set));
         }
         let keys: Vec<JoinKeys> = floats.iter().map(|f| JoinKeys::for_hashes(*f)).collect();
-        let mut set = HashSet::new();
-        for row in &self.found.rows {
-            interrupt.tick()?;
-            if !row.iter().any(Value::is_null) {
-                let key = keys.iter().zip(row).map(|(k, v)| k.key(v));
-                set.insert(GroupKey(key.collect()));
-            }
-        }
-        let set = Arc::new(set);
+        let set = Arc::new(KeySet::new(&self.found.rows, &keys, interrupt)?);
         sets.push((floats, Arc::clone(&set)));
         Ok(set)
     }
@@ -409,7 +435,7 @@ impl Session {
         let outer = self.outer_scope.take();
         let index_use = self.index_use.take();
         let found = with_budget(steps, scanned, || {
-            self.exec_query_with_ctes(&parts.query, env.params, ctes)
+            self.for_a_set(|| self.exec_query_with_ctes(&parts.query, env.params, ctes))
         });
         self.index_use.set(index_use);
         self.outer_scope.replace(outer);

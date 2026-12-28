@@ -244,6 +244,41 @@ fn rows_are_locked_as_before() {
 }
 
 /// What a transaction has read decides if it can commit after another one wrote.
+/// A list from a table that is large enough for the threads. The locks get the keys of their rows from
+/// columns that are selected in addition, or without a primary key from `ctid`.
+#[test]
+fn rows_of_a_large_list_are_locked() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(
+        &mut a,
+        "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t SELECT generate_series(1, 2100);
+         CREATE TABLE l (id INT PRIMARY KEY, n INT); INSERT INTO l SELECT g, g FROM generate_series(1, 2500) g;
+         CREATE TABLE no_key (id INT, n INT); INSERT INTO no_key SELECT id, n FROM l",
+    );
+    for (list, unlocked) in [
+        ("SELECT n FROM l", None),
+        ("SELECT id FROM l", None),
+        ("SELECT n FROM l WHERE abs(n) <> 7", Some(7)),
+        ("SELECT n FROM no_key WHERE abs(n) <> 7", Some(7)),
+    ] {
+        // Both lock a row for one transaction alone.
+        for lock in ["UPDATE", "SHARE"] {
+            run(&mut a, "BEGIN");
+            let sql = format!("SELECT count(*) FROM t WHERE id IN ({list} FOR {lock})");
+            let want = 2100 - unlocked.iter().len();
+            assert_eq!(q(&mut a, &sql), want.to_string(), "{sql}");
+            let table = list.split(' ').nth(3).unwrap();
+            for id in [1, 7, 1250, 2500] {
+                let row = format!("SELECT id FROM {table} WHERE id = {id} FOR UPDATE NOWAIT");
+                let is_free = b.execute_sql(&row).is_ok();
+                assert_eq!(is_free, unlocked == Some(id), "{sql}: {id}");
+            }
+            run(&mut a, "ROLLBACK");
+        }
+    }
+}
+
 #[test]
 fn serializable_transactions_depend_on_the_same_rows() {
     let st = store();
@@ -343,6 +378,166 @@ fn errors_stay_the_same() {
 
 /// Wherever a timeout hits: in the subquery, while the set is made, or in the scan. Each of these takes
 /// a good part of the time here.
+/// The threads take the columns out of the rows of a large table. That gives the same values in the
+/// same order as reading the rows first, which `OFFSET 0` does.
+#[test]
+fn lists_from_large_tables_stay_the_same() {
+    let mut s = with_tables();
+    run(
+        &mut s,
+        "CREATE TABLE l (id INT PRIMARY KEY, i INT, n NUMERIC, f FLOAT8, x TEXT, ts TIMESTAMP, a INT[], gone TEXT, j JSONB);
+         INSERT INTO l SELECT id, i, n, f, x, TIMESTAMP '2026-01-01' + id * INTERVAL '1 hour', ARRAY[coalesce(i, 0), id], repeat('x', id % 3), jsonb_build_object('id', id) FROM t;
+         ALTER TABLE l DROP COLUMN gone;
+         ALTER TABLE l ADD COLUMN late INT DEFAULT 7;
+         INSERT INTO l SELECT id + 5000, i, n, f, x, NULL, ARRAY[id, 0], NULL, id FROM t;
+         CREATE TABLE no_key (i INT, x TEXT);
+         INSERT INTO no_key SELECT i, x FROM l;
+         CREATE VIEW v AS SELECT id, i AS renamed, x FROM l WHERE f > 3;
+         CREATE INDEX ON l (i)",
+    );
+    let columns = ["i", "n", "f", "x", "ts", "a", "j", "late", "l.id", "L.X"];
+    let conditions = [
+        "",
+        "WHERE x IS NOT NULL",
+        "WHERE f > 3 AND length(x) = 2",
+        "WHERE late IS NULL",
+        "WHERE i = 7",
+        "WHERE n < 10 AND random() >= 0",
+        "WHERE id < 0",
+        "WHERE 1 / (id - 2000) = 0 OR id = 1",
+    ];
+    // Once with rows that this transaction has written.
+    for step in [
+        "",
+        "BEGIN; UPDATE l SET x = 'new' WHERE id % 50 = 0; DELETE FROM l WHERE id % 70 = 0; INSERT INTO l (id, x, a) VALUES (4000, 'own', '{1,2}')",
+    ] {
+        if !step.is_empty() {
+            run(&mut s, step);
+        }
+        for condition in conditions {
+            // One that fails would end the transaction.
+            if !step.is_empty() && condition.contains('/') {
+                continue;
+            }
+            for column in columns {
+                let list = format!("SELECT {column} FROM l {condition}");
+                let bare = column.to_lowercase().replace("l.", "");
+                let usual = format!("SELECT {bare} FROM (SELECT * FROM l {condition} OFFSET 0) l");
+                let [got, want] = [list, usual].map(|list| {
+                    outcome(
+                        &mut s,
+                        &format!("SELECT ARRAY({list})::text, pg_typeof(ARRAY({list}))::text"),
+                    )
+                });
+                assert_eq!(got, want, "{column} {condition}");
+            }
+        }
+        for (list, usual) in [
+            (
+                "SELECT DISTINCT i FROM l",
+                "SELECT DISTINCT i FROM (SELECT * FROM l OFFSET 0) l",
+            ),
+            (
+                "SELECT DISTINCT ON (i) id FROM l",
+                "SELECT DISTINCT ON (i) id FROM (SELECT * FROM l OFFSET 0) l",
+            ),
+            (
+                "SELECT i FROM l LIMIT 5",
+                "SELECT i FROM (SELECT * FROM l OFFSET 0) l LIMIT 5",
+            ),
+            (
+                "SELECT id FROM l OFFSET 9",
+                "SELECT id FROM (SELECT * FROM l OFFSET 0) l OFFSET 9",
+            ),
+            (
+                "SELECT id FROM l ORDER BY x, id",
+                "SELECT id FROM (SELECT * FROM l OFFSET 0) l ORDER BY x, id",
+            ),
+            (
+                "SELECT max(i) FROM l",
+                "SELECT max(i) FROM (SELECT * FROM l OFFSET 0) l",
+            ),
+            (
+                "SELECT i FROM l UNION SELECT id FROM l",
+                "SELECT i FROM (SELECT * FROM l OFFSET 0) l UNION SELECT id FROM (SELECT * FROM l OFFSET 0) l",
+            ),
+            (
+                "WITH c AS (SELECT x, i FROM l) SELECT i FROM c",
+                "SELECT i FROM (SELECT * FROM l OFFSET 0) l",
+            ),
+            (
+                "SELECT o.i FROM l AS o",
+                "SELECT i FROM (SELECT * FROM l OFFSET 0) l",
+            ),
+            (
+                "SELECT renamed FROM v",
+                "SELECT i FROM (SELECT * FROM l WHERE f > 3 OFFSET 0) l",
+            ),
+            (
+                "SELECT x FROM no_key",
+                "SELECT x FROM (SELECT * FROM no_key OFFSET 0) l",
+            ),
+            (
+                "SELECT i FROM no_key WHERE ctid IS NOT NULL",
+                "SELECT i FROM (SELECT * FROM no_key OFFSET 0) l",
+            ),
+        ] {
+            let [got, want] =
+                [list, usual].map(|list| outcome(&mut s, &format!("SELECT ARRAY({list})::text")));
+            assert_eq!(got, want, "{list}");
+        }
+        for (condition, usual) in [
+            (
+                "i IN (SELECT i FROM l)",
+                "i IN (SELECT i FROM (SELECT * FROM l OFFSET 0) l)",
+            ),
+            (
+                "i NOT IN (SELECT i FROM l)",
+                "i NOT IN (SELECT i FROM (SELECT * FROM l OFFSET 0) l)",
+            ),
+            (
+                "n NOT IN (SELECT f FROM l WHERE f IS NOT NULL)",
+                "n NOT IN (SELECT f FROM (SELECT * FROM l OFFSET 0) l WHERE f IS NOT NULL)",
+            ),
+            (
+                "(x, i) IN (SELECT x, i FROM l WHERE id % 3 = 0)",
+                "(x, i) IN (SELECT x, i FROM (SELECT * FROM l OFFSET 0) l WHERE id % 3 = 0)",
+            ),
+            (
+                "(i, i) IN (SELECT i, i FROM l)",
+                "(i, i) IN (SELECT i, i FROM (SELECT * FROM l OFFSET 0) l)",
+            ),
+            (
+                "i = ANY (ARRAY(SELECT id FROM l))",
+                "i IN (SELECT id FROM (SELECT * FROM l OFFSET 0) l)",
+            ),
+            (
+                "EXISTS (SELECT 1 FROM l WHERE l.id = t.i * 30)",
+                "i * 30 IN (SELECT id FROM (SELECT * FROM l OFFSET 0) l)",
+            ),
+            (
+                "EXISTS (SELECT 1 FROM l WHERE l.f = t.n AND l.x = t.x)",
+                "(n, x) IN (SELECT f, x FROM (SELECT * FROM l OFFSET 0) l)",
+            ),
+            (
+                "NOT EXISTS (SELECT 1 FROM l WHERE l.i = t.b AND l.x > 'b')",
+                "b IS NULL OR b NOT IN (SELECT i FROM (SELECT * FROM l OFFSET 0) l WHERE i IS NOT NULL AND x > 'b')",
+            ),
+        ] {
+            let [got, want] = [condition, usual].map(|c| {
+                outcome(
+                    &mut s,
+                    &format!("SELECT array_agg(id ORDER BY id)::text FROM t WHERE {c}"),
+                )
+            });
+            assert_eq!(got, want, "{condition}");
+        }
+    }
+    run(&mut s, "ROLLBACK");
+    let sql = "SELECT id FROM t WHERE i IN (SELECT i, x FROM l)";
+    assert_eq!(code(&mut s, sql), "42601");
+}
+
 #[test]
 fn it_can_be_stopped_at_any_time() {
     let mut s = with_tables();

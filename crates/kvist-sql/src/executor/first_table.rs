@@ -190,6 +190,15 @@ impl Session {
         res
     }
 
+    /// Call `run` for a query whose result becomes a set. If this only selects columns of a table, all
+    /// cores take them out of the rows. The result is the same as without this.
+    pub(super) fn for_a_set<T>(&self, run: impl FnOnce() -> T) -> T {
+        self.makes_set.set(true);
+        let res = run();
+        self.makes_set.set(false);
+        res
+    }
+
     /// Roughly how many rows `table` has.
     pub(super) fn rough_rows(&self, table: &TableSchema) -> SqlResult<u64> {
         let start = row_prefix(table.id);

@@ -394,7 +394,7 @@ impl Session {
             drop(subqueries);
             // Some fast scans only run without outer rows.
             let outer = self.outer_scope.take();
-            let res = self.run_with_joins(sq, state.joins, env.params, ctes);
+            let res = self.for_a_set(|| self.run_with_joins(sq, state.joins, env.params, ctes));
             self.outer_scope.replace(outer);
             let qr = Arc::new(res?);
             if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {

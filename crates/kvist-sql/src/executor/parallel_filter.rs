@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use super::known_sets::Check;
 use super::levels::for_each_column;
-use super::select::for_each_child;
+use super::select::{column_of, for_each_child};
 use super::stream::{holds, mark_columns};
 use super::*;
 
@@ -86,10 +86,48 @@ const ROWS_PER_CHECK: usize = 256;
 /// it again would cost more than these rows.
 const MORE_AT_THE_END: usize = 4;
 
+/// In a table with fewer rows, reading all of them on one core is as fast, and finding out if one needs
+/// a subquery takes longer than it saves.
+#[cfg(not(test))]
+pub(super) const MIN_ROWS: u64 = 2_000;
+#[cfg(test)]
+pub(super) const MIN_ROWS: u64 = 200;
+
+/// The columns that a query selects.
+pub(super) struct Selected {
+    /// In the order of the query, each of them once.
+    columns: Vec<usize>,
+    /// The same for [`RowDecoder::decode_into_mask`].
+    mask: Vec<bool>,
+    end: usize,
+}
+
+impl Selected {
+    /// `None` if `items` are not just different columns of the table with these `names`.
+    pub fn new(items: &[SelectItem], names: &[(Option<String>, String)]) -> Option<Self> {
+        let mut mask = vec![false; names.len()];
+        let mut columns = Vec::with_capacity(items.len());
+        for item in items {
+            let SelectItem::Expr { expr, .. } = item else {
+                return None;
+            };
+            let column = column_of(expr, names)?;
+            if std::mem::replace(&mut mask[column], true) {
+                return None;
+            }
+            columns.push(column);
+        }
+        let end = columns.iter().max()? + 1;
+        Some(Self { columns, mask, end })
+    }
+}
+
 /// What one thread has found.
 struct Found {
     /// The columns of the last row that the conditions need.
     row: Vec<Value>,
+    /// The [`Selected`] columns of the last row that matched.
+    selected: Vec<Value>,
     rows: KeyedRows,
     /// Rows read, and bytes of those that match, since the last check.
     read: usize,
@@ -156,6 +194,8 @@ pub(super) struct Matching {
     pub rows: KeyedRows,
     /// Were these all conditions?
     pub is_checked: bool,
+    /// The rows only have the [`Selected`] columns, and no keys.
+    pub is_selected: bool,
 }
 
 /// The first conditions of a `WHERE`, up to one that a thread without a session can't check.
@@ -193,12 +233,15 @@ impl Session {
     /// that can match `where_clause`, whose types are resolved. `None` if the usual way has to do it:
     /// it is no condition for this, it failed for a row, or the rows found have clearly more than
     /// `max_bytes`.
+    ///
+    /// If no other condition is left, the threads also take the columns in `select` out of the rows.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn scan_matching(
         &self,
         (table, names, types): Source<'_>,
-        where_clause: &Expr,
+        where_clause: Option<&Expr>,
+        select: Option<&Selected>,
         columns: Option<&Columns<'_>>,
         snapshot: Option<&Arc<ReadSnapshot>>,
         max_bytes: Option<usize>,
@@ -216,6 +259,7 @@ impl Session {
         let Some(check) = check else {
             return Ok(None);
         };
+        let select = select.filter(|_| check.is_complete);
         let decoder = RowDecoder::new(table);
         let start = row_prefix(table.id);
         let end = next_prefix(&start);
@@ -237,11 +281,22 @@ impl Session {
             if !check.holds(&found.row)? {
                 return Ok(());
             }
+            found.bytes += raw.len();
+            if let Some(select) = select {
+                decoder.decode_into_mask(raw, &select.mask, select.end, &mut found.selected)?;
+                let mut row = Vec::with_capacity(select.columns.len());
+                for column in &select.columns {
+                    let value = &mut found.selected[*column];
+                    value.loaded()?;
+                    row.push(std::mem::replace(value, Value::Null));
+                }
+                found.rows.push((Vec::new(), row));
+                return Ok(());
+            }
             let row = match columns {
                 Some(columns) => decoder.decode_columns(raw, columns)?,
                 None => decoder.decode(raw)?,
             };
-            found.bytes += raw.len();
             found.rows.push((key[prefix..].to_vec(), row));
             Ok(())
         };
@@ -251,6 +306,10 @@ impl Session {
             columns,
             || Found {
                 row: row_not_loaded(table.id, table.columns.len()),
+                selected: match select {
+                    Some(_) => row_not_loaded(table.id, table.columns.len()),
+                    None => Vec::new(),
+                },
                 rows: Vec::new(),
                 read: 0,
                 bytes: 0,
@@ -283,6 +342,7 @@ impl Session {
         Ok(Some(Matching {
             rows,
             is_checked: check.is_complete,
+            is_selected: select.is_some(),
         }))
     }
 
@@ -290,13 +350,17 @@ impl Session {
     fn row_check<'a>(
         &'a self,
         (table, names, types): Source<'a>,
-        where_clause: &'a Expr,
+        where_clause: Option<&'a Expr>,
         params: &'a [Value],
         ctes: &CteMap,
         may_have_sets: bool,
     ) -> SqlResult<Option<RowCheck<'a>>> {
         let mut conjuncts = Vec::new();
-        split_and_conjuncts(where_clause, &mut conjuncts);
+        if let Some(where_clause) = where_clause {
+            split_and_conjuncts(where_clause, &mut conjuncts);
+        } else if self.rough_rows(table)? < MIN_ROWS {
+            return Ok(None);
+        }
         let all = conjuncts.len();
         // With an outer row, this would run for each of them.
         let may_have_sets = may_have_sets && self.outer().is_empty();
@@ -307,7 +371,7 @@ impl Session {
                 .map_while(|(_, c)| Check::new(c, names, params, may_have_sets))
                 .collect();
         let conditions = self.with_known_sets(table, conditions, (names, types), params, ctes)?;
-        if conditions.is_empty() {
+        if conditions.is_empty() && all > 0 {
             return Ok(None);
         }
         let mut columns = vec![false; names.len()];
@@ -720,7 +784,7 @@ mod tests {
         ] {
             let sql = format!("SELECT name FROM t WHERE {condition}");
             let (_, found) = run(&mut s, &sql);
-            assert_eq!(found.first(), Some(&want), "{sql}");
+            assert_eq!(found.last(), Some(&want), "{sql}");
         }
         for condition in [
             "random() >= 0 AND name ILIKE '%99'",
