@@ -20,6 +20,53 @@ struct Partition<'a> {
     keys: Vec<Value>,
 }
 
+/// The rows that a select list reads. Each one is freed when the next one is read, so that they do
+/// not fill the memory together with the rows of the result.
+pub(super) struct InputRows {
+    rows: std::vec::IntoIter<Vec<Value>>,
+    /// The values of each window function. They come after the columns of the row.
+    windows: Vec<std::vec::IntoIter<Value>>,
+    current: Vec<Value>,
+}
+
+impl From<Vec<Vec<Value>>> for InputRows {
+    fn from(rows: Vec<Vec<Value>>) -> Self {
+        Self {
+            rows: rows.into_iter(),
+            windows: Vec::new(),
+            current: Vec::new(),
+        }
+    }
+}
+
+impl InputRows {
+    /// `windows` has the values of each window function for all rows.
+    pub(super) fn with_windows(rows: Vec<Vec<Value>>, windows: Vec<Vec<Value>>) -> Self {
+        Self {
+            windows: windows.into_iter().map(Vec::into_iter).collect(),
+            ..rows.into()
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(super) fn next(&mut self) -> Option<&[Value]> {
+        let mut row = self.rows.next()?;
+        if self.windows.is_empty() {
+            self.current = row;
+        } else {
+            // One buffer for all rows, as making each of them larger is slow.
+            self.current.clear();
+            self.current.append(&mut row);
+            let values = self.windows.iter_mut().filter_map(Iterator::next);
+            self.current.extend(values);
+        }
+        Some(&self.current)
+    }
+}
+
 impl Session {
     /// The value of the window function call `call` for each of `rows`.
     pub(super) fn eval_window(

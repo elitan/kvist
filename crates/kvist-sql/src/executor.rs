@@ -190,6 +190,7 @@ use subquery::{IndexUse, OuterReads, Subquery};
 pub(crate) use topk::MAX_TOPK_CAP;
 pub(crate) use trigger_ddl::definition as trigger_definition;
 use triggers::{Event, assigned_columns, is_view};
+use windows::InputRows;
 use writes::{DoUpdate, Upsert, Writes};
 
 /// Results of `WITH` queries by lower-case name.
@@ -4222,7 +4223,7 @@ impl Session {
         if let Some(rows) = writes.returned.take() {
             let items = self.resolve_items(returning, names, types, ctes)?;
             (result.columns, result.rows) =
-                self.project_rows(&items, names, types, &rows, None, params, ctes)?;
+                self.project_rows(&items, names, types, rows.into(), None, params, ctes)?;
         }
         self.flush(writes)?;
         Ok(result)
@@ -7359,7 +7360,7 @@ impl Session {
             &sel.projection,
             &col_bindings,
             &col_types,
-            &rows,
+            rows,
             limit_hint.filter(|_| order_by.is_empty() && !sel.distinct),
             params,
             ctes,
@@ -10379,9 +10380,7 @@ impl Session {
                 other => other.clone(),
             })
             .collect();
-        self.project_items(
-            &items, &ext_names, &ext_types, &ext_rows, None, params, ctes,
-        )
+        self.project_items(&items, &ext_names, &ext_types, ext_rows, None, params, ctes)
     }
 
     /// Aggregation with `GROUPING SETS` / `ROLLUP` / `CUBE` / `GROUP BY ()` / `GROUP BY DISTINCT`
@@ -10889,9 +10888,7 @@ impl Session {
                 other => other.clone(),
             })
             .collect();
-        self.project_items(
-            &items, &ext_names, &ext_types, &ext_rows, None, params, ctes,
-        )
+        self.project_items(&items, &ext_names, &ext_types, ext_rows, None, params, ctes)
     }
 
     /// Compute a select list, with its window functions. With a `limit`, only the first rows.
@@ -10901,7 +10898,7 @@ impl Session {
         items: &[SelectItem],
         col_bindings: &[(Option<String>, String)],
         col_types: &[DataType],
-        rows: &[Vec<Value>],
+        rows: Vec<Vec<Value>>,
         limit: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
@@ -10914,11 +10911,12 @@ impl Session {
             }
         }
         if win_exprs.is_empty() {
+            let rows = rows.into();
             return self.project_rows(items, col_bindings, col_types, rows, limit, params, ctes);
         }
 
         let win_columns = (win_exprs.iter())
-            .map(|w| self.eval_window(w, col_bindings, col_types, rows, params, ctes))
+            .map(|w| self.eval_window(w, col_bindings, col_types, &rows, params, ctes))
             .collect::<SqlResult<Vec<_>>>()?;
 
         // Now project using `__win_<i>` placeholders
@@ -10941,23 +10939,13 @@ impl Session {
                 other => other.clone(),
             })
             .collect();
-        let ext_rows: Vec<Vec<Value>> = rows
-            .iter()
-            .enumerate()
-            .map(|(ri, r)| {
-                let mut er = r.clone();
-                for wc in &win_columns {
-                    er.push(wc[ri].clone());
-                }
-                er
-            })
-            .collect();
+        let ext_rows = InputRows::with_windows(rows, win_columns);
 
         self.project_rows(
             &rewritten_proj,
             &ext_names,
             &ext_types,
-            &ext_rows,
+            ext_rows,
             limit,
             params,
             ctes,
@@ -10970,7 +10958,7 @@ impl Session {
         projection: &[SelectItem],
         col_bindings: &[(Option<String>, String)],
         col_types: &[DataType],
-        rows: &[Vec<Value>],
+        mut rows: InputRows,
         limit: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
@@ -10990,17 +10978,19 @@ impl Session {
         }
 
         let outer = self.outer();
-        let rows = &rows[..rows.len().min(limit.unwrap_or(usize::MAX))];
-        let mut out_rows = Vec::with_capacity(rows.len());
+        let wanted = rows.len().min(limit.unwrap_or(usize::MAX));
+        let mut out_rows = Vec::with_capacity(wanted);
         let counts = has_subquery(projection)
             && projection.iter().all(|item| match item {
                 SelectItem::Expr { expr, .. } => is_exists(expr) || !contains_subquery(expr),
                 _ => true,
             });
-        for (i, r) in rows.iter().enumerate() {
+        while out_rows.len() < wanted
+            && let Some(r) = rows.next()
+        {
             self.interrupt.tick()?;
             if counts {
-                self.set_current_row(i as u64, rows.len() as u64);
+                self.set_current_row(out_rows.len() as u64, wanted as u64);
             }
             let env = RowEnv {
                 col_names: col_bindings,
@@ -11027,7 +11017,7 @@ impl Session {
         &self,
         projection: &[SelectItem],
         calls: &[Expr],
-        (names, types, rows): (&[(Option<String>, String)], &[DataType], &[Vec<Value>]),
+        (names, types, mut rows): (&[(Option<String>, String)], &[DataType], InputRows),
         limit: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
@@ -11053,11 +11043,10 @@ impl Session {
         let outer = self.outer();
         let wanted = limit.unwrap_or(usize::MAX);
         let mut out_rows = Vec::new();
-        for r in rows {
+        while out_rows.len() < wanted
+            && let Some(r) = rows.next()
+        {
             self.interrupt.tick()?;
-            if out_rows.len() >= wanted {
-                break;
-            }
             let env = RowEnv {
                 col_names: names,
                 values: r,
@@ -11071,7 +11060,7 @@ impl Session {
                 .map(|call| Ok(self.eval_srf(call, &env, types, limit, ctes)?.into_iter()))
                 .collect::<SqlResult<Vec<_>>>()?;
             // One copy for all rows that come from this one, which may be large.
-            let mut row = r.clone();
+            let mut row = r.to_vec();
             for _ in 0..lists.iter().map(ExactSizeIterator::len).max().unwrap_or(0) {
                 // Not `tick`: a row can be large, and there can be many of them.
                 self.interrupt.check()?;
