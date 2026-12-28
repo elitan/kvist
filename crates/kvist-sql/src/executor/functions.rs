@@ -18,7 +18,7 @@ use super::select::item_name;
 use super::sequences::parse_object_name;
 use super::*;
 use crate::builtins::is_builtin;
-use crate::composite::{CompositeSchema, RowType, composite_type};
+use crate::composite::{CompositeSchema, RowField, RowType, composite_type};
 use crate::entry_search::{Ids, Names, tables_where};
 use crate::eval::pg_quote_ident;
 use crate::helpers::quote_literal;
@@ -761,7 +761,7 @@ impl Session {
     }
 
     /// The columns of a table or view.
-    fn columns_of_relation(
+    pub(super) fn columns_of_relation(
         &self,
         schema: Option<&str>,
         name: &str,
@@ -1715,6 +1715,10 @@ impl UserFunctions for Session {
         self.find_composite(name).ok()?
     }
 
+    fn row_type_of_name(&self, name: &str) -> Option<RowType> {
+        self.resolve_row_type_by_name(name).ok()?
+    }
+
     fn is_enum(&self, name: &str) -> bool {
         self.find_enum(name).ok().flatten().is_some()
     }
@@ -1914,11 +1918,13 @@ impl Session {
         args: &[Expr],
         types: Vec<Option<DataType>>,
         (alias, col_aliases): (&Option<String>, &[String]),
+        col_defs: &[RowField],
         with_ordinality: bool,
     ) -> SqlResult<Columns> {
         let found = self.find_function(name, &given(args, types))?;
         let table = alias.as_deref().unwrap_or_else(|| base_name(name));
-        let mut columns = self.columns_of_function(&found.function.schema, table)?;
+        let mut columns =
+            self.columns_of_function_with_defs(&found.function.schema, table, col_defs)?;
         if with_ordinality {
             columns.push(ColumnInfo {
                 name: "ordinality".into(),
@@ -1939,6 +1945,15 @@ impl Session {
         function: &FunctionSchema,
         table: &str,
     ) -> SqlResult<Vec<ColumnInfo>> {
+        self.columns_of_function_with_defs(function, table, &[])
+    }
+
+    fn columns_of_function_with_defs(
+        &self,
+        function: &FunctionSchema,
+        table: &str,
+        col_defs: &[RowField],
+    ) -> SqlResult<Vec<ColumnInfo>> {
         let outputs = function.args.iter().filter(|a| a.is_output());
         let column = |(i, arg): (usize, &FunctionArg)| ColumnInfo {
             name: arg
@@ -1950,14 +1965,35 @@ impl Session {
         };
         let outputs: Vec<ColumnInfo> = outputs.enumerate().map(column).collect();
         if !outputs.is_empty() {
+            if !col_defs.is_empty() {
+                return Err(SqlError::syntax(
+                    "a column definition list is only allowed for functions returning \"record\"",
+                ));
+            }
             return Ok(outputs);
         }
         let ty = function.returns.ty();
         if ty.is("record") {
+            if col_defs.is_empty() {
+                return Err(SqlError::syntax(
+                    "a column definition list is required for functions returning \"record\"",
+                )
+                .with_hint("Use RETURNS TABLE (...) or OUT parameters."));
+            }
+            let fields = self.resolve_col_defs(col_defs)?;
+            return Ok(fields
+                .into_iter()
+                .map(|f| ColumnInfo {
+                    name: f.name,
+                    data_type: f.data_type,
+                    own_oid: None,
+                })
+                .collect());
+        }
+        if !col_defs.is_empty() {
             return Err(SqlError::syntax(
-                "a column definition list is required for functions returning \"record\"",
-            )
-            .with_hint("Use RETURNS TABLE (...) or OUT parameters."));
+                "a column definition list is only allowed for functions returning \"record\"",
+            ));
         }
         if let DataType::Composite(ty) = &ty.data_type {
             return Ok(ty.columns());
@@ -2083,12 +2119,13 @@ impl Session {
     }
 
     /// The columns and rows of a function in `FROM`.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(super) fn scan_function(
         &self,
         name: &str,
         args: &[Expr],
         names: (&Option<String>, &[String]),
+        col_defs: &[RowField],
         with_ordinality: bool,
         params: &[Value],
         ctes: &CteMap,
@@ -2108,7 +2145,13 @@ impl Session {
         let types = self.with_types(&[], &[], ctes, |types| {
             args.iter().map(|a| static_type(a, types)).collect()
         });
-        let (names, types) = self.function_columns(name, &args, types, names, with_ordinality)?;
+        let (names, types) =
+            self.function_columns(name, &args, types, names, col_defs, with_ordinality)?;
+        let resolved_defs = if !col_defs.is_empty() {
+            Some(self.resolve_col_defs(col_defs)?)
+        } else {
+            None
+        };
         let width = names.len() - usize::from(with_ordinality);
         let (function, values) = self.bind_call_in(name, None, &args, &env, ctes)?;
         let returns_set = function.schema.returns_set();
@@ -2120,6 +2163,7 @@ impl Session {
                 }
                 // A row that is NULL.
                 Returned::Value(Value::Null) => vec![vec![Value::Null; width]],
+                Returned::Value(Value::Row(r)) => vec![r.into_values()],
                 other => vec![vec![other.into_value()?]],
             },
             None if returns_set => Vec::new(),
@@ -2133,6 +2177,12 @@ impl Session {
                     message: "function return row and query-specified return row do not match"
                         .into(),
                 });
+            }
+            if let Some(defs) = &resolved_defs {
+                for (val, field) in row.iter_mut().zip(defs) {
+                    let taken = std::mem::replace(val, Value::Null);
+                    *val = crate::executor::coerce_column_value(taken, &field.column())?;
+                }
             }
             if with_ordinality {
                 row.push(Value::Int64(i as i64 + 1));
@@ -2959,7 +3009,13 @@ impl PlPgSqlHost for Host<'_> {
     ) -> SqlResult<Option<Arc<[ColumnInfo]>>> {
         let find = |session: &Session| {
             let Some(function) = table.strip_suffix("()") else {
-                return session.columns_of_relation(schema, table);
+                if let Some(cols) = session.columns_of_relation(schema, table)? {
+                    return Ok(Some(cols));
+                }
+                if let Some(comp) = session.lookup_composite(schema, table)? {
+                    return Ok(Some(RowType::named(comp).columns()));
+                }
+                return Ok(None);
             };
             // Stands for the columns of a function in `FROM`.
             let mut columns = Vec::new();

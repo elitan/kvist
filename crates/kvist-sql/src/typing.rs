@@ -60,6 +60,11 @@ pub(crate) trait UserFunctions {
     /// The composite type with this name, if there is one.
     fn named_type(&self, name: &str) -> Option<RowType>;
 
+    /// The row type of a composite, table, or view with this name (for `json[b]_populate_record`).
+    fn row_type_of_name(&self, _name: &str) -> Option<RowType> {
+        None
+    }
+
     /// The name of the enum that a call returns.
     fn result_name(
         &self,
@@ -950,9 +955,14 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "_pg_truetypid"
         | "_pg_truetypmod"
         | "_pg_char_max_length" => T::Int4,
-        "__kvist_row" | "jsonb_each" | "json_each" | "jsonb_each_text" | "json_each_text" => {
+        "__kvist_row" | "jsonb_each" | "json_each" | "jsonb_each_text" | "json_each_text"
+        | "json_to_record" | "jsonb_to_record" | "json_to_recordset" | "jsonb_to_recordset" => {
             T::Composite(RowType::RECORD)
         }
+        "json_populate_record"
+        | "jsonb_populate_record"
+        | "json_populate_recordset"
+        | "jsonb_populate_recordset" => first.unwrap_or(T::Composite(RowType::RECORD)),
         _ => {
             return result_type(name)
                 .or_else(|| crate::extensions::result_type(name))
@@ -1037,7 +1047,24 @@ fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
             if !is_builtin(name) {
                 return (env.functions).result_type(name, *function_id, args, &kids[..args.len()]);
             }
-            function(&name.to_ascii_lowercase(), &kids[..args.len()])
+            let lower = name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "json_populate_record"
+                    | "jsonb_populate_record"
+                    | "json_populate_recordset"
+                    | "jsonb_populate_recordset"
+            ) && let Some(Expr::Cast {
+                data_type,
+                type_name: Some(tn),
+                ..
+            }) = args.first().map(crate::parser::argument_value)
+                && !matches!(data_type, T::Array(_))
+                && let Some(row_ty) = env.functions.row_type_of_name(tn)
+            {
+                return Some(T::Composite(row_ty));
+            }
+            function(&lower, &kids[..args.len()])
         }
         Expr::ArrayLiteral(items) if items.is_empty() => None,
         Expr::ArrayLiteral(_) => Some(match unify(kids.iter()).ok()? {
@@ -1351,6 +1378,14 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                 "tsvector_to_array" => {
                     if let Some(e) = args.first() {
                         expect_type(e, Some(T::TsVector), env);
+                    }
+                }
+                "json_populate_record"
+                | "jsonb_populate_record"
+                | "json_populate_recordset"
+                | "jsonb_populate_recordset" => {
+                    if let Some(e) = args.get(1) {
+                        expect_type(e, Some(T::Jsonb), env);
                     }
                 }
                 "jsonb_path_exists"
@@ -2012,6 +2047,25 @@ pub(crate) fn needs_resolve(expr: &Expr) -> bool {
 
 /// Spell out the conversions that depend on static types. Returns the type of `expr`.
 pub(crate) fn resolve(expr: &mut Expr, env: &TypeEnv<'_>) -> SqlResult<Option<T>> {
+    if let Expr::Function { name, args, .. } = expr
+        && matches!(
+            name.to_ascii_lowercase().as_str(),
+            "json_populate_record"
+                | "jsonb_populate_record"
+                | "json_populate_recordset"
+                | "jsonb_populate_recordset"
+        )
+        && let Some(Expr::Cast {
+            data_type: to,
+            type_name: Some(tn),
+            ..
+        }) = args.first_mut().map(crate::parser::argument_value_mut)
+        && !matches!(to, T::Array(_))
+        && to.composite().is_none()
+        && let Some(row_ty) = env.functions.row_type_of_name(tn)
+    {
+        *to = T::Composite(row_ty);
+    }
     let mut kids = Ok(Vec::new());
     for_each_child_mut(expr, &mut |e| {
         if let Ok(types) = &mut kids {

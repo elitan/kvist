@@ -475,6 +475,7 @@ impl<'a> Finder<'a> {
                 with_ordinality: _,
                 alias: _,
                 col_aliases: _,
+                col_defs: _,
                 lateral: _,
             } => self.exprs(exprs),
         }
@@ -494,7 +495,13 @@ impl<'a> Finder<'a> {
             TableFactor::Subquery {
                 query, col_aliases, ..
             } => has_ctid_column(&query.body, col_aliases),
-            TableFactor::Unnest { col_aliases, .. } => col_aliases.iter().any(|c| is_ctid(c)),
+            TableFactor::Unnest {
+                col_aliases,
+                col_defs,
+                ..
+            } => {
+                col_aliases.iter().any(|c| is_ctid(c)) || col_defs.iter().any(|f| is_ctid(&f.name))
+            }
             TableFactor::GenerateSeries { column, .. } => column.as_deref().is_some_and(is_ctid),
             TableFactor::Table { .. } => false,
         })

@@ -793,14 +793,25 @@ impl Binder<'_> {
                 exprs,
                 alias,
                 col_aliases,
+                col_defs,
                 ..
             } => {
                 for e in &mut *exprs {
                     self.expr(d, e, (&env, scope), &Columns::new())?;
                 }
+                for field in &mut *col_defs {
+                    self.session
+                        .resolve_named_type(&mut field.type_name, &mut field.data_type)?;
+                    if let Some(ty) = self
+                        .session
+                        .enum_type(field.type_name.as_ref(), &field.data_type)?
+                    {
+                        ty.add_keys(&mut self.types.borrow_mut());
+                    }
+                }
                 let wanted = name.as_deref().unwrap_or("unnest");
                 let new = scope.free_name(wanted);
-                if new != wanted {
+                if new != wanted && col_defs.is_empty() {
                     // A column can have the name of the alias.
                     *col_aliases = relation.0.iter().map(|(_, c)| c.clone()).collect();
                 }

@@ -467,6 +467,31 @@ impl Walk<'_> {
                         return None;
                     };
                     args.iter().filter_map(enum_call_argument).find_map(of)
+                } else if srf::is_populate_record_srf(name) {
+                    let base = args.first()?;
+                    of(base).or_else(|| {
+                        let fields = self
+                            .session
+                            .resolve_populate_record_fields(name, base, None)
+                            .ok()?;
+                        let mut out = Outputs::with_capacity(fields.len());
+                        for field in fields {
+                            let ty = match &field.type_name {
+                                Some(tn) => self
+                                    .session
+                                    .type_of_cast(tn, &field.data_type)
+                                    .ok()
+                                    .flatten(),
+                                None => self
+                                    .session
+                                    .enum_type(None, &field.data_type)
+                                    .ok()
+                                    .flatten(),
+                            };
+                            out.push((field.name, ty));
+                        }
+                        Some(row_of(out))
+                    })
                 } else if is_any(name, &["coalesce", "nullif", "greatest", "least"]) {
                     args.iter().find_map(of)
                 } else if is_any(name, SAME_TYPE) {
@@ -1116,9 +1141,32 @@ impl Walk<'_> {
                     let outer = if *lateral { Some(scope) } else { scope.outer };
                     self.query(query, outer, ctes)?;
                 }
-                TableFactor::Unnest { exprs, .. } => {
+                TableFactor::Unnest {
+                    exprs, col_defs, ..
+                } => {
                     for e in exprs {
                         self.expr(e, scope, ctes)?;
+                    }
+                    match self.task {
+                        Task::Find { .. } => {
+                            for field in col_defs.iter() {
+                                let ty = match &field.type_name {
+                                    Some(name) => {
+                                        self.session.type_of_cast(name, &field.data_type)?
+                                    }
+                                    None => self.session.enum_type(None, &field.data_type)?,
+                                };
+                                if let Some(ty) = ty {
+                                    self.uses(|part| ty.is(part));
+                                }
+                            }
+                        }
+                        Task::DropField { of, position } => {
+                            for field in col_defs.iter_mut() {
+                                field.data_type = field.data_type.without_field(of, position);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 TableFactor::GenerateSeries {
@@ -1551,6 +1599,7 @@ impl Session {
             with_ordinality,
             alias,
             col_aliases,
+            col_defs,
             ..
         } = factor
         else {
@@ -1562,34 +1611,67 @@ impl Session {
             task: ORDER,
         };
         let mut columns = Vec::new();
-        match &exprs[..] {
-            [
-                Expr::Function {
-                    name,
-                    args,
-                    function_id,
-                    ..
-                },
-            ] if *is_call => {
-                let of = |e: &Expr| walk.type_of(e, scope, ctes);
-                columns = self.outputs_of_call(name, *function_id, args, &of, table)?;
-                if columns.is_empty() {
-                    return Ok(columns);
+        if !col_defs.is_empty() {
+            for field in col_defs {
+                let ty = match &field.type_name {
+                    Some(tn) => self.type_of_cast(tn, &field.data_type)?,
+                    None => self.enum_type(None, &field.data_type)?,
+                };
+                columns.push((field.name.clone(), ty));
+            }
+        } else {
+            match &exprs[..] {
+                [
+                    Expr::Function {
+                        name,
+                        args,
+                        function_id,
+                        ..
+                    },
+                ] if *is_call => {
+                    let of = |e: &Expr| walk.type_of(e, scope, ctes);
+                    columns = self.outputs_of_call(name, *function_id, args, &of, table)?;
+                    if columns.is_empty() {
+                        return Ok(columns);
+                    }
                 }
-            }
-            [Expr::Function { name, .. }] if *without_unnest && srf::is_builtin_srf(name) => {
-                let (names, _) = srf::builtin_srf_columns(name, alias, col_aliases, false);
-                columns.extend(names.into_iter().map(|(_, name)| (name, None)));
-            }
-            exprs => {
-                for e in exprs {
-                    let ty = walk.type_of(e, scope, ctes).and_then(|t| t.element());
-                    match ty {
-                        // Such a row becomes several columns.
-                        Some(EnumType {
+                [Expr::Function { name, args, .. }]
+                    if *without_unnest && srf::is_builtin_srf(name) =>
+                {
+                    if srf::is_populate_record_srf(name)
+                        && let Some(base) = args.first()
+                    {
+                        if let Some(EnumType {
                             of: Of::Row(row), ..
-                        }) => columns.extend(row.fields.iter().cloned()),
-                        ty => columns.push((table.to_string(), ty)),
+                        }) = walk.type_of(base, scope, ctes)
+                        {
+                            columns.extend(row.fields.iter().cloned());
+                        } else if let Ok(fields) =
+                            self.resolve_populate_record_fields(name, base, None)
+                        {
+                            for field in fields {
+                                let ty = match &field.type_name {
+                                    Some(tn) => self.type_of_cast(tn, &field.data_type)?,
+                                    None => self.enum_type(None, &field.data_type)?,
+                                };
+                                columns.push((field.name, ty));
+                            }
+                        }
+                    } else {
+                        let (names, _) = srf::builtin_srf_columns(name, alias, col_aliases, false);
+                        columns.extend(names.into_iter().map(|(_, name)| (name, None)));
+                    }
+                }
+                exprs => {
+                    for e in exprs {
+                        let ty = walk.type_of(e, scope, ctes).and_then(|t| t.element());
+                        match ty {
+                            // Such a row becomes several columns.
+                            Some(EnumType {
+                                of: Of::Row(row), ..
+                            }) => columns.extend(row.fields.iter().cloned()),
+                            ty => columns.push((table.to_string(), ty)),
+                        }
                     }
                 }
             }

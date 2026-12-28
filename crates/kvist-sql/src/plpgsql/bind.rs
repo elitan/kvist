@@ -1063,19 +1063,47 @@ impl<'a> Binder<'a> {
                 is_call: true,
                 alias,
                 col_aliases,
+                col_defs,
+                with_ordinality,
                 ..
             } => {
-                // The host knows its columns by this name.
-                let columns = match exprs.first() {
-                    Some(Expr::Function { name, .. }) => {
-                        vec![Column::AllOf(None, format!("{name}()"))]
+                if !col_defs.is_empty() {
+                    let mut columns: Vec<Column> = col_defs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            Column::Named(
+                                col_aliases
+                                    .get(i)
+                                    .cloned()
+                                    .unwrap_or_else(|| f.name.clone()),
+                            )
+                        })
+                        .collect();
+                    if *with_ordinality {
+                        let ord = col_aliases
+                            .get(col_defs.len())
+                            .cloned()
+                            .unwrap_or_else(|| "ordinality".into());
+                        columns.push(Column::Named(ord));
                     }
-                    _ => Vec::new(),
-                };
-                let columns = (alias.iter().cloned().map(Column::Named)).chain(columns);
-                Source {
-                    alias: alias.clone(),
-                    columns: renamed(columns.collect(), col_aliases),
+                    Source {
+                        alias: alias.clone(),
+                        columns,
+                    }
+                } else {
+                    // The host knows its columns by this name.
+                    let columns = match exprs.first() {
+                        Some(Expr::Function { name, .. }) => {
+                            vec![Column::AllOf(None, format!("{name}()"))]
+                        }
+                        _ => Vec::new(),
+                    };
+                    let columns = (alias.iter().cloned().map(Column::Named)).chain(columns);
+                    Source {
+                        alias: alias.clone(),
+                        columns: renamed(columns.collect(), col_aliases),
+                    }
                 }
             }
             TableFactor::Unnest {
@@ -1083,24 +1111,73 @@ impl<'a> Binder<'a> {
                 without_unnest,
                 alias,
                 col_aliases,
+                col_defs,
                 with_ordinality,
                 ..
             } => {
                 if *without_unnest
-                    && let [Expr::Function { name, .. }] = exprs.as_slice()
+                    && let [Expr::Function { name, args, .. }] = exprs.as_slice()
                     && crate::executor::is_builtin_srf(name)
                 {
-                    let (names, _) = crate::executor::builtin_srf_columns(
-                        name,
-                        alias,
-                        col_aliases,
-                        *with_ordinality,
-                    );
-                    let qual = names.first().and_then(|(q, _)| q.clone());
-                    let columns = names.into_iter().map(|(_, n)| Column::Named(n)).collect();
-                    Source {
-                        alias: qual,
-                        columns,
+                    if !col_defs.is_empty() {
+                        let qual = alias.clone().or_else(|| Some(name.to_ascii_lowercase()));
+                        let mut columns: Vec<Column> = col_defs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| {
+                                Column::Named(
+                                    col_aliases
+                                        .get(i)
+                                        .cloned()
+                                        .unwrap_or_else(|| f.name.clone()),
+                                )
+                            })
+                            .collect();
+                        if *with_ordinality {
+                            let ord = col_aliases
+                                .get(col_defs.len())
+                                .cloned()
+                                .unwrap_or_else(|| "ordinality".into());
+                            columns.push(Column::Named(ord));
+                        }
+                        Source {
+                            alias: qual,
+                            columns,
+                        }
+                    } else if crate::executor::is_populate_record_srf(name) {
+                        let qual = alias.clone().or_else(|| Some(name.to_ascii_lowercase()));
+                        let mut columns = Vec::new();
+                        if let Some(Expr::Cast {
+                            type_name: Some(tn),
+                            ..
+                        }) = args.first()
+                        {
+                            let (schema, rel) = match tn.split_once('.') {
+                                Some((s, r)) => (Some(s.to_string()), r.to_string()),
+                                None => (None, tn.clone()),
+                            };
+                            columns.push(Column::AllOf(schema, rel));
+                        }
+                        if *with_ordinality {
+                            columns.push(Column::Named("ordinality".into()));
+                        }
+                        Source {
+                            alias: qual,
+                            columns: renamed(columns, col_aliases),
+                        }
+                    } else {
+                        let (names, _) = crate::executor::builtin_srf_columns(
+                            name,
+                            alias,
+                            col_aliases,
+                            *with_ordinality,
+                        );
+                        let qual = names.first().and_then(|(q, _)| q.clone());
+                        let columns = names.into_iter().map(|(_, n)| Column::Named(n)).collect();
+                        Source {
+                            alias: qual,
+                            columns,
+                        }
                     }
                 } else {
                     let alias = alias.clone().unwrap_or_else(|| "unnest".into());
