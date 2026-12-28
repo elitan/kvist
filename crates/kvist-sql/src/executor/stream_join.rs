@@ -7,7 +7,10 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::first_table::{and, max_lookup_cost};
-use super::hashed_rows::{COUNTED_BYTES, HashedRows, Held, JOIN_MEMORY, NONE, allocated, key_size};
+use super::hashed_rows::{
+    COUNTED_BYTES, ColKind, HashedCol, HashedIndex, HashedKeyKind, HashedRows, Held, NONE,
+    key_size, new_fast_map, text_key_size,
+};
 use super::joins::row_key;
 use super::stream::{
     Check, FirstPart, Output, PART_BYTES, RowStream, Source, all_hold, only_needs_row,
@@ -140,10 +143,9 @@ impl Matches {
             let (place, step) = (&mut self.places[last], &steps[last]);
             if place.next != NONE {
                 place.row = place.next;
-                place.next = step.rows.next[place.row as usize];
-                let found = step.rows.row(place.row);
+                place.next = step.rows.next_of(place.row);
                 for &(from, to) in &step.fill {
-                    row[to].clone_from(&found[from]);
+                    step.rows.copy_value(place.row, from, &mut row[to]);
                 }
                 if !all_hold(&step.on, row, env)? {
                     continue;
@@ -222,33 +224,94 @@ impl Joined {
     }
 
     /// The value that a joined table has in the current match.
-    pub(super) fn value(&self, step: usize, column: usize) -> &Value {
+    pub(super) fn value(&self, step: usize, column: usize) -> Value {
         match self.matches.row_of(step) {
-            NONE => &Value::Null,
-            row => &self.steps.steps[step].rows.row(row)[column],
+            NONE => Value::Null,
+            row => self.steps.steps[step].rows.get_value(row, column),
         }
     }
 }
 
 impl Step {
     fn find(&self, row: &[Value]) -> SqlResult<Place> {
-        for (column, _) in &self.keys {
-            row[*column].loaded()?;
-        }
-        let is_interval = |(column, _): &(usize, _)| matches!(row[*column], Value::Interval(_));
-        let key = match self.keys.iter().any(is_interval) {
-            false => row_key(self.keys.iter().map(|(column, keys)| (&row[*column], keys))),
-            // A merge in an early version could leave these in a `TEXT` column.
-            true => {
-                let texts = (self.keys.iter())
-                    .map(|(column, _)| row[*column].cast_to(&DataType::Text))
-                    .collect::<SqlResult<Vec<_>>>()?;
-                row_key(texts.iter().zip(self.keys.iter().map(|(_, keys)| keys)))
+        let next = match &self.rows.first {
+            HashedIndex::Int32s(map) => {
+                let (column, keys) = self.keys[0];
+                match row[column].loaded()? {
+                    Value::Int64(k) => i32::try_from(*k)
+                        .ok()
+                        .and_then(|k32| map.get(&k32).copied())
+                        .unwrap_or(NONE),
+                    Value::Null => NONE,
+                    other => match keys.key(other) {
+                        HashableValue::Int64(k) => i32::try_from(k)
+                            .ok()
+                            .and_then(|k32| map.get(&k32).copied())
+                            .unwrap_or(NONE),
+                        _ => NONE,
+                    },
+                }
+            }
+            HashedIndex::Ints(map) => {
+                let (column, keys) = self.keys[0];
+                match row[column].loaded()? {
+                    Value::Int64(k) => map.get(k).copied().unwrap_or(NONE),
+                    Value::Null => NONE,
+                    other => match keys.key(other) {
+                        HashableValue::Int64(k) => map.get(&k).copied().unwrap_or(NONE),
+                        _ => NONE,
+                    },
+                }
+            }
+            HashedIndex::Texts(map) => {
+                let (column, keys) = self.keys[0];
+                match row[column].loaded()? {
+                    Value::Text(s) => map.get(s.as_str()).copied().unwrap_or(NONE),
+                    Value::Null => NONE,
+                    // A merge in an early version could leave intervals in a `TEXT` column.
+                    other @ Value::Interval(_) => match other.cast_to(&DataType::Text)? {
+                        Value::Text(s) => map.get(s.as_str()).copied().unwrap_or(NONE),
+                        _ => NONE,
+                    },
+                    other => match keys.key(other) {
+                        HashableValue::Text(s) => map.get(s.as_str()).copied().unwrap_or(NONE),
+                        _ => NONE,
+                    },
+                }
+            }
+            HashedIndex::Uuids(map) => {
+                let (column, keys) = self.keys[0];
+                match row[column].loaded()? {
+                    Value::Uuid(u) => map.get(u.as_bytes()).copied().unwrap_or(NONE),
+                    Value::Null => NONE,
+                    other => match keys.key(other) {
+                        HashableValue::Uuid(b) => map.get(&b).copied().unwrap_or(NONE),
+                        _ => NONE,
+                    },
+                }
+            }
+            HashedIndex::Any(map) => {
+                for (column, _) in &self.keys {
+                    row[*column].loaded()?;
+                }
+                let is_interval =
+                    |(column, _): &(usize, _)| matches!(row[*column], Value::Interval(_));
+                let key = match self.keys.iter().any(is_interval) {
+                    false => row_key(self.keys.iter().map(|(column, keys)| (&row[*column], keys))),
+                    // A merge in an early version could leave these in a `TEXT` column.
+                    true => {
+                        let texts = (self.keys.iter())
+                            .map(|(column, _)| row[*column].cast_to(&DataType::Text))
+                            .collect::<SqlResult<Vec<_>>>()?;
+                        row_key(texts.iter().zip(self.keys.iter().map(|(_, keys)| keys)))
+                    }
+                };
+                key.and_then(|key| map.get(&key).copied()).unwrap_or(NONE)
             }
         };
         Ok(Place {
             row: NONE,
-            next: key.and_then(|key| self.rows.find(&key)).unwrap_or(NONE),
+            next,
             has_match: false,
         })
     }
@@ -304,8 +367,8 @@ impl JoinPlan<'_> {
     pub(super) fn needed(&self) -> Vec<bool> {
         let mut needed = vec![false; self.names.len()];
         for step in &self.steps {
-            for &(l, r, _) in &step.keys {
-                (needed[l], needed[r]) = (true, true);
+            for &(l, _, _) in &step.keys {
+                needed[l] = true;
             }
             self.mark(&step.on, &mut needed);
             self.mark(&step.filter, &mut needed);
@@ -316,6 +379,11 @@ impl JoinPlan<'_> {
     /// Those to read if a joined row has to have the `needed` ones.
     pub(super) fn wanted(&self, needed: &[bool]) -> Vec<bool> {
         let mut wanted = needed.to_vec();
+        for step in &self.steps {
+            for &(_, r, _) in &step.keys {
+                wanted[r] = true;
+            }
+        }
         self.mark(&self.again, &mut wanted);
         self.mark(&self.on_hashed, &mut wanted);
         wanted
@@ -577,10 +645,13 @@ impl Session {
             }
         }
         let mut wanted = plan.wanted(&needed);
+        let mut keep = needed.clone();
         let of_outputs = stream::take_unused(&mut stream.outputs, &stream.names);
-        (wanted.iter_mut().zip(of_outputs)).for_each(|(w, used)| *w |= used);
+        (wanted.iter_mut().zip(&of_outputs)).for_each(|(w, used)| *w |= used);
+        (keep.iter_mut().zip(&of_outputs)).for_each(|(k, used)| *k |= used);
         if self.read_all_columns.get() {
             wanted.fill(true);
+            keep.fill(true);
         }
         stream.wanted = wanted[own.clone()].to_vec();
         if !stream.keeps_many(own.clone(), &self.interrupt)? {
@@ -601,7 +672,8 @@ impl Session {
             }
         }
         let held = Held::default();
-        let Some(steps) = self.hash_tables(plan, (&mut needed, &wanted), params, &held)? else {
+        let Some(steps) = self.hash_tables(plan, (&mut needed, &wanted, &keep), params, &held)?
+        else {
             return Ok(None);
         };
         stream.joined = Some(Box::new(Joined {
@@ -814,16 +886,19 @@ impl Session {
     }
 
     /// Put the other tables of `plan` in memory. `None` if that takes too much, or if the usual way may
-    /// be faster. Of a joined row, only `needed` columns are filled in, and `wanted` ones can be looked up.
+    /// be faster. Of a joined row, only `needed` columns are filled in, `wanted` ones are read, and
+    /// `keep` ones are retained after the hash index is built.
     pub(super) fn hash_tables(
         &self,
         plan: JoinPlan<'_>,
-        (needed, wanted): (&mut [bool], &[bool]),
+        (needed, wanted, keep): (&mut [bool], &[bool], &[bool]),
         params: &[Value],
         held: &Held,
     ) -> SqlResult<Option<Steps>> {
         let failed = AtomicBool::new(false);
         let driving = &plan.tables[plan.driving];
+        let mut keep = keep.to_vec();
+        plan.mark(&plan.on_hashed, &mut keep);
         let columns: Vec<Vec<usize>> = (plan.steps.iter())
             .map(|s| plan.tables[s.table].columns.clone())
             .map(|own| own.filter(|c| wanted[*c]).collect())
@@ -835,11 +910,12 @@ impl Session {
         let mut hashed: Vec<Option<HashedRows>> = order.iter().map(|_| None).collect();
         for i in order {
             let (step, wanted) = (&plan.steps[i], &columns[i]);
+            let keep_cols: Vec<bool> = wanted.iter().map(|c| keep[*c]).collect();
             let (table, keys) = (&plan.tables[step.table], &step.keys);
             #[cfg(test)]
             tests::HASHED.with_borrow_mut(|names| names.push(table.table.name.clone()));
             let how = (plan.is_grouped, &failed);
-            let rows = self.hash_table(table, wanted, keys, params, held, how)?;
+            let rows = self.hash_table(table, wanted, &keep_cols, keys, params, held, how)?;
             let Some(rows) = rows else {
                 return Ok(None);
             };
@@ -867,10 +943,10 @@ impl Session {
                     && is_in_lookup_key(&driving.table, at)
                     && rows.first.len() as u64 <= max_lookup_cost(driving.rows)
                 {
-                    let values = rows.values.iter().skip(column).step_by(rows.width);
+                    let values = rows.key_values(column);
                     let max = max_lookup_cost(driving.rows);
                     let of = (&*driving.table, driving.qual);
-                    let list = self.value_list(of, at, values, max)?;
+                    let list = self.value_list(of, at, values.iter(), max)?;
                     if self.few_rows(driving, list, params)?.is_none() {
                         return Ok(None);
                     }
@@ -1111,24 +1187,21 @@ impl Session {
 
     /// Put the `wanted` columns of a table in memory, by its keys. `None` if that takes too much, or if
     /// few rows meet its conditions and they are not for groups.
+    #[allow(clippy::too_many_arguments)]
     fn hash_table(
         &self,
         table: &JoinTable<'_>,
         wanted: &[usize],
+        keep_cols: &[bool],
         keys: &[(usize, usize, JoinKeys)],
         params: &[Value],
         held: &Held,
         (is_grouped, failed): (bool, &AtomicBool),
     ) -> SqlResult<Option<HashedRows>> {
-        const INDEXED: usize = size_of::<(HashableValue, u32)>() + 1 + size_of::<u32>();
-        let width = wanted.len();
-        let least = (width * size_of::<Value>() + INDEXED) as u64;
-        let most = JOIN_MEMORY.per_query.load(Relaxed) as u64;
-        if table.own.is_empty() && table.rows.saturating_mul(least) > most {
-            return Ok(None);
-        }
         let start = table.columns.start;
         let own: Vec<usize> = wanted.iter().map(|c| c - start).collect();
+        let types = column_types(&table.table);
+        let own_types: Vec<DataType> = own.iter().map(|&c| types[c].clone()).collect();
         let place = |c: usize| {
             let not_read = || SqlError::ColumnNotRead {
                 table_id: table.table.id,
@@ -1139,6 +1212,27 @@ impl Session {
         let keys: Vec<(usize, JoinKeys)> = (keys.iter())
             .map(|&(_, r, k)| Ok((place(r)?, k)))
             .collect::<SqlResult<_>>()?;
+        let key_kind = HashedKeyKind::of(&keys, &own_types);
+        let drop_key_col = key_kind.key_col().is_some_and(|col| !keep_cols[col]);
+        let condition = table.own.iter().cloned().fold(None, and);
+        let range =
+            self.primary_key_range((table.qual, &table.table), condition.as_ref(), params)?;
+        // Uncommitted deletes add pending writes to `rough_size`, so skip estimate-only bailouts
+        // when the table has pending writes in the active transaction overlay.
+        let has_pending_writes = self.with_view(|v| {
+            Ok(v.kv_pending_writes(range.0.as_deref(), range.1.as_deref(), 1) > 0)
+        })?;
+        // Before scanning, give up only when the estimate is clearly too large (`est / 2 > avail`).
+        if !has_pending_writes && table.own.is_empty() && table.rows > 0 {
+            let all_col_bytes: usize = own_types.iter().map(HashedCol::row_bytes).sum();
+            let est_peak = table
+                .rows
+                .saturating_mul(all_col_bytes as u64)
+                .saturating_add(key_kind.est_index_bytes(table.rows));
+            if est_peak / 2 > held.available() as u64 {
+                return Ok(None);
+            }
+        }
         let names = column_bindings(&table.table, table.qual);
         // The others may need more of the session than other threads have, see `thread_state`. For
         // groups, they were checked.
@@ -1149,7 +1243,6 @@ impl Session {
         if conditions.len() < table.own.len() {
             failed.store(true, Relaxed);
         }
-        let types = column_types(&table.table);
         let env = RowEnv {
             col_names: &names,
             types: &types,
@@ -1158,9 +1251,6 @@ impl Session {
         let interrupt = &*self.interrupt;
         let mut mask = vec![false; names.len()];
         own.iter().for_each(|c| mask[*c] = true);
-        let condition = table.own.iter().cloned().fold(None, and);
-        let range =
-            self.primary_key_range((table.qual, &table.table), condition.as_ref(), params)?;
         let mut columns = Columns::new(table.table.id, mask);
         if let Some(where_clause) = &condition {
             columns = columns.with_filter(LazyFilter {
@@ -1176,13 +1266,14 @@ impl Session {
             .filter_map(|(k, _)| join_keys(&types[own[*k]], &types[own[*k]]).map(|(_, kind)| kind))
             .collect();
 
-        #[derive(Default)]
         struct Part {
             row: Vec<Value>,
-            values: Vec<Value>,
-            /// What was not added to `held` yet, and what was.
-            bytes: usize,
-            held: usize,
+            cols: Vec<HashedCol>,
+            /// Heap bytes of `Value`s stored in `cols`.
+            allocated: usize,
+            /// Bytes currently accounted for in `held`.
+            counted: usize,
+            rows: usize,
             read: usize,
         }
         let gives_up = AtomicBool::new(false);
@@ -1192,22 +1283,31 @@ impl Session {
         };
         let new_part = || Part {
             row: row_not_loaded(table.table.id, names.len()),
-            ..Part::default()
+            cols: own_types.iter().map(|dt| HashedCol::new(dt, 0)).collect(),
+            allocated: 0,
+            counted: 0,
+            rows: 0,
+            read: 0,
         };
         let parts = self.fold_key_range(range, Some(&columns), new_part, |part, raw| {
             decoder.decode_into_mask(raw, &columns.wanted, columns.end, &mut part.row)?;
             part.read += 1;
-            if part.read == SAMPLED_ROWS {
-                let row = (part.held + part.bytes) / SAMPLED_ROWS;
+            if !has_pending_writes && part.read == SAMPLED_ROWS && part.rows > 0 {
+                let cur: usize =
+                    part.cols.iter().map(HashedCol::mem_bytes).sum::<usize>() + part.allocated;
+                let est_rows = table.rows.saturating_mul(part.rows as u64) / SAMPLED_ROWS as u64;
+                let est_cols = est_rows.saturating_mul((cur / part.rows) as u64);
+                let est_total = est_cols.saturating_add(key_kind.est_index_bytes(est_rows));
+                let budget = held.available().saturating_add(part.counted) as u64;
                 // The number of rows is an estimate, so this has to be clear.
-                if table.rows.saturating_mul(row as u64) / 2 > most {
+                if est_total / 2 > budget {
                     return give_up();
                 }
             }
             if part.read == FIRST_ROWS
                 && !is_grouped
                 && !conditions.is_empty()
-                && part.values.len() / width < FIRST_ROWS / ROWS_PER_RESULT
+                && part.rows < FIRST_ROWS / ROWS_PER_RESULT
             {
                 return give_up();
             }
@@ -1232,22 +1332,21 @@ impl Session {
                     _ => {}
                 }
             }
-            let places = part.values.capacity();
-            part.values.reserve(width);
-            part.bytes += (part.values.capacity() - places) * size_of::<Value>();
-            for &c in &own {
+            for (col, &c) in part.cols.iter_mut().zip(&own) {
                 let value = std::mem::replace(&mut part.row[c], Value::Null);
-                let Some(bytes) = allocated(value.loaded()?) else {
+                value.loaded()?;
+                let Some(bytes) = col.push(value) else {
                     return give_up();
                 };
-                part.bytes += bytes;
-                part.values.push(value);
+                part.allocated += bytes;
             }
-            if part.bytes >= COUNTED_BYTES {
-                part.held += part.bytes;
-                if !held.add(std::mem::take(&mut part.bytes)) {
+            part.rows += 1;
+            let size = part.cols.iter().map(HashedCol::mem_bytes).sum::<usize>() + part.allocated;
+            if size > part.counted + COUNTED_BYTES {
+                if !held.add(size - part.counted) {
                     return give_up();
                 }
+                part.counted = size;
             }
             Ok(())
         });
@@ -1259,44 +1358,286 @@ impl Session {
             }
             parts => parts?,
         };
-        let count = parts.iter().map(|p| p.values.len()).sum::<usize>() / width;
+        let count: usize = parts.iter().map(|p| p.rows).sum();
         let read: usize = parts.iter().map(|p| p.read).sum();
         let is_few = !is_grouped && !conditions.is_empty() && count < read / ROWS_PER_RESULT;
-        let bytes = parts.iter().map(|p| p.bytes).sum::<usize>();
-        // The table for the keys has at least 1/8 more places than keys, and a power of two.
-        let places = (count + count / 7 + 1).next_power_of_two();
-        // For a moment, the values are there twice, but not what they have allocated.
-        let all = count * width * size_of::<Value>();
-        if is_few || !held.add(bytes + all + places * INDEXED) || count >= NONE as usize {
+        if is_few || count >= NONE as usize {
             return Ok(None);
         }
-        let copied: usize = parts.iter().map(|p| p.values.capacity()).sum();
-        let mut values = Vec::with_capacity(count * width);
-        parts.into_iter().for_each(|p| values.extend(p.values));
-        held.free(copied * size_of::<Value>());
-        let mut rows = HashedRows {
-            width,
-            values,
-            first: HashMap::with_capacity(count),
-            next: vec![NONE; count],
-        };
-        let mut key_bytes = 0;
-        // From the last one, so that those with the same key come in the order of the table.
-        for i in (0..count).rev() {
-            self.interrupt.tick()?;
-            let row = &rows.values[i * width..(i + 1) * width];
-            let Some(key) = row_key(keys.iter().map(|(k, keys)| (&row[*k], keys))) else {
-                continue;
-            };
-            key_bytes += key_size(&key);
-            if key_bytes >= COUNTED_BYTES && !held.add(std::mem::take(&mut key_bytes)) {
-                return Ok(None);
-            }
-            if let Some(next) = rows.first.insert(key, i as u32) {
-                rows.next[i] = next;
+        let mut running_counted: usize = parts.iter().map(|p| p.counted).sum();
+        let mut allocated: usize = parts.iter().map(|p| p.allocated).sum();
+
+        // Take the widest representation of each column across all parts BEFORE reserving and
+        // allocating `cols`, so a promoted part never reallocates past the reservation.
+        let mut merged_kinds: Vec<ColKind> = own_types.iter().map(ColKind::of_type).collect();
+        let mut merged_has_nulls = vec![false; own_types.len()];
+        for part in &parts {
+            for ((col, dt), (kind, has_nulls)) in part
+                .cols
+                .iter()
+                .zip(&own_types)
+                .zip(merged_kinds.iter_mut().zip(&mut merged_has_nulls))
+            {
+                if col.len() > 0 {
+                    *kind = kind.widen(col.col_kind(dt));
+                    *has_nulls |= col.has_nulls();
+                }
             }
         }
-        Ok(held.add(key_bytes).then_some(rows))
+        let null_words_bytes = count.div_ceil(64) * size_of::<u64>();
+        let merged_cols_est: usize = merged_kinds
+            .iter()
+            .zip(&merged_has_nulls)
+            .map(|(kind, &has_nulls)| {
+                count * kind.row_bytes() + if has_nulls { null_words_bytes } else { 0 }
+            })
+            .sum();
+        let places = (count + count / 7 + 1).next_power_of_two();
+        let actual_slot_bytes = match key_kind {
+            HashedKeyKind::Int32(k_col) if merged_kinds[k_col] != ColKind::Int32 => {
+                HashedKeyKind::Int(k_col).slot_bytes()
+            }
+            _ => key_kind.slot_bytes(),
+        };
+        let index_est = places * actual_slot_bytes;
+
+        // Phase 1: reserve the merged columns on top of live `parts`, then drop `parts` before
+        // reserving `index_est`.
+        if !held.add(merged_cols_est) {
+            return Ok(None);
+        }
+        running_counted += merged_cols_est;
+
+        let mut cols: Vec<HashedCol> = merged_kinds
+            .iter()
+            .map(|&kind| HashedCol::with_kind(kind, count))
+            .collect();
+        for part in parts {
+            for (dst, src) in cols.iter_mut().zip(part.cols) {
+                dst.extend_from(src);
+            }
+        }
+        // Phase 2: `parts` is now dropped; reconcile to `cols_now + index_est` before allocating `first`.
+        let cols_now: usize = cols.iter().map(HashedCol::mem_bytes).sum::<usize>() + allocated;
+        let target = cols_now + index_est;
+        if target > running_counted {
+            if !held.add(target - running_counted) {
+                return Ok(None);
+            }
+        } else {
+            held.free(running_counted - target);
+        }
+        running_counted = target;
+
+        let mut next: Vec<u32> = Vec::new();
+        let push_dup =
+            |next: &mut Vec<u32>, i: usize, prev: u32, running_counted: &mut usize| -> bool {
+                if next.is_empty() {
+                    let bytes = count * size_of::<u32>();
+                    if !held.add(bytes) {
+                        return false;
+                    }
+                    *running_counted += bytes;
+                    *next = vec![NONE; count];
+                }
+                next[i] = prev;
+                true
+            };
+
+        // Insert from the last row to the first so matches for each key stay in table order.
+        let first = match key_kind {
+            HashedKeyKind::Int32(k_col) => match &cols[k_col] {
+                HashedCol::Int32s { data, .. } => {
+                    let mut map = new_fast_map(count);
+                    for i in (0..count).rev() {
+                        self.interrupt.tick()?;
+                        if let Some(prev) = map.insert(data[i], i as u32)
+                            && !push_dup(&mut next, i, prev, &mut running_counted)
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    if drop_key_col {
+                        cols[k_col] = HashedCol::Empty;
+                    }
+                    HashedIndex::Int32s(map)
+                }
+                _ => {
+                    let mut map = new_fast_map(count);
+                    for i in (0..count).rev() {
+                        self.interrupt.tick()?;
+                        if let Value::Int64(k) = cols[k_col].get(i as u32)
+                            && let Some(prev) = map.insert(k, i as u32)
+                            && !push_dup(&mut next, i, prev, &mut running_counted)
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    if drop_key_col {
+                        cols[k_col] = HashedCol::Empty;
+                    }
+                    HashedIndex::Ints(map)
+                }
+            },
+            HashedKeyKind::Int(k_col) => {
+                let mut map = new_fast_map(count);
+                match &cols[k_col] {
+                    HashedCol::Ints { data, .. } => {
+                        for i in (0..count).rev() {
+                            self.interrupt.tick()?;
+                            if let Some(prev) = map.insert(data[i], i as u32)
+                                && !push_dup(&mut next, i, prev, &mut running_counted)
+                            {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    _ => {
+                        for i in (0..count).rev() {
+                            self.interrupt.tick()?;
+                            if let Value::Int64(k) = cols[k_col].get(i as u32)
+                                && let Some(prev) = map.insert(k, i as u32)
+                                && !push_dup(&mut next, i, prev, &mut running_counted)
+                            {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+                if drop_key_col {
+                    cols[k_col] = HashedCol::Empty;
+                }
+                HashedIndex::Ints(map)
+            }
+            HashedKeyKind::Text(k_col) => {
+                let mut map = new_fast_map(count);
+                let mut key_bytes = 0usize;
+                if drop_key_col {
+                    if let HashedCol::Values(ref mut vals) = cols[k_col] {
+                        for i in (0..count).rev() {
+                            self.interrupt.tick()?;
+                            if let Value::Text(s) = std::mem::replace(&mut vals[i], Value::Null) {
+                                let sb = text_key_size(&s);
+                                match map.entry(s) {
+                                    Entry::Occupied(mut e) => {
+                                        // Duplicate string moved out of `cols` is dropped immediately.
+                                        allocated = allocated.saturating_sub(sb);
+                                        let prev = e.insert(i as u32);
+                                        if !push_dup(&mut next, i, prev, &mut running_counted) {
+                                            return Ok(None);
+                                        }
+                                    }
+                                    Entry::Vacant(e) => {
+                                        e.insert(i as u32);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cols[k_col] = HashedCol::Empty;
+                } else {
+                    for i in (0..count).rev() {
+                        self.interrupt.tick()?;
+                        if let HashedCol::Values(ref vals) = cols[k_col]
+                            && let Value::Text(ref s) = vals[i]
+                        {
+                            if let Some(slot) = map.get_mut(s.as_str()) {
+                                let prev = *slot;
+                                *slot = i as u32;
+                                if !push_dup(&mut next, i, prev, &mut running_counted) {
+                                    return Ok(None);
+                                }
+                            } else {
+                                let owned = s.clone();
+                                let sb = text_key_size(&owned);
+                                allocated += sb;
+                                key_bytes += sb;
+                                map.insert(owned, i as u32);
+                                if key_bytes >= COUNTED_BYTES {
+                                    let add = std::mem::take(&mut key_bytes);
+                                    if !held.add(add) {
+                                        return Ok(None);
+                                    }
+                                    running_counted += add;
+                                }
+                            }
+                        }
+                    }
+                }
+                HashedIndex::Texts(map)
+            }
+            HashedKeyKind::Uuid(k_col) => {
+                let mut map = new_fast_map(count);
+                for i in (0..count).rev() {
+                    self.interrupt.tick()?;
+                    if let Value::Uuid(u) = cols[k_col].get(i as u32)
+                        && let Some(prev) = map.insert(*u.as_bytes(), i as u32)
+                        && !push_dup(&mut next, i, prev, &mut running_counted)
+                    {
+                        return Ok(None);
+                    }
+                }
+                if drop_key_col {
+                    cols[k_col] = HashedCol::Empty;
+                }
+                HashedIndex::Uuids(map)
+            }
+            HashedKeyKind::Any => {
+                let mut map = new_fast_map(count);
+                let mut key_bytes = 0usize;
+                let mut scratch_vals: Vec<Value> = Vec::with_capacity(keys.len());
+                for i in (0..count).rev() {
+                    self.interrupt.tick()?;
+                    scratch_vals.clear();
+                    for &(col, _) in &keys {
+                        scratch_vals.push(cols[col].get(i as u32));
+                    }
+                    let Some(key) = row_key(scratch_vals.iter().zip(keys.iter().map(|(_, k)| k)))
+                    else {
+                        continue;
+                    };
+                    match map.entry(key) {
+                        Entry::Occupied(mut e) => {
+                            let prev = e.insert(i as u32);
+                            if !push_dup(&mut next, i, prev, &mut running_counted) {
+                                return Ok(None);
+                            }
+                        }
+                        Entry::Vacant(e) => {
+                            let kb = key_size(e.key());
+                            allocated += kb;
+                            key_bytes += kb;
+                            e.insert(i as u32);
+                            if key_bytes >= COUNTED_BYTES {
+                                let add = std::mem::take(&mut key_bytes);
+                                if !held.add(add) {
+                                    return Ok(None);
+                                }
+                                running_counted += add;
+                            }
+                        }
+                    }
+                }
+                HashedIndex::Any(map)
+            }
+        };
+
+        let rows = HashedRows {
+            len: count,
+            cols,
+            first,
+            next,
+            allocated,
+        };
+        let actual = rows.size();
+        if actual > running_counted {
+            if !held.add(actual - running_counted) {
+                return Ok(None);
+            }
+        } else {
+            held.free(running_counted - actual);
+        }
+        Ok(Some(rows))
     }
 }
 

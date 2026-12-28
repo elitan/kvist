@@ -363,7 +363,7 @@ impl Give<'_> {
             }
             Output::Take(i) | Output::Copy(i) => row[*i].loaded().cloned(),
             Output::Joined(step, column) => match joined {
-                Some(joined) => joined.value(*step, *column).loaded().cloned(),
+                Some(joined) => Ok(joined.value(*step, *column)),
                 None => Err(SqlError::internal("there is no joined table")),
             },
             Output::Expr(output) => match &**output {

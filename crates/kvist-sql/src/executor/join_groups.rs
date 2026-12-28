@@ -1432,8 +1432,8 @@ impl Session {
                 GroupBy::Row { step, kept, .. } => match groups.rows[group] {
                     NONE => vec![Value::Null; width],
                     row => {
-                        let row = steps.steps[*step].rows.row(row);
-                        kept.iter().map(|c| row[*c].clone()).collect()
+                        let rows = &steps.steps[*step].rows;
+                        kept.iter().map(|c| rows.get_value(row, *c)).collect()
                     }
                 },
                 _ => values.by_ref().take(width).collect(),
@@ -1622,7 +1622,18 @@ impl Session {
         for t in &plan.tables {
             self.with_view(|view| self.count_read(view, t.table.id, None))?;
         }
-        let hashed = self.hash_tables(plan, (&mut needed, &wanted), params, &held)?;
+        let mut keep = needed.clone();
+        (keep.iter_mut().zip(&grouped)).for_each(|(k, used)| *k |= used);
+        kept.iter().for_each(|c| keep[*c] = true);
+        if let Some((_, twins)) = &of_row {
+            for &(_, r) in twins {
+                keep[r] = true;
+            }
+        }
+        if self.read_all_columns.get() {
+            keep.fill(true);
+        }
+        let hashed = self.hash_tables(plan, (&mut needed, &wanted, &keep), params, &held)?;
         let Some(steps) = hashed else {
             return Ok(None);
         };
@@ -1900,15 +1911,18 @@ impl Session {
         if !held.add((count + 1) * size_of::<u32>()) {
             return Ok(None);
         }
-        let mut groups: HashMap<HashableValue, u32> = HashMap::new();
+        let mut groups: GroupMap<HashableValue, u32> = new_group_map();
         let mut numbers = Vec::with_capacity(count + 1);
         let mut row = scratch.to_vec();
         let (mut bytes, mut all_bytes) = (0, 0);
         for i in 0..count + usize::from(step.keeps_all) {
             self.interrupt.tick()?;
             for (place, &c) in step.columns.iter().enumerate() {
+                if !step.rows.has_col(place) {
+                    continue;
+                }
                 match i < count {
-                    true => row[c].clone_from(&step.rows.row(i as u32)[place]),
+                    true => step.rows.copy_value(i as u32, place, &mut row[c]),
                     false => row[c] = Value::Null,
                 }
             }
