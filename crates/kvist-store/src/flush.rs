@@ -368,6 +368,11 @@ impl Flusher {
         Ok(())
     }
 
+    /// Highest LSN guaranteed to have been written and synced to `wal_io`.
+    pub fn synced_lsn(&self) -> u64 {
+        self.shared.state.lock().synced_lsn
+    }
+
     /// Wait until everything appended so far is durable. Tries again if the last write failed.
     pub fn wait_for_all(&self) -> std::result::Result<(), FlushError> {
         let (lsn, fenced) = {

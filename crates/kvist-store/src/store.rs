@@ -5782,8 +5782,8 @@ impl KvistStore {
     /// Read contiguous active WAL frames strictly after `after_lsn` from the on-disk WAL.
     ///
     /// Returns `Ok(None)` if `after_lsn` is behind the last checkpoint (so the standby must catch
-    /// up via 4KB CoW page sync first), or `Ok(Some(frames))` containing all active frames with
-    /// `lsn > after_lsn` (possibly empty when `after_lsn == current_lsn()`).
+    /// up via 4KB CoW page sync first), or `Ok(Some(frames))` containing all active synced frames
+    /// with `lsn > after_lsn` (possibly empty when `after_lsn >= flusher.synced_lsn()`).
     pub fn read_wal_frames_since(&self, after_lsn: u64) -> Result<Option<Vec<WalFrame>>> {
         // Ensure all committed records up to this moment are on disk in `wal_io`.
         self.wait_durable()?;
@@ -5793,16 +5793,24 @@ impl KvistStore {
         if after_lsn > current_lsn {
             return Ok(None);
         }
-        if after_lsn == current_lsn {
-            return Ok(Some(Vec::new()));
-        }
         if after_lsn < ckpt_lsn {
             return Ok(None);
+        }
+        // Only require and read records up to `durable_lsn`: a concurrent ELR commit appended
+        // between `wait_durable()` returning and `write_state.lock()` has advanced `current_lsn`
+        // before the background flusher writes it to `wal_io`. Treating that in-flight tail as
+        // missing would spuriously return `Ok(None)` and fence S3 WAL fallback or drop KWAL.
+        let durable_lsn = self.shared.flusher.synced_lsn().min(current_lsn);
+        if after_lsn >= durable_lsn {
+            return Ok(Some(Vec::new()));
         }
         let mut reader = WalReader::new(&*self.shared.wal_io, ckpt_lsn)?;
         let mut frames = Vec::new();
         let mut expected_lsn = after_lsn + 1;
-        while let Some((rec, raw)) = reader.next_record_with_raw()? {
+        while expected_lsn <= durable_lsn {
+            let Some((rec, raw)) = reader.next_record_with_raw()? else {
+                break;
+            };
             if rec.lsn <= after_lsn {
                 continue;
             }
@@ -5817,7 +5825,7 @@ impl KvistStore {
             });
             expected_lsn += 1;
         }
-        if expected_lsn <= current_lsn {
+        if expected_lsn <= durable_lsn {
             return Ok(None);
         }
         Ok(Some(frames))
