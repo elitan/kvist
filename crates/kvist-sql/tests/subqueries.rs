@@ -201,6 +201,49 @@ fn serializable_transactions_see_what_subqueries_read() {
     );
 }
 
+/// If `EXISTS` runs for each row, a transaction depends on the rows that it finds. For many rows, it
+/// reads all of the table once and depends on that.
+#[test]
+fn an_exists_for_many_rows_depends_on_all_of_its_table() {
+    let st = store();
+    run(
+        &mut sess(&st),
+        "CREATE TABLE o (id INT PRIMARY KEY, n INT);
+         INSERT INTO o SELECT g, g FROM generate_series(1, 3000) g;
+         CREATE TABLE m (id INT PRIMARY KEY, o_id INT, done BOOL);
+         INSERT INTO m SELECT g, g, g % 3 = 0 FROM generate_series(1, 20000) g;
+         CREATE INDEX ON m (o_id);
+         CREATE TABLE log (id INT PRIMARY KEY);",
+    );
+    // 1,000 runs would read as much as all of `m`.
+    for (rows, found, other, want) in [
+        (500, "166", "id = 5", "40001"),
+        (500, "166", "id = 19000", "ok"),
+        (3000, "1000", "id = 5", "40001"),
+        (3000, "1000", "id = 2999", "40001"),
+        (3000, "1000", "id = 19000", "40001"),
+    ] {
+        let mut s = sess(&st);
+        run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        let sql = format!(
+            "SELECT count(*) FROM o WHERE abs(n) <= {rows} AND EXISTS
+                 (SELECT 1 FROM m WHERE m.o_id = o.id AND m.done)"
+        );
+        assert_eq!(q(&mut s, &sql), found);
+        let mut second = sess(&st);
+        run(
+            &mut second,
+            &format!("UPDATE m SET done = NOT done WHERE {other}"),
+        );
+        let got = code(&mut s, "INSERT INTO log VALUES (1); COMMIT");
+        assert_eq!(got, want, "{rows} rows, {other}");
+        run(
+            &mut second,
+            &format!("UPDATE m SET done = NOT done WHERE {other}; DELETE FROM log"),
+        );
+    }
+}
+
 #[test]
 fn slow_subqueries_can_be_stopped() {
     let mut s = sess(&store());

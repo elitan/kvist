@@ -89,6 +89,9 @@ pub(super) struct IndexUse {
     work: u64,
     /// How many rows the tables have that this run has read from.
     table_rows: u64,
+    /// The rows for each of which an `EXISTS` runs, and at which of them it is. 0 if nobody knows.
+    rows: u64,
+    row: u64,
 }
 
 /// Outer rows whose values were filled into conditions. Whoever checks these does not know that the
@@ -292,6 +295,22 @@ impl Session {
         self.index_use.set(index_use);
     }
 
+    /// `EXISTS` runs for each of these `rows`, and is at this one. What runs for the row does not see
+    /// this.
+    pub(super) fn set_current_row(&self, row: u64, rows: u64) {
+        self.index_use.set(IndexUse {
+            row,
+            rows,
+            ..self.index_use.get()
+        });
+    }
+
+    /// For how many rows does `EXISTS` still run, if that is known?
+    pub(super) fn rows_to_come(&self) -> u64 {
+        let index_use = self.index_use.get();
+        index_use.rows.saturating_sub(index_use.row)
+    }
+
     /// Rows of the surrounding queries.
     pub(super) fn outer(&self) -> Arc<Vec<OuterRow>> {
         Arc::clone(&self.outer_scope.borrow())
@@ -397,7 +416,7 @@ impl Session {
             off_at: state.scans.then_some(env.outer.len() + 1),
             counts: !state.reads_row && !state.scans || state.counts_runs,
             work: state.wasted,
-            table_rows: 0,
+            ..IndexUse::default()
         });
         let (res, rows) = self.with_outer_row(env.outer, row, || {
             self.run_with_joins(sq, state.joins, env.params, ctes)

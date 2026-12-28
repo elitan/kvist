@@ -3,6 +3,8 @@
 //! The first runs look for one row and stop there. Once they have read as much as all rows of the
 //! tables, a subquery whose conditions tie it to the outer row by `=` alone runs a last time: without
 //! these conditions, for the values that they compare. From then on, every outer row is a lookup.
+//! If it is known how many rows follow, and their runs would read that much, this does not wait for
+//! them.
 //!
 //! If that last run is cheap, it goes first. The few values that it finds are keys of the outer rows.
 
@@ -31,6 +33,9 @@ pub(super) enum Exists {
 
 /// Runs that say little about what the next ones cost.
 const FIRST_RUNS: u64 = 2;
+
+/// The runs tell how much the others will read once they have read this part of the tables.
+const PART_TO_GUESS: u64 = 64;
 
 /// Without the outer row, a join in the subquery may find far more rows. So the last run may only go
 /// through this many for each row of the tables, and some more for functions.
@@ -206,7 +211,9 @@ impl Session {
                 count,
                 work,
                 table_rows,
-            }) if count >= FIRST_RUNS && work >= table_rows => table_rows,
+            }) if count >= FIRST_RUNS && self.will_read(count, work, table_rows) >= table_rows => {
+                table_rows
+            }
             _ => return Ok(None),
         };
         let hashed = match self.exists_parts(sq, env, ctes)? {
@@ -220,6 +227,15 @@ impl Session {
         let state = hashed.clone().map_or(Exists::PerRow, Exists::Hashed);
         self.set_exists_state(sq, state);
         Ok(hashed)
+    }
+
+    /// What the runs of a subquery read in all: `work` until now, in `count` runs.
+    fn will_read(&self, count: u64, work: u64, table_rows: u64) -> u64 {
+        if work < table_rows / PART_TO_GUESS {
+            return work;
+        }
+        let to_come = self.rows_to_come().saturating_mul(work / count);
+        work.saturating_add(to_come)
     }
 
     /// The lookup that answers `EXISTS (sq)` for the rows of a table with the columns `names`, before
@@ -664,5 +680,159 @@ mod tests {
             let got = s.reads_too_much(query, 16, &CteMap::new()).unwrap();
             assert_eq!(got, want, "{sql}");
         }
+    }
+
+    /// Where it is known how many rows follow, the subquery only runs for a few of them, if that is
+    /// what it would come to anyway.
+    #[test]
+    fn many_more_runs_are_not_waited_for() {
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut s = Session::new(store, "main");
+        s.execute_sql(
+            "CREATE TABLE o (id INT PRIMARY KEY, n INT, x INT);
+             INSERT INTO o SELECT i, i, 0 FROM generate_series(1, 4000) i;
+             CREATE TABLE m (id INT PRIMARY KEY, o_id INT, kind TEXT);
+             INSERT INTO m SELECT i, i, CASE WHEN i % 3 = 0 THEN 'a' ELSE 'b' END
+             FROM generate_series(1, 20000) i;
+             CREATE INDEX ON m (o_id);
+             CREATE TABLE k (kind TEXT PRIMARY KEY, name TEXT);
+             INSERT INTO k VALUES ('a', 'x'), ('b', 'y')",
+        )
+        .unwrap();
+        let m = s.load_table_cached("m").unwrap().unwrap().id;
+        let has = "EXISTS (SELECT 1 FROM m WHERE m.o_id = o.id AND m.kind = 'a')";
+        let joined = "EXISTS (SELECT 1 FROM m JOIN k ON k.kind = m.kind WHERE m.o_id = o.id AND k.name = 'x')";
+        // These rows are read by an index, too.
+        let outer = |sql: &str| {
+            if sql.contains("id <") || sql.contains("BETWEEN") {
+                3999
+            } else {
+                0
+            }
+        };
+        let counted = |rest: &str| format!("SELECT count(*) FROM o WHERE abs(n) > 0 AND {rest}");
+        // One run reads as much as 20 rows of a scan, so 1,000 of them are as much as all of `m`.
+        for (sql, want, is_early) in [
+            (counted(has), "1333", true),
+            (counted(&format!("NOT {has}")), "2667", true),
+            (counted(joined), "1333", true),
+            (
+                counted(&format!("id BETWEEN 1 AND 3999 AND {has} AND abs(n) > 3")),
+                "1332",
+                true,
+            ),
+            (
+                counted(&format!("n <> 7 AND n + 0 > 0 AND {joined} AND {has}")),
+                "1333",
+                true,
+            ),
+            (
+                format!("SELECT count(*) FROM (SELECT {has} AS h FROM o) t WHERE h"),
+                "1333",
+                true,
+            ),
+            // Too few rows, or too few that get there.
+            (counted(&format!("n <= 900 AND {has}")), "300", false),
+            (counted(&format!("abs(n) % 5 = 0 AND {has}")), "266", false),
+            // Only the first ones do.
+            (
+                counted(&format!(
+                    "id BETWEEN 1 AND 3999 AND abs(n) <= 900 AND {has}"
+                )),
+                "300",
+                false,
+            ),
+            // The first ones do, but nobody knows about the others.
+            (counted(&format!("(n > 900 OR {has})")), "3400", false),
+            (
+                format!("SELECT sum(CASE WHEN n > 900 OR {has} THEN 1 END) FROM o"),
+                "3400",
+                false,
+            ),
+            (
+                format!(
+                    "SELECT count(*) FROM (SELECT CASE WHEN n <= 900 THEN {has} END AS h FROM o) t WHERE h"
+                ),
+                "300",
+                false,
+            ),
+            // Nobody knows how many rows this checks.
+            (
+                format!("SELECT count(*) FROM (SELECT id FROM o WHERE {has} LIMIT 200) t"),
+                "200",
+                false,
+            ),
+            (
+                format!(
+                    "SELECT count(*) FROM (SELECT id FROM o ORDER BY id LIMIT 20) o WHERE {has}"
+                ),
+                "6",
+                false,
+            ),
+        ] {
+            subquery::READS.take();
+            let rows = s.execute_sql(&sql).unwrap().pop().unwrap().rows;
+            let (found, scanned) = subquery::READS.take();
+            assert_eq!(
+                format!("{:?}", rows[0][0]),
+                format!("Int64({want})"),
+                "{sql}"
+            );
+            assert_eq!(scanned.contains(&m), is_early, "{sql}: {scanned:?}");
+            assert!(
+                !is_early || found < outer(&sql) + 200,
+                "{sql}: {found} rows"
+            );
+        }
+        // The same for the rows that a statement changes.
+        for (sql, is_early) in [
+            (
+                format!("UPDATE o SET x = 1 WHERE id < 3999 AND abs(n) <= 900 AND {has}"),
+                false,
+            ),
+            (
+                format!("UPDATE o SET x = 1 WHERE id < 3999 AND (n > 900 OR {has})"),
+                false,
+            ),
+            (
+                format!("UPDATE o SET x = 1 WHERE id < 3999 AND {has} AND abs(n) > 3"),
+                true,
+            ),
+            // It only runs for one of the rows.
+            (
+                format!("UPDATE o SET x = 1 FROM (SELECT 7 AS i) l WHERE o.id = l.i AND {has}"),
+                false,
+            ),
+            (format!("UPDATE o SET x = 1 WHERE {has}"), true),
+            (format!("DELETE FROM o WHERE NOT {has}"), true),
+        ] {
+            subquery::READS.take();
+            s.execute_sql(&sql).unwrap();
+            let (found, scanned) = subquery::READS.take();
+            assert_eq!(
+                scanned.contains(&m),
+                is_early,
+                "{sql}: {found} rows, {scanned:?}"
+            );
+            if !is_early {
+                s.execute_sql("UPDATE o SET x = 0").unwrap();
+                continue;
+            }
+            assert!(
+                scanned.contains(&m) && found < outer(&sql) + 200,
+                "{sql}: {found} rows, {scanned:?}"
+            );
+        }
+        let left = s.execute_sql("SELECT count(*), sum(x) FROM o").unwrap();
+        assert_eq!(
+            format!("{:?}", left[0].rows[0]),
+            "[Int64(1333), Int64(1333)]"
+        );
     }
 }
