@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: indexc1, sha: ddfdb09fbb5c52d5ab50666ec48dda50437935b7, with: "" }
+          - { name: partrules, sha: 24b0dac7db7810751a5885f38d2112ca74951726, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
