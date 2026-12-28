@@ -36,6 +36,7 @@ mod tests {
     #[rustfmt::skip]
     const OWN: &[&str] = &[
         "ASKED",
+        "BEFORE_DISTINCT_ON_SCAN",
         "BEFORE_WINDOW_ORDER_SCAN",
         "BEFORE_WINDOW_TOPN_SCAN",
         "BETWEEN_WINDOW_READS",
@@ -45,10 +46,12 @@ mod tests {
         "DECODED_TABLES",
         "DECODED_VIEWS",
         "DECODE_ALL",
+        "DISABLE_DISTINCT_ON",
         "DISABLE_STREAMING_AGG",
         "DISABLE_WINDOW_LIMIT",
         "DISABLE_WINDOW_ORDER_LIMIT",
         "DISABLE_WINDOW_TOPN",
+        "DISTINCT_ON_HITS",
         "EARLY_PLANS",
         "FOLDED",
         "FORCE_FULL_COMMIT_CHECKS",

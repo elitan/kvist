@@ -98,6 +98,7 @@ mod dependent_tests;
 mod dependents;
 mod derived;
 mod describe;
+mod distinct_on;
 mod domains;
 mod ends;
 mod enums;

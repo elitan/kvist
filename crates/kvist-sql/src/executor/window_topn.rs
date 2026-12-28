@@ -150,6 +150,10 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Option<QueryResult>> {
+        if !plan.distinct_on.is_empty() {
+            return self
+                .try_exec_distinct_on(body, plan, order_by, enum_keys, lim_off, params, ctes);
+        }
         if let Some(res) = self.try_exec_window_limit(
             body, plan, order_by, scan_order, enum_keys, lim_off, limit_hint, params, ctes,
         )? {
