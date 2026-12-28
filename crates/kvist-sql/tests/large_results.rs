@@ -952,10 +952,17 @@ fn which_statements_run_in_parts() {
             true,
         ),
         // Of the subquery, only the value is left.
-        ("SELECT * FROM t WHERE n > (SELECT 5)", true),
+        ("SELECT * FROM t WHERE n + 0 > (SELECT 5)", true),
         (
-            "SELECT * FROM t WHERE n >= (SELECT 5) ORDER BY id DESC",
+            "SELECT * FROM t WHERE n + 0 >= (SELECT 5) ORDER BY id DESC",
             true,
+        ),
+        ("SELECT * FROM t WHERE id > (SELECT 5)", true),
+        // An index could have used it, but reading the table on all cores is faster.
+        ("SELECT * FROM t WHERE n > (SELECT 5)", false),
+        (
+            "SELECT * FROM t WHERE n + 0 > (SELECT 5) AND n > (SELECT 5)",
+            false,
         ),
         ("SELECT * FROM t WHERE n % 2 >= (SELECT 0)", true),
         // Half of the rows are few enough to come at once, as with a constant.
@@ -1000,7 +1007,7 @@ fn a_subquery_has_the_snapshot_of_the_rows() {
          INSERT INTO t SELECT i, i FROM generate_series(1, 500) i",
     );
     for (i, sql) in [
-        "SELECT id FROM t WHERE n >= (SELECT min(n) FROM t)",
+        "SELECT id FROM t WHERE n + 0 >= (SELECT min(n) FROM t)",
         "SELECT id FROM t WHERE n * 2 >= (SELECT 2 * min(n) FROM t)",
     ]
     .into_iter()

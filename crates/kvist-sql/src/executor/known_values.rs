@@ -724,7 +724,7 @@ pub(super) fn only_needs_row_and_values(condition: &Expr) -> bool {
 }
 
 /// Does [`Session::fill_in`] have something to do?
-fn has_operand(condition: &Expr, target: Target<'_>) -> bool {
+pub(super) fn has_operand(condition: &Expr, target: Target<'_>) -> bool {
     let is_key = |e: &Expr| key_column(e, target).is_some();
     match condition {
         Expr::Binary {
