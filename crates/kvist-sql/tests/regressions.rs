@@ -754,7 +754,19 @@ fn joins_in_update_and_delete_keep_their_condition() {
         "DELETE FROM t USING t a JOIN u USING (id) WHERE t.id = a.id;",
     );
     assert_eq!(q(&mut s, "SELECT id FROM t ORDER BY id"), "1;2");
-    assert_eq!(code(&mut s, "SELECT * FROM t NATURAL JOIN u"), "0A000");
+    assert_eq!(q(&mut s, "SELECT * FROM t NATURAL JOIN u"), "");
+    run(
+        &mut s,
+        "INSERT INTO u VALUES (2);
+         UPDATE t SET n = 9 FROM t a NATURAL JOIN u WHERE t.id = a.id;",
+    );
+    assert_eq!(q(&mut s, "SELECT * FROM t NATURAL JOIN u"), "2|9");
+    assert_eq!(q(&mut s, "SELECT n FROM t ORDER BY id"), "1;9");
+    run(
+        &mut s,
+        "DELETE FROM t USING t a NATURAL JOIN u WHERE t.id = a.id;",
+    );
+    assert_eq!(q(&mut s, "SELECT id FROM t ORDER BY id"), "1");
 }
 
 #[test]
