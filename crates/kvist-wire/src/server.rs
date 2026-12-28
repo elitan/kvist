@@ -825,19 +825,62 @@ impl IntArg {
         }
     }
 
+    /// `None` if not an integer; `Some(None)` if NULL.
+    fn get_opt(self, portal: Option<&Portal>) -> Option<Option<i64>> {
+        match self {
+            Self::Param(i) => portal?.int_param(i),
+            Self::Literal(v) => Some(Some(v)),
+        }
+    }
+
     fn is_null(self, portal: &Portal) -> bool {
         matches!(self, Self::Param(i) if portal.int_param(i) == Some(None))
     }
 }
 
-/// `SELECT columns FROM t WHERE pk = $1`
+/// A `LIMIT` or `OFFSET` clause in a fast-path select.
+#[derive(Clone, Copy)]
+enum LimitArg {
+    None,
+    Null,
+    Int(IntArg),
+}
+
+impl LimitArg {
+    fn of(expr: Option<&Expr>) -> Option<Self> {
+        match expr {
+            None => Some(Self::None),
+            Some(Expr::Literal(Value::Null)) => Some(Self::Null),
+            Some(e) => IntArg::of(e).map(Self::Int),
+        }
+    }
+
+    /// `None` means fall back to the general executor (negative or non-integer).
+    /// `Some(None)` means unbounded `LIMIT` or `OFFSET 0`.
+    fn eval(self, portal: &Portal) -> Option<Option<u64>> {
+        match self {
+            Self::None | Self::Null => Some(None),
+            Self::Int(arg) => match arg.get_opt(Some(portal))? {
+                None => Some(None),
+                Some(n) if n >= 0 => Some(Some(n as u64)),
+                Some(_) => None,
+            },
+        }
+    }
+}
+
+/// `SELECT columns FROM [schema.]t WHERE pk = $1 [AND 1=1] [LIMIT ..] [OFFSET ..]`
 struct PkSelectPlan {
     scope: PlanScope,
     table_id: u32,
-    num_cols: usize,
     decoder: RowDecoder,
     pk: IntArg,
+    limit: LimitArg,
+    offset: LimitArg,
     proj_cols: Vec<usize>,
+    /// Precomputed projection mask up to `max_col` (works for tables wider than 64 columns).
+    mask: Vec<bool>,
+    max_col: usize,
     col_infos: Vec<ColumnInfo>,
 }
 
@@ -884,12 +927,15 @@ enum FastPlan {
 }
 
 impl FastPlan {
-    fn compile(session: &Session, stmt: &Statement) -> Option<Self> {
+    fn compile(
+        session: &Session,
+        stmt: &Statement,
+        described: Option<&[ColumnInfo]>,
+    ) -> Option<Self> {
         match stmt {
             Statement::Query(q) => {
-                let mut plan = compile_pk_select(session, q)?;
-                // Only arrays contain the type of their items.
-                if (plan.col_infos.iter()).any(|c| matches!(c.data_type, DataType::Array(_))) {
+                let mut plan = compile_pk_select(session, q, described)?;
+                if described.is_none() {
                     session.name_types(stmt, &[], &mut plan.col_infos);
                 }
                 Some(Self::PkSelect(plan))
@@ -940,11 +986,24 @@ impl PkSelectPlan {
         portal: &Portal,
         out: &mut BytesMut,
     ) -> SqlResult<Option<Affected>> {
+        let Some(limit) = self.limit.eval(portal) else {
+            return Ok(None);
+        };
+        let Some(offset) = self.offset.eval(portal) else {
+            return Ok(None);
+        };
         let Some(pk) = self.pk.get(Some(portal)) else {
             return Ok(None);
         };
-        let key = encode_row_key_i64_stack(self.table_id, pk);
         let ver = self.scope.catalog_ver;
+        if limit == Some(0) || offset.is_some_and(|o| o > 0) {
+            if !session.fast_no_rows(ver)? {
+                return Ok(None);
+            }
+            write_command_complete(out, "SELECT 0");
+            return Ok(Some(Affected::returned(0)));
+        }
+        let key = encode_row_key_i64_stack(self.table_id, pk);
         let _zone_guard = session.use_time_zone();
         let found = if let [col] = self.proj_cols[..] {
             let Some(row) =
@@ -953,18 +1012,24 @@ impl PkSelectPlan {
                 return Ok(None);
             };
             row.map(|val| {
-                let fmt = *portal.result_formats.first().unwrap_or(&0);
-                let info = &self.col_infos[0];
-                match info.own_oid {
-                    None => write_single_col_data_row(out, &val?, &info.data_type, fmt),
-                    Some(_) => write_data_row(out, &[val?], &self.col_infos, &[fmt]),
-                }
+                val.and_then(|val| {
+                    let info = &self.col_infos[0];
+                    let fmt = *portal.result_formats.first().unwrap_or(&0);
+                    match info.own_oid {
+                        None => write_single_col_data_row(out, &val, &info.data_type, fmt),
+                        Some(_) => write_data_row(out, &[val], &self.col_infos, &[fmt]),
+                    }
+                })
             })
         } else {
             let Some(row) = session.fast_read(&key, ver, |raw| self.decode(raw))? else {
                 return Ok(None);
             };
-            row.map(|row| write_data_row(out, &row?, &self.col_infos, &portal.result_formats))
+            row.map(|row| {
+                row.and_then(|row| {
+                    write_data_row(out, &row, &self.col_infos, &portal.result_formats)
+                })
+            })
         };
         let (tag, rows) = match found {
             Some(Ok(())) => ("SELECT 1", 1),
@@ -979,15 +1044,9 @@ impl PkSelectPlan {
     }
 
     fn decode(&self, raw: &[u8]) -> SqlResult<Vec<Value>> {
-        let mut mask = [false; 64];
-        let mut max_col = 0;
-        for &ci in &self.proj_cols {
-            mask[ci] = true;
-            max_col = max_col.max(ci + 1);
-        }
-        let mut buf = vec![Value::Null; self.num_cols];
+        let mut buf = vec![Value::Null; self.max_col];
         self.decoder
-            .decode_into_mask(raw, &mask[..self.num_cols], max_col, &mut buf)?;
+            .decode_into_mask(raw, &self.mask, self.max_col, &mut buf)?;
         Ok(self.proj_cols.iter().map(|&ci| buf[ci].clone()).collect())
     }
 }
@@ -1352,7 +1411,7 @@ impl PreparedStmt {
         scope: Option<PlanScope>,
         cols: Vec<ColumnInfo>,
     ) -> Self {
-        let fast_plan = FastPlan::compile(session, &source.stmt);
+        let fast_plan = FastPlan::compile(session, &source.stmt, Some(&cols));
         let describe = scope.map(|scope| {
             let mut text_wire = BytesMut::new();
             write_description(&mut text_wire, &source.stmt, &cols, &[0]);
@@ -1755,26 +1814,80 @@ fn compile_keyless_insert(session: &Session, ins: &InsertStmt) -> Option<Keyless
     })
 }
 
-fn compile_pk_select(session: &Session, q: &Query) -> Option<PkSelectPlan> {
+fn is_always_true(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Value::Bool(true)) => true,
+        Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => match (left.as_ref(), right.as_ref()) {
+            (Expr::Literal(Value::Int64(a)), Expr::Literal(Value::Int64(b))) => a == b,
+            (Expr::Literal(Value::Bool(a)), Expr::Literal(Value::Bool(b))) => a == b,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Returns the single non-trivial conjunct if `expr` is `cond`, or `cond` combined via `AND`
+/// with always-true expressions such as `1 = 1` or `TRUE`.
+fn single_conjunct(expr: &Expr) -> Option<&Expr> {
+    fn collect<'a>(expr: &'a Expr, found: &mut Option<&'a Expr>) -> bool {
+        match expr {
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => collect(left, found) && collect(right, found),
+            e if is_always_true(e) => true,
+            e => match found {
+                None => {
+                    *found = Some(e);
+                    true
+                }
+                Some(_) => false,
+            },
+        }
+    }
+    let mut found = None;
+    collect(expr, &mut found).then_some(found?)
+}
+
+fn is_system_table_ref(schema: Option<&str>, name: &str) -> bool {
+    match schema {
+        Some(s) => {
+            s.eq_ignore_ascii_case("pg_catalog") || s.eq_ignore_ascii_case("information_schema")
+        }
+        None => name.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("pg_")),
+    }
+}
+
+fn compile_pk_select(
+    session: &Session,
+    q: &Query,
+    described: Option<&[ColumnInfo]>,
+) -> Option<PkSelectPlan> {
     let scope = PlanScope::of(session)?;
-    if !session.is_default_database()
-        || !q.with.is_empty()
-        || !q.order_by.is_empty()
-        || q.limit.is_some()
-        || q.offset.is_some()
-        || q.locking.is_some()
-    {
+    if !q.with.is_empty() || !q.order_by.is_empty() || q.locking.is_some() {
         return None;
     }
+    let limit = LimitArg::of(q.limit.as_ref())?;
+    let offset = LimitArg::of(q.offset.as_ref())?;
     let SetExpr::Select(sel) = &q.body else {
         return None;
     };
-    if sel.distinct || !sel.group_by.is_empty() || sel.having.is_some() || !sel.joins.is_empty() {
+    if sel.distinct
+        || !sel.distinct_on.is_empty()
+        || !sel.group_by.is_empty()
+        || sel.having.is_some()
+        || !sel.joins.is_empty()
+    {
         return None;
     }
     let [
         TableFactor::Table {
-            schema: None,
+            schema: tbl_schema,
             name: tbl_name,
             as_of: None,
             alias,
@@ -1783,48 +1896,81 @@ fn compile_pk_select(session: &Session, q: &Query) -> Option<PkSelectPlan> {
     else {
         return None;
     };
-    let schema = session.load_table_cached(tbl_name).ok()??;
+    if is_system_table_ref(tbl_schema.as_deref(), tbl_name) {
+        return None;
+    }
+    let schema = session
+        .resolve_table_cached(tbl_schema.as_deref(), tbl_name)
+        .ok()??;
     let qual = alias.as_deref().unwrap_or(&schema.name);
-    let pk = int_pk_lookup(&schema, qual, sel.where_clause.as_ref())?;
+    let pk = int_pk_lookup(
+        &schema,
+        qual,
+        sel.where_clause.as_ref().and_then(single_conjunct),
+    )?;
 
     let mut proj_cols = Vec::with_capacity(sel.projection.len());
     let mut col_infos = Vec::with_capacity(sel.projection.len());
-    let mut project = |ci: usize, name: Option<&String>| {
+    let mut project = |ci: usize, name: Option<&String>| -> Option<()> {
         let col = &schema.columns[ci];
+        // Composite values need `RowDecoder` to attach their `RowType`.
+        if col.data_type.composite().is_some() {
+            return None;
+        }
         proj_cols.push(ci);
         col_infos.push(ColumnInfo {
             name: name.unwrap_or(&col.name).clone(),
             data_type: col.data_type.clone(),
             own_oid: None,
         });
+        Some(())
     };
     for item in &sel.projection {
         match item {
-            SelectItem::Wildcard => (0..schema.columns.len()).for_each(|ci| project(ci, None)),
+            SelectItem::Wildcard => {
+                for ci in 0..schema.columns.len() {
+                    project(ci, None)?;
+                }
+            }
+            SelectItem::QualifiedWildcard(q) if q.eq_ignore_ascii_case(qual) => {
+                for ci in 0..schema.columns.len() {
+                    project(ci, None)?;
+                }
+            }
             SelectItem::Expr {
                 expr: Expr::Identifier(c),
                 alias,
-            } => project(schema.col_index(c)?, alias.as_ref()),
+            } => project(schema.col_index(c)?, alias.as_ref())?,
             SelectItem::Expr {
                 expr: Expr::CompoundIdent(parts),
                 alias,
             } if parts.len() == 2 && parts[0].eq_ignore_ascii_case(qual) => {
-                project(schema.col_index(&parts[1])?, alias.as_ref())
+                project(schema.col_index(&parts[1])?, alias.as_ref())?
             }
             _ => return None,
         }
     }
-    // `PkSelectPlan::decode` handles 64 columns.
-    if proj_cols.len() != 1 && schema.columns.len() > 64 {
-        return None;
+    if let Some(cols) = described {
+        if !same_columns(&col_infos, cols) {
+            return None;
+        }
+        col_infos = cols.to_vec();
+    }
+    let max_col = proj_cols.iter().copied().max().map_or(0, |m| m + 1);
+    let mut mask = vec![false; max_col];
+    for &ci in &proj_cols {
+        mask[ci] = true;
     }
     Some(PkSelectPlan {
         scope,
         table_id: schema.id,
-        num_cols: schema.columns.len(),
         decoder: RowDecoder::new(&schema),
         pk,
+        limit,
+        offset,
         proj_cols,
+        mask,
+        max_col,
         col_infos,
     })
 }
@@ -4117,8 +4263,135 @@ mod tests {
         session.execute_sql(create).unwrap();
         let insert = "INSERT INTO t (local, zoned, a, b, c, no_param, no_time, last)
                       VALUES (now(), now(), 7, $1, 9000000000, $2, NULL, 9)";
-        let plan = FastPlan::compile(&session, &parse_one(insert).unwrap());
+        let plan = FastPlan::compile(&session, &parse_one(insert).unwrap(), None);
         assert!(matches!(plan, Some(FastPlan::KeylessInsert(_))));
+    }
+
+    #[test]
+    fn fast_pk_select_compiles_for_orm_forms_and_rejects_unsafe_ones() {
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let clock = Arc::new(SystemClock);
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+        let mut session = Session::new(store.clone(), "main");
+        session
+            .execute_sql(
+                "CREATE SCHEMA s1;
+                 CREATE TYPE pair_t AS (a INT, b INT);
+                 CREATE TABLE public.o (id BIGINT PRIMARY KEY, org INT, status TEXT);
+                 CREATE TABLE s1.o (id BIGINT PRIMARY KEY, org INT, status TEXT);
+                 CREATE VIEW public.v_o AS SELECT id, org FROM public.o;
+                 CREATE TABLE with_comp (id INT PRIMARY KEY, p pair_t);
+                 CREATE DATABASE other_db;",
+            )
+            .unwrap();
+        let wide_cols = (1..=80)
+            .map(|i| format!("c{i} INT"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        session
+            .execute_sql(&format!(
+                "CREATE TABLE wide80 (id INT PRIMARY KEY, {wide_cols})"
+            ))
+            .unwrap();
+
+        let is_fast = |s: &Session, sql: &str| {
+            let stmt = parse_one(sql).unwrap();
+            matches!(
+                FastPlan::compile(s, &stmt, None),
+                Some(FastPlan::PkSelect(_))
+            )
+        };
+
+        // Accepted ORM forms
+        for sql in [
+            r#"SELECT id, org, status FROM o WHERE id = $1"#,
+            r#"SELECT "public"."o"."id", "public"."o"."org" FROM "public"."o" WHERE ("public"."o"."id" = $1 AND 1=1) LIMIT $2 OFFSET $3"#,
+            r#"SELECT "s1"."o"."id", "s1"."o"."org" FROM "s1"."o" WHERE "s1"."o"."id" = $1 LIMIT 1"#,
+            r#"SELECT "o".* FROM "o" WHERE "o"."id" = $1 LIMIT $2"#,
+            r#"SELECT "public"."o".* FROM "public"."o" WHERE "public"."o"."id" = $1 LIMIT 21"#,
+            r#"SELECT "t0"."id" AS "t0_id", "t0"."org" AS "t0_org" FROM "o" "t0" WHERE ("t0"."id" = $1 AND TRUE) LIMIT 1"#,
+            r#"SELECT id, org FROM o WHERE (1=1 AND id = $1) LIMIT NULL OFFSET NULL"#,
+            r#"SELECT id, c1, c70, c80 FROM wide80 WHERE id = $1"#,
+            r#"SELECT * FROM wide80 WHERE id = $1"#,
+        ] {
+            assert!(is_fast(&session, sql), "expected FastPlan for: {sql}");
+        }
+
+        // Non-default database
+        let mut other = Session::new_for_database(store, "main", "other_db");
+        other
+            .execute_sql("CREATE TABLE o (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        assert!(is_fast(
+            &other,
+            "SELECT id, v FROM public.o WHERE id = $1 LIMIT 1"
+        ));
+
+        // Rejected forms (must stay on general executor)
+        for sql in [
+            r#"SELECT id, org FROM o WHERE id = $1 FOR UPDATE"#,
+            r#"SELECT id, org FROM o WHERE id = $1 ORDER BY id"#,
+            r#"SELECT DISTINCT id FROM o WHERE id = $1"#,
+            r#"SELECT id, org FROM o WHERE id = $1 AND 1 = 0"#,
+            r#"SELECT id, org FROM o WHERE id = $1 AND org = $2"#,
+            r#"SELECT id, org FROM v_o WHERE id = $1"#,
+            r#"SELECT id, org FROM public.v_o WHERE id = $1"#,
+            r#"SELECT "wrong"."o"."id" FROM "public"."o" WHERE "public"."o"."id" = $1"#,
+            r#"SELECT "wrong".* FROM "o" WHERE "o"."id" = $1"#,
+            r#"SELECT id, p FROM with_comp WHERE id = $1"#,
+            r#"SELECT oid FROM pg_class WHERE oid = $1"#,
+            r#"SELECT oid FROM pg_catalog.pg_class WHERE oid = $1"#,
+        ] {
+            assert!(!is_fast(&session, sql), "expected fallback for: {sql}");
+        }
+
+        // Mismatched or empty `described` columns must reject the fast path so the general
+        // executor runs instead of silently dropping `own_oid` / `name_types`.
+        let stmt = parse_one("SELECT id, status FROM public.o WHERE id = $1").unwrap();
+        assert!(FastPlan::compile(&session, &stmt, Some(&[])).is_none());
+        let wrong_type = vec![
+            ColumnInfo {
+                name: "id".into(),
+                data_type: DataType::Int8,
+                own_oid: None,
+            },
+            ColumnInfo {
+                name: "status".into(),
+                data_type: DataType::Int4,
+                own_oid: None,
+            },
+        ];
+        assert!(FastPlan::compile(&session, &stmt, Some(&wrong_type)).is_none());
+        let wrong_name = vec![
+            ColumnInfo {
+                name: "id".into(),
+                data_type: DataType::Int8,
+                own_oid: None,
+            },
+            ColumnInfo {
+                name: "other".into(),
+                data_type: DataType::Text,
+                own_oid: None,
+            },
+        ];
+        assert!(FastPlan::compile(&session, &stmt, Some(&wrong_name)).is_none());
+        let matching = vec![
+            ColumnInfo {
+                name: "id".into(),
+                data_type: DataType::Int8,
+                own_oid: None,
+            },
+            ColumnInfo {
+                name: "status".into(),
+                data_type: DataType::Text,
+                own_oid: Some(1043),
+            },
+        ];
+        let Some(FastPlan::PkSelect(plan)) = FastPlan::compile(&session, &stmt, Some(&matching))
+        else {
+            panic!("expected FastPlan::PkSelect when described matches");
+        };
+        assert_eq!(plan.col_infos[1].own_oid, Some(1043));
     }
 
     #[test]
