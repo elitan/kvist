@@ -133,8 +133,26 @@ fn is_exact_int(dt: &DataType) -> bool {
     matches!(dt, DataType::Int2 | DataType::Int4 | DataType::Int8)
 }
 
+/// True if `left = right` is exact and injective on a unique index key. Leaves out floats and
+/// numerics (upgraded databases can hold legacy `old_keys` entries for `-0.0`, `NaN`, or
+/// float-encoded numerics) as well as non-canonical composite/container types.
 fn has_exact_eq(left: &DataType, right: &DataType) -> bool {
-    left == right || (is_exact_int(left) && is_exact_int(right))
+    if is_exact_int(left) && is_exact_int(right) {
+        return true;
+    }
+    left == right
+        && matches!(
+            left,
+            DataType::Bool
+                | DataType::Text
+                | DataType::Bytea
+                | DataType::Uuid
+                | DataType::Date
+                | DataType::Time
+                | DataType::Timestamp
+                | DataType::Timestamptz
+                | DataType::Oid
+        )
 }
 
 /// Check if `join_on` is a conjunction of `right_col = left_expr` equalities with exact type
@@ -1099,6 +1117,54 @@ mod tests {
         let want = exec(&mut s, sql_nnd);
         DISABLE_WINDOW_LIMIT.set(false);
         assert_eq!(got, want);
+
+        // Unique FLOAT8 and NUMERIC keys: current Kvist rejects -0.0/NaN/1.00 duplicates, and
+        // has_exact_eq also leaves float/numeric keys off the split path (legacy old_keys safety).
+        s.execute_sql(
+            "CREATE TABLE u_f8 (k FLOAT8 UNIQUE, name TEXT);
+             INSERT INTO u_f8 VALUES (0.0, 'z'), ('NaN'::FLOAT8, 'n');
+             CREATE TABLE u_num (k NUMERIC UNIQUE, name TEXT);
+             INSERT INTO u_num VALUES (1.0, 'one'), ('NaN'::NUMERIC, 'n');
+             ALTER TABLE t ADD COLUMN fk_num NUMERIC;
+             UPDATE t SET fk_num = 1.00 WHERE id = 1;",
+        )
+        .unwrap();
+        assert_eq!(
+            s.execute_sql("INSERT INTO u_f8 VALUES (-0.0, 'negz')")
+                .unwrap_err()
+                .sqlstate(),
+            "23505"
+        );
+        assert_eq!(
+            s.execute_sql("INSERT INTO u_f8 VALUES ('NaN'::FLOAT8, 'n2')")
+                .unwrap_err()
+                .sqlstate(),
+            "23505"
+        );
+        assert_eq!(
+            s.execute_sql("INSERT INTO u_num VALUES (1.00, 'one2')")
+                .unwrap_err()
+                .sqlstate(),
+            "23505"
+        );
+        assert_eq!(
+            s.execute_sql("INSERT INTO u_num VALUES ('NaN'::NUMERIC, 'n2')")
+                .unwrap_err()
+                .sqlstate(),
+            "23505"
+        );
+        for sql in [
+            "SELECT t.id, u_f8.name, count(*) OVER () FROM t LEFT JOIN u_f8 ON u_f8.k = t.fk_f8 ORDER BY t.id LIMIT 3",
+            "SELECT t.id, u_num.name, count(*) OVER () FROM t LEFT JOIN u_num ON u_num.k = t.fk_num ORDER BY t.id LIMIT 3",
+        ] {
+            reset_hits();
+            let got = exec(&mut s, sql);
+            assert_eq!(WINDOW_LIMIT_HITS.get(), (0, 0), "{sql}");
+            DISABLE_WINDOW_LIMIT.set(true);
+            let want = exec(&mut s, sql);
+            DISABLE_WINDOW_LIMIT.set(false);
+            assert_eq!(got, want, "{sql}");
+        }
     }
 
     #[test]
