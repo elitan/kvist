@@ -43,6 +43,7 @@ bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = { version = "0.10", default-features = false }
 dashmap = "6"
+foldhash = "0.2"
 hmac = "0.13"
 libc = "0.2"
 memchr = "2"

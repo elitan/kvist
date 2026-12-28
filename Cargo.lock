@@ -1277,6 +1277,7 @@ version = "0.3.3"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "foldhash",
  "kvist-store",
  "md-5",
  "memchr",

@@ -9,6 +9,18 @@
 
 use std::sync::atomic::Ordering::Relaxed;
 
+use foldhash::fast::RandomState as GroupHasher;
+
+type GroupMap<K, V> = HashMap<K, V, GroupHasher>;
+
+fn new_group_map<K, V>() -> GroupMap<K, V> {
+    HashMap::with_hasher(GroupHasher::default())
+}
+
+fn group_map_with_capacity<K, V>(cap: usize) -> GroupMap<K, V> {
+    HashMap::with_capacity_and_hasher(cap, GroupHasher::default())
+}
+
 use super::first_table::{and, max_lookup_cost};
 use super::hashed_rows::{
     COUNTED_BYTES, Held, JOIN_MEMORY, NONE, PER_ALLOCATION, allocated, key_size,
@@ -246,7 +258,7 @@ fn slice_key_size(items: &[HashableValue]) -> usize {
     own + items.iter().map(key_size).sum::<usize>()
 }
 
-fn map_bytes<K, V>(map: &HashMap<K, V>) -> usize {
+fn map_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
     // It has 1/8 more places than it says, and a byte for each.
     (map.capacity() + map.capacity() / 7) * (size_of::<(K, V)>() + 1)
 }
@@ -341,22 +353,22 @@ enum Index {
     Ints {
         null: Option<u32>,
         small: Vec<(i64, u32)>,
-        map: Option<HashMap<i64, u32>>,
+        map: Option<GroupMap<i64, u32>>,
     },
     Texts {
         null: Option<u32>,
         small: Vec<(String, u32)>,
-        map: Option<HashMap<String, u32>>,
+        map: Option<GroupMap<String, u32>>,
     },
     Uuids {
         null: Option<u32>,
-        map: HashMap<[u8; 16], u32>,
+        map: GroupMap<[u8; 16], u32>,
     },
     Multi {
-        map: HashMap<Box<[HashableValue]>, u32>,
+        map: GroupMap<Box<[HashableValue]>, u32>,
         buf: Vec<HashableValue>,
     },
-    Keys(HashMap<HashableValue, u32>),
+    Keys(GroupMap<HashableValue, u32>),
 }
 
 impl Index {
@@ -366,9 +378,9 @@ impl Index {
     fn promote_to_keys(&mut self) {
         let next = match std::mem::replace(self, Self::All) {
             Self::Ints { null, small, map } => {
-                let cap =
-                    map.as_ref().map_or(small.len(), HashMap::len) + usize::from(null.is_some());
-                let mut keys = HashMap::with_capacity(cap);
+                let cap = map.as_ref().map_or(small.len(), GroupMap::len)
+                    + usize::from(null.is_some());
+                let mut keys = group_map_with_capacity(cap);
                 if let Some(g) = null {
                     keys.insert(HashableValue::Null, g);
                 }
@@ -384,9 +396,9 @@ impl Index {
                 Self::Keys(keys)
             }
             Self::Texts { null, small, map } => {
-                let cap =
-                    map.as_ref().map_or(small.len(), HashMap::len) + usize::from(null.is_some());
-                let mut keys = HashMap::with_capacity(cap);
+                let cap = map.as_ref().map_or(small.len(), GroupMap::len)
+                    + usize::from(null.is_some());
+                let mut keys = group_map_with_capacity(cap);
                 if let Some(g) = null {
                     keys.insert(HashableValue::Null, g);
                 }
@@ -402,7 +414,7 @@ impl Index {
                 Self::Keys(keys)
             }
             Self::Uuids { null, map } => {
-                let mut keys = HashMap::with_capacity(map.len() + usize::from(null.is_some()));
+                let mut keys = group_map_with_capacity(map.len() + usize::from(null.is_some()));
                 if let Some(g) = null {
                     keys.insert(HashableValue::Null, g);
                 }
@@ -449,13 +461,13 @@ impl Groups {
                     },
                     KeyKind::Uuid(_) => Index::Uuids {
                         null: None,
-                        map: HashMap::new(),
+                        map: new_group_map(),
                     },
                     KeyKind::Multi => Index::Multi {
-                        map: HashMap::new(),
+                        map: new_group_map(),
                         buf: Vec::with_capacity(exprs.len()),
                     },
-                    KeyKind::Any => Index::Keys(HashMap::new()),
+                    KeyKind::Any => Index::Keys(new_group_map()),
                 },
             },
             len: 0,
@@ -903,7 +915,7 @@ impl Groups {
 fn lookup_or_insert_int(
     null: &mut Option<u32>,
     small: &mut Vec<(i64, u32)>,
-    map: &mut Option<HashMap<i64, u32>>,
+    map: &mut Option<GroupMap<i64, u32>>,
     val: Option<i64>,
     next: u32,
 ) -> Option<u32> {
@@ -931,7 +943,7 @@ fn lookup_or_insert_int(
     if small.len() < SMALL_INT_GROUPS {
         small.push((n, next));
     } else {
-        let mut m = HashMap::with_capacity(SMALL_INT_GROUPS * 2);
+        let mut m = group_map_with_capacity(SMALL_INT_GROUPS * 2);
         for (k, g) in small.drain(..) {
             m.insert(k, g);
         }
@@ -944,7 +956,7 @@ fn lookup_or_insert_int(
 fn lookup_or_insert_text(
     null: &mut Option<u32>,
     small: &mut Vec<(String, u32)>,
-    map: &mut Option<HashMap<String, u32>>,
+    map: &mut Option<GroupMap<String, u32>>,
     val: Option<&str>,
     next: u32,
 ) -> (Option<u32>, usize) {
@@ -974,7 +986,7 @@ fn lookup_or_insert_text(
     if small.len() < SMALL_TEXT_GROUPS {
         small.push((owned, next));
     } else {
-        let mut m = HashMap::with_capacity(SMALL_TEXT_GROUPS * 2);
+        let mut m = group_map_with_capacity(SMALL_TEXT_GROUPS * 2);
         for (k, g) in small.drain(..) {
             m.insert(k, g);
         }
@@ -987,7 +999,7 @@ fn lookup_or_insert_text(
 fn lookup_or_insert_owned_text(
     null: &mut Option<u32>,
     small: &mut Vec<(String, u32)>,
-    map: &mut Option<HashMap<String, u32>>,
+    map: &mut Option<GroupMap<String, u32>>,
     val: Option<String>,
     next: u32,
 ) -> Option<u32> {
@@ -1015,7 +1027,7 @@ fn lookup_or_insert_owned_text(
     if small.len() < SMALL_TEXT_GROUPS {
         small.push((s, next));
     } else {
-        let mut m = HashMap::with_capacity(SMALL_TEXT_GROUPS * 2);
+        let mut m = group_map_with_capacity(SMALL_TEXT_GROUPS * 2);
         for (k, g) in small.drain(..) {
             m.insert(k, g);
         }
