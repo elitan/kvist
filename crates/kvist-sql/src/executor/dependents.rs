@@ -538,7 +538,7 @@ impl Session {
         let (if_exists, cascade) = (true, true);
         let action = match part {
             TablePart::Index(name) => {
-                self.exec_drop_index(Some(schema), name, if_exists)?;
+                self.exec_drop_index(Some(schema), name, if_exists, false)?;
                 return Ok(());
             }
             TablePart::Default(name) => AlterTableAction::AlterColumnDropDefault(name.clone()),

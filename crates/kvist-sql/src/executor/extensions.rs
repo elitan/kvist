@@ -112,7 +112,7 @@ impl Session {
         for (dependent, _) in dependents {
             match dependent {
                 Dependent::Index { schema, name } => {
-                    self.exec_drop_index(Some(&schema), &name, true)?;
+                    self.exec_drop_index(Some(&schema), &name, true, false)?;
                 }
                 Dependent::Column {
                     schema,

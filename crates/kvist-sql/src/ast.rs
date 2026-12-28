@@ -120,6 +120,7 @@ pub enum Statement {
         schema: Option<String>,
         name: String,
         if_exists: bool,
+        concurrently: bool,
     },
     RenameIndex {
         schema: Option<String>,
@@ -912,6 +913,34 @@ pub enum IndexMethod {
     Gist,
 }
 
+impl AlterTableAction {
+    /// Whether this may read or write all rows or a whole index, so that it takes long.
+    pub fn may_take_long(&self) -> bool {
+        match self {
+            Self::AddColumn { .. }
+            | Self::DropColumn { .. }
+            | Self::AddPrimaryKey(_)
+            | Self::AlterColumnSetNotNull(_)
+            | Self::AlterColumnSetExpression { .. }
+            | Self::AlterColumnType { .. }
+            | Self::AddConstraint(_)
+            | Self::DropConstraint { .. }
+            | Self::ValidateConstraint(_) => true,
+            Self::RenameColumn { .. }
+            | Self::RenameTable(_)
+            | Self::AlterColumnDropNotNull(_)
+            | Self::AlterColumnSetDefault { .. }
+            | Self::AlterColumnDropDefault(_)
+            | Self::AlterColumnAddIdentity { .. }
+            | Self::AlterColumnSetIdentity { .. }
+            | Self::AlterColumnDropIdentity { .. }
+            | Self::AlterColumnDropExpression { .. }
+            | Self::Nothing
+            | Self::RenameConstraint { .. } => false,
+        }
+    }
+}
+
 impl IndexMethod {
     pub fn name(self) -> &'static str {
         match self {
@@ -937,6 +966,8 @@ pub struct CreateIndexStmt {
     pub where_clause: Option<Expr>,
     pub unique: bool,
     pub if_not_exists: bool,
+    /// Do not make those wait who write to the table, if possible.
+    pub concurrently: bool,
     pub method: IndexMethod,
     /// Distance an HNSW index is built for.
     pub metric: VectorMetric,

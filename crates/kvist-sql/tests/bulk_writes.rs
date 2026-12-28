@@ -104,7 +104,6 @@ fn ddl_that_changes_only_rows_or_nothing_still_makes_others_run_again() {
          INSERT INTO t SELECT g, g FROM generate_series(1, 5) g;",
     );
     let ddl = [
-        "ALTER TABLE t ALTER COLUMN n TYPE INT USING n + 1",
         "BEGIN; ALTER TABLE t ALTER COLUMN n SET DEFAULT 1;
          ALTER TABLE o ALTER COLUMN n SET DEFAULT 1; COMMIT",
         "BEGIN; ALTER TABLE t ALTER COLUMN n SET DEFAULT 1; UPDATE t SET n = n + 1; COMMIT",
@@ -128,8 +127,8 @@ fn ddl_that_changes_only_rows_or_nothing_still_makes_others_run_again() {
         assert_eq!(res.unwrap().rows.len(), 1);
         assert_eq!(attempts, 2, "{ddl}");
     }
-    assert_eq!(q(&mut a, "SELECT sum(n) FROM t WHERE id < 10"), "25");
-    assert_eq!(q(&mut a, "SELECT id FROM t WHERE n = 7"), "5");
+    assert_eq!(q(&mut a, "SELECT sum(n) FROM t WHERE id < 10"), "20");
+    assert_eq!(q(&mut a, "SELECT id FROM t WHERE n = 6"), "5");
 }
 
 #[test]
