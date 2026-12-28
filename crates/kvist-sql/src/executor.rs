@@ -1505,6 +1505,11 @@ pub struct Session {
     functions_in_utc: Cell<bool>,
     is_fork: bool,
     notices: Notices,
+    /// When true, autocommit writes store their `WalSyncFuture` in `pending_wal_sync` instead of
+    /// blocking synchronously on `fsync`, so async wire callers can release admission slots and
+    /// leave `block_in_place` before awaiting durability.
+    defer_wal_sync: bool,
+    pending_wal_sync: Option<kvist_store::WalSyncFuture>,
 }
 
 #[derive(Default)]
@@ -1738,6 +1743,33 @@ impl Session {
             fork: RefCell::default(),
             is_fork: false,
             notices: Notices::default(),
+            defer_wal_sync: false,
+            pending_wal_sync: None,
+        }
+    }
+
+    /// Defer autocommit WAL `fsync` into [`Self::take_pending_wal_sync`] instead of blocking.
+    /// Callers that enable this must drain and await the returned future before reporting success.
+    pub fn set_defer_wal_sync(&mut self, defer: bool) {
+        self.defer_wal_sync = defer;
+    }
+
+    /// Take any deferred autocommit WAL durability future produced while `defer_wal_sync` was set.
+    pub fn take_pending_wal_sync(&mut self) -> Option<kvist_store::WalSyncFuture> {
+        self.pending_wal_sync.take()
+    }
+
+    pub(super) fn wait_or_defer_wal_sync(
+        &mut self,
+        synced: kvist_store::WalSyncFuture,
+    ) -> SqlResult<()> {
+        if self.defer_wal_sync {
+            if let Some(prev) = self.pending_wal_sync.replace(synced) {
+                prev.wait()?;
+            }
+            Ok(())
+        } else {
+            Ok(synced.wait()?)
         }
     }
 
@@ -3030,7 +3062,7 @@ impl Session {
         self.channel_actions.extend(actions);
         let (out, staged) = res?;
         if let Some(staged) = staged {
-            staged.wait()?;
+            self.wait_or_defer_wal_sync(staged)?;
         }
         Ok(out)
     }
@@ -3631,7 +3663,7 @@ impl Session {
         }
         let (store, retry, locker) = (&self.store, &self.retry, self.locker());
         let why = Arc::<StopReason>::default();
-        let res = store.commit_validated(
+        let res = store.stage_commit(
             (batch.for_branch_id(self.branch_id)).stop_if(self.must_stop(&why)),
             |head, ops| {
                 if self.catalog_version() != cat_ver
@@ -3647,8 +3679,10 @@ impl Session {
         );
         // A retry may go on with the same locks.
         self.statement_locks = locks;
-        self.last_commit_id = Some(res.map_err(|e| why.lock().unwrap().take().unwrap_or(e))?);
+        let (commit_id, synced) = res.map_err(|e| why.lock().unwrap().take().unwrap_or(e))?;
+        self.last_commit_id = Some(commit_id);
         self.used_sequences.get_mut().unsaved.clear();
+        self.wait_or_defer_wal_sync(synced)?;
         Ok(())
     }
 

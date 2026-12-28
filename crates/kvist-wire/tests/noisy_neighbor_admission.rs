@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use kvist_store::{KvistStore, SimClock, SimIo, StoreConfig};
+use kvist_store::{KvistStore, SimClock, SimIo, StorageIo, StoreConfig};
 use kvist_wire::{
     AdmissionConfig, BranchTier, PgWireServer, PinnedBranchResolver, QueryAdmission, SessionLimits,
 };
@@ -614,6 +614,168 @@ async fn queued_dev_queries_respect_statement_timeout_transaction_timeout_cancel
 
     let final_stats = admission.stats();
     assert_eq!(final_stats.protected_active, 0);
+    assert_eq!(final_stats.standard_active, 0);
+    assert_eq!(final_stats.standard_queued, 0);
+}
+
+struct SlowSyncIo {
+    inner: SimIo,
+    sync_delay: Duration,
+    enabled: AtomicBool,
+    delayed_syncs: AtomicUsize,
+}
+
+impl SlowSyncIo {
+    fn new(sync_delay: Duration) -> Self {
+        Self {
+            inner: SimIo::new(),
+            sync_delay,
+            enabled: AtomicBool::new(false),
+            delayed_syncs: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl StorageIo for SlowSyncIo {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> kvist_store::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> kvist_store::Result<()> {
+        self.inner.write_at(offset, buf)
+    }
+    fn sync(&self) -> kvist_store::Result<()> {
+        if self.enabled.load(Ordering::Relaxed) {
+            self.delayed_syncs.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(self.sync_delay);
+        }
+        self.inner.sync()
+    }
+    fn sync_data(&self) -> kvist_store::Result<()> {
+        if self.enabled.load(Ordering::Relaxed) {
+            self.delayed_syncs.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(self.sync_delay);
+        }
+        self.inner.sync_data()
+    }
+    fn len(&self) -> kvist_store::Result<u64> {
+        self.inner.len()
+    }
+    fn truncate(&self, len: u64) -> kvist_store::Result<()> {
+        self.inner.truncate(len)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn autocommit_updates_release_standard_slot_before_wal_fsync() {
+    let data = Arc::new(SimIo::new());
+    let wal = Arc::new(SlowSyncIo::new(Duration::from_millis(60)));
+    let clock = Arc::new(SimClock::new(1_700_000_000_000));
+    let store = KvistStore::open_with_io(
+        data,
+        Arc::clone(&wal) as Arc<dyn StorageIo>,
+        clock,
+        StoreConfig::default(),
+    )
+    .unwrap();
+
+    {
+        let mut s = kvist_sql::Session::new(store.clone(), "main");
+        s.execute_sql(
+            "CREATE TABLE plain_t (id INT PRIMARY KEY, v INT NOT NULL);
+             INSERT INTO plain_t SELECT g, 0 FROM generate_series(1, 8) AS g;
+             CREATE TABLE idx_t (id INT PRIMARY KEY, u TEXT NOT NULL UNIQUE, v INT NOT NULL);
+             INSERT INTO idx_t SELECT g, 'k' || g, 0 FROM generate_series(1, 8) AS g;",
+        )
+        .unwrap();
+    }
+    store.create_branch("dev", "main").unwrap();
+
+    // Only 1 standard slot: if autocommit updates held the slot across WAL fsync, 6 concurrent
+    // updates would serialize into 6 * 60ms = 360ms instead of coalescing into WAL group commit.
+    let admission = Arc::new(QueryAdmission::new(AdmissionConfig {
+        max_active_queries_per_standard_branch: 1,
+        standard_burst_slots: 1,
+        standard_contended_slots: 1,
+    }));
+    let (dev_port, dev_stop, dev_h) = start_branch_server(
+        store.clone(),
+        "dev",
+        BranchTier::Standard,
+        Arc::clone(&admission),
+    )
+    .await;
+
+    let mut clients = Vec::new();
+    for _ in 0..6 {
+        let (c, h) = connect(dev_port, "").await;
+        let plain_stmt = c
+            .prepare("UPDATE plain_t SET v = v + 1 WHERE id = $1")
+            .await
+            .unwrap();
+        let idx_stmt = c
+            .prepare("UPDATE idx_t SET v = v + 1 WHERE id = $1")
+            .await
+            .unwrap();
+        clients.push((Arc::new(c), h, plain_stmt, idx_stmt));
+    }
+
+    wal.enabled.store(true, Ordering::Release);
+
+    // 1. Fast-path autocommit PkUpdate coalesces across a single standard slot.
+    let syncs_before = wal.delayed_syncs.load(Ordering::Relaxed);
+    let t0 = Instant::now();
+    let mut tasks = Vec::new();
+    for (idx, (c, _, plain_stmt, _)) in clients.iter().enumerate() {
+        let c = Arc::clone(c);
+        let stmt = plain_stmt.clone();
+        let id = (idx + 1) as i32;
+        tasks.push(tokio::spawn(async move {
+            let n = c.execute(&stmt, &[&id]).await.unwrap();
+            assert_eq!(n, 1);
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let plain_elapsed = t0.elapsed();
+    let plain_syncs = wal.delayed_syncs.load(Ordering::Relaxed) - syncs_before;
+    assert!(
+        plain_syncs <= 3 && plain_elapsed < Duration::from_millis(240),
+        "fast-path autocommit updates serialized behind 1 slot: syncs={plain_syncs}, elapsed={plain_elapsed:?}"
+    );
+
+    // 2. General-executor autocommit UPDATE (indexed table) also coalesces across 1 slot.
+    let syncs_before = wal.delayed_syncs.load(Ordering::Relaxed);
+    let t1 = Instant::now();
+    let mut tasks = Vec::new();
+    for (idx, (c, _, _, idx_stmt)) in clients.iter().enumerate() {
+        let c = Arc::clone(c);
+        let stmt = idx_stmt.clone();
+        let id = (idx + 1) as i32;
+        tasks.push(tokio::spawn(async move {
+            let n = c.execute(&stmt, &[&id]).await.unwrap();
+            assert_eq!(n, 1);
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let idx_elapsed = t1.elapsed();
+    let idx_syncs = wal.delayed_syncs.load(Ordering::Relaxed) - syncs_before;
+    assert!(
+        idx_syncs <= 3 && idx_elapsed < Duration::from_millis(240),
+        "general autocommit updates serialized behind 1 slot: syncs={idx_syncs}, elapsed={idx_elapsed:?}"
+    );
+
+    wal.enabled.store(false, Ordering::Release);
+    for (c, h, _, _) in clients {
+        drop(c);
+        let _ = h.await;
+    }
+    let _ = dev_stop.send(true);
+    let _ = dev_h.await;
+
+    let final_stats = admission.stats();
     assert_eq!(final_stats.standard_active, 0);
     assert_eq!(final_stats.standard_queued, 0);
 }
