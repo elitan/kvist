@@ -99,6 +99,8 @@ mod deferrable_tests;
 #[cfg(test)]
 mod delete_range_tests;
 mod overlay;
+#[cfg(test)]
+mod update_skip_tests;
 use overlay::{FunctionChanges, Overlay, OverlayLookup, OverlayUndo, UndoLog};
 
 #[cfg(test)]
@@ -15461,6 +15463,161 @@ fn describe_index_key(
     Ok(format!("({})=({})", names.join(", "), values.join(", ")))
 }
 
+#[cfg(test)]
+thread_local!(static FORCE_UPDATE_ALL_INDEXES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+fn same_jsonb(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value as J;
+    match (a, b) {
+        (J::Null, J::Null) => true,
+        (J::Bool(x), J::Bool(y)) => x == y,
+        (J::Number(x), J::Number(y)) => {
+            x.as_i64() == y.as_i64()
+                && x.as_u64() == y.as_u64()
+                && x.as_f64().map(f64::to_bits) == y.as_f64().map(f64::to_bits)
+        }
+        (J::String(x), J::String(y)) => x == y,
+        (J::Array(x), J::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(u, v)| same_jsonb(u, v))
+        }
+        (J::Object(x), J::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| same_jsonb(v, w)))
+        }
+        _ => false,
+    }
+}
+
+/// Exact stored-byte equality for two column values (distinguishes `-0.0` from `0.0`, compares
+/// `NaN` by bit pattern, and distinguishes numeric scale such as `1.0` vs `1.00`).
+fn same_stored_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Int64(x), Value::Int64(y)) => x == y,
+        (Value::Float64(x), Value::Float64(y)) => x.to_bits() == y.to_bits(),
+        (Value::Text(x), Value::Text(y)) => x == y,
+        (Value::Bytea(x), Value::Bytea(y)) => x == y,
+        (Value::Uuid(x), Value::Uuid(y)) => x == y,
+        (Value::Timestamp(x), Value::Timestamp(y))
+        | (Value::LocalTimestamp(x), Value::LocalTimestamp(y))
+        | (Value::Time(x), Value::Time(y)) => x == y,
+        (Value::Date(x), Value::Date(y)) => x == y,
+        (Value::Vector(x), Value::Vector(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(u, v)| u.to_bits() == v.to_bits())
+        }
+        (Value::TsVector(x), Value::TsVector(y)) => x == y,
+        (Value::Jsonb(x), Value::Jsonb(y)) => same_jsonb(x, y),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(u, v)| same_stored_value(u, v))
+        }
+        (Value::NotLoaded { .. }, _) | (_, Value::NotLoaded { .. }) => false,
+        _ if std::mem::discriminant(a) == std::mem::discriminant(b) => {
+            let (mut ba, mut bb) = (Vec::new(), Vec::new());
+            crate::types::encode_value(a, &mut ba);
+            crate::types::encode_value(b, &mut bb);
+            ba == bb
+        }
+        _ => false,
+    }
+}
+
+/// True if every column referenced by `expr` has identical stored bytes in `old_row` and `new_row`.
+fn same_expr_inputs(
+    schema: &TableSchema,
+    expr: &Expr,
+    old_row: &[Value],
+    new_row: &[Value],
+) -> bool {
+    let names = column_bindings(schema, &schema.name);
+    let mut used = vec![false; schema.columns.len()];
+    stream::mark_columns(expr, &names, &mut used);
+    used.iter()
+        .enumerate()
+        .all(|(c, &u)| !u || same_stored_value(&old_row[c], &new_row[c]))
+}
+
+/// Whether an in-place `UPDATE` (`new_rk == old_rk`) can leave `idx` untouched.
+/// Applies to `Hnsw`, `Gin`, and `Bm25` when the predicate result and indexed stored bytes are
+/// identical, and no volatile, subquery, or user-defined function is present.
+fn can_skip_unchanged_index(
+    session: &Session,
+    schema: &TableSchema,
+    idx: &IndexSchema,
+    old_row: &[Value],
+    new_row: &[Value],
+) -> bool {
+    #[cfg(test)]
+    if FORCE_UPDATE_ALL_INDEXES.get() {
+        return false;
+    }
+    if !matches!(
+        idx.method,
+        IndexMethod::Hnsw | IndexMethod::Gin | IndexMethod::Bm25
+    ) {
+        return false;
+    }
+    if idx_has_user_call(idx)
+        || idx
+            .expressions
+            .iter()
+            .chain(&idx.where_clause)
+            .any(|e| contains_volatile(e) || contains_subquery(e))
+    {
+        return false;
+    }
+    let (Ok(old_match), Ok(new_match)) = (
+        index_matches_where(session, schema, idx, old_row),
+        index_matches_where(session, schema, idx, new_row),
+    ) else {
+        return false;
+    };
+    if old_match != new_match {
+        return false;
+    }
+    if !old_match {
+        return true;
+    }
+    match idx.method {
+        IndexMethod::Hnsw | IndexMethod::Bm25 => idx
+            .columns
+            .first()
+            .is_some_and(|&c| same_stored_value(&old_row[c], &new_row[c])),
+        IndexMethod::Gin => {
+            for &position in &idx.trigram_keys {
+                let at = usize::from(position);
+                let unchanged = match (idx.expressions.get(at), idx.columns.get(at)) {
+                    (Some(e), _) => same_expr_inputs(schema, e, old_row, new_row),
+                    (None, Some(&c)) => same_stored_value(&old_row[c], &new_row[c]),
+                    (None, None) => true,
+                };
+                if !unchanged {
+                    return false;
+                }
+            }
+            if idx.starts_with_trigrams() {
+                true
+            } else if schema.is_text_index(idx) {
+                if idx.is_expression_index() {
+                    idx.expressions
+                        .first()
+                        .is_some_and(|e| same_expr_inputs(schema, e, old_row, new_row))
+                } else {
+                    idx.columns
+                        .first()
+                        .is_some_and(|&c| same_stored_value(&old_row[c], &new_row[c]))
+                }
+            } else {
+                idx.columns
+                    .first()
+                    .is_some_and(|&c| same_stored_value(&old_row[c], &new_row[c]))
+            }
+        }
+        IndexMethod::BTree | IndexMethod::Gist => false,
+    }
+}
+
 /// Replace a row, moving it if its primary key changed. Returns its new key.
 #[allow(clippy::too_many_arguments)]
 fn replace_row(
@@ -15474,15 +15631,26 @@ fn replace_row(
     pending: Option<&mut Vec<DeferredUniqueCheck>>,
 ) -> SqlResult<Vec<u8>> {
     let new_rk = primary_key_of(schema, new_row).unwrap_or_else(|| old_rk.to_vec());
-    if new_rk != old_rk || !schema.indexes.is_empty() {
+    let skip_indexes: Vec<bool> = if new_rk == old_rk && !schema.indexes.is_empty() {
+        schema
+            .indexes
+            .iter()
+            .map(|idx| can_skip_unchanged_index(session, schema, idx, old_row, new_row))
+            .collect()
+    } else {
+        vec![false; schema.indexes.len()]
+    };
+    let skip_all_indexes = new_rk == old_rk && skip_indexes.iter().all(|&s| s);
+    if new_rk != old_rk || (!schema.indexes.is_empty() && !skip_all_indexes) {
         let mut step = WriteBatch::new(&session.branch);
-        delete_all_indexes(
+        delete_indexes_except(
             session,
             ov,
             &mut step,
             schema,
             (old_rk, old_row),
             &mut effects.old_keys,
+            &skip_indexes,
         )?;
         step.delete(old_rk);
         ov.apply_batch(&step);
@@ -15491,7 +15659,15 @@ fn replace_row(
     }
     let mut step = WriteBatch::new(&session.branch);
     step.put(new_rk.clone(), encode_row(new_row));
-    insert_all_indexes(session, ov, &mut step, schema, &new_rk, new_row)?;
+    insert_indexes_except(
+        session,
+        ov,
+        &mut step,
+        schema,
+        &new_rk,
+        new_row,
+        &skip_indexes,
+    )?;
     ov.apply_batch(&step);
     copy_ops(&step, total_wb);
     let mut values = new_row.iter().zip(&schema.columns);
@@ -15572,7 +15748,22 @@ fn insert_all_indexes(
     row_key: &[u8],
     row: &[Value],
 ) -> SqlResult<()> {
-    for idx in &schema.indexes {
+    insert_indexes_except(session, view, wb, schema, row_key, row, &[])
+}
+
+fn insert_indexes_except(
+    session: &Session,
+    view: &dyn KvView,
+    wb: &mut WriteBatch,
+    schema: &TableSchema,
+    row_key: &[u8],
+    row: &[Value],
+    skip: &[bool],
+) -> SqlResult<()> {
+    for (i, idx) in schema.indexes.iter().enumerate() {
+        if skip.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         insert_single_index_entry(session, view, wb, schema, idx, row_key, row)?;
     }
     Ok(())
@@ -15754,10 +15945,25 @@ fn delete_all_indexes(
     (row_key, old_row): (&[u8], &[Value]),
     odd: &mut OddKeys,
 ) -> SqlResult<()> {
+    delete_indexes_except(session, view, wb, schema, (row_key, old_row), odd, &[])
+}
+
+fn delete_indexes_except(
+    session: &Session,
+    view: &dyn KvView,
+    wb: &mut WriteBatch,
+    schema: &TableSchema,
+    (row_key, old_row): (&[u8], &[Value]),
+    odd: &mut OddKeys,
+    skip: &[bool],
+) -> SqlResult<()> {
     let is_number = |c: &usize| schema.columns[*c].data_type == DataType::Numeric;
     // Most tables have no such keys, and then there is no need to read the row again.
     let mut has_old_numbers = false;
-    for idx in &schema.indexes {
+    for (i, idx) in schema.indexes.iter().enumerate() {
+        if skip.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         let has_udf = idx_has_user_call(idx);
         if idx.is_expression_index() || idx.where_clause.is_some() {
             has_old_numbers |= (0..schema.columns.len()).any(|c| is_number(&c));
