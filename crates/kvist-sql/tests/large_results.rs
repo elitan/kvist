@@ -10,6 +10,7 @@ use kvist_sql::ast::Statement;
 use kvist_sql::{
     ColumnInfo, DataType, PART_BYTES, RowStream, Session, SqlResult, Value, parse_one,
 };
+use kvist_store::WriteBatch;
 use rand::rngs::StdRng;
 use rand::seq::IndexedRandom;
 use rand::{Rng, SeedableRng};
@@ -1566,4 +1567,53 @@ fn few_rows_of_a_large_table_come_at_once() {
         );
         assert_eq!(was_large, is_large, "{condition}");
     }
+}
+
+/// Only the columns of the condition are read of a row that it leaves out. So a damaged value in one of
+/// the others does not matter there, as in a scan that is not sent in parts.
+#[test]
+fn rows_that_do_not_match_are_not_decoded() {
+    let _alone = alone(4096);
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, body TEXT, k INT, more TEXT);
+         INSERT INTO t SELECT i, CASE i WHEN 2000 THEN 'damaged' ELSE repeat('b', 200) END, i % 10, 'm' || i
+           FROM generate_series(1, 3000) i;
+         CREATE TABLE names (u INT PRIMARY KEY, name TEXT);
+         INSERT INTO names SELECT i, 'n' || i FROM generate_series(0, 9) i",
+    );
+    let is_it = |row: &Vec<u8>| row.windows(7).position(|w| w == b"damaged");
+    let all = st.read_branch("main").unwrap().scan_prefix(b"").unwrap();
+    let mut batch = WriteBatch::new("main");
+    for (key, mut row) in all {
+        if let Some(at) = is_it(&row) {
+            row[at] = 0xFF; // Not UTF-8.
+            batch.put(key, row);
+        }
+    }
+    st.commit(batch).unwrap();
+    let mut wrong = Vec::new();
+    for from in ["t", "t JOIN names n ON n.u = t.k"] {
+        for (condition, want) in [
+            ("k <> 0", Some(2700)),
+            ("k <> 0 AND more <> 'm7'", Some(2699)),
+            ("k + t.id % 10 > 0", Some(2700)),
+            ("k <> 1", None),
+            ("t.id > 0", None),
+            ("k <> 0 AND body <> ''", None),
+        ] {
+            let stmt = parse_one(&format!("SELECT * FROM {from} WHERE {condition}")).unwrap();
+            let (result, was_large) = in_parts(&mut s, &stmt, &[]);
+            let found = result.map(|(_, rows)| rows.len()).ok();
+            // An error in the first part comes before the others.
+            if found != want || want.is_some() && !was_large {
+                wrong.push(format!(
+                    "{from}, {condition}: {found:?}, in parts: {was_large}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
