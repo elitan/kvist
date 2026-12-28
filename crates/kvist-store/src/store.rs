@@ -2864,6 +2864,17 @@ impl ReadSnapshot {
         )
     }
 
+    /// Zero-copy point lookup passing `&[u8]` straight from the leaf page.
+    pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>> {
+        btree_get_with(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            self.root_page,
+            key,
+            f,
+        )
+    }
+
     /// Have the pages for these keys read from the disk while the caller goes on. It reads the first
     /// of them now, so that one is left out. If this does not work, or if others do the same,
     /// getting the keys only takes longer.

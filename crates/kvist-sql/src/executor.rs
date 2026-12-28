@@ -109,6 +109,7 @@ mod enums;
 mod exists;
 mod extensions;
 mod fast;
+mod fast_multi;
 mod filtered_first;
 mod first_table;
 mod functions;
@@ -180,6 +181,7 @@ use describe::{series_name, settle_types, unnest_names, values_types};
 use enums::{EnumType, label_position};
 pub(crate) use enums::{enum_call_argument, row_exprs};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
+pub use fast_multi::{FastMultiPlan, FastParams};
 pub(crate) use first_table::and;
 use functions::{FunctionsCache, Notices};
 pub(crate) use functions::{definition as function_definition, has_user_call};
@@ -1590,6 +1592,7 @@ pub struct Session {
     /// leave `block_in_place` before awaiting durability.
     defer_wal_sync: bool,
     pending_wal_sync: Option<kvist_store::WalSyncFuture>,
+    fast_multi_enabled: bool,
 }
 
 #[derive(Default)]
@@ -1844,6 +1847,7 @@ impl Session {
             notices: Notices::default(),
             defer_wal_sync: false,
             pending_wal_sync: None,
+            fast_multi_enabled: true,
         }
     }
 
@@ -1878,6 +1882,14 @@ impl Session {
 
     pub fn is_default_database(&self) -> bool {
         self.db_prefix.is_empty()
+    }
+
+    pub fn fast_multi_enabled(&self) -> bool {
+        self.fast_multi_enabled
+    }
+
+    pub fn set_fast_multi_enabled(&mut self, enabled: bool) {
+        self.fast_multi_enabled = enabled;
     }
 
     pub fn branch_id(&self) -> Option<u64> {
