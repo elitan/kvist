@@ -69,6 +69,7 @@ use crate::vectorized::{
     AggState, GroupKey, HashableValue, JoinKeys, joined_row, kinds, vectorized_hash_join_multi,
 };
 
+mod any_of;
 #[cfg(test)]
 mod catalog_filter_tests;
 mod catalog_tables;
@@ -135,6 +136,8 @@ mod view_deps;
 mod windows;
 mod writes;
 
+pub use any_of::AnyOf;
+pub(crate) use any_of::find_any_of;
 use catalog_tables::{ReadBefore, is_system_name};
 use columns::compute_generated;
 pub use columns::find_mutable_call;
@@ -6539,7 +6542,9 @@ impl Session {
         };
         let is_faster = match &lookup {
             ScanPlan::KeyLookup(_) | ScanPlan::NoRows { .. } => true,
-            ScanPlan::PkLookup { .. } | ScanPlan::IndexScan { .. } => is_cheap(),
+            ScanPlan::PkLookup { .. } | ScanPlan::IndexScan { .. } | ScanPlan::AnyOf(_) => {
+                is_cheap()
+            }
             // The estimate does not know how many keys of older versions there are.
             ScanPlan::IndexRangeScan {
                 index,
@@ -11436,6 +11441,21 @@ fn run_table_scan(
                 })
                 .collect()
         }
+        ScanPlan::AnyOf(any) => match any_of::run(any, view, schema, &env, interrupt)? {
+            Ok(rows) => Ok(rows),
+            Err(other) => run_table_scan(
+                other,
+                view,
+                schema,
+                alias,
+                where_clause,
+                order_by,
+                params,
+                branch,
+                interrupt,
+                was_full_scan,
+            ),
+        },
         ScanPlan::KeyLookup(lookup) => {
             let mut out = Vec::new();
             let mut odd = OddKeys::default();

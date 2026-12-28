@@ -16,6 +16,8 @@ const SCHEMA: &str = "
     CREATE TYPE mood AS ENUM ('sad', 'ok');
     CREATE TABLE a (id INT PRIMARY KEY, k INT, v TEXT, m mood);
     CREATE INDEX a_k ON a (k);
+    -- So many that it is worth looking up both sides of an OR.
+    INSERT INTO a (id) SELECT -g FROM generate_series(1, 300) g;
     CREATE TABLE b (id INT PRIMARY KEY, a_id INT, n INT);
     CREATE INDEX b_a ON b (a_id);
     CREATE TABLE c (x INT, y INT, PRIMARY KEY (x, y));
@@ -32,6 +34,9 @@ const QUERIES: &[&str] = &[
     "SELECT id FROM a WHERE k IS NOT NULL ORDER BY id",
     "SELECT id FROM a WHERE k IS NOT NULL ORDER BY k DESC, id LIMIT 2",
     "SELECT id FROM a WHERE id IS NULL",
+    "SELECT * FROM a WHERE id = 3 OR k = 9 ORDER BY id",
+    "SELECT count(*) FROM a WHERE k = 2 OR id > 40",
+    "SELECT * FROM a WHERE id = 7 OR k = 3 ORDER BY v, id LIMIT 2",
     "SELECT id FROM a WHERE k > 2 AND k <= 4 ORDER BY id",
     "SELECT id FROM a WHERE v IS NOT NULL AND v LIKE 'x%' ORDER BY id",
     "SELECT id FROM a ORDER BY k DESC NULLS LAST, id LIMIT 3",
@@ -53,6 +58,7 @@ const QUERIES: &[&str] = &[
     "SELECT a.id, b.id, c.y FROM a, b, c WHERE b.a_id = a.id AND c.x = b.n ORDER BY 1, 2, 3",
     "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND n > 3) ORDER BY id",
     "SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b) ORDER BY id",
+    "SELECT id FROM a WHERE (id = 3 OR k = 2) AND id IN (SELECT a_id FROM b WHERE n > 1) ORDER BY id",
     "SELECT id FROM a WHERE k = ANY (SELECT n FROM b WHERE a_id = 3) ORDER BY id",
     "SELECT id, (SELECT sum(n) FROM b WHERE b.a_id = a.id) FROM a WHERE k = 3 ORDER BY id",
     "SELECT y FROM c WHERE x = 2 ORDER BY y",
@@ -296,6 +302,64 @@ fn a_permission_check_only_depends_on_the_rows_with_permission() {
         assert!(is_named || !changes, "{write} changed the result");
         assert!(!is_named || may_be_named, "{write} changed nothing");
         shown = now;
+    }
+}
+
+/// The keys that the subquery gives find fewer rows than both sides of the `OR`. Rows that only match
+/// the `OR` do not count then.
+#[test]
+fn a_permission_check_is_better_than_both_sides_of_an_or() {
+    let (st, named) = setup();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE members (org INT, person INT, PRIMARY KEY (org, person));
+         CREATE INDEX ON members (person);
+         CREATE TABLE docs (id INT PRIMARY KEY, org INT, owner INT, reader INT);
+         CREATE INDEX ON docs (org); CREATE INDEX ON docs (owner); CREATE INDEX ON docs (reader);
+         INSERT INTO docs SELECT i, i % 200, i % 50, i / 100 FROM generate_series(1, 10000) i;
+         INSERT INTO members SELECT i, 1 FROM generate_series(1, 99) i;
+         INSERT INTO members VALUES (7, 42)",
+    );
+    let either = "SELECT * FROM docs d WHERE (owner = 1 OR reader = 2)";
+    let plan = q(&mut s, &format!("EXPLAIN {either}"));
+    assert!(plan.contains("AnyOf"), "{plan}");
+    let queries = [
+        (
+            "in",
+            format!("{either} AND org IN (SELECT org FROM members WHERE person = 42)"),
+        ),
+        (
+            "exists",
+            format!(
+                "{either} AND EXISTS (SELECT 1 FROM members m WHERE m.org = d.org AND m.person = 42)"
+            ),
+        ),
+    ];
+    let mut shown = queries.clone().map(|(id, sql)| load(&mut s, id, &sql).0);
+    for (write, changes, may_be_named) in [
+        ("INSERT INTO members VALUES (8, 42)", true, true),
+        ("INSERT INTO docs VALUES (50001, 8, 1, 50)", true, true),
+        ("INSERT INTO docs VALUES (50002, 8, 3, 50)", false, true),
+        // Both sides match, but without permission.
+        ("INSERT INTO docs VALUES (50003, 9, 1, 2)", false, false),
+        ("INSERT INTO members VALUES (8, 43)", false, false),
+        ("UPDATE docs SET org = 7 WHERE id = 50003", true, true),
+        ("UPDATE docs SET owner = 1 WHERE id = 7", true, true),
+        ("DELETE FROM members WHERE person = 42", true, true),
+        ("INSERT INTO docs VALUES (50004, 7, 1, 2)", false, false),
+    ] {
+        named.lock().unwrap().clear();
+        run(&mut s, write);
+        let named = named.lock().unwrap().clone();
+        for ((id, sql), shown) in queries.iter().zip(&mut shown) {
+            let is_named = named.contains(*id);
+            let now = load(&mut s, id, sql).0;
+            assert_eq!(now != *shown, changes, "{id}: {write}");
+            assert!(is_named || !changes, "{id}: {write} changed the result");
+            assert!(!is_named || may_be_named, "{id}: {write} changed nothing");
+            *shown = now;
+        }
     }
 }
 

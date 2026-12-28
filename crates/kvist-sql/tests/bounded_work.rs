@@ -801,13 +801,22 @@ fn an_optional_filter_keeps_effects_and_errors() {
     run(&mut s, "SET application_name = '5'");
     for switch in [
         "current_setting('application_name') = '5'",
-        "now() < '2000-01-01'",
         "random() < 2",
+        "now() > '2000-01-01'",
     ] {
-        let sql = format!("SELECT * FROM e WHERE {switch} OR id = 5");
+        let sql = format!("SELECT count(*) FROM e WHERE {switch} OR id = 5");
         let plan = explain(&mut s, &sql);
         assert!(plan.contains("SeqScan"), "{sql}: {plan}");
+        assert_eq!(rows(&mut s, &sql), "5000", "{sql}");
     }
+    // This one adds no rows, which is found out each time that the statement runs.
+    let sql = "SELECT id FROM e WHERE now() < '2000-01-01' OR id = 5";
+    let plan = explain(&mut s, sql);
+    assert!(
+        plan.contains("PkLookup") && plan.contains("NoRows"),
+        "{plan}"
+    );
+    assert_eq!(rows(&mut s, sql), "5");
 }
 
 /// A name or a type that is wrong is an error, also in a filter that is off.
@@ -1394,7 +1403,8 @@ fn a_live_query_that_time_or_a_setting_empties_reads_the_table() {
     let mut s = sess(&store());
     run(
         &mut s,
-        "CREATE TABLE few (id INT PRIMARY KEY); INSERT INTO few VALUES (1), (2); SET app.shown = 'no'",
+        "CREATE TABLE few (id INT PRIMARY KEY); INSERT INTO few SELECT generate_series(1, 400);
+         SET app.shown = 'no'",
     );
     for condition in [
         "now() > '2100-01-01'",
@@ -1415,6 +1425,17 @@ fn a_live_query_that_time_or_a_setting_empties_reads_the_table() {
         // Also next to another table.
         let sql = format!("SELECT * FROM few a JOIN few b ON a.id = b.id WHERE {condition}");
         assert_ne!(reads(&mut s, &sql).2, 0, "{sql}");
+        // Also if other rows are shown anyway.
+        let sql = format!("SELECT * FROM few WHERE id = 1 OR {condition}");
+        assert_eq!(rows(&mut s, &sql), "1", "{sql}");
+        assert_eq!(reads(&mut s, &sql).2, 1, "{sql}");
+        // Here the row that may be shown later is enough.
+        let either = |c: &str| format!("SELECT * FROM few WHERE id = 1 OR id = 2 AND {c}");
+        let sql = either(condition);
+        assert_eq!(rows(&mut s, &sql), "1", "{sql}");
+        let (without, _, full) = reads(&mut s, &either("1 = 0"));
+        assert_eq!(full, 0);
+        assert!(reads(&mut s, &sql).0 > without, "{sql}");
     }
     assert_eq!(reads(&mut s, "SELECT * FROM few WHERE 1=0").2, 0);
 }

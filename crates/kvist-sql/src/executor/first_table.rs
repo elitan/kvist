@@ -225,7 +225,9 @@ impl Session {
             let plan = plan_table_scan(&planning, table, Some(qual), condition, &[], None)?;
             let finds_few_rows = match &plan {
                 ScanPlan::PkLookup { .. } | ScanPlan::KeyLookup(_) => true,
-                ScanPlan::IndexScan { .. } | ScanPlan::IndexRangeScan { .. } => {
+                ScanPlan::IndexScan { .. }
+                | ScanPlan::IndexRangeScan { .. }
+                | ScanPlan::AnyOf(_) => {
                     estimate_cost(&planning, table, &plan, false)? <= max_lookup_cost
                 }
                 _ => false,
