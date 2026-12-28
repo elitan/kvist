@@ -1786,6 +1786,16 @@ impl Session {
         Ok(())
     }
 
+    /// Whether any user function named `name` (or anything it calls) may write or change settings.
+    pub(super) fn function_name_may_write(&self, name: &str) -> SqlResult<bool> {
+        for f in self.functions_named(name)? {
+            if self.may_write(&f, &mut Vec::new())? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether the function, or one that it calls, may write.
     fn may_write(&self, function: &UserFunction, seen: &mut Vec<u32>) -> SqlResult<bool> {
         let needs_fork = |(name, value): &(String, String)| {

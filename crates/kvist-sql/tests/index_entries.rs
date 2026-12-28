@@ -375,6 +375,19 @@ fn unique_duplicates_blocks_nulls_and_overlay() {
     }
 }
 
+/// Reset `statement_timeout = 0` while a 1 ms timeout is active (the `SET` itself can hit 57014 on
+/// a slow runner).
+fn clear_statement_timeout(s: &mut Session) {
+    for _ in 0..100 {
+        match s.execute_sql("SET statement_timeout = 0") {
+            Ok(_) => return,
+            Err(e) if e.sqlstate() == "57014" => continue,
+            Err(e) => panic!("SET statement_timeout = 0: {e}"),
+        }
+    }
+    panic!("SET statement_timeout = 0 kept timing out after 100 tries");
+}
+
 /// `statement_timeout` and `cancel` stop `CREATE INDEX` cleanly and leave no index or entries.
 #[test]
 fn cancel_and_statement_timeout_stop_index_build() {
@@ -387,7 +400,7 @@ fn cancel_and_statement_timeout_stop_index_build() {
 
     run(&mut s, "SET statement_timeout = '1ms'");
     assert_eq!(code(&mut s, "CREATE INDEX t_s ON t (s)"), "57014");
-    run(&mut s, "SET statement_timeout = 0");
+    clear_statement_timeout(&mut s);
     assert!(entries(&s).is_empty());
 
     let handle = s.interrupt();
@@ -723,7 +736,7 @@ fn add_primary_key_parallel_correctness() {
     );
     run(&mut s, "SET statement_timeout = '1ms'");
     assert_eq!(code(&mut s, "ALTER TABLE t ADD PRIMARY KEY (id)"), "57014");
-    run(&mut s, "SET statement_timeout = 0");
+    clear_statement_timeout(&mut s);
     // Table still has no PK, so a later ADD PRIMARY KEY succeeds.
     run(&mut s, "ALTER TABLE t ADD PRIMARY KEY (id)");
     assert_eq!(common::rows(&mut s, "SELECT count(*) FROM t"), "15000");

@@ -2929,6 +2929,7 @@ impl Session {
         // Statements of a `READ COMMITTED` transaction may each have seen another commit. Then
         // there is no single one that all of them are checked against.
         if wb.len() > 1
+            && !(tx.staged.len() == 1 && tx.staged[0].skips_net_changes())
             && let Some(first) = tx.staged.first()
             && tx.staged.iter().all(|ws| ws.has_same_base(first))
         {
@@ -3653,7 +3654,7 @@ impl Session {
         let ws = WriteSet::new((snap, cat_ver), db_prefix, &batch, effects);
         // It may still have something to write that changes nothing. That is a commit, too.
         let only_locks = batch.is_empty();
-        if batch.len() > 1 {
+        if batch.len() > 1 && !ws.skips_net_changes() {
             batch = ws.net_changes(batch, &self.interrupt)?;
         }
         let mut locks = std::mem::take(&mut self.statement_locks);

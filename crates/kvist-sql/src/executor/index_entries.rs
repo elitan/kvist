@@ -331,11 +331,12 @@ impl Session {
 
     /// Re-key all rows of a table (without secondary indexes) under `schema.primary_key` on free
     /// cores, checking NOT NULL and duplicate keys without decoding non-PK columns.
+    /// Returns `true` when `{old_rk}` and `{new_rk}` are provably disjoint.
     pub(super) fn rekey_primary_key(
         &self,
         wb: &mut WriteBatch,
         schema: &TableSchema,
-    ) -> SqlResult<()> {
+    ) -> SqlResult<bool> {
         debug_assert!(schema.has_pk_row_key() && schema.indexes.is_empty());
         debug_assert!(!wb.has_lookup_index());
         let mut wanted = vec![false; schema.columns.len()];
@@ -355,9 +356,16 @@ impl Session {
             4,
             || {
                 let row = row_not_loaded(schema.id, schema.columns.len());
-                (row, Block::for_values(), Vec::new(), Vec::new())
+                (
+                    row,
+                    Block::for_values(),
+                    Vec::new(),
+                    Vec::new(),
+                    None::<Vec<u8>>,
+                    None::<Vec<u8>>,
+                )
             },
-            |(row, block, full, old_keys), key, raw| {
+            |(row, block, full, old_keys, min_old, max_old), key, raw| {
                 decoder.decode_into_mask(raw, &columns.wanted, columns.end, row)?;
                 let start = block.bytes.len();
                 block.bytes.extend_from_slice(&prefix);
@@ -370,7 +378,14 @@ impl Session {
                 let key_end = block.bytes.len();
                 block.bytes.extend_from_slice(raw);
                 block.add(start, key_end, ROW_PREFIX_LEN);
-                old_keys.push(key[db_prefix..].to_vec());
+                let old_rk = &key[db_prefix..];
+                if min_old.as_deref().is_none_or(|m| old_rk < m) {
+                    *min_old = Some(old_rk.to_vec());
+                }
+                if max_old.as_deref().is_none_or(|m| old_rk > m) {
+                    *max_old = Some(old_rk.to_vec());
+                }
+                old_keys.push(old_rk.to_vec());
                 if block.is_full() {
                     interrupt.check()?;
                     block.sort();
@@ -383,7 +398,19 @@ impl Session {
 
         let mut blocks = Vec::new();
         let mut all_old_keys = Vec::new();
-        for (_, mut last, full, old_keys) in parts {
+        let mut min_old: Option<Vec<u8>> = None;
+        let mut max_old: Option<Vec<u8>> = None;
+        for (_, mut last, full, old_keys, lo, hi) in parts {
+            if let Some(lo) = lo
+                && min_old.as_ref().is_none_or(|m| lo < *m)
+            {
+                min_old = Some(lo);
+            }
+            if let Some(hi) = hi
+                && max_old.as_ref().is_none_or(|m| hi > *m)
+            {
+                max_old = Some(hi);
+            }
             all_old_keys.push(old_keys);
             blocks.extend(full);
             if !last.entries.is_empty() {
@@ -395,8 +422,20 @@ impl Session {
         }
         let total: usize = blocks.iter().map(|b| b.entries.len()).sum();
         if total == 0 {
-            return Ok(());
+            return Ok(true);
         }
+        let min_new = blocks
+            .iter()
+            .filter_map(|b| b.entries.first().map(|e| b.key(e)))
+            .min();
+        let max_new = blocks
+            .iter()
+            .filter_map(|b| b.entries.last().map(|e| b.key(e)))
+            .max();
+        let disjoint = match (min_old.as_deref(), max_old.as_deref(), min_new, max_new) {
+            (Some(o_min), Some(o_max), Some(n_min), Some(n_max)) => n_max < o_min || o_max < n_min,
+            _ => true,
+        };
         // Delete all old row keys before putting new ones so `new_rk == old_rk` keeps the Put.
         wb.reserve(total * 2 + 1);
         for chunk in all_old_keys {
@@ -433,7 +472,7 @@ impl Session {
             for entry in &block.entries {
                 emit(block.key(entry), block.value(entry))?;
             }
-            return Ok(());
+            return Ok(disjoint);
         }
 
         let mut tree = LoserTree::new(blocks);
@@ -442,7 +481,7 @@ impl Session {
             emit(cursor.current_key(), cursor.current_value())?;
             tree.advance_winner();
         }
-        Ok(())
+        Ok(disjoint)
     }
 
     /// Merge already-sorted `blocks` into `wb`, checking interrupts and uniqueness along the way.
