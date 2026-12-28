@@ -523,6 +523,7 @@ mod tests {
         let mut s = session(
             "CREATE TABLE t (k NUMERIC PRIMARY KEY, n NUMERIC, f FLOAT8, a INT);
              CREATE INDEX t_n ON t (n); CREATE INDEX t_f ON t (f); CREATE INDEX t_a ON t (a);
+             CREATE INDEX t_an ON t (a, n); CREATE INDEX t_na ON t (n, a);
              INSERT INTO t SELECT g, g / 4.0, g % 50, g % 40 FROM generate_series(0, 1999) g",
         );
         let view = s.store.read_branch("main").unwrap();
@@ -536,16 +537,27 @@ mod tests {
             batch.delete(new.clone());
             batch.put(old.clone(), row);
             let zero = |f: f64| if f == 0.0 { -0.0 } else { f };
+            let (n, a) = (g / 4.0, Value::Int64(g as i64 % 40));
             for (index, from, to) in [
-                (0, numeric(g / 4.0), Value::Float64(g / 4.0)),
-                (1, Value::Float64(g % 50.0), Value::Float64(zero(g % 50.0))),
-                (2, Value::Int64(g as i64 % 40), Value::Int64(g as i64 % 40)),
+                (0, vec![numeric(n)], vec![Value::Float64(n)]),
+                (
+                    1,
+                    vec![Value::Float64(g % 50.0)],
+                    vec![Value::Float64(zero(g % 50.0))],
+                ),
+                (2, vec![a.clone()], vec![a.clone()]),
+                (
+                    3,
+                    vec![a.clone(), numeric(n)],
+                    vec![a.clone(), Value::Float64(n)],
+                ),
+                (4, vec![numeric(n), a.clone()], vec![Value::Float64(n), a]),
             ] {
                 let id = table.indexes[index].id;
-                let entry = encode_index_key(table.id, id, &[from], &new);
+                let entry = encode_index_key(table.id, id, &from, &new);
                 assert!(view.kv_get(&entry).unwrap().is_some());
                 batch.delete(entry);
-                batch.put(encode_index_key(table.id, id, &[to], &old), Vec::new());
+                batch.put(encode_index_key(table.id, id, &to, &old), Vec::new());
             }
         }
         s.store.commit(batch).unwrap();
@@ -573,6 +585,29 @@ mod tests {
                 assert_eq!(res[0].rows.len(), want, "{sql}");
                 s.execute_sql("ROLLBACK").unwrap();
             }
+        }
+        // A range after a fixed value. The rows with an even `k` are the old ones.
+        for (condition, want) in [
+            ("(a = 6 AND n > 400) OR k = 3", 11),
+            ("(a = 7 AND n > 400) OR k = 4", 11),
+            ("(a = 6 AND n BETWEEN 1.5 AND 11.5) OR k = 8", 3),
+            ("(n = 1.5 AND a > 3) OR k = 3", 2),
+            ("(n = 1.75 AND a > 3) OR k = 4", 2),
+            ("(n = 1.5 AND a > 6) OR k = 4", 1),
+        ] {
+            let has_fixed = |side: &ScanPlan| matches!(side, ScanPlan::IndexRangeScan { eq, .. } if !eq.is_empty());
+            let (_, all) = read(&s, condition, |any| {
+                assert!(any.sides.iter().any(has_fixed), "{condition}: {any:?}");
+            });
+            assert!(!all, "{condition}");
+            let ids = |s: &mut Session, condition: &str| {
+                let sql = format!("SELECT k::int FROM t WHERE {condition} ORDER BY 1");
+                format!("{:?}", s.execute_sql(&sql).unwrap()[0].rows)
+            };
+            let found = ids(&mut s, condition);
+            let scanned = ids(&mut s, &format!("COALESCE({condition}, false)"));
+            assert_eq!(found, scanned, "{condition}");
+            assert_eq!(found.matches("Int").count(), want, "{condition}: {found}");
         }
     }
 }
