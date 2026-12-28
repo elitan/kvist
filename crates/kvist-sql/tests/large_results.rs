@@ -397,7 +397,8 @@ fn the_rows_are_the_same_as_at_once() {
         if in_tx {
             run(&mut s, "SAVEPOINT a");
         }
-        let want = text(&at_once(&mut s, &stmt, params));
+        let at_once = at_once(&mut s, &stmt, params);
+        let want = text(&at_once);
         if in_tx {
             run(&mut s, "ROLLBACK TO a");
         }
@@ -405,13 +406,28 @@ fn the_rows_are_the_same_as_at_once() {
         PART_BYTES.store(size, Relaxed);
         // A row that is left out may fail or not, which also depends on the plan.
         let may_fail = want == BAD_ROW && (sql.contains("LIMIT") || sql.contains("OFFSET"));
+        // Such a join may start with the other table. `large_joins.rs` has more about the order.
+        let any_order = table.contains(" JOIN ") && rest[1].is_empty();
+        let same_rows = |got: &Result| match (got, &at_once) {
+            (Ok(got), Ok(want)) if any_order => {
+                let sorted = |rows: &[Vec<Value>]| {
+                    let mut rows: Vec<_> = rows.iter().map(|r| format!("{r:?}")).collect();
+                    rows.sort_unstable();
+                    rows
+                };
+                // Which rows are left out also depends on the order.
+                got.1.len() == want.1.len()
+                    && (!rest[2].is_empty() || sorted(&got.1) == sorted(&want.1))
+            }
+            _ => false,
+        };
         let mut check = |run_parts: fn(&mut Session, &Statement, &[Value]) -> (Result, bool)| {
             let (got, is_parted) = run_parts(&mut s, &stmt, params);
             if in_tx {
                 run(&mut s, "ROLLBACK TO a");
             }
             assert!(
-                text(&got) == want || may_fail && got.is_ok(),
+                text(&got) == want || same_rows(&got) || may_fail && got.is_ok(),
                 "{sql} in parts of {size}, round {round}: {} instead of {want}",
                 text(&got)
             );
