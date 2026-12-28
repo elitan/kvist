@@ -11,8 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: main376, sha: 4240ccd54ade6fb0849f47fdffb8c070132a079b, with: "" }
-          - { name: comma3, sha: f65c5fa37b28b735f5bcac5ad2b701ecb7c3567e, with: "" }
+          - { name: like1, sha: bcc8edda665a2272e142c1b983a64ff260d7f77c, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
