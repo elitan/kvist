@@ -116,6 +116,7 @@ impl Shared {
             // Once the preallocated extent is durably synced, group-commit writes inside it only
             // need `fdatasync` (`sync_data`) rather than full inode metadata `fsync`.
             let use_sync_data = end <= synced_allocated;
+            let start = std::time::Instant::now();
             let res = io.write_at(buf_at, &buf).and_then(|()| {
                 if use_sync_data {
                     io.sync_data()
@@ -123,6 +124,13 @@ impl Shared {
                     io.sync()
                 }
             });
+            if start.elapsed() > crate::trace::LONG {
+                crate::trace::log(&format!(
+                    "wal ms={} bytes={}",
+                    crate::trace::ms(start),
+                    buf.len()
+                ));
+            }
             let mut st = self.state.lock();
             match res {
                 Ok(()) => {

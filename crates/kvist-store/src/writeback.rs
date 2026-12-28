@@ -27,7 +27,7 @@ struct Shared {
     cache: Arc<PageCache>,
     io: Arc<dyn StorageIo>,
     /// Writers wait while there are more changed pages than this.
-    limit: usize,
+    limit: AtomicUsize,
     state: Mutex<State>,
     work: Condvar,
     done: Condvar,
@@ -61,7 +61,11 @@ fn next_part(part: usize, count: usize, sync_took: Duration) -> (usize, usize) {
 
 impl Shared {
     fn is_due(&self) -> bool {
-        self.cache.dirty_count() >= self.part.load(Ordering::Relaxed).min(self.limit / 2)
+        self.cache.dirty_count()
+            >= self
+                .part
+                .load(Ordering::Relaxed)
+                .min(self.limit.load(Ordering::Relaxed) / 2)
     }
 
     fn take_file(&self) -> MutexGuard<'_, ()> {
@@ -128,7 +132,7 @@ impl Writeback {
             shared: Arc::new(Shared {
                 cache,
                 io,
-                limit: limit.max(4),
+                limit: AtomicUsize::new(limit.max(4)),
                 state: Mutex::default(),
                 work: Condvar::new(),
                 done: Condvar::new(),
@@ -161,11 +165,19 @@ impl Writeback {
                 st.has_work = true;
                 shared.work.notify_one();
             }
-            if shared.cache.dirty_count() < shared.limit {
+            if shared.cache.dirty_count() < shared.limit.load(Ordering::Relaxed) {
                 return;
             }
             shared.done.wait(&mut st);
         }
+    }
+
+    /// Until the result is dropped, writers wait earlier.
+    pub fn lower_limit(&self) -> LowLimit<'_> {
+        let low = crate::trace::env("KVIST_TEST_CKPT_MB").map_or(usize::MAX, |mb| mb * 256);
+        let limit = self.shared.limit.load(Ordering::Relaxed);
+        self.shared.limit.store(limit.min(low), Ordering::Relaxed);
+        LowLimit(&self.shared, limit)
     }
 
     /// Write and sync all changed pages, and let waiting writers go on in the meantime.
@@ -180,6 +192,16 @@ impl Writeback {
             None => Ok(file),
             Some(e) => Err(StoreError::Io(std::io::Error::other(e.clone()))),
         }
+    }
+}
+
+pub(crate) struct LowLimit<'a>(&'a Shared, usize);
+
+impl Drop for LowLimit<'_> {
+    fn drop(&mut self) {
+        self.0.limit.store(self.1, Ordering::Relaxed);
+        let _st = self.0.state.lock();
+        self.0.done.notify_all();
     }
 }
 

@@ -1486,11 +1486,20 @@ impl StoreCore {
     /// which are both unchanged. `checkpoint_inner` does the rest, with writers locked out.
     fn checkpoint(&self, _: &MutexGuard<'_, ()>) -> Result<MutexGuard<'_, WriteState>> {
         self.check_writable()?;
+        let _low = self.writeback.lower_limit();
+        let start = std::time::Instant::now();
         let res = self.write_in_advance();
         let history = self.poison_on_err(res)?;
+        let advance = crate::trace::ms(start);
+        let wait = std::time::Instant::now();
         let mut ws = self.write_state.lock();
         self.check_writable()?;
+        let (locked, got_lock) = (std::time::Instant::now(), crate::trace::ms(wait));
         let res = self.checkpoint_inner(&mut ws, history);
+        crate::trace::log(&format!(
+            "checkpoint advance={advance} lockwait={got_lock} locked={}",
+            crate::trace::ms(locked)
+        ));
         self.poison_on_err(res)?;
         Ok(ws)
     }
@@ -1507,13 +1516,20 @@ impl StoreCore {
     fn write_in_advance(&self) -> Result<Option<WrittenHistory>> {
         let mut history = None;
         if self.dag.read().commits.len() >= self.config.online_checkpoint.min_commits {
+            let start = std::time::Instant::now();
             let written = self.write_history()?;
+            crate::trace::log(&format!(
+                "history ms={} commits={}",
+                crate::trace::ms(start),
+                written.commits
+            ));
             let any = u64::from(written.start.has_pages());
             self.online_checkpoints.fetch_add(any, Ordering::Relaxed);
             history = Some(written);
         }
         // Few pages are left after the first round, unless the disk is slow and commits are fast.
-        for _ in 0..3 {
+        for round in 0..crate::trace::env("KVIST_TEST_ROUNDS").unwrap_or(3) {
+            let (start, before) = (std::time::Instant::now(), self.cache.dirty_count());
             if history.is_none()
                 && self.cache.dirty_count() < self.config.online_checkpoint.min_dirty_pages
             {
@@ -1521,6 +1537,11 @@ impl StoreCore {
             }
             let file = self.writeback.pause()?;
             self.writeback.flush(&file)?;
+            crate::trace::log(&format!(
+                "round {round} before={before} after={} ms={}",
+                self.cache.dirty_count(),
+                crate::trace::ms(start)
+            ));
             if self.cache.dirty_count() < self.config.online_checkpoint.min_dirty_pages {
                 break;
             }
@@ -1529,12 +1550,19 @@ impl StoreCore {
     }
 
     fn checkpoint_inner(&self, ws: &mut WriteState, history: Option<WrittenHistory>) -> Result<()> {
+        let start = std::time::Instant::now();
+        let left = self.cache.dirty_count();
         let file = self.writeback.pause()?;
+        let paused = crate::trace::ms(start);
+        let free = ws.free_pages.len();
         let (meta_page, meta_len, meta_pages) = self.write_meta(ws, history)?;
+        let meta = crate::trace::ms(start);
+        let dirty = self.cache.dirty_count();
 
         // 1. Flush and sync all dirty CoW data + meta pages to data file (readers continue uninterrupted!).
         // The sync also covers what was written in advance.
         self.writeback.flush(&file)?;
+        let flushed = crate::trace::ms(start);
 
         // 2. Flip inactive dual-superblock atomically. A crash before the end of this leaves the
         // other superblock and the WAL.
@@ -1559,9 +1587,18 @@ impl StoreCore {
             self.release_old_meta(ws);
         }
 
+        let superblocks = crate::trace::ms(start);
         // 4. Start the WAL over now that all records up to `wal_checkpoint_lsn` are durable in data file.
         self.flusher.reset(&mut ws.wal)?;
         ws.start_counting_steps(&self.config);
+        crate::trace::log(&format!(
+            "locked left={left} dirty={dirty} meta_pages={} free={free} | pause={paused} meta={} flush={} superblocks={} reset={}",
+            ws.meta_pages.len(),
+            meta - paused,
+            flushed - meta,
+            superblocks - flushed,
+            crate::trace::ms(start) - superblocks
+        ));
         Ok(())
     }
 
@@ -2893,8 +2930,11 @@ impl KvistStore {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let shared = &*self.shared;
         let sync = shared.config.sync_wal_on_commit;
+        let begin = std::time::Instant::now();
+        let mut lock_wait = Duration::ZERO;
         let (commit, lsn, need) = {
             let mut ws = shared.write_state.lock();
+            lock_wait += begin.elapsed();
             shared.check_writable()?;
             validate(&mut op)?;
             shared.stamp_timestamp(&mut op);
@@ -2926,8 +2966,21 @@ impl KvistStore {
         if sync {
             shared.flusher.flush();
         }
+        let start = std::time::Instant::now();
+        let at_once = need == Need::AtOnce;
         shared.maybe_auto_checkpoint(need)?;
+        let checkpoint_wait = start.elapsed();
+        let start = std::time::Instant::now();
         shared.writeback.throttle();
+        let throttled = start.elapsed();
+        if lock_wait.max(checkpoint_wait).max(throttled) > crate::trace::LONG {
+            crate::trace::log(&format!(
+                "commit lock={} checkpoint={} at_once={at_once} throttle={}",
+                lock_wait.as_millis(),
+                checkpoint_wait.as_millis(),
+                throttled.as_millis()
+            ));
+        }
         Ok(WalSyncFuture {
             store: self.clone(),
             commit,
