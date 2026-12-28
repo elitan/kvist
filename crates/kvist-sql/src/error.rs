@@ -26,6 +26,10 @@ pub enum SqlError {
         column: u16,
     },
 
+    /// Query memory budget (`work_mem`, branch-tier cap, or global cap) exceeded (SQLSTATE `53200`).
+    #[error("{0}")]
+    OutOfMemory(String),
+
     #[error("{}", format_store_error(.0))]
     Store(#[from] StoreError),
 }
@@ -93,6 +97,11 @@ impl SqlError {
                 message,
                 fields: ErrorFields::default(),
             }),
+            Self::OutOfMemory(message) => Box::new(DetailedError {
+                code: "53200",
+                message,
+                fields: ErrorFields::default(),
+            }),
             Self::Detailed(e) => e,
             Self::Store(_) | Self::ColumnNotRead { .. } => return self,
         };
@@ -103,7 +112,7 @@ impl SqlError {
     /// With `change` for all texts in it.
     pub(crate) fn map_text(mut self, change: &dyn Fn(&str) -> String) -> Self {
         match &mut self {
-            Self::Pg { message, .. } => *message = change(message),
+            Self::Pg { message, .. } | Self::OutOfMemory(message) => *message = change(message),
             Self::Detailed(e) => {
                 e.message = change(&e.message);
                 let f = &mut e.fields;
@@ -424,6 +433,10 @@ impl SqlError {
         }
     }
 
+    pub fn out_of_memory(msg: impl Into<String>) -> Self {
+        Self::OutOfMemory(msg.into())
+    }
+
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::Pg {
             code: "XX000",
@@ -434,6 +447,7 @@ impl SqlError {
     pub fn sqlstate(&self) -> &'static str {
         match self {
             Self::Pg { code, .. } => code,
+            Self::OutOfMemory(_) => "53200",
             Self::Detailed(e) => e.code,
             Self::Store(StoreError::MergeConflict { .. }) => "40001",
             Self::Store(StoreError::Deadlock) => "40P01",

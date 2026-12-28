@@ -3,18 +3,20 @@
 //! same.
 
 use crate::eval::{pinned_now_us, switch_now_us};
-use crate::{interrupt, time_zone, trgm};
+use crate::{interrupt, memory, time_zone, trgm};
 
 /// To be called first by each thread that helps this one with a statement. On this thread it
 /// changes nothing.
 pub(crate) fn share() -> impl Fn() + Sync {
     let (zone, now) = (time_zone::current(), pinned_now_us());
     let (limits, running) = (trgm::limits(), interrupt::running());
+    let mem_budget = memory::current_query();
     move || {
         time_zone::switch_to(zone.clone());
         switch_now_us(now);
         trgm::switch_limits(limits);
         interrupt::switch_running(running.clone());
+        memory::switch_query(mem_budget.clone());
     }
 }
 
@@ -26,6 +28,7 @@ mod tests {
     #[rustfmt::skip]
     const SHARED: &[&str] = &[
         "LIMITS",
+        "LOCAL_BATCH_LIMIT",
         "PINNED_NOW_US",
         "RUNNING",
         "SESSION",
@@ -65,6 +68,7 @@ mod tests {
         "KEEP_WHOLE_BATCHES",
         "KEPT_ROWS",
         "LIMIT",
+        "LOCAL_PENDING",
         "MOST_ROWS",
         "OFF",
         "PUSHED_KEYS",

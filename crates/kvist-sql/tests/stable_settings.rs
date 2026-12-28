@@ -434,12 +434,7 @@ fn custom_setting_lifecycle_and_builtin_parity_match_pg18() {
     );
 
     // Built-in PostgreSQL names without a dot that Kvist does not store keep returning ''.
-    for name in [
-        "work_mem",
-        "effective_cache_size",
-        "enable_seqscan",
-        "temp_buffers",
-    ] {
+    for name in ["effective_cache_size", "enable_seqscan", "temp_buffers"] {
         assert_eq!(
             q(&mut s, &format!("SELECT current_setting('{name}') = ''")),
             "t",
@@ -487,6 +482,7 @@ fn custom_setting_lifecycle_and_builtin_parity_match_pg18() {
         "lock_timeout",
         "idle_in_transaction_session_timeout",
         "transaction_timeout",
+        "work_mem",
         "application_name",
         "default_text_search_config",
     ] {

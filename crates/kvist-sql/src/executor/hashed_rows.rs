@@ -30,31 +30,56 @@ pub(super) const COUNTED_BYTES: usize = 16 * 1024;
 pub(super) const PER_ALLOCATION: usize = 16;
 
 /// The memory that the hash tables of one query hold. It counts until this is dropped.
-#[derive(Default)]
-pub(super) struct Held(AtomicUsize);
+pub(super) struct Held {
+    bytes: AtomicUsize,
+    budget: Option<Arc<crate::memory::QueryMemoryBudget>>,
+}
+
+impl Default for Held {
+    fn default() -> Self {
+        Self {
+            bytes: AtomicUsize::new(0),
+            budget: crate::memory::is_tracking_active()
+                .then(crate::memory::current_query)
+                .flatten(),
+        }
+    }
+}
 
 impl Held {
     /// Returns whether that is still within the limits.
     pub(super) fn add(&self, bytes: usize) -> bool {
-        let own = self.0.fetch_add(bytes, Relaxed) + bytes;
+        if let Some(ref budget) = self.budget
+            && budget.reserve_direct(bytes as u64).is_err()
+        {
+            return false;
+        }
+        let own = self.bytes.fetch_add(bytes, Relaxed) + bytes;
         let all = JOIN_MEMORY.used.fetch_add(bytes, Relaxed) + bytes;
         own <= JOIN_MEMORY.per_query.load(Relaxed) && all <= JOIN_MEMORY.per_server.load(Relaxed)
     }
 
     /// What it holds now.
     pub(super) fn now(&self) -> usize {
-        self.0.load(Relaxed)
+        self.bytes.load(Relaxed)
     }
 
     pub(super) fn free(&self, bytes: usize) {
-        self.0.fetch_sub(bytes, Relaxed);
+        self.bytes.fetch_sub(bytes, Relaxed);
         JOIN_MEMORY.used.fetch_sub(bytes, Relaxed);
+        if let Some(ref budget) = self.budget {
+            budget.release_direct(bytes as u64);
+        }
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        JOIN_MEMORY.used.fetch_sub(*self.0.get_mut(), Relaxed);
+        let held = *self.bytes.get_mut();
+        JOIN_MEMORY.used.fetch_sub(held, Relaxed);
+        if let Some(ref budget) = self.budget {
+            budget.release_direct(held as u64);
+        }
     }
 }
 

@@ -8,8 +8,8 @@ use kvist_db::cli::{
     parse_max_branch_bytes,
 };
 use kvist_db::{
-    AdmissionConfig, BranchTier, DEFAULT_MAX_ACTIVE_QUERIES_PER_STANDARD_BRANCH, KvistDbManager,
-    SessionLimits,
+    AdmissionConfig, BranchTier, DEFAULT_MAX_ACTIVE_QUERIES_PER_STANDARD_BRANCH,
+    GlobalMemoryBudget, KvistDbManager, SessionLimits,
 };
 use kvist_proxy::{BranchRouteTable, ProxyTlsConfig};
 use northstack::Realtime;
@@ -133,6 +133,12 @@ pub struct KvistRuntimeConfig {
     /// Maximum concurrent queries per non-protected (`BranchTier::Standard`) branch
     /// (`KVIST_STANDARD_BRANCH_MAX_CONCURRENT_QUERIES`, default `4`).
     pub standard_branch_max_concurrent_queries: usize,
+    /// Optional global query memory cap across all branches in MiB (`KVIST_MAX_QUERY_MEMORY_MB`;
+    /// `0` or unset = unlimited).
+    pub max_query_memory_mb: Option<u64>,
+    /// Optional non-overridable `work_mem` ceiling in MiB for non-protected branches
+    /// (`KVIST_STANDARD_BRANCH_WORK_MEM_MB`; `0` or unset = unlimited).
+    pub standard_branch_work_mem_mb: Option<u64>,
     /// Require login session (or Bearer API key) on all dashboard RPC procedures and SSE.
     pub auth_required: bool,
     /// When true (dev opt-out), disables per-branch SCRAM-SHA-256 passwords on the database proxy.
@@ -191,6 +197,11 @@ impl std::fmt::Debug for KvistRuntimeConfig {
                 "standard_branch_max_concurrent_queries",
                 &self.standard_branch_max_concurrent_queries,
             )
+            .field("max_query_memory_mb", &self.max_query_memory_mb)
+            .field(
+                "standard_branch_work_mem_mb",
+                &self.standard_branch_work_mem_mb,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -219,8 +230,21 @@ impl KvistRuntimeConfig {
                 .standard_branch_transaction_timeout_ms
                 .filter(|&ms| ms > 0)
                 .map(Duration::from_millis),
+            max_work_mem_bytes: self
+                .standard_branch_work_mem_mb
+                .filter(|&mb| mb > 0)
+                .map(|mb| mb.saturating_mul(1024 * 1024)),
             ..SessionLimits::for_tier(BranchTier::Standard)
         }
+    }
+
+    /// Process-wide query memory budget shared across all branches managed by this server.
+    pub fn global_memory_budget(&self) -> Arc<GlobalMemoryBudget> {
+        let limit_bytes = self
+            .max_query_memory_mb
+            .filter(|&mb| mb > 0)
+            .map_or(0, |mb| mb.saturating_mul(1024 * 1024));
+        Arc::new(GlobalMemoryBudget::new(limit_bytes))
     }
 
     /// Query admission configuration shared across all branches managed by this server.
@@ -264,6 +288,10 @@ impl KvistRuntimeConfig {
             )
             .filter(|&n| n > 0)
             .unwrap_or(DEFAULT_MAX_ACTIVE_QUERIES_PER_STANDARD_BRANCH),
+            max_query_memory_mb: env_parsed::<u64>("KVIST_MAX_QUERY_MEMORY_MB")
+                .filter(|&mb| mb > 0),
+            standard_branch_work_mem_mb: env_parsed::<u64>("KVIST_STANDARD_BRANCH_WORK_MEM_MB")
+                .filter(|&mb| mb > 0),
             auth_required: !env_bool("KVIST_AUTH_DISABLED", false),
             db_auth_disabled: env_bool("KVIST_DB_AUTH_DISABLED", false),
             allow_open_api: env_bool("KVIST_ALLOW_OPEN_API", false),
@@ -439,6 +467,24 @@ mod tests {
         assert_eq!(
             parse_max_branch_bytes_env(Some("not-a-number".into())),
             None
+        );
+    }
+
+    #[test]
+    fn standard_branch_work_mem_limit_is_opt_in() {
+        let mut cfg = KvistRuntimeConfig {
+            standard_branch_work_mem_mb: None,
+            ..Default::default()
+        };
+        assert_eq!(cfg.standard_branch_limits().max_work_mem_bytes, None);
+
+        cfg.standard_branch_work_mem_mb = Some(0);
+        assert_eq!(cfg.standard_branch_limits().max_work_mem_bytes, None);
+
+        cfg.standard_branch_work_mem_mb = Some(64);
+        assert_eq!(
+            cfg.standard_branch_limits().max_work_mem_bytes,
+            Some(64 * 1024 * 1024)
         );
     }
 }

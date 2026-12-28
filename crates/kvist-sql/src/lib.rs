@@ -35,6 +35,7 @@ mod key_filter;
 mod key_lookup;
 pub mod lexer;
 mod like;
+pub mod memory;
 pub mod multimodal;
 pub mod net;
 pub mod numeric;
@@ -81,6 +82,11 @@ pub use interrupt::{
     TRANSACTION_TIMEOUT_MESSAGE, transaction_timeout_error,
 };
 pub use interval::PgInterval;
+pub use memory::{
+    BATCH_BYTES, DEFAULT_STANDARD_WATERMARK_PCT, DEFAULT_WORK_MEM_BYTES, GlobalMemoryBudget,
+    MIN_WORK_MEM_BYTES, MemoryReservation, MemoryScopeGuard, MemoryStats, QueryMemoryBudget,
+    TierMemoryBudget, format_bytes_pg, is_tracking_active, parse_work_mem_bytes,
+};
 pub use net::PgInet;
 pub use numeric::PgNumeric;
 pub use parser::{parse_one, parse_sql};

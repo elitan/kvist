@@ -19,7 +19,10 @@ pub use admission::{
 pub use auth::AuthMode;
 pub use drain::{Drain, NEW_CLIENT_GRACE};
 pub use fingerprint::redact_sql;
-pub use kvist_sql::{BranchTier, SessionLimits};
+pub use kvist_sql::{
+    BranchTier, DEFAULT_WORK_MEM_BYTES, GlobalMemoryBudget, MemoryStats, QueryMemoryBudget,
+    SessionLimits, TierMemoryBudget,
+};
 pub use runtime::server_runtime;
 pub use server::{
     DEFAULT_MAX_CONNECTIONS, MAX_PORTALS_PER_CONN, MAX_PREPARED_STATEMENTS_PER_CONN, NotifyHub,
