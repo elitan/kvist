@@ -159,7 +159,7 @@ SET kvist.as_of_commit = 'latest';
 
 `SELECT ... FOR UPDATE` locks rows until the transaction ends, with `NOWAIT` and `SKIP LOCKED` for job queues. It waits as long as needed unless you set `lock_timeout`. `statement_timeout` and Ctrl-C in `psql` stop a running query.
 
-A client that disconnects also stops its statement: a running statement looks for its client every `client_connection_check_interval`. The default is 1 second. In PostgreSQL it is 0, which never looks and lets the statement finish. So if a client sends a write and leaves before the answer, the write is rolled back if it is still running at a look. A `COMMIT` that has started is not stopped.
+A client that disconnects also stops its statement: a running statement looks for its client every `client_connection_check_interval`. The default is 1 second. In PostgreSQL it is 0, which never looks and lets the statement finish. So if a client sends a write and leaves before the answer, the write is rolled back if it is still running at a look. A client that leaves does not stop a `COMMIT` that has started. `statement_timeout` or a cancel can still stop it until its changes are made, and then nothing is committed.
 
 While `CREATE INDEX`, `DROP INDEX` or an `ALTER TABLE` that reads or writes all rows runs, others can read the table, but writes to it wait. The statement itself first waits for open transactions that have written to the table. `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY` and `ALTER TABLE ... VALIDATE CONSTRAINT` let others write. If someone does, they have to start again, and after two such tries they make writes wait, too. In a transaction, they do that at once.
 

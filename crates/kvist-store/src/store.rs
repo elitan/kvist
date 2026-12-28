@@ -1013,7 +1013,7 @@ impl StoreCore {
         second_parent: Option<CommitId>,
         timestamp_ms: u64,
         message: &str,
-        enforce_quota: bool,
+        limits: Limits<'_>,
     ) -> Result<CommitId> {
         // Only the holder of `write_state` changes the DAG, so the head stays the same.
         let (branch_id, head, mut root) = {
@@ -1036,6 +1036,7 @@ impl StoreCore {
             tx_id,
         );
         alloc.skip_hashes = true;
+        alloc.stop = limits.stop;
         let mut applied = Self::apply_ops_staged(&mut alloc, root, ops);
         if let Err(StoreError::CorruptPage { .. }) = applied {
             alloc.rollback();
@@ -1054,7 +1055,7 @@ impl StoreCore {
         }
         root = applied?;
 
-        let new_estimate = if enforce_quota {
+        let new_estimate = if limits.enforce_quota {
             let commit_bytes = (alloc.owned_in_tx.len() as u64).saturating_mul(PAGE_SIZE as u64);
             let checked = self.check_branch_quota(
                 branch,
@@ -1164,7 +1165,7 @@ impl StoreCore {
         &self,
         ws: &mut WriteState,
         op: &WalOp,
-        validate_conflicts: bool,
+        limits: Limits<'_>,
     ) -> Result<Option<CommitId>> {
         match op {
             WalOp::CommitBatch {
@@ -1174,14 +1175,7 @@ impl StoreCore {
                 message,
             } => {
                 return self
-                    .apply_batch(
-                        ws,
-                        (branch, ops),
-                        None,
-                        *timestamp_ms,
-                        message,
-                        validate_conflicts,
-                    )
+                    .apply_batch(ws, (branch, ops), None, *timestamp_ms, message, limits)
                     .map(Some);
             }
             WalOp::CommitMergeBatch {
@@ -1193,14 +1187,7 @@ impl StoreCore {
             } => {
                 let parent = Some(*second_parent);
                 return self
-                    .apply_batch(
-                        ws,
-                        (branch, ops),
-                        parent,
-                        *timestamp_ms,
-                        message,
-                        validate_conflicts,
-                    )
+                    .apply_batch(ws, (branch, ops), parent, *timestamp_ms, message, limits)
                     .map(Some);
             }
             _ => {}
@@ -1346,7 +1333,7 @@ impl StoreCore {
                     alloc.rollback();
                 }
                 let outcome = outcome?;
-                if validate_conflicts
+                if limits.enforce_quota
                     && !outcome.conflicts.is_empty()
                     && *strategy == MergeStrategy::AbortOnConflict
                 {
@@ -1355,7 +1342,7 @@ impl StoreCore {
                         count: outcome.conflicts.len(),
                     });
                 }
-                let new_estimate = if validate_conflicts {
+                let new_estimate = if limits.enforce_quota {
                     let commit_bytes =
                         (alloc.owned_in_tx.len() as u64).saturating_mul(PAGE_SIZE as u64);
                     let checked = self.check_branch_quota(
@@ -2406,6 +2393,13 @@ impl ReadSnapshot {
     }
 }
 
+/// What may keep a batch from being applied. The replay of the WAL has no such limits.
+#[derive(Clone, Copy, Default)]
+struct Limits<'a> {
+    enforce_quota: bool,
+    stop: Option<&'a dyn Fn() -> bool>,
+}
+
 /// Write batch builder targeting a branch.
 pub struct WriteBatch {
     branch: String,
@@ -2416,6 +2410,7 @@ pub struct WriteBatch {
     /// to avoid O(N^2) scans and duplicate full-vector rewrites in the same batch.
     lookup_index: Option<HashMap<Vec<u8>, usize>>,
     message: String,
+    stop: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl WriteBatch {
@@ -2427,6 +2422,7 @@ impl WriteBatch {
             ops: Vec::new(),
             lookup_index: None,
             message: String::new(),
+            stop: None,
         }
     }
 
@@ -2462,6 +2458,13 @@ impl WriteBatch {
     /// Fail the commit if the branch was deleted, even if a new one has the same name.
     pub fn for_branch_id(mut self, id: Option<u64>) -> Self {
         self.branch_id = id;
+        self
+    }
+
+    /// Asked now and then while a large batch is applied and nobody else can commit. If it returns
+    /// true, the commit fails with [`StoreError::Stopped`], and nothing has changed.
+    pub fn stop_if(mut self, stop: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.stop = Some(Box::new(stop));
         self
     }
 
@@ -2799,7 +2802,7 @@ impl KvistStore {
                             }
                         }
                     }
-                    shared.apply_op_locked(&mut guard, &rec.op, false)?;
+                    shared.apply_op_locked(&mut guard, &rec.op, Limits::default())?;
                     if !read_only {
                         shared.writeback.throttle();
                     }
@@ -2870,6 +2873,17 @@ impl KvistStore {
     /// Lock Release): whoever builds on them gets a later place in the WAL.
     fn stage<E: From<StoreError>>(
         &self,
+        op: WalOp,
+        validate: impl FnOnce(&mut WalOp) -> std::result::Result<(), E>,
+        on_applied: impl FnOnce(),
+    ) -> std::result::Result<WalSyncFuture, E> {
+        self.stage_unless(None, op, validate, on_applied)
+    }
+
+    /// Fails if `stop` returns true during the apply.
+    fn stage_unless<E: From<StoreError>>(
+        &self,
+        stop: Option<&dyn Fn() -> bool>,
         mut op: WalOp,
         validate: impl FnOnce(&mut WalOp) -> std::result::Result<(), E>,
         on_applied: impl FnOnce(),
@@ -2885,7 +2899,11 @@ impl KvistStore {
             Wal::check_wal_op_size(&op)?;
             // After `validate`, which may still change the ops.
             let notify_meta = shared.notify_meta(&op);
-            let commit = shared.apply_op_locked(&mut ws, &op, true)?;
+            let limits = Limits {
+                enforce_quota: true,
+                stop,
+            };
+            let commit = shared.apply_op_locked(&mut ws, &op, limits)?;
             let lsn = if sync {
                 let appended = shared.flusher.append(&mut ws.wal, &op);
                 shared.poison_on_err(appended)?
@@ -3408,7 +3426,8 @@ impl KvistStore {
                 _ => Ok(()),
             }
         };
-        let staged = self.stage(wal_op, check, on_applied)?;
+        let stop = batch.stop.as_ref().map(|stop| &**stop as &dyn Fn() -> bool);
+        let staged = self.stage_unless(stop, wal_op, check, on_applied)?;
         let commit = staged.commit.expect("a batch always makes a commit");
         Ok((commit, staged))
     }

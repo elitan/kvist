@@ -2,6 +2,7 @@
 //! nor return wrong rows: it returns an error, or still has everything.
 //! For a longer run: `KVIST_FUZZ_SEEDS=20000 cargo test --release -p kvist-store --test corruption`
 
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -634,21 +635,17 @@ fn opening_replaces_an_older_superblock() {
     assert_eq!(rows(&image.open().unwrap(), "main").unwrap().len(), 2);
 }
 
-/// Older versions could add a level to the tree over and over. Those trees can be too high for
-/// recursion, but nothing is wrong with them.
-#[test]
-fn trees_that_are_much_too_high_still_work() {
-    const ROWS: u32 = 3_000;
-    let key = |i: u32| i.to_be_bytes();
+/// A store with these rows, four to a leaf, in a tree with a level for each leaf.
+fn with_high_tree(count: u32) -> (Image, Vec<Kv>) {
     let (data, wal) = (Arc::default(), Arc::default());
     let store = open(&data, &wal).unwrap();
     // Few rows for each leaf, and pages that nothing uses any more: they get to be the levels.
     let mut wb = WriteBatch::new("main");
-    for i in 0..ROWS {
-        wb.put(key(i), vec![i as u8; 890]);
+    for i in 0..count {
+        wb.put(i.to_be_bytes(), vec![i as u8; 890]);
     }
     store.commit(wb).unwrap();
-    let mut expected = rows(&store, "main").unwrap();
+    let expected = rows(&store, "main").unwrap();
     store
         .put("main", b"huge".to_vec(), vec![1; 1_200 * PAGE_SIZE])
         .unwrap();
@@ -669,7 +666,7 @@ fn trees_that_are_much_too_high_still_work() {
             leaves.push((page.leaf_key(0).to_vec(), pid));
         }
     }
-    assert!(leaves.len() > 700, "{} leaves", leaves.len());
+    assert_eq!(leaves.len(), count.div_ceil(4) as usize);
     let mut unused = image.find(PageKind::Overflow);
     unused.truncate(leaves.len() - 2);
     unused.push(root);
@@ -681,7 +678,16 @@ fn trees_that_are_much_too_high_still_work() {
         top = pid;
     }
     assert_eq!(top, root);
+    (image, expected)
+}
 
+/// Older versions could add a level to the tree over and over. Those trees can be too high for
+/// recursion, but nothing is wrong with them.
+#[test]
+fn trees_that_are_much_too_high_still_work() {
+    const ROWS: u32 = 3_000;
+    let key = |i: u32| i.to_be_bytes();
+    let (image, mut expected) = with_high_tree(ROWS);
     let store = image.open().unwrap();
     assert!(rows(&store, "main").unwrap() == expected);
     let snap = store.read_branch("main").unwrap();
@@ -713,6 +719,44 @@ fn trees_that_are_much_too_high_still_work() {
     assert!(merged.unwrap().conflicts.is_empty());
     expected[1].1 = vec![9; 5];
     assert!(rows(&store, "main").unwrap() == expected);
+}
+
+/// Loads that go to many places in such a tree, and that fill one place. Trees of up to 400 levels
+/// stay as they are, higher ones are built again first.
+#[test]
+fn bulk_loads_into_high_trees() {
+    for levels in [200, 399, 400, 401, 750] {
+        let (image, before) = with_high_tree(levels * 4);
+        let spread = (0..levels * 2).map(|i| i * 2);
+        let new = |i: u32, n: u32| [i.to_be_bytes(), n.to_be_bytes()].concat();
+        let loads: [Vec<Vec<u8>>; 4] = [
+            spread.clone().map(|i| new(i, 0)).collect(),
+            spread.map(|i| i.to_be_bytes().to_vec()).collect(),
+            // The first leaf is the deepest.
+            (0..20_000).map(|n| new(1, n)).collect(),
+            (0..20_000).map(|n| new(levels * 2, n)).collect(),
+        ];
+        // What threads have by default.
+        let on_small_stack = std::thread::Builder::new().stack_size(2 << 20);
+        let check = move || {
+            let store = image.open().unwrap();
+            for (n, keys) in loads.into_iter().enumerate() {
+                let branch = format!("load{n}");
+                store.create_branch(&branch, "main").unwrap();
+                let mut expected: BTreeMap<_, _> = before.iter().cloned().collect();
+                let mut load = WriteBatch::new(&branch);
+                for key in keys {
+                    load.put(key.clone(), [7; 5]);
+                    expected.insert(key, vec![7; 5]);
+                }
+                store.commit(load).unwrap();
+                let found = rows(&store, &branch).unwrap();
+                assert!(found.into_iter().eq(expected), "{levels} levels, load {n}");
+                assert!(rows(&store, "main").unwrap() == before);
+            }
+        };
+        on_small_stack.spawn(check).unwrap().join().unwrap();
+    }
 }
 
 /// The log of a data file that is not there, or is older than it, must not be applied: it changes

@@ -49,7 +49,7 @@ fn a_page_of_a_view_reads_a_few_pages() {
     let mut s = feed(&st);
     run(
         &mut s,
-        "INSERT INTO orders SELECT i, i % 300, i % 10, '2020-01-01' FROM generate_series(3001, 30000) i",
+        "INSERT INTO orders SELECT i, i % 300, i % 10, '2020-01-01' FROM generate_series(3001, 60000) i",
     );
     for (view, direct) in [
         (

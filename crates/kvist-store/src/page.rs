@@ -496,6 +496,20 @@ impl Page {
         7 + key_len + vbytes
     }
 
+    /// Bytes that the value of the cell at `off` takes in this page.
+    fn leaf_value_bytes(&self, off: usize) -> usize {
+        match self.data[off + 6] {
+            0 => u32::from_le_bytes(self.data[off + 2..off + 6].try_into().unwrap()) as usize,
+            _ => 8,
+        }
+    }
+
+    /// Does [`Self::leaf_put_ref`] need no more space for a value with this many bytes in the page?
+    pub fn leaf_can_replace(&self, key: &[u8], bytes: usize) -> bool {
+        let found = self.leaf_search(key);
+        found.is_ok_and(|idx| bytes <= self.leaf_value_bytes(self.slot_offset(idx)))
+    }
+
     /// Try inserting or updating a key in a leaf page using a borrowed value (zero allocation!).
     /// Overwrites an existing cell in-place when `new_vbytes <= old_vbytes`, avoiding compaction
     /// and unnecessary splits on 96%-full bulk-loaded leaves!
@@ -504,10 +518,7 @@ impl Page {
 
         if let Ok(idx) = search {
             let off = self.slot_offset(idx);
-            let old_val_len =
-                u32::from_le_bytes(self.data[off + 2..off + 6].try_into().unwrap()) as usize;
-            let old_flags = self.data[off + 6];
-            let old_vbytes = if old_flags == 0 { old_val_len } else { 8 };
+            let old_vbytes = self.leaf_value_bytes(off);
             let new_vbytes = match val {
                 LeafValueRef::Inline(v) => v.len(),
                 LeafValueRef::Overflow { .. } => 8,

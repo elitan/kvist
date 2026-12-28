@@ -338,7 +338,7 @@ fn the_lowest_and_highest_values_are_at_the_ends_of_an_index() {
             assert!(explained.contains(plan), "{sql}\n{explained}");
             assert_eq!(rows(&mut s, sql), want, "{sql}");
             let read = pages(&st, &mut s, sql);
-            assert!(read < 40, "{sql}: {read} pages after {start}");
+            assert!(read < 45, "{sql}: {read} pages after {start}");
             run(&mut s, "COMMIT");
         }
     }

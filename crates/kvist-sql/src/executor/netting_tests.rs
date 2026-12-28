@@ -9,6 +9,7 @@ use kvist_store::KvistStore;
 use super::savepoint_tests::{Rng, copy, run, store};
 use super::*;
 use crate::commit::KEEP_WHOLE_BATCHES;
+use crate::interrupt::InCommit;
 
 const SETUP: &str = "
     CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, k INT, v TEXT DEFAULT 'v');
@@ -228,4 +229,50 @@ fn netting_can_be_cancelled() {
     interrupt.terminate();
     let err = ws.net_changes(batch(), &interrupt).err().unwrap();
     assert_eq!(err.sqlstate(), "57P01");
+}
+
+/// Nothing of it is there afterwards, and nobody has to wait for its locks.
+#[test]
+fn a_statement_can_stop_while_its_commit_is_applied() {
+    let code =
+        |s: &mut Session, sql: &str| s.execute_sql(sql).map_or_else(|e| e.sqlstate(), |_| "ok");
+    let st = store();
+    let mut b = Session::new(st.clone(), "main");
+    run(
+        &mut b,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT); CREATE TABLE last (id INT PRIMARY KEY);
+         INSERT INTO t SELECT g, 0 FROM generate_series(1, 2000) g; INSERT INTO last VALUES (1);
+         SET lock_timeout = '1s'",
+    );
+    let sum = |s: &mut Session| {
+        let res = s.execute_sql("SELECT sum(n) FROM t").unwrap();
+        res[0].rows[0][0].to_string()
+    };
+    let update = "UPDATE t SET n = n + 1";
+    for level in ["", "READ COMMITTED", "REPEATABLE READ"] {
+        let mut a = Session::new(st.clone(), "main");
+        let before: u64 = sum(&mut b).parse().unwrap();
+        let last = match level {
+            "" => update,
+            _ => {
+                run(&mut a, &format!("BEGIN ISOLATION LEVEL {level}; {update}"));
+                "COMMIT"
+            }
+        };
+        *a.interrupt().in_commit.lock().unwrap() = Some(InCommit::Timeout);
+        assert_eq!(code(&mut a, last), "57014", "{level}");
+        assert_eq!(sum(&mut a), before.to_string(), "{level}");
+        for s in [&mut b, &mut a] {
+            assert_eq!(code(s, update), "ok", "{level}");
+        }
+        assert_eq!(sum(&mut a), (before + 4_000).to_string(), "{level}");
+    }
+
+    let mut a = Session::new(st.clone(), "main");
+    a.interrupt().watch_client(|| None);
+    *a.interrupt().in_commit.lock().unwrap() = Some(InCommit::LookForClient);
+    assert_eq!(code(&mut a, update), "08006");
+    assert!(a.is_terminated());
+    assert_eq!(sum(&mut b), "12000");
+    assert_eq!(code(&mut b, update), "ok");
 }
