@@ -4966,6 +4966,11 @@ impl KvistStore {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_checkpoint_locked(&self) -> bool {
+        self.shared.checkpoint_lock.is_locked()
+    }
+
     // ---- PacificA Role / Term Fencing & Compact WAL Streaming ----
 
     /// Active PacificA role (`Primary`, `Standby`, or `Fenced`).
