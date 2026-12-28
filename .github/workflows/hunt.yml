@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: winord, sha: d5e78973d96d83ba30edc6447777781d620d6016, with: "" }
-          - { name: main-297, sha: 29760a307b2254d4a31c473cf034ba33c41913fa, with: "" }
+          - { name: orm2, sha: 730a902f265b846212f67d18ff124c260216b693, with: "" }
+          - { name: main-4d7, sha: 4d7303d0b29ae6221e2cade50bfdb28c2ce98dd1, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
