@@ -271,6 +271,11 @@ impl IndexSchema {
             && self.where_clause.is_none()
     }
 
+    /// A unique non-partial B-Tree index over plain columns or expressions.
+    pub fn is_unique_btree(&self) -> bool {
+        self.unique && self.method == IndexMethod::BTree && self.where_clause.is_none()
+    }
+
     /// Does a value for the first key find at most one row?
     pub(crate) fn finds_one_row(&self) -> bool {
         self.unique && self.key_len() == 1

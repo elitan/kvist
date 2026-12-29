@@ -13341,13 +13341,23 @@ impl Session {
         let where_clause = where_clause.as_deref();
         let reads = OuterReads::default();
         let bind = |e: &Expr| bind_outer_refs(e, tbl, alias, &outer, &reads);
-        let bound_where = where_clause.filter(|_| binds).map(bind);
+        let bound_where = where_clause.filter(|_| binds).map(|wc| {
+            let bound = bind(wc);
+            if !reads.is_empty() {
+                self.condition_for_indexes((tbl, qual), &bound, params)
+                    .into_owned()
+            } else {
+                bound
+            }
+        });
+        let resolved_order_by =
+            self.order_by_for_indexes((tbl, qual), (&names, &types), order_by, ctes)?;
         let bound_order_by: Option<Vec<OrderByExpr>> = binds.then(|| {
             let bind = |o: &OrderByExpr| OrderByExpr {
                 expr: bind(&o.expr),
                 ..o.clone()
             };
-            order_by.iter().map(bind).collect()
+            resolved_order_by.iter().map(bind).collect()
         });
         let effective_where = bound_where.as_ref().or(where_clause);
         let mut columns = used.and_then(|u| u.columns_of(qual, tbl));
@@ -13370,7 +13380,9 @@ impl Session {
         };
         let mut was_full_scan = false;
         let own_order_by = order_by;
-        let order_by = bound_order_by.as_deref().unwrap_or(order_by);
+        let order_by = bound_order_by
+            .as_deref()
+            .unwrap_or(resolved_order_by.as_ref());
         let limit = limit_hint.filter(|_| !by_position);
         let plan = |wc, order_by| plan_table_scan(&planning, tbl, alias, wc, order_by, limit);
         let (wc, order_by) = match by_position {
@@ -17185,6 +17197,18 @@ impl Session {
                                 .into_owned(),
                         ))
                     },
+                    order_by: &|table, name, order_by| {
+                        let names = column_bindings(table, name);
+                        let types = column_types(table);
+                        Ok(self
+                            .order_by_for_indexes(
+                                (table, name),
+                                (&names, &types),
+                                order_by,
+                                &CteMap::new(),
+                            )?
+                            .into_owned())
+                    },
                     aggregate: &|sel| {
                         // Not if it would fail.
                         let agg = match self.plan_streaming_agg(sel, params, &CteMap::new(), false)
@@ -17583,7 +17607,7 @@ fn run_table_scan(
                 return Ok(out);
             };
             let idx = schema.indexes.iter().find(|i| i.id == index_id);
-            let width = idx.expect("planned index exists").columns.len();
+            let width = idx.expect("planned index exists").key_len();
             // In the order of the table, like a scan.
             let mut row_keys = BTreeSet::new();
             for key in &keys {

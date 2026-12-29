@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use kvist_store::next_prefix;
 
-use crate::ast::{BinaryOp, Expr};
+use crate::ast::{BinaryOp, Expr, IndexMethod};
 use crate::catalog::{
     IndexSchema, KvView, TableSchema, encode_index_lookup_prefix, index_prefix, row_prefix,
 };
@@ -18,9 +18,10 @@ use crate::error::{SqlError, SqlResult};
 use crate::eval::{RowEnv, any_all_items, eval_expr};
 use crate::executor::{EncodedRange, index_range, key_bound};
 use crate::interrupt::Interrupt;
-use crate::partial_index::lists_all;
+use crate::partial_index::{has_entries_for_all, lists_all};
 use crate::planner::{
-    KeyValue, Planning, ScanPlan, extract_col_for_scan, is_const_or_param, null_tested_column,
+    KeySlot, KeyValue, Planning, ScanPlan, extract_col_for_scan, is_const_or_param,
+    matches_key_slot, null_tested_column,
 };
 use crate::read_ahead::ReadAhead;
 use crate::stats::{SEQSCAN_SELECTIVITY_CUTOFF, STATS_SEQSCAN_MIN_ROWS};
@@ -76,8 +77,8 @@ pub(crate) fn rough_size(
         .saturating_add(view.kv_pending_writes(start, end, far) as u64))
 }
 
-/// A key, and its leading columns whose values are known.
-type Candidate<'a> = (Option<&'a IndexSchema>, &'a [usize]);
+/// A key, and its leading slots whose values are known.
+type Candidate<'a> = (Option<&'a IndexSchema>, Vec<KeySlot>);
 
 /// The values that several columns can have together, for `(a, b) IN ((1, 2), (3, 4))`.
 pub(crate) struct KnownRows {
@@ -136,10 +137,10 @@ impl KnownRows {
     }
 }
 
-/// What `filter` tells about the columns of the table.
+/// What `filter` tells about the key slots of the table.
 #[derive(Default)]
 struct Conditions<'a> {
-    by_column: HashMap<usize, Vec<&'a Expr>>,
+    by_slot: HashMap<KeySlot, Vec<&'a Expr>>,
     rows: Vec<KnownRows>,
 }
 
@@ -157,6 +158,28 @@ pub(crate) fn lookup_keys<'a>(
         .then_some((None, &schema.primary_key))
         .into_iter();
     keys.chain(indexes.map(|i| (Some(i), &i.columns)))
+}
+
+/// All B-Tree lookup keys (primary key, plain indexes, and immutable expression indexes)
+/// whose entries cover `filter`.
+fn all_lookup_keys<'a>(
+    schema: &'a TableSchema,
+    alias: Option<&'a str>,
+    filter: Option<&'a Expr>,
+    env: &'a RowEnv<'_>,
+) -> Vec<(Option<&'a IndexSchema>, Vec<KeySlot>)> {
+    let mut out = Vec::new();
+    if let Some(pk) = KeySlot::of_index(None, schema) {
+        out.push((None, pk));
+    }
+    for idx in &schema.indexes {
+        if has_entries_for_all(idx, schema, alias, filter, env)
+            && let Some(slots) = KeySlot::of_index(Some(idx), schema)
+        {
+            out.push((Some(idx), slots));
+        }
+    }
+    out
 }
 
 /// Can knowing the values of `column` help to find rows by their key?
@@ -189,21 +212,59 @@ pub fn find_key_lookup(
     filter: &Expr,
     other: &ScanPlan,
 ) -> SqlResult<Option<KeyLookup>> {
+    let expr_slots: Vec<KeySlot> = if schema
+        .indexes
+        .iter()
+        .any(|i| i.method == IndexMethod::BTree && i.is_expression_index())
+    {
+        schema
+            .indexes
+            .iter()
+            .filter(|i| i.method == IndexMethod::BTree && i.is_expression_index())
+            .filter_map(|i| KeySlot::of_index(Some(i), schema))
+            .flatten()
+            .filter(|s| matches!(s, KeySlot::Expr { .. }))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut conditions = Conditions::default();
-    collect_conditions(planning, schema, alias, filter, &mut conditions)?;
+    collect_conditions(
+        planning,
+        schema,
+        alias,
+        filter,
+        &expr_slots,
+        &mut conditions,
+    )?;
     let known_rows: Vec<&KnownRows> = conditions.rows.iter().chain(planning.known_rows).collect();
-    let conditions = &conditions.by_column;
+    let conditions = &conditions.by_slot;
     if conditions.is_empty() && known_rows.is_empty() {
         return Ok(None);
     }
-    // Does `other` read all rows with one value of this column, or fewer of them?
-    let has_one_value = |column: usize| match other {
-        ScanPlan::IndexScan { index_id, .. } => schema.indexes.iter().any(|i| {
-            i.id == *index_id && i.expressions.is_empty() && i.columns.first() == Some(&column)
-        }),
-        ScanPlan::IndexRangeScan { eq, .. } => {
-            let mut equal = eq.iter().filter(|(_, v)| matches!(v, KeyValue::Equal(_)));
-            equal.any(|(name, _)| schema.col_index(name) == Some(column))
+    // Does `other` read all rows with one value of this slot, or fewer of them?
+    let has_one_value = |slot: KeySlot| match other {
+        ScanPlan::IndexScan { index_id, .. } => schema
+            .indexes
+            .iter()
+            .find(|i| i.id == *index_id)
+            .and_then(|i| KeySlot::of_index(Some(i), schema))
+            .is_some_and(|slots| slots.first() == Some(&slot)),
+        ScanPlan::IndexRangeScan { index, eq, .. } => {
+            let other_slots = match index {
+                None => KeySlot::of_index(None, schema),
+                Some((_, id, _)) => schema
+                    .indexes
+                    .iter()
+                    .find(|i| i.id == *id)
+                    .and_then(|i| KeySlot::of_index(Some(i), schema)),
+            };
+            other_slots.is_some_and(|slots| {
+                slots
+                    .iter()
+                    .zip(eq.iter())
+                    .any(|(&s, (_, v))| s == slot && matches!(v, KeyValue::Equal(_)))
+            })
         }
         _ => false,
     };
@@ -222,15 +283,25 @@ pub fn find_key_lookup(
     } else {
         None
     };
-    let candidates: Vec<Candidate> = lookup_keys(schema, alias, Some(filter), planning.env)
-        .map(|(index, cols)| {
-            let is_known = |c: &&usize| {
-                conditions.contains_key(c) || known_rows.iter().any(|k| k.place(**c).is_some())
+    let col_conditions: Option<HashMap<usize, Vec<&Expr>>> = stats_for_cutoff.as_ref().map(|_| {
+        conditions
+            .iter()
+            .filter_map(|(&slot, exprs)| Some((slot.as_column()?, exprs.clone())))
+            .collect()
+    });
+    let candidates: Vec<Candidate> = all_lookup_keys(schema, alias, Some(filter), planning.env)
+        .into_iter()
+        .map(|(index, mut slots)| {
+            let is_known = |s: &&KeySlot| {
+                conditions.contains_key(s)
+                    || s.as_column()
+                        .is_some_and(|c| known_rows.iter().any(|k| k.place(c).is_some()))
             };
-            let known = cols.iter().take_while(is_known).count();
-            (index, &cols[..known])
+            let known = slots.iter().take_while(is_known).count();
+            slots.truncate(known);
+            (index, slots)
         })
-        .filter(|(index, cols)| {
+        .filter(|(index, slots)| {
             let is_eq = |c: &&Expr| {
                 matches!(
                     c,
@@ -250,20 +321,26 @@ pub fn find_key_lookup(
             // unique full-key single-value equality lookups, which match at most one row).
             let is_unique_single_eq = index.is_some_and(|idx| {
                 idx.unique
-                    && cols.len() == idx.columns.len()
-                    && cols
+                    && slots.len() == idx.key_len()
+                    && slots
                         .iter()
-                        .all(|c| conditions.get(c).is_some_and(|cs| cs.iter().any(is_eq)))
+                        .all(|s| conditions.get(s).is_some_and(|cs| cs.iter().any(is_eq)))
             });
-            if let (Some(stats), Some(idx)) = (stats_for_cutoff.as_deref(), *index)
+            if let (Some(stats), Some(col_conds), Some(idx)) =
+                (stats_for_cutoff.as_deref(), col_conditions.as_ref(), *index)
                 && idx.where_clause.is_none()
+                && !idx.is_expression_index()
                 && !is_unique_single_eq
-                && !cols.is_empty()
+                && !slots.is_empty()
+                && let Some(cols) = slots
+                    .iter()
+                    .map(|s| s.as_column())
+                    .collect::<Option<Vec<usize>>>()
                 && let Some(sel) = stats.estimate_key_columns_selectivity(
                     schema,
                     alias,
-                    cols,
-                    conditions,
+                    &cols,
+                    col_conds,
                     planning.env,
                 )
                 && sel > SEQSCAN_SELECTIVITY_CUTOFF
@@ -271,12 +348,12 @@ pub fn find_key_lookup(
                 return false;
             }
             // Not what `other` does already.
-            match cols {
+            match slots.as_slice() {
                 [] => false,
-                [col] => {
+                [slot] => {
                     !(index.is_some_and(is_as_good)
-                        && has_one_value(*col)
-                        && conditions.get(col).is_some_and(|c| c.iter().any(is_eq)))
+                        && has_one_value(*slot)
+                        && conditions.get(slot).is_some_and(|c| c.iter().any(is_eq)))
                 }
                 _ => true,
             }
@@ -376,11 +453,11 @@ fn next_in_rows<'a>(
 fn cheapest_key(
     planning: &Planning<'_>,
     schema: &TableSchema,
-    conditions: &HashMap<usize, Vec<&Expr>>,
+    conditions: &HashMap<KeySlot, Vec<&Expr>>,
     known_rows: &[&KnownRows],
     candidates: &[Candidate<'_>],
     other: &ScanPlan,
-    values: &mut HashMap<usize, Option<EncodedValues>>,
+    values: &mut HashMap<KeySlot, Option<EncodedValues>>,
     count_all: bool,
 ) -> SqlResult<Option<KeyLookup>> {
     let is_scan = matches!(other, ScanPlan::SeqScan { .. });
@@ -407,20 +484,23 @@ fn cheapest_key(
     let mut best: Option<KeyLookup> = None;
     // Rows first: they give fewer keys than all combinations of their values.
     let ways = known_rows.iter().map(|k| Some(*k)).chain([None]);
-    let ways = ways.flat_map(|known| candidates.iter().map(move |c| (known, *c)));
+    let ways = ways.flat_map(|known| {
+        candidates
+            .iter()
+            .map(move |(idx, cols)| (known, (*idx, cols.as_slice())))
+    });
     for (known, (index, cols)) in ways {
-        let place = |col| known.and_then(|k| k.place(col));
-        if known.is_some() && !cols.iter().any(|&c| place(c).is_some()) {
+        let place = |slot: KeySlot| known.and_then(|k| slot.as_column().and_then(|c| k.place(c)));
+        if known.is_some() && !cols.iter().any(|&s| place(s).is_some()) {
             continue;
         }
-        // Use the first `matched` columns, if that is cheaper than what is known so far.
+        // Use the first `matched` slots, if that is cheaper than what is known so far.
         let mut consider =
             |keys: Cow<'_, [KeyRows<'_, Vec<u8>>]>, matched: usize, has_null: bool| {
-                let key_columns = index.map_or(&schema.primary_key, |i| &i.columns);
-                let whole_row_key = index.is_none() && matched == key_columns.len();
+                let whole_row_key = index.is_none() && matched == schema.primary_key.len();
                 let unique_non_null = !has_null
                     && index.is_some_and(|i| {
-                        i.is_unique_key() && !i.deferrable && matched == i.columns.len()
+                        i.is_unique_btree() && !i.deferrable && matched == i.key_len()
                     });
                 let at_most_one_row = whole_row_key || unique_non_null;
                 let per_key = if index.is_none() { 1u64 } else { 2u64 };
@@ -449,7 +529,7 @@ fn cheapest_key(
                         table: schema.name.clone(),
                         index: index.map(|i| (i.name.clone(), i.id)),
                         columns: (cols[..matched].iter())
-                            .map(|&c| schema.columns[c].name.clone())
+                            .map(|&s| s.describe(schema))
                             .collect(),
                         keys: (keys.into_owned().into_iter())
                             .map(|(key, _)| key)
@@ -462,7 +542,7 @@ fn cheapest_key(
             };
         // The known rows in the order of the key, so that those that start with the same values are
         // next to each other.
-        let places: Vec<usize> = cols.iter().filter_map(|&c| place(c)).collect();
+        let places: Vec<usize> = cols.iter().filter_map(|&s| place(s)).collect();
         let mut rows: Vec<&Vec<Vec<u8>>> = known.map_or(Vec::new(), |k| k.rows.iter().collect());
         rows.sort_by(|a, b| {
             let by = places.iter().map(|&p| a[p].cmp(&b[p]));
@@ -477,13 +557,15 @@ fn cheapest_key(
         let mut keys = vec![(start, 0..rows.len())];
         let mut matched = 0;
         let mut has_null = false;
-        for &col in cols {
-            let list = match conditions.get(&col) {
+        for &slot in cols {
+            let list = match conditions.get(&slot) {
                 None => None,
-                Some(conditions) => match values.entry(col) {
+                Some(conditions) => match values.entry(slot) {
                     Entry::Occupied(e) => e.into_mut().as_ref(),
                     Entry::Vacant(e) => {
-                        let dt = &schema.columns[col].data_type;
+                        let Some(dt) = slot.data_type(schema) else {
+                            break;
+                        };
                         let mut lists = Vec::new();
                         for c in conditions {
                             lists.extend(encoded_values(c, dt, planning)?);
@@ -493,7 +575,7 @@ fn cheapest_key(
                     }
                 },
             };
-            let next = match (place(col), list) {
+            let next = match (place(slot), list) {
                 (Some(place), list) => Next::Rows(next_in_rows(
                     &rows,
                     &keys,
@@ -652,7 +734,7 @@ pub(crate) fn work_of(
             if key.has_other_keys() {
                 all_rows()
             } else if idx.is_some_and(|i| {
-                i.is_unique_key() && !i.deferrable && 1 + next_keys.len() == i.columns.len()
+                i.is_unique_btree() && !i.deferrable && 1 + next_keys.len() == i.key_len()
             }) && next_keys
                 .iter()
                 .all(|v| !v.is_null() && !v.has_other_keys())
@@ -709,12 +791,13 @@ pub(crate) fn estimate_cost(
     Ok((rows / rows_per_lookup).saturating_add(1))
 }
 
-/// Add the parts of `filter` that compare columns with constants.
+/// Add the parts of `filter` that compare columns or indexed expressions with constants.
 fn collect_conditions<'a>(
     planning: &Planning<'_>,
     schema: &TableSchema,
     alias: Option<&str>,
     filter: &'a Expr,
+    expr_slots: &[KeySlot],
     out: &mut Conditions<'a>,
 ) -> SqlResult<()> {
     if let Expr::Binary {
@@ -723,16 +806,86 @@ fn collect_conditions<'a>(
         right,
     } = filter
     {
-        collect_conditions(planning, schema, alias, left, out)?;
-        collect_conditions(planning, schema, alias, right, out)?;
+        collect_conditions(planning, schema, alias, left, expr_slots, out)?;
+        collect_conditions(planning, schema, alias, right, expr_slots, out)?;
     } else if let Some(col) = compared_column(filter, schema, alias)
         && let Some(col) = schema.col_index(col)
     {
-        out.by_column.entry(col).or_default().push(filter);
+        out.by_slot
+            .entry(KeySlot::Column(col))
+            .or_default()
+            .push(filter);
+    } else if !expr_slots.is_empty()
+        && let slots = compared_expr_slots(filter, schema, alias, expr_slots)
+        && !slots.is_empty()
+    {
+        for slot in slots {
+            out.by_slot.entry(slot).or_default().push(filter);
+        }
     } else if let Some(rows) = known_rows(planning, schema, alias, filter)? {
         out.rows.push(rows);
     }
     Ok(())
+}
+
+/// Expression slots in `expr_slots` that `expr` constrains to a set of constants or `IS NULL`.
+fn compared_expr_slots(
+    expr: &Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    expr_slots: &[KeySlot],
+) -> Vec<KeySlot> {
+    let matching = |target: &Expr, is_null_test: bool| -> Vec<KeySlot> {
+        expr_slots
+            .iter()
+            .copied()
+            .filter(|&slot| {
+                (!is_null_test || !matches!(slot.data_type(schema), Some(DataType::Composite(_))))
+                    && matches_key_slot(target, slot, schema, alias, false)
+            })
+            .collect()
+    };
+    match expr {
+        Expr::InList {
+            expr,
+            list,
+            negated: false,
+        } if list.iter().all(is_const_list) => matching(expr, false),
+        Expr::AnyAll {
+            expr,
+            op: BinaryOp::Eq,
+            all: false,
+            right,
+        } if is_const_list(right) => matching(expr, false),
+        Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } if is_const_or_param(right) => matching(left, false),
+        Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } if is_const_or_param(left) => matching(right, false),
+        Expr::IsNull {
+            expr,
+            negated: false,
+        } => matching(expr, true),
+        Expr::Binary {
+            left,
+            op: BinaryOp::Or,
+            right,
+        } => {
+            let mut a = compared_expr_slots(left, schema, alias, expr_slots);
+            if a.is_empty() {
+                return a;
+            }
+            let b = compared_expr_slots(right, schema, alias, expr_slots);
+            a.retain(|slot| b.contains(slot));
+            a
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The rows that `a = 1 AND b = 2 OR a = 3 AND b = 4` allows, which is also `(a, b) IN (..)`. Only

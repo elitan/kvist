@@ -1957,6 +1957,43 @@ impl Session {
         }
     }
 
+    /// Resolve casts and qualify user functions in `order_by` against `table` when it has
+    /// expression indexes, so `OrderedScan` matches after name/type/search_path resolution.
+    #[inline(never)]
+    pub(super) fn order_by_for_indexes<'o>(
+        &self,
+        (table, name): (&TableSchema, &str),
+        (names, types): (&[(Option<String>, String)], &[DataType]),
+        order_by: &'o [OrderByExpr],
+        ctes: &CteMap,
+    ) -> SqlResult<Cow<'o, [OrderByExpr]>> {
+        if order_by.is_empty()
+            || !table
+                .indexes
+                .iter()
+                .any(|i| i.method == IndexMethod::BTree && i.is_expression_index())
+        {
+            return Ok(Cow::Borrowed(order_by));
+        }
+        let mut resolved = Vec::with_capacity(order_by.len());
+        for ob in order_by {
+            let mut expr = match self.resolve_expr(&ob.expr, names, types, ctes) {
+                Ok(e) => e.into_owned(),
+                Err(e) if e.is_needs_offload() => return Err(e),
+                Err(_) => ob.expr.clone(),
+            };
+            if has_user_call(&expr) {
+                match self.qualify_functions((table, name), &mut expr) {
+                    Ok(()) => {}
+                    Err(e) if e.is_needs_offload() => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            resolved.push(OrderByExpr { expr, ..ob.clone() });
+        }
+        Ok(Cow::Owned(resolved))
+    }
+
     /// The columns of a function in `FROM`, and their types.
     pub(super) fn function_columns(
         &self,

@@ -55,6 +55,7 @@ impl Source<'_> {
             conjuncts: self.own.clone(),
             pairs: Vec::new(),
             computed: Vec::new(),
+            expr_conditions: Vec::new(),
         }
     }
 }
