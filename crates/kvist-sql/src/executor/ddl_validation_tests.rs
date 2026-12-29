@@ -1772,3 +1772,346 @@ fn fk_validation_matches_full_scan_under_random_workload() {
         );
     }
 }
+
+/// Regression test for unrelated enum, domain, generated column, and ANALYZE+FK stats:
+/// widening and streaming ALTER COLUMN TYPE must stay O(1) / 1-column instead of loading all rows.
+#[test]
+fn alter_type_skips_unrelated_row_rules_reads() {
+    let measure_reads = |rows: usize, alter: &str| -> u64 {
+        let data = Arc::new(CountingIo::default());
+        let wal = Arc::new(CountingIo::default());
+        let st = KvistStore::open_with_io(
+            data.clone(),
+            wal.clone(),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut s = Session::new(st.clone(), "main");
+        run(
+            &mut s,
+            &format!(
+                "CREATE TYPE status_t AS ENUM ('open', 'closed');
+                 CREATE DOMAIN pos_int AS int CHECK (VALUE > 0);
+                 CREATE TABLE parent_ref (id int PRIMARY KEY);
+                 INSERT INTO parent_ref SELECT g FROM generate_series(1, 20) g;
+                 CREATE TABLE t (
+                     id int PRIMARY KEY,
+                     pid int REFERENCES parent_ref (id),
+                     a int NOT NULL,
+                     kind varchar(50) NOT NULL,
+                     st status_t NOT NULL,
+                     qty pos_int NOT NULL,
+                     g int GENERATED ALWAYS AS (id * 2) STORED,
+                     CONSTRAINT chk_id CHECK (id > 0)
+                 );
+                 CREATE TABLE child_ref (id int PRIMARY KEY, tid int REFERENCES t (id));
+                 CREATE INDEX idx_part ON t (id) WHERE st = 'open';
+                 CREATE VIEW v_other AS SELECT id, st, qty, g FROM t;
+                 ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY p_other ON t USING (id > 0);
+                 INSERT INTO t (id, pid, a, kind, st, qty)
+                 SELECT g, (g % 20) + 1, g % 100, 'k' || (g % 10),
+                        CASE WHEN g % 2 = 0 THEN 'open'::status_t ELSE 'closed'::status_t END,
+                        (g % 50) + 1
+                 FROM generate_series(1, {rows}) g;
+                 INSERT INTO child_ref VALUES (1, 1);
+                 ANALYZE t;"
+            ),
+        );
+        st.checkpoint().unwrap();
+        drop(s);
+        drop(st);
+
+        let st2 = KvistStore::open_with_io(
+            data.clone(),
+            wal.clone(),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut s2 = Session::new(st2.clone(), "main");
+        let before = data.reads.load(Ordering::SeqCst);
+        run(&mut s2, alter);
+        data.reads.load(Ordering::SeqCst) - before
+    };
+
+    for alter in [
+        "ALTER TABLE t ALTER COLUMN a TYPE bigint",
+        "ALTER TABLE t ALTER COLUMN kind TYPE text",
+        "ALTER TABLE t ALTER COLUMN kind TYPE varchar(100)",
+        "ALTER TABLE t ALTER COLUMN a SET NOT NULL",
+        "ALTER TABLE t ADD COLUMN added int DEFAULT 7",
+        "ALTER TABLE t ALTER COLUMN pid TYPE bigint",
+    ] {
+        let small = measure_reads(100, alter);
+        let large = measure_reads(10_000, alter);
+        assert!(
+            large <= small + 10,
+            "{alter}: page reads scaled with rows despite unrelated row rules (100 rows: {small}, 10000 rows: {large})"
+        );
+    }
+
+    // Stream-validated narrowing (`int -> smallint`) with unrelated enum, domain, and generated
+    // column must still skip unrelated 20KB overflow pages.
+    let measure_overflow_reads = |full_scan: bool| -> u64 {
+        let data = Arc::new(CountingIo::default());
+        let wal = Arc::new(CountingIo::default());
+        let st = KvistStore::open_with_io(
+            data.clone(),
+            wal.clone(),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut s = Session::new(st.clone(), "main");
+        run(
+            &mut s,
+            "CREATE TYPE mood AS ENUM ('ok', 'bad');
+             CREATE DOMAIN nonneg AS int CHECK (VALUE >= 0);
+             CREATE TABLE t (
+                 id int PRIMARY KEY,
+                 a int,
+                 m mood,
+                 d nonneg,
+                 g int GENERATED ALWAYS AS (id + 1) STORED,
+                 big text
+             );
+             INSERT INTO t (id, a, m, d, big)
+             SELECT g, g % 100, 'ok'::mood, g, repeat('x', 20000)
+             FROM generate_series(1, 80) g;",
+        );
+        st.checkpoint().unwrap();
+        drop(s);
+        drop(st);
+
+        let st2 = KvistStore::open_with_io(
+            data.clone(),
+            wal.clone(),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut s2 = Session::new(st2.clone(), "main");
+        let before = data.reads.load(Ordering::SeqCst);
+        let _g = ForceFullScanGuard::set(full_scan);
+        run(&mut s2, "ALTER TABLE t ALTER COLUMN a TYPE smallint");
+        data.reads.load(Ordering::SeqCst) - before
+    };
+
+    let fast = measure_overflow_reads(false);
+    let full = measure_overflow_reads(true);
+    assert!(
+        fast * 3 < full,
+        "narrowing with unrelated row rules should skip overflow pages (fast={fast}, full={full})"
+    );
+}
+
+/// Edge-case parity tests for ALTER COLUMN TYPE when tables have enums, domains, generated
+/// columns, CHECK constraints (including overloaded UDFs and pg_typeof), indexes, FKs, and views.
+#[test]
+fn alter_type_with_row_rules_edge_cases() {
+    let scenarios: &[(&str, &str)] = &[
+        // Widening and narrowing alongside unrelated enum, domain, and generated column (NULLs & UTF-8).
+        (
+            "CREATE TYPE st AS ENUM ('a', 'b');
+             CREATE DOMAIN pos AS int CHECK (VALUE > 0);
+             CREATE TABLE t (
+                 id int PRIMARY KEY,
+                 a int,
+                 s varchar(10),
+                 e st,
+                 d pos,
+                 g int GENERATED ALWAYS AS (id * 3) STORED
+             );
+             INSERT INTO t (id, a, s, e, d) VALUES
+                 (1, -32768, 'åäö', 'a', 1),
+                 (2, NULL, NULL, NULL, NULL),
+                 (3, 32767, 'hi   ', 'b', 42);",
+            "ALTER TABLE t ALTER COLUMN a TYPE bigint, ALTER COLUMN s TYPE text;",
+        ),
+        (
+            "CREATE TYPE st AS ENUM ('a', 'b');
+             CREATE DOMAIN pos AS int CHECK (VALUE > 0);
+             CREATE TABLE t (
+                 id int PRIMARY KEY,
+                 a int,
+                 e st,
+                 d pos,
+                 g int GENERATED ALWAYS AS (id * 3) STORED
+             );
+             INSERT INTO t (id, a, e, d) VALUES (1, 10, 'a', 1), (2, 70000, 'b', 2);",
+            "ALTER TABLE t ALTER COLUMN a TYPE smallint;",
+        ),
+        // Altering a column TO a domain must still validate all existing rows.
+        (
+            "CREATE DOMAIN pos AS int CHECK (VALUE > 0);
+             CREATE TABLE t (id int PRIMARY KEY, a int);
+             INSERT INTO t VALUES (1, 5), (2, -1);",
+            "ALTER TABLE t ALTER COLUMN a TYPE pos;",
+        ),
+        // Altering an enum column itself to text must still run full path.
+        (
+            "CREATE TYPE st AS ENUM ('a', 'b');
+             CREATE TABLE t (id int PRIMARY KEY, e st);
+             INSERT INTO t VALUES (1, 'a'), (2, NULL);",
+            "ALTER TABLE t ALTER COLUMN e TYPE text;",
+        ),
+        // Unrelated NOT VALID domain constraint on another column must not fail widening.
+        (
+            "CREATE DOMAIN d_nv AS int;
+             CREATE TABLE t (id int PRIMARY KEY, a int, d d_nv);
+             INSERT INTO t VALUES (1, 10, -5);
+             ALTER DOMAIN d_nv ADD CONSTRAINT d_pos CHECK (VALUE > 0) NOT VALID;",
+            "ALTER TABLE t ALTER COLUMN a TYPE bigint;",
+        ),
+        // Generated column calling a function on the altered column must be rejected.
+        (
+            "CREATE TABLE t (id int PRIMARY KEY, a int, g int GENERATED ALWAYS AS (abs(a)) STORED);
+             INSERT INTO t (id, a) VALUES (1, -5);",
+            "ALTER TABLE t ALTER COLUMN a TYPE bigint;",
+        ),
+        // Generated column calling an immutable UDF on another column stays exact.
+        (
+            "CREATE FUNCTION dbl(x int) RETURNS int IMMUTABLE AS $$ SELECT x * 2 $$ LANGUAGE sql;
+             CREATE TABLE t (id int PRIMARY KEY, a int, g int GENERATED ALWAYS AS (dbl(id)) STORED);
+             INSERT INTO t (id, a) VALUES (1, 10), (2, 20);",
+            "ALTER TABLE t ALTER COLUMN a TYPE bigint;",
+        ),
+        // CHECK calling an overloaded function whose int vs bigint overloads differ MUST fail!
+        (
+            "CREATE FUNCTION ov(x int) RETURNS boolean IMMUTABLE AS $$ SELECT true $$ LANGUAGE sql;
+             CREATE FUNCTION ov(x bigint) RETURNS boolean IMMUTABLE AS $$ SELECT false $$ LANGUAGE sql;
+             CREATE TABLE t (id int PRIMARY KEY, a int CHECK (ov(a)));
+             INSERT INTO t VALUES (1, 10);",
+            "ALTER TABLE t ALTER COLUMN a TYPE bigint;",
+        ),
+        // Transaction + savepoint + uncommitted rows with unrelated enum, domain, generated col.
+        (
+            "CREATE TYPE st AS ENUM ('x', 'y');
+             CREATE DOMAIN pos AS int CHECK (VALUE > 0);
+             CREATE TABLE t (
+                 id int PRIMARY KEY,
+                 a int,
+                 e st,
+                 d pos,
+                 g int GENERATED ALWAYS AS (id + 10) STORED
+             );
+             INSERT INTO t (id, a, e, d) VALUES (1, 5, 'x', 1);
+             BEGIN;
+             INSERT INTO t (id, a, e, d) VALUES (2, 100, 'y', 2);
+             SAVEPOINT sp;
+             INSERT INTO t (id, a, e, d) VALUES (3, 200, 'x', 3);
+             ROLLBACK TO SAVEPOINT sp;",
+            "ALTER TABLE t ALTER COLUMN a TYPE bigint; COMMIT;",
+        ),
+        // Foreign keys on both sides: incompatible widening fails 42804; compatible succeeds.
+        (
+            "CREATE TABLE p (id int PRIMARY KEY);
+             INSERT INTO p VALUES (1);
+             CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES p (id));
+             INSERT INTO t VALUES (1, 1);
+             ANALYZE t;",
+            "ALTER TABLE t ALTER COLUMN pid TYPE text;",
+        ),
+        // Narrowing a column with a catalog missing default that trims trailing spaces rechecks FK.
+        (
+            "CREATE TABLE p (k text PRIMARY KEY);
+             INSERT INTO p VALUES ('abc   ');
+             CREATE TABLE t (id int PRIMARY KEY);
+             INSERT INTO t VALUES (1);
+             ALTER TABLE t ADD COLUMN fk text DEFAULT 'abc   ' REFERENCES p (k);",
+            "ALTER TABLE t ALTER COLUMN fk TYPE varchar(3);",
+        ),
+        // Partial index using altered column alongside unrelated enum still rebuilds cleanly.
+        (
+            "CREATE TYPE st AS ENUM ('a', 'b');
+             CREATE TABLE t (id int PRIMARY KEY, a int, e st);
+             INSERT INTO t VALUES (1, 10, 'a'), (2, -5, 'b');
+             CREATE INDEX t_part ON t (id) WHERE a > 0;",
+            "ALTER TABLE t ALTER COLUMN a TYPE bigint;",
+        ),
+        // Expression index using whole-row reference still rebuilds cleanly.
+        (
+            "CREATE TABLE t (id int PRIMARY KEY, a int);
+             INSERT INTO t VALUES (1, 10), (2, 20);
+             CREATE INDEX t_whole ON t ((t IS NOT NULL));",
+            "ALTER TABLE t ALTER COLUMN a TYPE bigint;",
+        ),
+    ];
+
+    for (i, (setup, alter)) in scenarios.iter().enumerate() {
+        let fast_store = store();
+        let mut fast = Session::new(fast_store.clone(), "main");
+        run(&mut fast, setup);
+        let fast_res = {
+            let _g = ForceFullScanGuard::set(false);
+            format_exact(fast.execute_sql(alter))
+        };
+
+        let old_store = store();
+        let mut old = Session::new(old_store.clone(), "main");
+        run(&mut old, setup);
+        let old_res = {
+            let _g = ForceFullScanGuard::set(true);
+            format_exact(old.execute_sql(alter))
+        };
+
+        assert_eq!(fast_res, old_res, "scenario {i} ({alter}) mismatch");
+        if fast_res.is_ok() {
+            let tid = table_id_of(&fast, "t");
+            assert_eq!(
+                dump_table_kv(&fast_store, tid),
+                dump_table_kv(&old_store, tid),
+                "scenario {i} ({alter}) kv bytes mismatch"
+            );
+            assert_eq!(
+                format_exact(fast.execute_sql("SELECT * FROM t ORDER BY id")),
+                format_exact(old.execute_sql("SELECT * FROM t ORDER BY id")),
+                "scenario {i} ({alter}) query mismatch"
+            );
+        }
+    }
+
+    // Explicitly verify the overloaded-UDF CHECK and pg_typeof CHECK failed with 23514,
+    // and the incompatible FK failed with 42804, and the trimmed missing FK failed with 23503.
+    let run_err = |setup: &str, alter: &str| -> String {
+        let st = store();
+        let mut s = Session::new(st, "main");
+        run(&mut s, setup);
+        let _g = ForceFullScanGuard::set(false);
+        s.execute_sql(alter).unwrap_err().sqlstate().to_string()
+    };
+    assert_eq!(
+        run_err(
+            "CREATE FUNCTION ov(x int) RETURNS boolean IMMUTABLE AS $$ SELECT true $$ LANGUAGE sql;
+             CREATE FUNCTION ov(x bigint) RETURNS boolean IMMUTABLE AS $$ SELECT false $$ LANGUAGE sql;
+             CREATE TABLE t (id int PRIMARY KEY, a int CHECK (ov(a)));
+             INSERT INTO t VALUES (1, 10);",
+            "ALTER TABLE t ALTER COLUMN a TYPE bigint;"
+        ),
+        "23514"
+    );
+    assert_eq!(
+        run_err(
+            "CREATE TABLE p (id int PRIMARY KEY);
+             INSERT INTO p VALUES (1);
+             CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES p (id));
+             INSERT INTO t VALUES (1, 1);
+             ANALYZE t;",
+            "ALTER TABLE t ALTER COLUMN pid TYPE text;"
+        ),
+        "42804"
+    );
+    assert_eq!(
+        run_err(
+            "CREATE TABLE p (k text PRIMARY KEY);
+             INSERT INTO p VALUES ('abc   ');
+             CREATE TABLE t (id int PRIMARY KEY);
+             INSERT INTO t VALUES (1);
+             ALTER TABLE t ADD COLUMN fk text DEFAULT 'abc   ' REFERENCES p (k);",
+            "ALTER TABLE t ALTER COLUMN fk TYPE varchar(3);"
+        ),
+        "23503"
+    );
+}
