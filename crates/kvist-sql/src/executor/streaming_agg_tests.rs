@@ -2095,26 +2095,48 @@ fn streaming_rollup_percentile_and_distinct_string_agg() {
     }
     s.execute_sql("ROLLBACK").unwrap();
 
-    // 5. Memory tracker accounting: tight work_mem trips 53200 cleanly and returns used_bytes to 0.
+    // 5. Memory tracker accounting: tight work_mem = '64kB' trips 53200 cleanly with 0 leaked
+    //    bytes across percentile_*, ROLLUP (including min/max heap bytes), and DISTINCT aggregates
+    //    (ordered & unordered, global & grouped).
+    s.execute_sql(
+        "CREATE TABLE big_mem (id INT PRIMARY KEY, grp INT, big TEXT, jb JSONB);
+         INSERT INTO big_mem SELECT
+             i,
+             i % 4,
+             i::text || '_' || repeat('x', 2048),
+             jsonb_build_object('id', i, 'pad', repeat('y', 1024))
+         FROM generate_series(1, 500) i;",
+    )
+    .unwrap();
     let global = Arc::new(crate::memory::GlobalMemoryBudget::new(64 * 1024 * 1024));
     let mut ms = Session::new(s.store().clone(), "main").with_memory_budget(Arc::clone(&global));
     ms.execute_sql("SET work_mem = '64kB'").unwrap();
-    let err = run_snapshot(
-        &mut ms,
+    for oom_sql in [
         "SELECT percentile_cont(0.25) WITHIN GROUP (ORDER BY amt),
                 percentile_cont(0.50) WITHIN GROUP (ORDER BY amt),
                 percentile_cont(0.75) WITHIN GROUP (ORDER BY amt),
                 percentile_cont(0.99) WITHIN GROUP (ORDER BY amt)
          FROM metrics",
-    );
-    assert_eq!(err, Err("53200"));
-    assert_eq!(global.used_bytes(), 0);
-    let err_rollup = run_snapshot(
-        &mut ms,
+        "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY jb) FROM big_mem",
         "SELECT id, curr, count(*) FROM metrics GROUP BY ROLLUP(id, curr)",
-    );
-    assert_eq!(err_rollup, Err("53200"));
-    assert_eq!(global.used_bytes(), 0);
+        "SELECT id % 120, min(big), max(big) FROM big_mem GROUP BY ROLLUP(id % 120)",
+        "SELECT string_agg(DISTINCT big, ',' ORDER BY big) FROM big_mem",
+        "SELECT string_agg(DISTINCT big, ',') FROM big_mem",
+        "SELECT array_agg(DISTINCT big ORDER BY big) FROM big_mem",
+        "SELECT count(DISTINCT big) FROM big_mem",
+        "SELECT grp, string_agg(DISTINCT big, ',' ORDER BY big) FROM big_mem GROUP BY grp",
+        "SELECT grp, string_agg(DISTINCT big, ',') FROM big_mem GROUP BY grp",
+        "SELECT grp, array_agg(DISTINCT big ORDER BY big) FROM big_mem GROUP BY grp",
+        "SELECT grp, count(DISTINCT big) FROM big_mem GROUP BY grp",
+    ] {
+        let err = run_snapshot(&mut ms, oom_sql);
+        assert_eq!(err, Err("53200"), "expected 53200 for: {oom_sql}");
+        assert_eq!(
+            global.used_bytes(),
+            0,
+            "memory leaked after 53200 for: {oom_sql}"
+        );
+    }
 
     // 6. RLS + time-travel `kvist.as_of_commit` after RLS is enabled.
     s.execute_sql(

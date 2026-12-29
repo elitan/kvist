@@ -909,6 +909,8 @@ pub enum AggState {
     Count {
         count: i64,
         distinct: Option<HashSet<HashableValue>>,
+        /// Heap bytes owned by entries inside `distinct`, maintained in O(1).
+        heap_bytes: usize,
     },
     Sum(Total),
     Avg(Total),
@@ -920,9 +922,13 @@ pub enum AggState {
         op: BinaryOp,
         value: Option<i64>,
     },
-    Percentile(Percentile),
+    Percentile(Box<Percentile>),
     Mode(Mode),
-    ArrayAgg(Vec<Value>),
+    ArrayAgg {
+        values: Vec<Value>,
+        /// Heap bytes owned by elements inside `values`, maintained in O(1).
+        heap_bytes: usize,
+    },
     JsonAgg(Vec<serde_json::Value>),
     JsonObjectAgg {
         map: serde_json::Map<String, serde_json::Value>,
@@ -942,6 +948,8 @@ pub enum AggState {
         inner: Box<AggState>,
         /// Optional `(asc, nulls_first)` for streaming `agg(DISTINCT x ORDER BY x ...)`.
         order: Option<(bool, Option<bool>)>,
+        /// Heap bytes owned by entries in `seen` and `values`, maintained in O(1).
+        heap_bytes: usize,
     },
 }
 
@@ -953,12 +961,14 @@ impl AggState {
                 values: Vec::new(),
                 inner: Box::new(Self::new(name, false, delim)?),
                 order: None,
+                heap_bytes: 0,
             });
         }
         match name {
             "count" => Some(Self::Count {
                 count: 0,
                 distinct: distinct.then(HashSet::new),
+                heap_bytes: 0,
             }),
             "sum" => Some(Self::Sum(Total::default())),
             "avg" => Some(Self::Avg(Total::default())),
@@ -969,10 +979,13 @@ impl AggState {
             "bit_and" => Some(Self::bits(BinaryOp::BitAnd)),
             "bit_or" => Some(Self::bits(BinaryOp::BitOr)),
             "bit_xor" => Some(Self::bits(BinaryOp::BitXor)),
-            "percentile_cont" => Some(Self::Percentile(Percentile::new(true))),
-            "percentile_disc" => Some(Self::Percentile(Percentile::new(false))),
+            "percentile_cont" => Some(Self::Percentile(Box::new(Percentile::new(true)))),
+            "percentile_disc" => Some(Self::Percentile(Box::new(Percentile::new(false)))),
             "mode" => Some(Self::Mode(Mode::default())),
-            "array_agg" => Some(Self::ArrayAgg(Vec::new())),
+            "array_agg" => Some(Self::ArrayAgg {
+                values: Vec::new(),
+                heap_bytes: 0,
+            }),
             "json_agg" | "jsonb_agg" => Some(Self::JsonAgg(Vec::new())),
             "json_object_agg" | "jsonb_object_agg" => Some(Self::JsonObjectAgg {
                 map: serde_json::Map::new(),
@@ -983,6 +996,61 @@ impl AggState {
                 delim: delim.unwrap_or_else(|| ",".into()),
             }),
             _ => None,
+        }
+    }
+
+    /// True if this aggregate's memory usage grows with input rows (and must be tracked against
+    /// `work_mem` even for global ungrouped scans).
+    pub fn grows_with_rows(&self) -> bool {
+        matches!(
+            self,
+            Self::Percentile(_)
+                | Self::Distinct { .. }
+                | Self::Count {
+                    distinct: Some(_),
+                    ..
+                }
+                | Self::ArrayAgg { .. }
+                | Self::StringAgg { .. }
+                | Self::JsonAgg(_)
+                | Self::JsonObjectAgg { .. }
+        )
+    }
+
+    /// O(1) estimate of heap bytes currently owned by this aggregate state.
+    pub fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Count {
+                distinct: Some(seen),
+                heap_bytes,
+                ..
+            } => seen.capacity() * (std::mem::size_of::<HashableValue>() + 8) + *heap_bytes,
+            Self::Min(Some(v)) | Self::Max(Some(v)) => value_heap_bytes(v),
+            Self::Percentile(p) => std::mem::size_of::<Percentile>() + p.allocated_bytes(),
+            Self::ArrayAgg { values, heap_bytes } => {
+                values.capacity() * std::mem::size_of::<Value>() + *heap_bytes
+            }
+            Self::StringAgg { text: Some(t), .. } => t.capacity(),
+            Self::Distinct {
+                seen,
+                values,
+                inner,
+                heap_bytes,
+                ..
+            } => {
+                seen.capacity() * (std::mem::size_of::<HashableValue>() + 8)
+                    + values.capacity() * std::mem::size_of::<Value>()
+                    + *heap_bytes
+                    + inner.allocated_bytes()
+            }
+            Self::JsonAgg(items) => items.capacity() * std::mem::size_of::<serde_json::Value>(),
+            Self::JsonObjectAgg { map } => {
+                map.len()
+                    * (std::mem::size_of::<String>()
+                        + std::mem::size_of::<serde_json::Value>()
+                        + 16)
+            }
+            _ => 0,
         }
     }
 
@@ -1037,9 +1105,15 @@ impl AggState {
                     add_text(text, skip, &separator, &first.to_pg_text())?;
                 }
             }
-            Self::Distinct { seen, inner, .. } => {
+            Self::Distinct {
+                seen,
+                inner,
+                heap_bytes,
+                ..
+            } => {
                 let pair = [first, second].map(HashableValue::from_value);
                 if seen.insert(HashableValue::List(pair.into())) {
+                    *heap_bytes += value_heap_bytes(first) + value_heap_bytes(second);
                     inner.update_pair(first, second)?;
                 }
             }
@@ -1051,12 +1125,17 @@ impl AggState {
     pub fn update(&mut self, val: &Value) -> SqlResult<()> {
         match self {
             Self::CountStar(c) => *c += 1,
-            Self::Count { count, distinct } => {
+            Self::Count {
+                count,
+                distinct,
+                heap_bytes,
+            } => {
                 if !val.is_null() {
-                    if let Some(set) = distinct
-                        && !set.insert(HashableValue::from_value(val))
-                    {
-                        return Ok(());
+                    if let Some(set) = distinct {
+                        if !set.insert(HashableValue::from_value(val)) {
+                            return Ok(());
+                        }
+                        *heap_bytes += value_heap_bytes(val);
                     }
                     *count += 1;
                 }
@@ -1090,15 +1169,20 @@ impl AggState {
             }
             Self::Percentile(p) => p.add(val)?,
             Self::Mode(m) => m.add(val),
-            Self::ArrayAgg(v) => v.push(val.clone()),
+            Self::ArrayAgg { values, heap_bytes } => {
+                *heap_bytes += value_heap_bytes(val);
+                values.push(val.clone());
+            }
             Self::JsonAgg(items) => items.push(crate::eval::value_to_json(val.clone())),
             Self::Distinct {
                 seen,
                 values,
                 inner,
                 order,
+                heap_bytes,
             } => {
                 if seen.insert(HashableValue::from_value(val)) {
+                    *heap_bytes += 2 * value_heap_bytes(val);
                     values.push(val.clone());
                     if order.is_none() {
                         inner.update(val)?;
@@ -1136,14 +1220,23 @@ impl AggState {
                 Self::Count {
                     count: a,
                     distinct: da,
+                    heap_bytes: ha,
                 },
                 Self::Count {
                     count: b,
                     distinct: db,
+                    ..
                 },
             ) => {
                 if let (Some(sa), Some(sb)) = (da, db) {
-                    sa.extend(sb);
+                    for item in sb {
+                        let extra =
+                            crate::memory::estimate_group_key_bytes(std::slice::from_ref(&item))
+                                .saturating_sub(std::mem::size_of::<HashableValue>());
+                        if sa.insert(item) {
+                            *ha += extra;
+                        }
+                    }
                     *a = sa.len() as i64;
                 } else {
                     *a += b;
@@ -1165,8 +1258,20 @@ impl AggState {
             (Self::Bits { op, value }, Self::Bits { value: Some(n), .. }) => {
                 add_bits(*op, value, n);
             }
-            (Self::Percentile(a), Self::Percentile(b)) => a.merge(b),
-            (Self::ArrayAgg(a), Self::ArrayAgg(b)) => a.extend(b),
+            (Self::Percentile(a), Self::Percentile(b)) => a.merge(*b),
+            (
+                Self::ArrayAgg {
+                    values: a,
+                    heap_bytes: ha,
+                },
+                Self::ArrayAgg {
+                    values: b,
+                    heap_bytes: hb,
+                },
+            ) => {
+                *ha += hb;
+                a.extend(b);
+            }
             (Self::JsonAgg(a), Self::JsonAgg(b)) => a.extend(b),
             (a @ Self::Distinct { .. }, Self::Distinct { values, .. }) => {
                 values.iter().try_for_each(|v| a.update(v))?;
@@ -1215,8 +1320,8 @@ impl AggState {
             Self::Bits { value, .. } => value.map_or(Value::Null, Value::Int64),
             Self::Percentile(p) => p.finish()?,
             Self::Mode(m) => m.finish(),
-            Self::ArrayAgg(v) if v.is_empty() => Value::Null,
-            Self::ArrayAgg(v) => Value::array(v)?,
+            Self::ArrayAgg { values, .. } if values.is_empty() => Value::Null,
+            Self::ArrayAgg { values, .. } => Value::array(values)?,
             Self::JsonAgg(items) => {
                 if items.is_empty() {
                     Value::Null
@@ -1265,10 +1370,10 @@ impl AggState {
             }
             Self::BoolAnd(b) | Self::BoolOr(b) => b.map(Value::Bool).unwrap_or(Value::Null),
             Self::Bits { value, .. } => value.map_or(Value::Null, Value::Int64),
-            Self::Percentile(p) => p.clone().finish()?,
+            Self::Percentile(p) => (**p).clone().finish()?,
             Self::Mode(m) => m.clone().finish(),
-            Self::ArrayAgg(v) if v.is_empty() => Value::Null,
-            Self::ArrayAgg(v) => Value::array(v.clone())?,
+            Self::ArrayAgg { values, .. } if values.is_empty() => Value::Null,
+            Self::ArrayAgg { values, .. } => Value::array(values.clone())?,
             Self::JsonAgg(items) => {
                 if items.is_empty() {
                     Value::Null
@@ -1335,6 +1440,13 @@ impl Mode {
         self.flush_run();
         self.best.map_or(Value::Null, |(v, _)| v)
     }
+}
+
+/// Heap bytes owned by a `Value` across all heap-allocated variants (`Text`, `Bytea`, `Numeric`,
+/// `Vector`, `Jsonb`, `Array`, `Row`, `TsVector`, `TsQuery`, `Spatial`).
+#[inline]
+fn value_heap_bytes(val: &Value) -> usize {
+    crate::memory::estimate_value_bytes(val).saturating_sub(std::mem::size_of::<Value>())
 }
 
 /// The state of `percentile_cont` and `percentile_disc`.
@@ -1417,16 +1529,8 @@ impl Percentile {
             + self.values_heap_bytes
     }
 
-    fn value_heap_bytes(val: &Value) -> usize {
-        match val {
-            Value::Text(s) => s.capacity(),
-            Value::Bytea(b) => b.capacity(),
-            _ => 0,
-        }
-    }
-
     fn push_value(&mut self, val: Value) {
-        self.values_heap_bytes += Self::value_heap_bytes(&val);
+        self.values_heap_bytes += value_heap_bytes(&val);
         self.values.push(val);
     }
 

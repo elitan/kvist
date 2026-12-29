@@ -537,7 +537,7 @@ impl Session {
             .iter()
             .zip(agg_args_c.iter())
             .map(|(ae, ac)| {
-                join_groups::streaming_aggregate_of(ae, ac.clone(), &col_types, &empty_env)
+                join_groups::streaming_aggregate_of(ae, ac.clone(), None, &col_types, &empty_env)
             })
             .collect();
         let has_interpreted = matches!(where_c, StreamingWhere::Checks(_))
@@ -686,11 +686,13 @@ impl Session {
                     .map(|(totals, call)| totals.take(g, call))
                     .collect();
                 if tracking {
+                    let states_heap: usize = states.iter().map(AggState::allocated_bytes).sum();
                     finest_vec_mem.try_grow(
                         estimate_row_bytes(&kept_vals)
                             + estimate_row_bytes(&all_gvals)
                             + estimate_group_key_bytes(&all_ghashes)
-                            + states.len() * std::mem::size_of::<AggState>(),
+                            + states.len() * std::mem::size_of::<AggState>()
+                            + states_heap,
                     )?;
                 }
                 finest_groups.push(FinestGroup {
@@ -768,15 +770,30 @@ impl Session {
                         let gkey = GroupKey(gkey_buf.clone());
                         match rolled.entry(gkey) {
                             Entry::Occupied(mut occ) => {
+                                let before_heap: usize = if tracking {
+                                    occ.get().1.iter().map(AggState::allocated_bytes).sum()
+                                } else {
+                                    0
+                                };
                                 for (dst, src) in occ.get_mut().1.iter_mut().zip(&fg.states) {
                                     dst.merge(src.clone())?;
+                                }
+                                if tracking {
+                                    let after_heap: usize =
+                                        occ.get().1.iter().map(AggState::allocated_bytes).sum();
+                                    if after_heap > before_heap {
+                                        rollup_mem.try_grow(after_heap - before_heap)?;
+                                    }
                                 }
                             }
                             Entry::Vacant(vac) => {
                                 if tracking {
+                                    let states_heap: usize =
+                                        fg.states.iter().map(AggState::allocated_bytes).sum();
                                     rollup_mem.try_grow(
                                         2 * estimate_group_key_bytes(&vac.key().0)
                                             + agg_exprs.len() * std::mem::size_of::<AggState>()
+                                            + states_heap
                                             + 32,
                                     )?;
                                 }
@@ -1112,7 +1129,9 @@ impl Session {
                             make_part,
                             |acc, _, raw| {
                                 if has_failed.load(std::sync::atomic::Ordering::Relaxed) {
-                                    return Err(SqlError::internal("another thread has failed"));
+                                    // Stop work without masking the real error (e.g. 53200/NeedsOffload)
+                                    // returned by the failing worker.
+                                    return Ok(());
                                 }
                                 let res = decoder
                                     .decode_into_mask(raw, mask, max_col, &mut acc.scratch)
@@ -1141,7 +1160,9 @@ impl Session {
                             make_part,
                             |acc, _, raw| {
                                 if has_failed.load(std::sync::atomic::Ordering::Relaxed) {
-                                    return Err(SqlError::internal("another thread has failed"));
+                                    // Stop work without masking the real error (e.g. 53200/NeedsOffload)
+                                    // returned by the failing worker.
+                                    return Ok(());
                                 }
                                 let res = decoder
                                     .decode_into_mask(raw, mask, max_col, &mut acc.scratch)
