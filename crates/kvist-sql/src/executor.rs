@@ -237,6 +237,7 @@ mod stream;
 mod stream_join;
 #[cfg(test)]
 mod streaming_agg_tests;
+mod streaming_grouping_sets;
 mod subquery;
 mod table_locks;
 mod topk;
@@ -9338,15 +9339,34 @@ impl Session {
                 if takes_pairs(a, &RowEnv::empty(params, &self.branch)) {
                     return false;
                 }
-                if let Expr::Function { name, order_by, .. } = a {
+                if let Expr::Function {
+                    name,
+                    args,
+                    distinct,
+                    order_by,
+                    ..
+                } = a
+                {
                     let l = name.to_ascii_lowercase();
-                    if !order_by.is_empty()
-                        || matches!(
-                            l.as_str(),
-                            "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg"
-                        )
-                    {
+                    if matches!(
+                        l.as_str(),
+                        "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg"
+                    ) {
                         return false;
+                    }
+                    if !order_by.is_empty() {
+                        let ok = match l.as_str() {
+                            "percentile_cont" | "percentile_disc" => {
+                                !*distinct && order_by.len() == 1 && args.len() == 2
+                            }
+                            "string_agg" | "array_agg" => {
+                                *distinct && order_by.len() == 1 && !args.is_empty()
+                            }
+                            _ => false,
+                        };
+                        if !ok {
+                            return false;
+                        }
                     }
                 }
             }
@@ -9795,15 +9815,50 @@ impl Session {
         }
         let mut agg_args_c: Vec<Option<stream::Check>> = Vec::with_capacity(agg_exprs.len());
         let mut agg_filters_c: Vec<Option<stream::Check>> = Vec::with_capacity(agg_exprs.len());
+        let empty_env = RowEnv::empty(params, &self.branch);
         for ae in &agg_exprs {
-            if let Expr::Function { args, filter, .. } = ae {
-                if matches!(args.first(), Some(Expr::Wildcard) | None) {
-                    agg_args_c.push(None);
-                } else {
-                    let Some(c) = join_groups::row_expr(&args[0], &col_bindings, params) else {
+            if let Expr::Function {
+                name,
+                args,
+                distinct,
+                filter,
+                order_by,
+                ..
+            } = ae
+            {
+                let arg_expr = if !order_by.is_empty() {
+                    let l = name.to_ascii_lowercase();
+                    let Some(expr) =
+                        streaming_ordered_arg(&l, *distinct, args, order_by, &col_bindings)
+                    else {
                         return Ok(None);
                     };
-                    agg_args_c.push(Some(c));
+                    if matches!(l.as_str(), "percentile_cont" | "percentile_disc") {
+                        let Some(fraction) = fraction_argument(ae) else {
+                            return Ok(None);
+                        };
+                        let mut has_col = false;
+                        for_each_column(fraction, &mut |_, _| has_col = true);
+                        if has_col
+                            || contains_subquery(fraction)
+                            || contains_volatile(fraction)
+                            || eval_expr(fraction, &empty_env).is_err()
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    Some(expr)
+                } else {
+                    args.first().filter(|e| !matches!(e, Expr::Wildcard))
+                };
+                match arg_expr {
+                    None => agg_args_c.push(None),
+                    Some(expr) => {
+                        let Some(c) = join_groups::row_expr(expr, &col_bindings, params) else {
+                            return Ok(None);
+                        };
+                        agg_args_c.push(Some(c));
+                    }
                 }
                 match filter {
                     None => agg_filters_c.push(None),
@@ -10276,7 +10331,7 @@ impl Session {
             // Parallel Multi-Core Global Aggregation (TPC-H Q6!): lock-free B+Tree subtrees -> register accumulators!
             let init_states: Vec<AggState> = agg_exprs
                 .iter()
-                .map(|ae| make_agg_state(ae, &empty_env))
+                .map(|ae| make_streaming_agg_state(ae, &empty_env))
                 .collect();
             let agg_args_ref = agg_args_c;
             let at_ends = match &agg.ends {
@@ -10314,162 +10369,286 @@ impl Session {
                 }
                 (None, Some(source)) => {
                     let has_agg_filter = agg_filters_c.iter().any(Option::is_some);
-                    // Dispatch `StreamingWhere::Compiled` directly so the hot global agg loop
-                    // calls `ce.eval_bool(scratch)` with zero enum dispatch or extra captures.
-                    let fold_res = if let Some(checks) = set_checks {
+                    let track_global = memory::is_tracking_active()
+                        && init_states.iter().any(AggState::grows_with_rows);
+                    // Keep the common untracked closures byte-for-byte lean so LLVM inlines the
+                    // hot global aggregation loop with zero extra captures or branches.
+                    if !track_global {
+                        // Dispatch `StreamingWhere::Compiled` directly so the hot global agg loop
+                        // calls `ce.eval_bool(scratch)` with zero enum dispatch or extra captures.
+                        let fold_res = if let Some(checks) = set_checks {
+                            let interrupt = &self.interrupt;
+                            let agg_filters_ref = agg_filters_c;
+                            self.fold_agg_source(
+                                (agg, source),
+                                params,
+                                || (row_not_loaded(schema.id, num_cols), init_states.clone()),
+                                |(scratch, _)| scratch,
+                                |(scratch, states)| {
+                                    if !eval_set_checks(checks, scratch, &row_env, interrupt)? {
+                                        return Ok(());
+                                    }
+                                    for ((st, ac), fc) in states
+                                        .iter_mut()
+                                        .zip(agg_args_ref.iter())
+                                        .zip(agg_filters_ref.iter())
+                                    {
+                                        if let Some(f) = fc
+                                            && !stream::holds(
+                                                f.0.as_ref(),
+                                                &f.1,
+                                                scratch,
+                                                &row_env,
+                                            )?
+                                        {
+                                            continue;
+                                        }
+                                        match ac {
+                                            None => st.update(&Value::Int64(1))?,
+                                            Some(arg) => {
+                                                if let Some(n) = arg
+                                                    .0
+                                                    .as_ref()
+                                                    .and_then(|ce| ce.eval_i64(scratch))
+                                                {
+                                                    st.update(&Value::Int64(n))?;
+                                                } else {
+                                                    let v = join_groups::value_of(
+                                                        arg, scratch, &row_env,
+                                                    )?;
+                                                    st.update(&v)?;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )
+                        } else if !has_agg_filter && let StreamingWhere::Compiled(ce) = where_c {
+                            self.fold_agg_source(
+                                (agg, source),
+                                params,
+                                || (row_not_loaded(schema.id, num_cols), init_states.clone()),
+                                |(scratch, _)| scratch,
+                                |(scratch, states)| {
+                                    if !ce.eval_bool(scratch)? {
+                                        return Ok(());
+                                    }
+                                    for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
+                                        match ac {
+                                            None => st.update(&Value::Int64(1))?,
+                                            Some(arg) => {
+                                                if let Some(n) = arg
+                                                    .0
+                                                    .as_ref()
+                                                    .and_then(|ce| ce.eval_i64(scratch))
+                                                {
+                                                    st.update(&Value::Int64(n))?;
+                                                } else {
+                                                    let v = join_groups::value_of(
+                                                        arg, scratch, &row_env,
+                                                    )?;
+                                                    st.update(&v)?;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )
+                        } else if !has_agg_filter {
+                            self.fold_agg_source(
+                                (agg, source),
+                                params,
+                                || (row_not_loaded(schema.id, num_cols), init_states.clone()),
+                                |(scratch, _)| scratch,
+                                |(scratch, states)| {
+                                    if !where_holds(scratch)? {
+                                        return Ok(());
+                                    }
+                                    for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
+                                        match ac {
+                                            None => st.update(&Value::Int64(1))?,
+                                            Some(arg) => {
+                                                if let Some(n) = arg
+                                                    .0
+                                                    .as_ref()
+                                                    .and_then(|ce| ce.eval_i64(scratch))
+                                                {
+                                                    st.update(&Value::Int64(n))?;
+                                                } else {
+                                                    let v = join_groups::value_of(
+                                                        arg, scratch, &row_env,
+                                                    )?;
+                                                    st.update(&v)?;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )
+                        } else {
+                            let agg_filters_ref = agg_filters_c;
+                            self.fold_agg_source(
+                                (agg, source),
+                                params,
+                                || (row_not_loaded(schema.id, num_cols), init_states.clone()),
+                                |(scratch, _)| scratch,
+                                |(scratch, states)| {
+                                    if !where_holds(scratch)? {
+                                        return Ok(());
+                                    }
+                                    for ((st, ac), fc) in states
+                                        .iter_mut()
+                                        .zip(agg_args_ref.iter())
+                                        .zip(agg_filters_ref.iter())
+                                    {
+                                        if let Some(f) = fc
+                                            && !stream::holds(
+                                                f.0.as_ref(),
+                                                &f.1,
+                                                scratch,
+                                                &row_env,
+                                            )?
+                                        {
+                                            continue;
+                                        }
+                                        match ac {
+                                            None => st.update(&Value::Int64(1))?,
+                                            Some(arg) => {
+                                                if let Some(n) = arg
+                                                    .0
+                                                    .as_ref()
+                                                    .and_then(|ce| ce.eval_i64(scratch))
+                                                {
+                                                    st.update(&Value::Int64(n))?;
+                                                } else {
+                                                    let v = join_groups::value_of(
+                                                        arg, scratch, &row_env,
+                                                    )?;
+                                                    st.update(&v)?;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )
+                        };
+                        let partials = match fold_res {
+                            Ok(p) => p,
+                            Err(e) => {
+                                self.if_retry_may_help(e)?;
+                                return Ok(None);
+                            }
+                        };
+                        let mut states = init_states;
+                        for (_, p_states) in partials {
+                            for (dst, src) in states.iter_mut().zip(p_states) {
+                                dst.merge(src)?;
+                            }
+                        }
+                        states
+                    } else {
+                        struct GlobalPart {
+                            scratch: Vec<Value>,
+                            states: Vec<AggState>,
+                            mem: MemoryReservation,
+                            seen: usize,
+                        }
                         let interrupt = &self.interrupt;
                         let agg_filters_ref = agg_filters_c;
-                        self.fold_agg_source(
+                        let partials = match self.fold_agg_source(
                             (agg, source),
                             params,
-                            || (row_not_loaded(schema.id, num_cols), init_states.clone()),
-                            |(scratch, _)| scratch,
-                            |(scratch, states)| {
-                                if !eval_set_checks(checks, scratch, &row_env, interrupt)? {
+                            || GlobalPart {
+                                scratch: row_not_loaded(schema.id, num_cols),
+                                states: init_states.clone(),
+                                mem: MemoryReservation::new(),
+                                seen: 0,
+                            },
+                            |part| &mut part.scratch,
+                            |part| {
+                                let passes = if let Some(checks) = set_checks {
+                                    eval_set_checks(checks, &part.scratch, &row_env, interrupt)?
+                                } else {
+                                    where_holds(&part.scratch)?
+                                };
+                                if !passes {
                                     return Ok(());
                                 }
-                                for ((st, ac), fc) in states
+                                for ((st, ac), fc) in part
+                                    .states
                                     .iter_mut()
                                     .zip(agg_args_ref.iter())
                                     .zip(agg_filters_ref.iter())
                                 {
                                     if let Some(f) = fc
-                                        && !stream::holds(f.0.as_ref(), &f.1, scratch, &row_env)?
+                                        && !stream::holds(
+                                            f.0.as_ref(),
+                                            &f.1,
+                                            &part.scratch,
+                                            &row_env,
+                                        )?
                                     {
                                         continue;
                                     }
                                     match ac {
                                         None => st.update(&Value::Int64(1))?,
                                         Some(arg) => {
-                                            if let Some(n) =
-                                                arg.0.as_ref().and_then(|ce| ce.eval_i64(scratch))
+                                            if let Some(n) = arg
+                                                .0
+                                                .as_ref()
+                                                .and_then(|ce| ce.eval_i64(&part.scratch))
                                             {
                                                 st.update(&Value::Int64(n))?;
                                             } else {
-                                                let v =
-                                                    join_groups::value_of(arg, scratch, &row_env)?;
+                                                let v = join_groups::value_of(
+                                                    arg,
+                                                    &part.scratch,
+                                                    &row_env,
+                                                )?;
                                                 st.update(&v)?;
                                             }
                                         }
                                     }
                                 }
-                                Ok(())
-                            },
-                        )
-                    } else if !has_agg_filter && let StreamingWhere::Compiled(ce) = where_c {
-                        self.fold_agg_source(
-                            (agg, source),
-                            params,
-                            || (row_not_loaded(schema.id, num_cols), init_states.clone()),
-                            |(scratch, _)| scratch,
-                            |(scratch, states)| {
-                                if !ce.eval_bool(scratch)? {
-                                    return Ok(());
-                                }
-                                for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
-                                    match ac {
-                                        None => st.update(&Value::Int64(1))?,
-                                        Some(arg) => {
-                                            if let Some(n) =
-                                                arg.0.as_ref().and_then(|ce| ce.eval_i64(scratch))
-                                            {
-                                                st.update(&Value::Int64(n))?;
-                                            } else {
-                                                let v =
-                                                    join_groups::value_of(arg, scratch, &row_env)?;
-                                                st.update(&v)?;
-                                            }
-                                        }
+                                part.seen += 1;
+                                if part.seen <= 64 || part.seen.is_multiple_of(16) {
+                                    let bytes: usize =
+                                        part.states.iter().map(AggState::allocated_bytes).sum();
+                                    let cur = part.mem.bytes();
+                                    if bytes > cur {
+                                        part.mem.try_grow(bytes - cur)?;
                                     }
                                 }
                                 Ok(())
                             },
-                        )
-                    } else if !has_agg_filter {
-                        self.fold_agg_source(
-                            (agg, source),
-                            params,
-                            || (row_not_loaded(schema.id, num_cols), init_states.clone()),
-                            |(scratch, _)| scratch,
-                            |(scratch, states)| {
-                                if !where_holds(scratch)? {
-                                    return Ok(());
-                                }
-                                for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
-                                    match ac {
-                                        None => st.update(&Value::Int64(1))?,
-                                        Some(arg) => {
-                                            if let Some(n) =
-                                                arg.0.as_ref().and_then(|ce| ce.eval_i64(scratch))
-                                            {
-                                                st.update(&Value::Int64(n))?;
-                                            } else {
-                                                let v =
-                                                    join_groups::value_of(arg, scratch, &row_env)?;
-                                                st.update(&v)?;
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(())
-                            },
-                        )
-                    } else {
-                        let agg_filters_ref = agg_filters_c;
-                        self.fold_agg_source(
-                            (agg, source),
-                            params,
-                            || (row_not_loaded(schema.id, num_cols), init_states.clone()),
-                            |(scratch, _)| scratch,
-                            |(scratch, states)| {
-                                if !where_holds(scratch)? {
-                                    return Ok(());
-                                }
-                                for ((st, ac), fc) in states
-                                    .iter_mut()
-                                    .zip(agg_args_ref.iter())
-                                    .zip(agg_filters_ref.iter())
-                                {
-                                    if let Some(f) = fc
-                                        && !stream::holds(f.0.as_ref(), &f.1, scratch, &row_env)?
-                                    {
-                                        continue;
-                                    }
-                                    match ac {
-                                        None => st.update(&Value::Int64(1))?,
-                                        Some(arg) => {
-                                            if let Some(n) =
-                                                arg.0.as_ref().and_then(|ce| ce.eval_i64(scratch))
-                                            {
-                                                st.update(&Value::Int64(n))?;
-                                            } else {
-                                                let v =
-                                                    join_groups::value_of(arg, scratch, &row_env)?;
-                                                st.update(&v)?;
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(())
-                            },
-                        )
-                    };
-                    let partials = match fold_res {
-                        Ok(p) => p,
-                        // Let the sequential general path raise the exact error of the first
-                        // failing row in table order (while propagating cancel/store/column bugs).
-                        Err(e) => {
-                            self.if_retry_may_help(e)?;
-                            return Ok(None);
+                        ) {
+                            Ok(p) => p,
+                            // Let the sequential general path raise the exact error of the first
+                            // failing row in table order (while propagating cancel/store/column bugs).
+                            Err(e) => {
+                                self.if_retry_may_help(e)?;
+                                return Ok(None);
+                            }
+                        };
+                        let mut states = init_states;
+                        let mut merged_mem = MemoryReservation::new();
+                        for part in partials {
+                            for (dst, src) in states.iter_mut().zip(part.states) {
+                                dst.merge(src)?;
+                            }
+                            drop(part.mem);
+                            let bytes: usize = states.iter().map(AggState::allocated_bytes).sum();
+                            let cur = merged_mem.bytes();
+                            if bytes > cur {
+                                merged_mem.try_grow(bytes - cur)?;
+                            }
                         }
-                    };
-                    let mut states = init_states;
-                    for (_, p_states) in partials {
-                        for (dst, src) in states.iter_mut().zip(p_states) {
-                            dst.merge(src)?;
-                        }
+                        states
                     }
-                    states
                 }
             };
 
@@ -11146,6 +11325,14 @@ impl Session {
             && !(makes_set && !has_aggregates(sel))
             && let Some(agg) = self.plan_streaming_agg(sel, params, ctes, true)?
             && let Some(res) = self.run_streaming_agg(&agg, params, ctes, distinct_limit)?
+        {
+            return Ok(res);
+        }
+        if outer_aggs.is_empty()
+            && sel.joins.is_empty()
+            && has_aggregates(sel)
+            && (!sel.is_plain_group_by() || has_grouping_funcs(sel))
+            && let Some(res) = self.try_streaming_grouping_sets(sel, params, ctes)?
         {
             return Ok(res);
         }
@@ -19856,6 +20043,84 @@ fn make_agg_state(ae: &Expr, env: &RowEnv<'_>) -> AggState {
     } else {
         AggState::CountStar(0)
     }
+}
+
+/// Returns the value expression to feed into a streaming ordered aggregate (`percentile_cont`,
+/// `percentile_disc`, or `string_agg`/`array_agg` with `DISTINCT ORDER BY`), or `None` if the
+/// `ORDER BY` expression differs from `args[0]` (e.g. enum `__kvist_enum_rank` or multi-key order).
+///
+/// For `percentile_cont`, `resolve_scalar` wraps `args[0]` in an implicit cast to `float8` (or
+/// `interval` for `time`); unwrapping the `float8` cast preserves compiled column reads while
+/// `Percentile::add` performs the identical conversion and overflow check.
+fn streaming_ordered_arg<'a>(
+    lower_name: &str,
+    distinct: bool,
+    args: &'a [Expr],
+    order_by: &[OrderByExpr],
+    bindings: &[(Option<String>, String)],
+) -> Option<&'a Expr> {
+    if order_by.len() != 1 || args.is_empty() {
+        return None;
+    }
+    let ob_canon = select::canonical(&order_by[0].expr, bindings);
+    if matches!(lower_name, "percentile_cont" | "percentile_disc") {
+        if distinct || args.len() != 2 {
+            return None;
+        }
+        if select::canonical(&args[0], bindings) == ob_canon {
+            return Some(&args[0]);
+        }
+        if lower_name == "percentile_cont"
+            && let Expr::Cast {
+                expr: inner,
+                data_type,
+                type_name: None,
+                ..
+            } = &args[0]
+            && select::canonical(inner, bindings) == ob_canon
+        {
+            return Some(if *data_type == DataType::Float8 {
+                inner
+            } else {
+                &args[0]
+            });
+        }
+        return None;
+    }
+    if distinct
+        && matches!(lower_name, "string_agg" | "array_agg")
+        && select::canonical(&args[0], bindings) == ob_canon
+    {
+        return Some(&args[0]);
+    }
+    None
+}
+
+/// Like [`make_agg_state`], also configuring streaming `percentile_*` and ordered `DISTINCT`
+/// states (unsorted parallel input, sorted/selected at finalize time).
+fn make_streaming_agg_state(ae: &Expr, env: &RowEnv<'_>) -> AggState {
+    let mut state = make_agg_state(ae, env);
+    if let Expr::Function {
+        name,
+        distinct,
+        order_by,
+        ..
+    } = ae
+        && let Some(ob) = order_by.first()
+    {
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "percentile_cont" | "percentile_disc") {
+            state.set_percentile_streaming(ob.asc);
+            if let Some(fraction) = fraction_argument(ae)
+                && let Ok(val) = eval_expr(fraction, env)
+            {
+                state.set_fraction(val);
+            }
+        } else if *distinct && matches!(lower.as_str(), "string_agg" | "array_agg") {
+            state.set_distinct_order(ob.asc, ob.nulls_first);
+        }
+    }
+    state
 }
 
 /// `DISTINCT`. That of `DISTINCT ON` comes after sorting.

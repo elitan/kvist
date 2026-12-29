@@ -254,7 +254,7 @@ fn eval_agg_filter(filter: &Check, row: &[Value], env: &RowEnv<'_>) -> SqlResult
     super::stream::holds(filter.0.as_ref(), &filter.1, row, env)
 }
 
-/// What the state of an aggregate has allocated. Only `min` and `max` keep a value that may be large.
+/// What the state of an aggregate has allocated.
 fn held_by(state: &AggState, strict: bool) -> SqlResult<usize> {
     match state {
         AggState::Min(Some(v)) | AggState::Max(Some(v)) => match allocated(v) {
@@ -262,6 +262,7 @@ fn held_by(state: &AggState, strict: bool) -> SqlResult<usize> {
             None if !strict => Ok(0),
             None => Err(SqlError::internal("the size of this value is not known")),
         },
+        AggState::Percentile(p) => Ok(p.allocated_bytes()),
         _ => Ok(0),
     }
 }
@@ -2339,7 +2340,7 @@ pub(super) fn streaming_aggregate_of(
             is_avg: is_call(call, "avg"),
         }
     } else {
-        What::Any(make_agg_state(call, env))
+        What::Any(make_streaming_agg_state(call, env))
     };
     Aggregate {
         arg,

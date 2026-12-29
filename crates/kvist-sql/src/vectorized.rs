@@ -940,6 +940,8 @@ pub enum AggState {
         seen: HashSet<HashableValue>,
         values: Vec<Value>,
         inner: Box<AggState>,
+        /// Optional `(asc, nulls_first)` for streaming `agg(DISTINCT x ORDER BY x ...)`.
+        order: Option<(bool, Option<bool>)>,
     },
 }
 
@@ -950,6 +952,7 @@ impl AggState {
                 seen: HashSet::new(),
                 values: Vec::new(),
                 inner: Box::new(Self::new(name, false, delim)?),
+                order: None,
             });
         }
         match name {
@@ -991,6 +994,21 @@ impl AggState {
     pub fn set_fraction(&mut self, fraction: Value) {
         if let Self::Percentile(p) = self {
             p.fraction = fraction;
+        }
+    }
+
+    /// Configure `Percentile` for unsorted streaming input with `asc` direction.
+    pub fn set_percentile_streaming(&mut self, asc: bool) {
+        if let Self::Percentile(p) = self {
+            p.asc = asc;
+            p.sorted = false;
+        }
+    }
+
+    /// Configure `AggState::Distinct` to sort its deduplicated values at finalize time.
+    pub fn set_distinct_order(&mut self, asc: bool, nulls_first: Option<bool>) {
+        if let Self::Distinct { order, .. } = self {
+            *order = Some((asc, nulls_first));
         }
     }
 
@@ -1078,10 +1096,13 @@ impl AggState {
                 seen,
                 values,
                 inner,
+                order,
             } => {
                 if seen.insert(HashableValue::from_value(val)) {
                     values.push(val.clone());
-                    inner.update(val)?;
+                    if order.is_none() {
+                        inner.update(val)?;
+                    }
                 }
             }
             Self::JsonObjectAgg { .. } => {}
@@ -1144,6 +1165,7 @@ impl AggState {
             (Self::Bits { op, value }, Self::Bits { value: Some(n), .. }) => {
                 add_bits(*op, value, n);
             }
+            (Self::Percentile(a), Self::Percentile(b)) => a.merge(b),
             (Self::ArrayAgg(a), Self::ArrayAgg(b)) => a.extend(b),
             (Self::JsonAgg(a), Self::JsonAgg(b)) => a.extend(b),
             (a @ Self::Distinct { .. }, Self::Distinct { values, .. }) => {
@@ -1175,7 +1197,20 @@ impl AggState {
             Self::Sum(total) => total.sum()?,
             Self::Avg(total) => total.avg()?,
             Self::Min(v) | Self::Max(v) => v.unwrap_or(Value::Null),
-            Self::Distinct { inner, .. } => inner.finalize()?,
+            Self::Distinct {
+                mut values,
+                mut inner,
+                order,
+                ..
+            } => {
+                if let Some((asc, nulls_first)) = order {
+                    values.sort_by(|a, b| compare_distinct_order(a, b, asc, nulls_first));
+                    for v in &values {
+                        inner.update(v)?;
+                    }
+                }
+                inner.finalize()?
+            }
             Self::BoolAnd(b) | Self::BoolOr(b) => b.map(Value::Bool).unwrap_or(Value::Null),
             Self::Bits { value, .. } => value.map_or(Value::Null, Value::Int64),
             Self::Percentile(p) => p.finish()?,
@@ -1210,7 +1245,24 @@ impl AggState {
             Self::Sum(total) => total.sum()?,
             Self::Avg(total) => total.avg()?,
             Self::Min(v) | Self::Max(v) => v.clone().unwrap_or(Value::Null),
-            Self::Distinct { inner, .. } => inner.finalize_ref()?,
+            Self::Distinct {
+                values,
+                inner,
+                order,
+                ..
+            } => {
+                if let Some((asc, nulls_first)) = order {
+                    let mut sorted = values.clone();
+                    sorted.sort_by(|a, b| compare_distinct_order(a, b, *asc, *nulls_first));
+                    let mut copy = (**inner).clone();
+                    for v in &sorted {
+                        copy.update(v)?;
+                    }
+                    copy.finalize()?
+                } else {
+                    inner.finalize_ref()?
+                }
+            }
             Self::BoolAnd(b) | Self::BoolOr(b) => b.map(Value::Bool).unwrap_or(Value::Null),
             Self::Bits { value, .. } => value.map_or(Value::Null, Value::Int64),
             Self::Percentile(p) => p.clone().finish()?,
@@ -1285,21 +1337,114 @@ impl Mode {
     }
 }
 
-/// The state of `percentile_cont` and `percentile_disc`. Gets its values in order.
+/// The state of `percentile_cont` and `percentile_disc`.
+///
+/// Fed in sorted order by the general path (`sorted == true`), or unsorted by the streaming path
+/// (`sorted == false`, using O(N) `select_nth_unstable_by` on compact `f64`/`i64` buffers).
 #[derive(Debug, Clone)]
 pub struct Percentile {
     /// Between two values, take one in between.
     is_continuous: bool,
+    /// `true` for `ASC`, `false` for `DESC`. Only used when `sorted == false`.
+    asc: bool,
+    /// `true` when input values arrived already sorted.
+    sorted: bool,
     fraction: Value,
+    floats: Vec<f64>,
+    ints: Vec<i64>,
     values: Vec<Value>,
+    /// Heap bytes owned by `Value::Text`/`Value::Bytea` inside `values`, maintained in O(1).
+    values_heap_bytes: usize,
+}
+
+fn cmp_pg_f64(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+    }
+}
+
+fn compare_distinct_order(
+    a: &Value,
+    b: &Value,
+    asc: bool,
+    nulls_first: Option<bool>,
+) -> std::cmp::Ordering {
+    let nf = nulls_first.unwrap_or(!asc);
+    match (a.is_null(), b.is_null()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => {
+            if nf {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        }
+        (false, true) => {
+            if nf {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }
+        }
+        (false, false) => {
+            let o = a.cmp_sql(b).unwrap_or(std::cmp::Ordering::Equal);
+            if asc { o } else { o.reverse() }
+        }
+    }
 }
 
 impl Percentile {
     fn new(is_continuous: bool) -> Self {
         Self {
             is_continuous,
+            asc: true,
+            sorted: true,
             fraction: Value::Null,
+            floats: Vec::new(),
+            ints: Vec::new(),
             values: Vec::new(),
+            values_heap_bytes: 0,
+        }
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        self.floats.capacity() * std::mem::size_of::<f64>()
+            + self.ints.capacity() * std::mem::size_of::<i64>()
+            + self.values.capacity() * std::mem::size_of::<Value>()
+            + self.values_heap_bytes
+    }
+
+    fn value_heap_bytes(val: &Value) -> usize {
+        match val {
+            Value::Text(s) => s.capacity(),
+            Value::Bytea(b) => b.capacity(),
+            _ => 0,
+        }
+    }
+
+    fn push_value(&mut self, val: Value) {
+        self.values_heap_bytes += Self::value_heap_bytes(&val);
+        self.values.push(val);
+    }
+
+    fn len(&self) -> usize {
+        self.floats.len() + self.ints.len() + self.values.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn promote_to_values(&mut self) {
+        if !self.floats.is_empty() {
+            self.values
+                .extend(self.floats.drain(..).map(Value::Float64));
+        }
+        if !self.ints.is_empty() {
+            self.values.extend(self.ints.drain(..).map(Value::Int64));
         }
     }
 
@@ -1307,22 +1452,126 @@ impl Percentile {
         if val.is_null() {
             return Ok(());
         }
-        self.values.push(match val {
-            Value::Interval(_) => val.clone(),
-            v if self.is_continuous => v.cast_to(&DataType::Float8)?,
-            v => v.clone(),
-        });
+        if self.is_continuous {
+            if self.values.is_empty() {
+                match val {
+                    Value::Int64(n) => {
+                        self.floats.push(*n as f64);
+                        return Ok(());
+                    }
+                    Value::Float64(f) => {
+                        self.floats.push(*f);
+                        return Ok(());
+                    }
+                    Value::Numeric(n) => {
+                        let f = n.to_f64();
+                        if n.is_finite() && (f.is_infinite() || (f == 0.0 && !n.is_zero())) {
+                            return Err(SqlError::out_of_range("double precision"));
+                        }
+                        self.floats.push(f);
+                        return Ok(());
+                    }
+                    Value::Interval(_) => {
+                        self.promote_to_values();
+                        self.push_value(val.clone());
+                        return Ok(());
+                    }
+                    other => match other.cast_to(&DataType::Float8)? {
+                        Value::Float64(f) => {
+                            self.floats.push(f);
+                            return Ok(());
+                        }
+                        v => {
+                            self.promote_to_values();
+                            self.push_value(v);
+                            return Ok(());
+                        }
+                    },
+                }
+            }
+            let v = match val {
+                Value::Interval(_) => val.clone(),
+                v => v.cast_to(&DataType::Float8)?,
+            };
+            self.push_value(v);
+            return Ok(());
+        }
+        if self.values.is_empty()
+            && let Value::Int64(n) = val
+        {
+            self.ints.push(*n);
+            return Ok(());
+        }
+        if !self.ints.is_empty() {
+            self.promote_to_values();
+        }
+        self.push_value(val.clone());
         Ok(())
     }
 
-    fn finish(&self) -> SqlResult<Value> {
-        self.at(&self.fraction)
+    fn merge(&mut self, mut other: Self) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            self.floats = other.floats;
+            self.ints = other.ints;
+            self.values = other.values;
+            self.values_heap_bytes = other.values_heap_bytes;
+            self.sorted = false;
+            return;
+        }
+        self.sorted = false;
+        if !self.values.is_empty() || !other.values.is_empty() {
+            self.promote_to_values();
+            other.promote_to_values();
+            self.values_heap_bytes += other.values_heap_bytes;
+            self.values.extend(other.values);
+        } else if !self.floats.is_empty() || !other.floats.is_empty() {
+            self.floats.extend(other.floats);
+        } else {
+            self.ints.extend(other.ints);
+        }
     }
 
-    fn at(&self, fraction: &Value) -> SqlResult<Value> {
+    fn sort_all(&mut self) {
+        if self.sorted {
+            return;
+        }
+        let asc = self.asc;
+        if !self.floats.is_empty() {
+            self.floats.sort_unstable_by(|a, b| {
+                let o = cmp_pg_f64(*a, *b);
+                if asc { o } else { o.reverse() }
+            });
+        }
+        if !self.ints.is_empty() {
+            if asc {
+                self.ints.sort_unstable();
+            } else {
+                self.ints.sort_unstable_by(|a, b| b.cmp(a));
+            }
+        }
+        if !self.values.is_empty() {
+            self.values.sort_unstable_by(|a, b| {
+                let o = a.cmp_sql(b).unwrap_or(std::cmp::Ordering::Equal);
+                if asc { o } else { o.reverse() }
+            });
+        }
+        self.sorted = true;
+    }
+
+    fn finish(mut self) -> SqlResult<Value> {
+        let fraction = std::mem::replace(&mut self.fraction, Value::Null);
+        self.at(&fraction)
+    }
+
+    fn at(&mut self, fraction: &Value) -> SqlResult<Value> {
         let f = match fraction {
-            Value::Array(_) if self.values.is_empty() => return Ok(Value::Null),
+            Value::Array(_) if self.is_empty() => return Ok(Value::Null),
             Value::Array(items) => {
+                // Multiple fractions: sort once, then index in O(1) each.
+                self.sort_all();
                 let items: SqlResult<Vec<Value>> = items.iter().map(|f| self.at(f)).collect();
                 return Value::array(items?);
             }
@@ -1341,17 +1590,63 @@ impl Percentile {
                 message,
             });
         }
-        let Some(last) = self.values.len().checked_sub(1) else {
+        let len = self.len();
+        let Some(last) = len.checked_sub(1) else {
             return Ok(Value::Null);
         };
+        let asc = self.asc;
         if !self.is_continuous {
-            let row = (f * self.values.len() as f64).ceil() as usize;
-            return Ok(self.values[row.saturating_sub(1).min(last)].clone());
+            let row = (f * len as f64).ceil() as usize;
+            let idx = row.saturating_sub(1).min(last);
+            if !self.ints.is_empty() {
+                let v = if self.sorted {
+                    self.ints[idx]
+                } else {
+                    *self
+                        .ints
+                        .select_nth_unstable_by(idx, |a, b| if asc { a.cmp(b) } else { b.cmp(a) })
+                        .1
+                };
+                return Ok(Value::Int64(v));
+            }
+            if !self.sorted {
+                self.values.select_nth_unstable_by(idx, |a, b| {
+                    let o = a.cmp_sql(b).unwrap_or(std::cmp::Ordering::Equal);
+                    if asc { o } else { o.reverse() }
+                });
+            }
+            return Ok(self.values[idx].clone());
         }
         let place = f * last as f64;
         let low = place.floor() as usize;
         let high = (place.ceil() as usize).min(last);
         let rest = place - low as f64;
+        if !self.floats.is_empty() {
+            let (a, b) = if self.sorted {
+                (self.floats[low], self.floats[high])
+            } else {
+                let cmp = |x: &f64, y: &f64| {
+                    let o = cmp_pg_f64(*x, *y);
+                    if asc { o } else { o.reverse() }
+                };
+                let (_, pivot, right) = self.floats.select_nth_unstable_by(low, cmp);
+                let a = *pivot;
+                let b = if high == low {
+                    a
+                } else {
+                    *right.iter().min_by(|x, y| cmp(*x, *y)).unwrap()
+                };
+                (a, b)
+            };
+            return Ok(Value::Float64(if low == high {
+                a
+            } else {
+                a + rest * (b - a)
+            }));
+        }
+        if !self.sorted {
+            self.sort_all();
+        }
         Ok(match (&self.values[low], &self.values[high]) {
             (v, _) if low == high => v.clone(),
             (Value::Float64(a), Value::Float64(b)) => Value::Float64(a + rest * (b - a)),
