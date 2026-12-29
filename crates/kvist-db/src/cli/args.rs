@@ -62,6 +62,14 @@ Give an AI agent tools for branches and SQL (MCP server on stdin and stdout):
 Check a local data directory without starting the server:
   kvistdb verify [--data-dir <DIR>] [--json]
 
+Manage a high-availability node over HTTP:
+  kvistdb ha status --url <HTTP_URL> [--json]
+                                    Show live HA role, term, LSN watermarks and lease
+  kvistdb ha step-down --url <HTTP_URL> [--token <TOKEN>] [--timeout <SECS>] [--json]
+                                    Hand off the primary role with zero RPO
+  kvistdb ha promote --url <HTTP_URL> [--token <TOKEN>] [--force] [--json]
+                                    Promote a standby node to primary
+
 Options:
   --data-dir <DIR>   Where the data is stored (or set KVIST_DATA_DIR for verify).
                      Default: ./kvistdb-data if it exists, otherwise ~/.kvist/data
@@ -119,13 +127,17 @@ Options:
                      the current git branch, or main outside of a git repository
   --pg-dump          Skip what a dump has and Kvist does not need. This is the default
   --strict           Skip nothing, and fail on everything Kvist does not support
+  --token <TOKEN>    Admin Bearer token for `ha step-down` and `ha promote`,
+                     or set KVIST_ADMIN_TOKEN
+  --timeout <SECS>   How long `ha step-down` waits for catch-up in seconds. Default: 10
+  --force            With `ha promote`, promote immediately without waiting for lease expiry
   --json             Print JSON, for scripts
   -h, --help         Show this help
   -V, --version      Show version
 
-Use a Kvist server instead of a local data directory (branch, import and mcp):
-  --url <URL>        Address of its dashboard, or set KVIST_URL. For `import`, also a
-                     connection string: postgresql://...
+Use a Kvist server instead of a local data directory (branch, import and mcp), or an HA node:
+  --url <URL>        Address of the dashboard (or set KVIST_URL), an HA node HTTP endpoint
+                     for `ha` (or set KVIST_HA_URL), or postgresql://... for `import`
   --api-key <KEY>    Or set KVIST_API_KEY, which keeps the key out of process lists
   --project <SLUG>   Or set KVIST_PROJECT. Default: the project of the key
 There, `reset` and `diff` use the parent of the branch instead of main";
@@ -139,6 +151,8 @@ pub const MAX_BRANCH_BYTES_VAR: &str = "KVIST_MAX_BRANCH_BYTES";
 pub const HTTP_LISTEN_VAR: &str = "KVIST_HTTP_LISTEN";
 /// Bearer token guarding mutating HA admin endpoints (`POST /ha/step-down`, `POST /ha/promote`).
 pub const ADMIN_TOKEN_VAR: &str = "KVIST_ADMIN_TOKEN";
+/// Default HTTP base URL for `kvistdb ha` CLI commands when `--url` is omitted.
+pub const HA_URL_VAR: &str = "KVIST_HA_URL";
 pub const HA_NODE_ID_VAR: &str = "KVIST_HA_NODE_ID";
 pub const HA_CLUSTER_ID_VAR: &str = "KVIST_HA_CLUSTER_ID";
 pub const HA_CONFIG_STORE_VAR: &str = "KVIST_HA_CONFIG_STORE";
@@ -401,6 +415,53 @@ pub enum Command {
         data_dir: PathBuf,
         json: bool,
     },
+    Ha(HaCommand),
+}
+
+pub struct HaCommand {
+    pub url: String,
+    pub json: bool,
+    pub action: HaAction,
+}
+
+impl std::fmt::Debug for HaCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HaCommand")
+            .field("url", &super::without_secrets(&self.url))
+            .field("json", &self.json)
+            .field("action", &self.action)
+            .finish()
+    }
+}
+
+pub enum HaAction {
+    Status,
+    StepDown {
+        token: Option<String>,
+        timeout: Option<Duration>,
+    },
+    Promote {
+        token: Option<String>,
+        force: bool,
+    },
+}
+
+impl std::fmt::Debug for HaAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status => f.write_str("Status"),
+            Self::StepDown { token, timeout } => f
+                .debug_struct("StepDown")
+                .field("has_token", &token.is_some())
+                .field("timeout", timeout)
+                .finish(),
+            Self::Promote { token, force } => f
+                .debug_struct("Promote")
+                .field("has_token", &token.is_some())
+                .field("force", force)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -476,6 +537,19 @@ fn parse_retention(value: &str) -> Result<Option<Duration>, String> {
 pub fn parse_drain_timeout(value: &str) -> Option<Duration> {
     let limit = Duration::try_from_secs_f64(value.trim().parse().ok()?).ok()?;
     // More would be too much for a clock.
+    Some(limit.min(Duration::from_secs(u32::MAX.into())))
+}
+
+/// Positive seconds (including fractions) for `kvistdb ha step-down --timeout`.
+pub fn parse_ha_timeout(value: &str) -> Option<Duration> {
+    let secs: f64 = value.trim().parse().ok()?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    let limit = Duration::try_from_secs_f64(secs).ok()?;
+    if limit.is_zero() {
+        return None;
+    }
     Some(limit.min(Duration::from_secs(u32::MAX.into())))
 }
 
@@ -557,6 +631,8 @@ pub fn parse_args(
     let mut url = None;
     let mut api_key = None;
     let mut project = None;
+    let mut token = None;
+    let mut timeout = None;
     let mut sync_name = None;
     let mut parent = None;
     let mut env_file = None;
@@ -594,7 +670,7 @@ pub fn parse_args(
                 listen = Some(v.parse().map_err(|_| format!("invalid address: {v}"))?);
             }
             "--no-password" | "--ephemeral" | "--json" | "--reset" | "--status" | "--pg-dump"
-            | "--strict" | "--sql" | "--two-way" => {}
+            | "--strict" | "--sql" | "--two-way" | "--force" => {}
             "--env-file" => env_file = Some(PathBuf::from(value_os()?)),
             "--env-var" => {
                 let v = value_str()?;
@@ -683,7 +759,13 @@ pub fn parse_args(
                 let bad = || format!("--samples needs a number up to {MAX_SAMPLES}, not {v}");
                 samples = Some(count.ok_or_else(bad)?);
             }
-            "--url" | "--api-key" | "--project" | "--name" | "--parent" | "--branch" => {
+            "--timeout" => {
+                let limit = parse_ha_timeout(&value_str()?);
+                timeout =
+                    Some(limit.ok_or_else(|| format!("{arg} needs a positive number of seconds"))?);
+            }
+            "--url" | "--api-key" | "--project" | "--token" | "--name" | "--parent"
+            | "--branch" => {
                 let value = value_str()?;
                 // Most likely a variable that is not set.
                 if value.is_empty() {
@@ -692,6 +774,7 @@ pub fn parse_args(
                 match arg {
                     "--url" => url = Some(value),
                     "--api-key" => api_key = Some(value),
+                    "--token" => token = Some(value),
                     "--name" => sync_name = Some(value),
                     "--parent" => parent = Some(value),
                     "--branch" => branch = Some(value),
@@ -742,6 +825,12 @@ pub fn parse_args(
         ],
         ["mcp"] => &["--url", "--api-key", "--project"],
         ["verify"] => &["--json"],
+        ["ha", action, ..] => match action {
+            "status" => &["--url", "--json"],
+            "step-down" => &["--url", "--token", "--timeout", "--json"],
+            "promote" => &["--url", "--token", "--force", "--json"],
+            _ => &[],
+        },
         ["import", _] => &["--branch", "--pg-dump", "--strict"],
         ["branch", action, ..] => match action {
             "create" => &["--from", "--at", "--ttl"],
@@ -766,7 +855,9 @@ pub fn parse_args(
 
     let name = |n: &str| n.to_string();
     let action = match words[..] {
-        [] | ["mcp"] | ["import", _] | ["verify"] => None,
+        [] | ["mcp"] | ["import", _] | ["verify"] | ["ha", "status" | "step-down" | "promote"] => {
+            None
+        }
         ["branch", "create", n] => Some(Action::Create {
             name: name(n),
             from,
@@ -858,9 +949,12 @@ pub fn parse_args(
     if child.is_some() {
         return Err("`--` only works with branch exec and branch reset".into());
     }
+    let allows_data_dir = !matches!(words[..], ["ha", ..]);
     if let Some(flag) = given.iter().find(|g| {
         let g = g.as_str();
-        g != "--data-dir" && !own_options.contains(&g) && !(is_branch && for_branches.contains(&g))
+        !(allows_data_dir && g == "--data-dir")
+            && !own_options.contains(&g)
+            && !(is_branch && for_branches.contains(&g))
     }) {
         let command = match words[..] {
             [] => "when starting the server".to_string(),
@@ -1074,6 +1168,39 @@ pub fn parse_args(
             data_dir,
             json: has("--json"),
         });
+    }
+    if let ["ha", subcommand] = words[..] {
+        let url = match url {
+            Some(u) => u,
+            None => env_text(HA_URL_VAR)?
+                .ok_or_else(|| format!("ha {subcommand} needs --url or {HA_URL_VAR}"))?,
+        };
+        let action = match subcommand {
+            "status" => HaAction::Status,
+            "step-down" => {
+                let token = match token {
+                    Some(t) => Some(t),
+                    None => env_text(ADMIN_TOKEN_VAR)?,
+                };
+                HaAction::StepDown { token, timeout }
+            }
+            "promote" => {
+                let token = match token {
+                    Some(t) => Some(t),
+                    None => env_text(ADMIN_TOKEN_VAR)?,
+                };
+                HaAction::Promote {
+                    token,
+                    force: has("--force"),
+                }
+            }
+            _ => unreachable!("validated above"),
+        };
+        return Ok(Command::Ha(HaCommand {
+            url,
+            json: has("--json"),
+            action,
+        }));
     }
 
     if data_dir.is_some() && url.is_some() {
@@ -1519,5 +1646,155 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad} should be rejected");
         }
+    }
+
+    #[test]
+    fn parses_ha_cli_subcommands_and_rejects_mistakes() {
+        // --help works on `ha` and all its subcommands.
+        for help_cmd in [
+            "ha --help",
+            "ha status --help",
+            "ha step-down -h",
+            "ha promote --help",
+        ] {
+            assert!(matches!(parse(help_cmd), Ok(Command::Help)), "{help_cmd}");
+        }
+
+        // `ha status` with explicit --url and --json.
+        let Ok(Command::Ha(cmd)) = parse("ha status --url http://127.0.0.1:8080 --json") else {
+            panic!("expected Ha status command");
+        };
+        assert_eq!(cmd.url, "http://127.0.0.1:8080");
+        assert!(cmd.json);
+        assert!(matches!(cmd.action, HaAction::Status));
+
+        // `ha status` falls back to KVIST_HA_URL, and CLI --url wins over env.
+        let Ok(Command::Ha(cmd)) = parse_with("ha status", &[(HA_URL_VAR, "http://10.0.0.1:8080")])
+        else {
+            panic!("expected Ha status from KVIST_HA_URL");
+        };
+        assert_eq!(cmd.url, "http://10.0.0.1:8080");
+        assert!(!cmd.json);
+
+        let Ok(Command::Ha(cmd)) = parse_with(
+            "ha status --url http://10.0.0.2:8080",
+            &[(HA_URL_VAR, "http://10.0.0.1:8080")],
+        ) else {
+            panic!("expected Ha status with CLI override");
+        };
+        assert_eq!(cmd.url, "http://10.0.0.2:8080");
+
+        // `ha step-down` with --token, --timeout, --json and secret-safe Debug.
+        let Ok(Command::Ha(cmd)) = parse(
+            "ha step-down --url http://127.0.0.1:8080 --token s3cr3t-step --timeout 12.5 --json",
+        ) else {
+            panic!("expected Ha step-down command");
+        };
+        assert!(cmd.json);
+        assert!(
+            !format!("{cmd:?}").contains("s3cr3t-step"),
+            "Debug must not leak token: {cmd:?}"
+        );
+        assert!(matches!(
+            cmd.action,
+            HaAction::StepDown { token: Some(ref t), timeout: Some(d) }
+                if t == "s3cr3t-step" && d == Duration::from_millis(12_500)
+        ));
+
+        // `ha step-down` falls back to KVIST_ADMIN_TOKEN and KVIST_HA_URL.
+        let Ok(Command::Ha(cmd)) = parse_with(
+            "ha step-down",
+            &[
+                (HA_URL_VAR, "http://127.0.0.1:8080"),
+                (ADMIN_TOKEN_VAR, "env-admin-tok"),
+            ],
+        ) else {
+            panic!("expected Ha step-down from env");
+        };
+        assert!(!format!("{cmd:?}").contains("env-admin-tok"));
+        assert!(matches!(
+            cmd.action,
+            HaAction::StepDown { token: Some(ref t), timeout: None } if t == "env-admin-tok"
+        ));
+
+        // `ha promote` with --force and CLI --token overriding KVIST_ADMIN_TOKEN.
+        let Ok(Command::Ha(cmd)) = parse_with(
+            "ha promote --url http://127.0.0.1:8081 --token cli-tok --force",
+            &[(ADMIN_TOKEN_VAR, "env-tok")],
+        ) else {
+            panic!("expected Ha promote command");
+        };
+        assert!(!cmd.json);
+        assert!(!format!("{cmd:?}").contains("cli-tok"));
+        assert!(matches!(
+            cmd.action,
+            HaAction::Promote { token: Some(ref t), force: true } if t == "cli-tok"
+        ));
+
+        // `ha promote` without --token or env leaves token None (server enforces 401/403).
+        let Ok(Command::Ha(cmd)) = parse("ha promote --url http://127.0.0.1:8081") else {
+            panic!("expected Ha promote without token");
+        };
+        assert!(matches!(
+            cmd.action,
+            HaAction::Promote {
+                token: None,
+                force: false
+            }
+        ));
+
+        // KVIST_URL (dashboard) must NOT silently act as KVIST_HA_URL.
+        assert!(parse_with("ha status", &[("KVIST_URL", "http://127.0.0.1:3000")]).is_err());
+
+        // Invalid invocations, missing --url, unknown flags, wrong subcommand options.
+        for bad in [
+            "ha",
+            "ha bogus",
+            "ha status",
+            "ha step-down",
+            "ha promote",
+            "ha status extra --url http://127.0.0.1:8080",
+            "ha status --url http://127.0.0.1:8080 --token t",
+            "ha status --url http://127.0.0.1:8080 --timeout 5",
+            "ha status --url http://127.0.0.1:8080 --force",
+            "ha status --url http://127.0.0.1:8080 --data-dir /tmp/d",
+            "ha status --url http://127.0.0.1:8080 --api-key k",
+            "ha status --url http://127.0.0.1:8080 --unknown",
+            "ha step-down --url http://127.0.0.1:8080 --force",
+            "ha step-down --url http://127.0.0.1:8080 --timeout 0",
+            "ha step-down --url http://127.0.0.1:8080 --timeout -5",
+            "ha step-down --url http://127.0.0.1:8080 --timeout abc",
+            "ha step-down --url http://127.0.0.1:8080 --timeout NaN",
+            "ha step-down --url http://127.0.0.1:8080 --timeout inf",
+            "ha step-down --url http://127.0.0.1:8080 --token",
+            "ha promote --url http://127.0.0.1:8080 --timeout 5",
+            "ha promote --url http://127.0.0.1:8080 --data-dir /tmp/d",
+            "branch list --force",
+            "branch list --token t",
+            "branch list --timeout 5",
+            "--force",
+            "--token t",
+            "--timeout 5",
+        ] {
+            assert!(parse(bad).is_err(), "{bad} should be rejected");
+        }
+
+        // Empty --token / --url arguments fail cleanly.
+        assert!(
+            parse_args(
+                [
+                    "ha",
+                    "step-down",
+                    "--url",
+                    "http://127.0.0.1:8080",
+                    "--token",
+                    ""
+                ]
+                .into_iter()
+                .map(OsString::from),
+                |_| None,
+            )
+            .is_err()
+        );
     }
 }

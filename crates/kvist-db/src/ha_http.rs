@@ -636,7 +636,8 @@ fn ha_action_error(err: io::Error) -> HttpResponse {
     match err.kind() {
         io::ErrorKind::InvalidInput
         | io::ErrorKind::PermissionDenied
-        | io::ErrorKind::AlreadyExists => HttpResponse::error(409, "Conflict", err.to_string()),
+        | io::ErrorKind::AlreadyExists
+        | io::ErrorKind::WouldBlock => HttpResponse::error(409, "Conflict", err.to_string()),
         _ => HttpResponse::error(503, "Service Unavailable", err.to_string()),
     }
 }
@@ -672,6 +673,16 @@ mod tests {
         assert_eq!(err.status, 401);
         assert!(verify_admin_auth(Some("tok"), Some("Bearer tok")).is_ok());
         assert!(verify_admin_auth(Some("tok"), Some("bearer tok")).is_ok());
+    }
+
+    #[test]
+    fn active_lease_error_maps_to_http_conflict() {
+        let resp = ha_action_error(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "primary lease has not expired (4000 ms remaining)",
+        ));
+        assert_eq!(resp.status, 409);
+        assert_eq!(resp.reason, "Conflict");
     }
 
     #[tokio::test]
