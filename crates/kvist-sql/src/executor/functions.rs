@@ -349,7 +349,9 @@ fn compile(schema: &FunctionSchema) -> SqlResult<Function> {
 
 impl Session {
     pub(super) fn functions(&self) -> SqlResult<Arc<Functions>> {
-        let _as_of = self.suspend_as_of_snap();
+        if self.has_as_of_override() {
+            return self.without_as_of_snap(|| self.functions());
+        }
         // Live queries have to know that they depend on the functions.
         let version = match self.has_catalog_version() && !self.is_tracking_reads() {
             true => Some(match &self.tx {
@@ -2174,8 +2176,12 @@ impl Session {
         reject_set(&function)?;
         match values {
             Some(values) => {
-                let _as_of = self.suspend_as_of_snap();
-                call(Target::Shared(self), &function, values)?.into_value()
+                if self.has_as_of_override() {
+                    self.without_as_of_snap(|| call(Target::Shared(self), &function, values))?
+                        .into_value()
+                } else {
+                    call(Target::Shared(self), &function, values)?.into_value()
+                }
             }
             None => Ok(Value::Null),
         }
@@ -3336,7 +3342,9 @@ impl Session {
 
     /// Run `f` as if no statement was running, and go back to that one.
     fn apart<T>(&self, params: &Params, f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
-        let _as_of = self.suspend_as_of_snap();
+        if self.has_as_of_override() {
+            return self.without_as_of_snap(|| self.apart(params, f));
+        }
         let outer = self.outer_scope.take();
         let types = self.param_types.replace(params.types.clone());
         let subqueries = self.subqueries.take();

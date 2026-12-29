@@ -357,6 +357,13 @@ pub(super) fn may_stream_uniform_as_of_join(from: &[TableFactor], joins: &[Join]
     check(from, joins, &mut expected) && expected.is_some()
 }
 
+/// Boxed payload returned by [`Session::resolve_uniform_as_of`] so recursive query execution
+/// frames only hold an 8-byte `Option<Box<PinnedAsOf>>` on the stack.
+pub(super) struct PinnedAsOf {
+    pub(super) snap: Arc<ReadSnapshot>,
+    pub(super) query: Query,
+}
+
 impl Session {
     pub(super) fn as_of_snap(&self) -> Option<Arc<ReadSnapshot>> {
         self.statement.borrow().as_of_snap.clone()
@@ -413,6 +420,15 @@ impl Session {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(super) fn without_as_of_snap<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _guard = self.suspend_as_of_snap();
+        f()
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(super) fn with_as_of_snap_mut<T>(
         &mut self,
         snap: Arc<ReadSnapshot>,
@@ -427,12 +443,13 @@ impl Session {
     /// If every non-CTE table reference in `query` reads the same historical commit via inline
     /// `AS OF`, resolve that commit once and return `(snapshot, stripped_query)` so callers can
     /// pin it on `StatementState` and reuse existing fast paths.
+    #[inline(never)]
     pub(super) fn resolve_uniform_as_of(
         &self,
         query: &Query,
         outer_ctes: &CteMap,
         include_with: bool,
-    ) -> SqlResult<Option<(Arc<ReadSnapshot>, Query)>> {
+    ) -> SqlResult<Option<Box<PinnedAsOf>>> {
         let mut collector = UniformCollector::new(outer_ctes);
         collector.visit_query(query, include_with);
         if !collector.ok || collector.specs.is_empty() {
@@ -450,6 +467,9 @@ impl Session {
         }
         let mut stripped = query.clone();
         strip_query_as_of(&mut stripped, include_with);
-        Ok(Some((snap, stripped)))
+        Ok(Some(Box::new(PinnedAsOf {
+            snap,
+            query: stripped,
+        })))
     }
 }

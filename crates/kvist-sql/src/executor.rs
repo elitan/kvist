@@ -1228,6 +1228,9 @@ type ColumnsByTable = HashMap<(Option<String>, String), Vec<ColumnInfo>>;
 /// hash-free lookups and minimal `Session` footprint).
 type StatsCache = (u64, Vec<(u32, Option<Arc<TableStats>>)>);
 
+/// Versioned per-session HEAD `table.id -> (schema, name)` map for `with_head_rls`.
+type HeadTableIds = (u64, HashMap<u32, (String, String)>);
+
 /// Stands for the schemas of any pinned commit. The versions of a store start at 1.
 const NO_CATALOG_VERSION: u64 = 0;
 
@@ -1287,7 +1290,7 @@ pub struct Session {
     references_cache: RefCell<Option<(u64, Arc<References>)>>,
     /// Lazily populated HEAD `table.id -> (schema, name)` map keyed by HEAD catalog version,
     /// avoiding repeated full-catalog scans in `with_head_rls` for renamed or dropped tables.
-    head_table_ids: RefCell<(u64, HashMap<u32, (String, String)>)>,
+    head_table_ids: RefCell<HeadTableIds>,
     /// Outer row bindings stack for correlated subqueries & LATERAL joins (`WHERE x.b < t1.b`).
     outer_scope: RefCell<Arc<Vec<OuterRow>>>,
     /// Set while `run_statement` is active; reads outside of it always see the newest commit.
@@ -8483,9 +8486,8 @@ impl Session {
         }
 
         // Uniform inline `AS OF`: resolve the commit once and reuse all pinned-snapshot fast paths.
-        let initial_ctes = self.initial_ctes();
-        if let Some((snap, stripped)) = self.resolve_uniform_as_of(query, &initial_ctes, true)? {
-            return self.with_as_of_snap_mut(snap, |s| s.exec_query(&stripped, params, offer));
+        if let Some(pinned) = self.resolve_uniform_as_of(query, &self.initial_ctes(), true)? {
+            return self.exec_query_pinned(pinned, params, offer);
         }
 
         if !query.with.is_empty() {
@@ -8770,6 +8772,43 @@ impl Session {
         Ok(res)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn exec_query_pinned(
+        &mut self,
+        pinned: Box<as_of::PinnedAsOf>,
+        params: &[Value],
+        offer: Option<&Offer>,
+    ) -> SqlResult<QueryResult> {
+        let as_of::PinnedAsOf { snap, query } = *pinned;
+        self.with_as_of_snap_mut(snap, |s| s.exec_query(&query, params, offer))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_query_with_ctes_pinned(
+        &self,
+        pinned: Box<as_of::PinnedAsOf>,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<QueryResult> {
+        let _guard = self.push_as_of_snap(pinned.snap);
+        self.exec_query_with_ctes(&pinned.query, params, ctes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_query_body_pinned(
+        &self,
+        pinned: Box<as_of::PinnedAsOf>,
+        params: &[Value],
+        ctes: &CteMap,
+        offer: Option<&Offer>,
+    ) -> SqlResult<QueryResult> {
+        let _guard = self.push_as_of_snap(pinned.snap);
+        self.exec_query_body(&pinned.query, params, ctes, offer)
+    }
+
     /// Run a query inside another one, or one from a view, with the `WITH` queries in scope.
     fn exec_query_with_ctes(
         &self,
@@ -8777,9 +8816,8 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
-        if let Some((snap, stripped)) = self.resolve_uniform_as_of(query, ctes, true)? {
-            let _guard = self.push_as_of_snap(snap);
-            return self.exec_query_with_ctes(&stripped, params, ctes);
+        if let Some(pinned) = self.resolve_uniform_as_of(query, ctes, true)? {
+            return self.exec_query_with_ctes_pinned(pinned, params, ctes);
         }
         if query.with.is_empty() {
             return self.exec_query_body(query, params, ctes, None);
@@ -8841,9 +8879,8 @@ impl Session {
         offer: Option<&Offer>,
     ) -> SqlResult<QueryResult> {
         self.interrupt.check()?;
-        if let Some((snap, stripped)) = self.resolve_uniform_as_of(query, ctes, false)? {
-            let _guard = self.push_as_of_snap(snap);
-            return self.exec_query_body(&stripped, params, ctes, offer);
+        if let Some(pinned) = self.resolve_uniform_as_of(query, ctes, false)? {
+            return self.exec_query_body_pinned(pinned, params, ctes, offer);
         }
         if let Some((query, calls)) = functions::take_late_calls(query) {
             let result = self.exec_query_body(&query, params, ctes, None)?;
@@ -15853,10 +15890,11 @@ impl Session {
             Statement::Query(q) => {
                 let empty_ctes = CteMap::new();
                 let as_of_pinned = self.resolve_uniform_as_of(q, &empty_ctes, true)?;
-                let (_as_of_guard, q) = match &as_of_pinned {
-                    Some((snap, stripped)) => {
-                        (Some(self.push_as_of_snap(Arc::clone(snap))), stripped)
-                    }
+                let (_as_of_guard, q) = match as_of_pinned.as_deref() {
+                    Some(pinned) => (
+                        Some(self.push_as_of_snap(Arc::clone(&pinned.snap))),
+                        &pinned.query,
+                    ),
                     None => (None, q),
                 };
                 let changed = self.with_in_place(q, params, &empty_ctes)?;
