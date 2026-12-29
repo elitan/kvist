@@ -1530,8 +1530,18 @@ impl Session {
         let mut args = Vec::new();
         for arg in function.args.iter().flatten() {
             let mut ty = arg.ty.clone();
-            let is_internal =
-                |n: &String| ["cstring", "internal", "anyarray", "anyenum"].contains(&n.as_str());
+            let is_internal = |n: &String| {
+                [
+                    "cstring",
+                    "internal",
+                    "any",
+                    "anyarray",
+                    "anyelement",
+                    "anynonarray",
+                    "anyenum",
+                ]
+                .contains(&n.as_str())
+            };
             if !ty.name.as_ref().is_some_and(is_internal) {
                 self.resolve_function_type(&mut ty)?;
             }
@@ -1540,9 +1550,13 @@ impl Session {
         let found = self.all_named(function.schema.as_deref(), &function.name)?;
         let is_wanted = |f: &&Named| {
             let own = f.args.split(',').filter(|a| !a.is_empty());
-            // The parser takes the type `oid` of an argument for `integer`.
-            own.map(|a| if a == "oid" { "integer" } else { a })
-                .eq(args.iter().map(String::as_str))
+            // The parser takes the type `oid` of an argument for `integer`, and unquotes `"any"`.
+            own.map(|a| match a {
+                "oid" => "integer",
+                "\"any\"" => "any",
+                other => other,
+            })
+            .eq(args.iter().map(String::as_str))
         };
         let function = found.iter().find(is_wanted);
         function.map(|f| f.oid).ok_or_else(undefined)
