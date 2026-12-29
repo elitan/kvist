@@ -362,7 +362,7 @@ fn only_some_queries_are_grouped_here() {
             format!("SELECT string_agg(big.t, ',') IS NULL FROM big JOIN mid {on}"),
         ),
         (
-            false,
+            true,
             format!(
                 "SELECT mid.t, rank() OVER (ORDER BY count(*)) FROM big JOIN mid {on} GROUP BY 1"
             ),
