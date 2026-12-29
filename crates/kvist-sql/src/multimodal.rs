@@ -1582,7 +1582,7 @@ mod tests {
             let mut raw = vec![0xAAu8; 3 + dim * 4];
             for offset in 0..4 {
                 let slice = &mut raw[offset..offset + dim * 4];
-                for (dst, &v) in slice.chunks_exact_mut(4).zip(&b) {
+                for (dst, &v) in slice.as_chunks_mut::<4>().0.iter_mut().zip(&b) {
                     dst.copy_from_slice(&v.to_le_bytes());
                 }
                 for metric in [
