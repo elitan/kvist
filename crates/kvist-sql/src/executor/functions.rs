@@ -349,6 +349,7 @@ fn compile(schema: &FunctionSchema) -> SqlResult<Function> {
 
 impl Session {
     pub(super) fn functions(&self) -> SqlResult<Arc<Functions>> {
+        let _as_of = self.suspend_as_of_snap();
         // Live queries have to know that they depend on the functions.
         let version = match self.has_catalog_version() && !self.is_tracking_reads() {
             true => Some(match &self.tx {
@@ -2172,7 +2173,10 @@ impl Session {
         let (function, values) = self.bind_call_in(name, function_id, args, env, ctes)?;
         reject_set(&function)?;
         match values {
-            Some(values) => call(Target::Shared(self), &function, values)?.into_value(),
+            Some(values) => {
+                let _as_of = self.suspend_as_of_snap();
+                call(Target::Shared(self), &function, values)?.into_value()
+            }
             None => Ok(Value::Null),
         }
     }
@@ -3332,6 +3336,7 @@ impl Session {
 
     /// Run `f` as if no statement was running, and go back to that one.
     fn apart<T>(&self, params: &Params, f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
+        let _as_of = self.suspend_as_of_snap();
         let outer = self.outer_scope.take();
         let types = self.param_types.replace(params.types.clone());
         let subqueries = self.subqueries.take();
@@ -3557,6 +3562,7 @@ impl Session {
             domain_check_depth: Cell::new(self.domain_check_depth.get()),
             directory: self.directory.clone(),
             references_cache: self.references_cache.clone(),
+            head_table_ids: self.head_table_ids.clone(),
             outer_scope: RefCell::default(),
             in_statement: true,
             statement: RefCell::default(),

@@ -1,0 +1,496 @@
+//! Correctness tests for inline `AS OF` fast paths:
+//! streaming aggregates, index-only counts, streaming joins, mixed now/then queries,
+//! schema changes, RLS policies (including subquery policies), subqueries/CTEs/views/UNION,
+//! uncommitted transaction rows, prepared statements, relative times, statistics/caches,
+//! pruned history errors, FOR UPDATE, and writes reading `AS OF`.
+
+mod common;
+
+use common::{code, rows, run, sess, store};
+use kvist_sql::{Value, parse_one};
+
+fn pause() {
+    std::thread::sleep(std::time::Duration::from_millis(20));
+}
+
+#[test]
+fn inline_as_of_uses_index_only_count_and_streaming_paths() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE orgs (id INT PRIMARY KEY, name TEXT NOT NULL);
+         INSERT INTO orgs SELECT i, 'org' || i FROM generate_series(1, 50) i;
+         CREATE TABLE events (id INT PRIMARY KEY, org_id INT NOT NULL, val INT NOT NULL, label TEXT);
+         CREATE INDEX idx_events_org ON events (org_id);
+         INSERT INTO events
+         SELECT i, (i % 50) + 1, i * 10, CASE WHEN i % 5 = 0 THEN NULL ELSE 'v' || (i % 7) END
+         FROM generate_series(1, 3000) i;",
+    );
+    let c1 = rows(&mut s, "SELECT kvist_current_commit()");
+    pause();
+    let t1 = rows(&mut s, "SELECT now()");
+    pause();
+
+    // Mutate after t1 so historical and current results differ.
+    run(
+        &mut s,
+        "INSERT INTO events SELECT i, 5, i * 100, 'new' FROM generate_series(3001, 3500) i;
+         DELETE FROM events WHERE id <= 100;
+         UPDATE orgs SET name = 'renamed' WHERE id = 5;",
+    );
+
+    // EXPLAIN must choose IndexOnlyCount for inline AS OF just like kvist.as_of_commit.
+    let plan_inline = rows(
+        &mut s,
+        &format!("EXPLAIN SELECT count(*) FROM events AS OF '{t1}' WHERE org_id = 5"),
+    );
+    assert!(
+        plan_inline.contains("IndexOnlyCount"),
+        "expected IndexOnlyCount for inline AS OF, got:\n{plan_inline}"
+    );
+
+    // Compare inline AS OF against SET kvist.as_of_commit across streaming agg, index-only count,
+    // min/max, GROUP BY, DISTINCT ON, window+LIMIT, joins, CTEs, subqueries, UNION.
+    let queries = [
+        "SELECT count(*), sum(val), count(label), min(id), max(id) FROM events",
+        "SELECT count(*) FROM events WHERE org_id = 5",
+        "SELECT org_id, count(*), sum(val) FROM events GROUP BY org_id ORDER BY org_id LIMIT 5",
+        "SELECT DISTINCT ON (org_id) org_id, id, val FROM events ORDER BY org_id, id LIMIT 5",
+        "SELECT id, count(*) OVER () FROM events ORDER BY id DESC LIMIT 4",
+        "SELECT id, row_number() OVER (ORDER BY id) FROM events ORDER BY id LIMIT 4",
+        "SELECT e.id, o.name FROM events e JOIN orgs o ON o.id = e.org_id WHERE e.org_id = 5 ORDER BY e.id LIMIT 5",
+        "SELECT o.id, count(*), sum(e.val) FROM events e JOIN orgs o ON o.id = e.org_id WHERE o.id <= 5 GROUP BY o.id ORDER BY o.id",
+        "WITH c AS (SELECT id, org_id, val FROM events WHERE org_id = 5) SELECT count(*), sum(val) FROM c",
+        "SELECT count(*) FROM events WHERE org_id IN (SELECT id FROM orgs WHERE id <= 5)",
+        "SELECT count(*) FROM events WHERE org_id = 5 UNION ALL SELECT count(*) FROM events WHERE org_id = 6",
+    ];
+
+    for q in queries {
+        run(&mut s, &format!("SET kvist.as_of_commit = {c1}"));
+        let want = rows(&mut s, q);
+        run(&mut s, "SET kvist.as_of_commit = 'latest'");
+
+        let q_inline = q
+            .replace("FROM events", &format!("FROM events AS OF '{t1}'"))
+            .replace("JOIN orgs", &format!("JOIN orgs AS OF '{t1}'"))
+            .replace("FROM orgs", &format!("FROM orgs AS OF '{t1}'"));
+        let got = rows(&mut s, &q_inline);
+        assert_eq!(got, want, "mismatch on {q_inline}");
+    }
+
+    // Streaming join via execute_in_parts with uniform AS OF.
+    let stream_sql = format!(
+        "SELECT e.id, o.name FROM events AS OF '{t1}' e JOIN orgs AS OF '{t1}' o ON o.id = e.org_id ORDER BY e.id"
+    );
+    let stmt = parse_one(&stream_sql).unwrap();
+    assert!(s.can_stream(&stmt));
+    let (first, rest) = s
+        .execute_in_parts(&stmt, &[], Vec::new(), |_| Ok(()))
+        .unwrap();
+    let mut streamed = first.rows.len();
+    if let Some((mut stream, _wait)) = rest {
+        loop {
+            let chunk = s.next_rows(&mut stream).unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            streamed += chunk.len();
+        }
+    }
+    assert_eq!(streamed, 3000);
+}
+
+#[test]
+fn mixed_as_of_different_times_and_cte_shadowing() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE items (id INT PRIMARY KEY, val INT NOT NULL);
+         INSERT INTO items SELECT i, i FROM generate_series(1, 500) i;",
+    );
+    pause();
+    let t1 = rows(&mut s, "SELECT now()");
+    pause();
+    run(&mut s, "UPDATE items SET val = val + 10 WHERE id <= 50;");
+    pause();
+    let t2 = rows(&mut s, "SELECT now()");
+    pause();
+    run(&mut s, "UPDATE items SET val = val + 100 WHERE id <= 20;");
+
+    // Join now with then ("what changed" query).
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM items n JOIN items AS OF '{t1}' o ON n.id = o.id WHERE n.val <> o.val"
+            )
+        ),
+        "50"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT n.id, o.val, n.val FROM items n JOIN items AS OF '{t1}' o ON n.id = o.id WHERE n.val <> o.val ORDER BY n.id LIMIT 3"
+            )
+        ),
+        "1|1|111\n2|2|112\n3|3|113"
+    );
+
+    // Join two different AS OF timestamps.
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM items AS OF '{t2}' a JOIN items AS OF '{t1}' b ON a.id = b.id WHERE a.val <> b.val"
+            )
+        ),
+        "50"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT a.val, b.val FROM items AS OF '{t2}' a JOIN items AS OF '{t1}' b ON a.id = b.id WHERE a.id = 1"
+            )
+        ),
+        "11|1"
+    );
+
+    // Mixed UNION: now + then.
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT sum(val) FROM items WHERE id = 1 UNION ALL SELECT sum(val) FROM items AS OF '{t1}' WHERE id = 1"
+            )
+        ),
+        "111\n1"
+    );
+
+    // CTE shadowing a real table: `FROM items AS OF t1` MUST bypass CTE `items` and read the real table!
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "WITH items AS (SELECT 999 AS id, 999 AS val)
+                 SELECT count(*), min(val) FROM items AS OF '{t1}'"
+            )
+        ),
+        "500|1"
+    );
+}
+
+#[test]
+fn schema_changes_dropped_tables_and_future_indexes() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE s_tbl (id INT PRIMARY KEY, keep_col INT NOT NULL, old_col TEXT NOT NULL, num INT NOT NULL);
+         CREATE INDEX idx_old ON s_tbl (old_col);
+         INSERT INTO s_tbl SELECT i, i % 10, 'g' || (i % 5), i FROM generate_series(1, 500) i;",
+    );
+    pause();
+    let t1 = rows(&mut s, "SELECT now()");
+    pause();
+
+    // Drop old column & index, add new index and column, widen type.
+    run(
+        &mut s,
+        "DROP INDEX idx_old;
+         ALTER TABLE s_tbl DROP COLUMN old_col;
+         ALTER TABLE s_tbl ADD COLUMN added_col INT DEFAULT 42;
+         CREATE INDEX idx_keep_future ON s_tbl (keep_col);
+         INSERT INTO s_tbl (id, keep_col, num) VALUES (501, 1, 9999);",
+    );
+
+    // Historical query sees old_col, uses historical idx_old, and must NOT use idx_keep_future!
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT count(*), sum(num) FROM s_tbl AS OF '{t1}' WHERE old_col = 'g1'")
+        ),
+        "100|24850"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT count(*) FROM s_tbl AS OF '{t1}' WHERE keep_col = 1")
+        ),
+        "50"
+    );
+    let plan = rows(
+        &mut s,
+        &format!("EXPLAIN SELECT count(*) FROM s_tbl AS OF '{t1}' WHERE keep_col = 1"),
+    );
+    assert!(
+        !plan.contains("idx_keep_future"),
+        "historical plan must not use an index created after AS OF:\n{plan}"
+    );
+    // Column that did not exist at t1 must error with 42703.
+    assert_eq!(
+        code(
+            &mut s,
+            &format!("SELECT count(added_col) FROM s_tbl AS OF '{t1}'")
+        ),
+        "42703"
+    );
+
+    // Drop the table completely; AS OF before the drop still works on fast paths!
+    run(&mut s, "DROP TABLE s_tbl;");
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT count(*), sum(num) FROM s_tbl AS OF '{t1}'")
+        ),
+        "500|125250"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT count(*) FROM s_tbl AS OF '{t1}' WHERE old_col = 'g2'")
+        ),
+        "100"
+    );
+}
+
+#[test]
+fn uncommitted_tx_rows_never_visible_to_as_of_and_writes_with_as_of_work() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE tx_src (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL);
+         CREATE INDEX idx_tx_src_grp ON tx_src (grp);
+         INSERT INTO tx_src SELECT i, i % 5, i FROM generate_series(1, 500) i;
+         CREATE TABLE tx_dst (id INT PRIMARY KEY, val INT NOT NULL);",
+    );
+    pause();
+    let before = rows(&mut s, "SELECT now()");
+    pause();
+
+    run(
+        &mut s,
+        "BEGIN;
+         INSERT INTO tx_src VALUES (501, 1, 100000), (502, 1, 200000);
+         UPDATE tx_src SET val = val + 9999 WHERE id <= 10;
+         DELETE FROM tx_src WHERE id BETWEEN 20 AND 30;",
+    );
+    // Current tx sees uncommitted mutations:
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM tx_src"), "491");
+
+    // Inline AS OF inside the same tx MUST NOT see uncommitted inserts/updates/deletes!
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT count(*), sum(val) FROM tx_src AS OF '{before}'")
+        ),
+        "500|125250"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT count(*) FROM tx_src AS OF '{before}' WHERE grp = 1")
+        ),
+        "100"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT min(id), max(id) FROM tx_src AS OF '{before}'")
+        ),
+        "1|500"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT id, count(*) OVER () FROM tx_src AS OF '{before}' ORDER BY id DESC LIMIT 2"
+            )
+        ),
+        "500|500\n499|500"
+    );
+    run(&mut s, "ROLLBACK;");
+
+    // Writes reading from AS OF must work (writing to HEAD while reading historical commit).
+    run(&mut s, "UPDATE tx_src SET val = 0 WHERE id <= 10;");
+    run(
+        &mut s,
+        &format!("INSERT INTO tx_dst SELECT id, val FROM tx_src AS OF '{before}' WHERE id <= 5"),
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT count(*), sum(val) FROM tx_dst"),
+        "5|15"
+    );
+
+    // DML CTE writing HEAD + main SELECT reading AS OF.
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "WITH ins AS (INSERT INTO tx_dst VALUES (100, 100) RETURNING id)
+                 SELECT count(*) FROM tx_src AS OF '{before}' WHERE grp = 1"
+            )
+        ),
+        "100"
+    );
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM tx_dst"), "6");
+
+    // FOR UPDATE with AS OF must keep returning 0A000 (not 25006).
+    assert_eq!(
+        code(
+            &mut s,
+            &format!("SELECT id FROM tx_src AS OF '{before}' WHERE id = 1 FOR UPDATE")
+        ),
+        "0A000"
+    );
+}
+
+#[test]
+fn rls_subquery_policy_and_user_function_read_today_not_historical() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE acl (owner TEXT PRIMARY KEY, allowed BOOLEAN NOT NULL);
+         INSERT INTO acl VALUES ('alice', true), ('bob', true);
+         CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT NOT NULL, val INT NOT NULL);
+         INSERT INTO docs VALUES (1, 'alice', 10), (2, 'bob', 20);
+         CREATE TABLE meta (k TEXT PRIMARY KEY, v INT NOT NULL);
+         INSERT INTO meta VALUES ('ver', 1);
+         CREATE FUNCTION current_meta_ver() RETURNS INT LANGUAGE sql AS $$ SELECT v FROM meta WHERE k = 'ver' $$;",
+    );
+    pause();
+    let before = rows(&mut s, "SELECT now()");
+    pause();
+
+    // Today: revoke bob in acl, enable RLS using subquery on acl, and bump meta.ver to 2.
+    run(
+        &mut s,
+        "UPDATE acl SET allowed = false WHERE owner = 'bob';
+         UPDATE meta SET v = 2 WHERE k = 'ver';
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_acl ON docs FOR SELECT TO reader
+             USING (EXISTS (SELECT 1 FROM acl WHERE acl.owner = docs.owner AND acl.allowed));",
+    );
+
+    // Subquery RLS policy MUST evaluate against TODAY's `acl` (bob revoked -> only alice visible).
+    run(&mut s, "BEGIN; SET LOCAL ROLE reader;");
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT count(*), sum(val) FROM docs AS OF '{before}'")
+        ),
+        "1|10"
+    );
+    run(&mut s, "COMMIT;");
+
+    // User-defined function called in an inline AS OF query sees TODAY's `meta` (v = 2),
+    // while `docs AS OF before` sees historical docs.
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT count(*), current_meta_ver() FROM docs AS OF '{before}'")
+        ),
+        "2|2"
+    );
+
+    // `now()` in an inline AS OF query stays at current time (unlike `SET kvist.as_of_commit`).
+    let now_inline = rows(
+        &mut s,
+        &format!("SELECT now() > '{before}'::timestamptz FROM docs AS OF '{before}' LIMIT 1"),
+    );
+    assert_eq!(now_inline, "t");
+}
+
+#[test]
+fn caches_stats_prepared_relative_times_and_pruned_history() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE c_tbl (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL);
+         CREATE INDEX idx_c_tbl_grp ON c_tbl (grp);
+         INSERT INTO c_tbl SELECT i, i % 4, i FROM generate_series(1, 200) i;
+         ANALYZE c_tbl;",
+    );
+    pause();
+    let t1 = rows(&mut s, "SELECT now()");
+    pause();
+
+    // Add 800 more rows and re-ANALYZE so today's stats/reltuples say 1000 rows, not 200.
+    run(
+        &mut s,
+        "INSERT INTO c_tbl SELECT i, i % 4, i FROM generate_series(201, 1000) i;
+         ANALYZE c_tbl;",
+    );
+
+    // Warm today's schema_cache & stats_cache first.
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM c_tbl"), "1000");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT reltuples FROM pg_class WHERE relname = 'c_tbl'"
+        ),
+        "1000"
+    );
+
+    // AS OF must never use today's stats/reltuples/caches!
+    assert_eq!(
+        rows(&mut s, &format!("SELECT count(*) FROM c_tbl AS OF '{t1}'")),
+        "200"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT reltuples FROM pg_class AS OF '{t1}' WHERE relname = 'c_tbl'")
+        ),
+        "200"
+    );
+    // Today still sees 1000 (caches not polluted by AS OF).
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM c_tbl"), "1000");
+
+    // Prepared statement with AS OF literal + $1 parameter (and verify AS OF $1 syntax error unchanged).
+    assert!(parse_one("SELECT count(*) FROM c_tbl AS OF $1").is_err());
+    let prep_as_of = parse_one(&format!(
+        "SELECT count(*), sum(val) FROM c_tbl AS OF '{t1}' WHERE grp = $1"
+    ))
+    .unwrap();
+    let prep_now = parse_one("SELECT count(*), sum(val) FROM c_tbl WHERE grp = $1").unwrap();
+    let r_old = s.execute_stmt(&prep_as_of, &[Value::Int64(1)]).unwrap();
+    let r_now = s.execute_stmt(&prep_now, &[Value::Int64(1)]).unwrap();
+    assert_eq!(r_old.rows[0][0], Value::Int64(50));
+    assert_eq!(r_now.rows[0][0], Value::Int64(250));
+
+    // Relative time evaluated once per statement: self-join with identical relative time must match 1-to-1.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM c_tbl AS OF '-1ms' a JOIN c_tbl AS OF '-1ms' b ON a.id = b.id"
+        ),
+        "1000"
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM c_tbl AS OF '-0s'"),
+        "1000"
+    );
+
+    // Pruned / vacuumed history returns the exact same error as before.
+    st.set_history_policy(kvist_store::HistoryPolicy::Window(
+        std::time::Duration::from_millis(5),
+    ));
+    pause();
+    run(&mut s, "INSERT INTO c_tbl VALUES (1001, 0, 0);");
+    pause();
+    st.vacuum().unwrap();
+    let err = s
+        .execute_sql(&format!("SELECT count(*) FROM c_tbl AS OF '{t1}'"))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("pruned") || err.to_string().contains("history"),
+        "expected history pruned error, got: {err}"
+    );
+}

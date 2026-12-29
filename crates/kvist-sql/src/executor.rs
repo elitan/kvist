@@ -93,6 +93,7 @@ mod anti_join;
 #[cfg(test)]
 mod anti_join_tests;
 mod any_of;
+mod as_of;
 #[cfg(test)]
 mod catalog_filter_tests;
 mod catalog_tables;
@@ -1189,6 +1190,13 @@ impl KvView for BaseView<'_> {
 #[derive(Default)]
 struct StatementState {
     snapshot: Option<(Arc<ReadSnapshot>, u64)>,
+    /// Scoped historical snapshot for a uniform inline `AS OF` query. While `Some`, reads
+    /// inside this query see this commit without altering `kvist.as_of_commit` or `now()`.
+    as_of_snap: Option<Arc<ReadSnapshot>>,
+    /// Wall-clock timestamp (ms) captured once per statement for relative `AS OF` durations.
+    as_of_now_ms: Option<u64>,
+    /// Per-statement cache of HEAD table RLS lookups keyed by historical `table.id`.
+    head_rls_cache: HashMap<u32, Option<TableSchema>>,
     /// Catalog version of a cached schema used before `snapshot` was taken.
     cat_ver: Option<u64>,
     /// What the statement replaced in the overlay of the open transaction, in this order.
@@ -1277,6 +1285,9 @@ pub struct Session {
     directory: RefCell<Option<(u64, Arc<Directory>)>>,
     /// Which tables reference which in a `catalog_version`.
     references_cache: RefCell<Option<(u64, Arc<References>)>>,
+    /// Lazily populated HEAD `table.id -> (schema, name)` map keyed by HEAD catalog version,
+    /// avoiding repeated full-catalog scans in `with_head_rls` for renamed or dropped tables.
+    head_table_ids: RefCell<(u64, HashMap<u32, (String, String)>)>,
     /// Outer row bindings stack for correlated subqueries & LATERAL joins (`WHERE x.b < t1.b`).
     outer_scope: RefCell<Arc<Vec<OuterRow>>>,
     /// Set while `run_statement` is active; reads outside of it always see the newest commit.
@@ -1925,6 +1936,7 @@ impl Session {
             virtual_columns: RefCell::default(),
             directory: RefCell::default(),
             references_cache: RefCell::new(None),
+            head_table_ids: RefCell::new((NO_CATALOG_VERSION, HashMap::new())),
             store,
             branch,
             branch_arc,
@@ -2840,6 +2852,7 @@ impl Session {
     fn find_head_table_for_rls(
         &self,
         head_view: &dyn KvView,
+        head_ver: u64,
         tbl: &TableSchema,
     ) -> SqlResult<Option<TableSchema>> {
         let name_key =
@@ -2866,17 +2879,47 @@ impl Session {
                 }
             }
         }
-        for head in list_tables(head_view)? {
-            if head.id == tbl.id {
-                let key =
-                    self.scope_physical_key(&table_catalog_key_in_schema(&head.schema, &head.name));
-                let deleted = self
-                    .tx
-                    .as_ref()
-                    .is_some_and(|tx| matches!(tx.overlay.lookup(&key), OverlayLookup::Deleted));
-                if !deleted {
-                    return Ok(Some(head));
+        let target = {
+            let cached = {
+                let ids = self.head_table_ids.borrow();
+                (ids.0 == head_ver).then(|| ids.1.get(&tbl.id).cloned())
+            };
+            match cached {
+                Some(entry) => entry,
+                None => {
+                    #[derive(serde::Deserialize)]
+                    struct TableIdName {
+                        id: u32,
+                        #[serde(default)]
+                        schema: String,
+                        name: String,
+                    }
+                    let mut map = HashMap::new();
+                    for (_, raw) in head_view.kv_scan_prefix(PREFIX_CAT_TABLE)? {
+                        let meta: TableIdName = from_json(&raw)?;
+                        let schema = if meta.schema.is_empty() {
+                            "public".to_string()
+                        } else {
+                            meta.schema
+                        };
+                        map.insert(meta.id, (schema, meta.name));
+                    }
+                    let found = map.get(&tbl.id).cloned();
+                    if head_ver != NO_CATALOG_VERSION && !kvist_store::offload_triggered() {
+                        *self.head_table_ids.borrow_mut() = (head_ver, map);
+                    }
+                    found
                 }
+            }
+        };
+        if let Some((schema, name)) = target {
+            let key = self.scope_physical_key(&table_catalog_key_in_schema(&schema, &name));
+            let deleted = self
+                .tx
+                .as_ref()
+                .is_some_and(|tx| matches!(tx.overlay.lookup(&key), OverlayLookup::Deleted));
+            if !deleted && let Some(head) = load_table_in_schema(head_view, &schema, &name)? {
+                return Ok(Some(head));
             }
         }
         Ok(by_name)
@@ -2886,12 +2929,27 @@ impl Session {
     /// time-travel reads (`kvist.as_of_commit` or inline `AS OF`) cannot bypass RLS enabled,
     /// forced, or tightened after the historical snapshot.
     pub(super) fn with_head_rls(&self, tbl: Arc<TableSchema>) -> SqlResult<Arc<TableSchema>> {
-        let head_snap = self.store.read_branch(&self.branch)?;
-        let head_view = DbScopedView {
-            inner: &head_snap,
-            prefix: &self.db_prefix,
+        let use_cache = self.in_statement && !self.has_staged_ddl();
+        let head_tbl = if use_cache
+            && let Some(cached) = self.statement.borrow().head_rls_cache.get(&tbl.id)
+        {
+            cached.clone()
+        } else {
+            let (head_snap, head_ver) = self.store.read_branch_versioned(&self.branch)?;
+            let head_view = DbScopedView {
+                inner: &head_snap,
+                prefix: &self.db_prefix,
+            };
+            let found = self.find_head_table_for_rls(&head_view, head_ver, &tbl)?;
+            if use_cache && !kvist_store::offload_triggered() {
+                self.statement
+                    .borrow_mut()
+                    .head_rls_cache
+                    .insert(tbl.id, found.clone());
+            }
+            found
         };
-        if let Some(mut head_tbl) = self.find_head_table_for_rls(&head_view, &tbl)?
+        if let Some(mut head_tbl) = head_tbl
             && head_tbl.row_security_enabled
         {
             if !head_tbl.name.eq_ignore_ascii_case(&tbl.name)
@@ -2923,7 +2981,7 @@ impl Session {
     /// cached: they are historical, or this transaction has changed them.
     fn has_catalog_version(&self) -> bool {
         let historical = (self.tx.as_ref()).is_some_and(|tx| tx.cat_ver == NO_CATALOG_VERSION);
-        !historical && !self.is_as_of_pinned() && !self.has_staged_ddl()
+        !historical && !self.is_historical_read() && !self.has_staged_ddl()
     }
 
     fn lookup_table_cached(
@@ -2942,7 +3000,7 @@ impl Session {
         if !self.has_catalog_version() {
             let found = self.with_view(load)?;
             return match found {
-                Some(tbl) if self.is_as_of_pinned() => Ok(Some(self.with_head_rls(tbl)?)),
+                Some(tbl) if self.is_historical_read() => Ok(Some(self.with_head_rls(tbl)?)),
                 other => Ok(other),
             };
         }
@@ -3002,7 +3060,7 @@ impl Session {
     ///   immediately reflected without polluting the committed versioned cache.
     /// - Bypasses the cache for historical / `as_of_commit` snapshots.
     pub fn load_table_stats_cached(&self, table_id: u32) -> SqlResult<Option<Arc<TableStats>>> {
-        if self.tx.is_none() && !self.is_as_of_pinned() {
+        if self.tx.is_none() && !self.is_historical_read() {
             let (ver, needs_pin) = {
                 let st = self.statement.borrow();
                 if let Some((_, v)) = st.snapshot {
@@ -3041,7 +3099,7 @@ impl Session {
         params: &[Value],
     ) -> bool {
         if self.tx.is_some()
-            || self.is_as_of_pinned()
+            || self.is_historical_read()
             || s0.is_some()
             || s1.is_some()
             || n0.bytes().any(|b| b.is_ascii_uppercase())
@@ -3219,6 +3277,10 @@ impl Session {
 
     #[inline(never)]
     fn load_table_stats_cached_slow(&self, table_id: u32) -> SqlResult<Option<Arc<TableStats>>> {
+        if self.has_as_of_override() {
+            let base = self.base_view()?;
+            return Ok(crate::stats::load_table_stats(&base, table_id)?.map(Arc::new));
+        }
         if let Some(tx) = &self.tx {
             let before = self.overlay_before();
             let overlay = before.as_deref().unwrap_or(&tx.overlay);
@@ -5361,6 +5423,9 @@ impl Session {
     }
 
     fn current_view_snapshot(&self) -> SqlResult<Option<Arc<ReadSnapshot>>> {
+        if let Some(snap) = self.as_of_snap() {
+            return Ok(Some(snap));
+        }
         if self.tx.is_some() {
             Ok(None)
         } else {
@@ -5371,9 +5436,13 @@ impl Session {
     /// What the running statement reads, without tracking.
     fn base_view(&self) -> SqlResult<BaseView<'_>> {
         Ok(BaseView {
-            source: match &self.tx {
-                Some(tx) => BaseSource::Tx(tx.view()),
-                None => BaseSource::Snapshot(self.statement_snapshot()?.0),
+            source: if let Some(snap) = self.as_of_snap() {
+                BaseSource::Snapshot(snap)
+            } else {
+                match &self.tx {
+                    Some(tx) => BaseSource::Tx(tx.view()),
+                    None => BaseSource::Snapshot(self.statement_snapshot()?.0),
+                }
             },
             prefix: &self.db_prefix,
         })
@@ -5497,16 +5566,20 @@ impl Session {
         let shorten = shorten.as_ref().map(|s| s as &Shorten<'_>);
         let [start, end] = [start, end].map(|k| k.map(|k| self.scope_physical_key(&k)));
         let range = (start.as_deref(), end.as_deref());
-        let parts = match &self.tx {
-            Some(tx) => {
-                tx.record_range(range.0, range.1);
-                let before = self.overlay_before();
-                let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                overlay.fold_rows_until(&tx.snapshot, range, shorten, 1, true, init, fold)?
-            }
-            None => {
-                let snap = self.statement_snapshot()?.0;
-                Overlay::new().fold_rows_until(&snap, range, shorten, 1, true, init, fold)?
+        let parts = if let Some(snap) = self.as_of_snap() {
+            Overlay::new().fold_rows_until(&snap, range, shorten, 1, true, init, fold)?
+        } else {
+            match &self.tx {
+                Some(tx) => {
+                    tx.record_range(range.0, range.1);
+                    let before = self.overlay_before();
+                    let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                    overlay.fold_rows_until(&tx.snapshot, range, shorten, 1, true, init, fold)?
+                }
+                None => {
+                    let snap = self.statement_snapshot()?.0;
+                    Overlay::new().fold_rows_until(&snap, range, shorten, 1, true, init, fold)?
+                }
             }
         };
         // A short scan may not hit `interrupt.tick()`'s check threshold.
@@ -5542,6 +5615,16 @@ impl Session {
         let parts = if let Some(snap) = snapshot {
             Overlay::new().fold_rows_until(
                 snap,
+                range,
+                shorten,
+                row_cost,
+                single_core,
+                init,
+                fold,
+            )?
+        } else if let Some(snap) = self.as_of_snap() {
+            Overlay::new().fold_rows_until(
+                &snap,
                 range,
                 shorten,
                 row_cost,
@@ -5610,34 +5693,47 @@ impl Session {
         let range = (start.as_deref(), end.as_deref());
         let single_core =
             self.limits.tier == BranchTier::Standard && self.interrupt.is_protected_active();
-        let out = match &self.tx {
-            Some(tx) => {
-                tx.record_range(range.0, range.1);
-                let before = self.overlay_before();
-                let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                overlay.fold_rows_merged(
-                    &tx.snapshot,
-                    range,
-                    shorten,
-                    row_cost,
-                    single_core,
-                    init,
-                    fold,
-                    merge,
-                )?
-            }
-            None => {
-                let snap = self.statement_snapshot()?.0;
-                Overlay::new().fold_rows_merged(
-                    &snap,
-                    range,
-                    shorten,
-                    row_cost,
-                    single_core,
-                    init,
-                    fold,
-                    merge,
-                )?
+        let out = if let Some(snap) = self.as_of_snap() {
+            Overlay::new().fold_rows_merged(
+                &snap,
+                range,
+                shorten,
+                row_cost,
+                single_core,
+                init,
+                fold,
+                merge,
+            )?
+        } else {
+            match &self.tx {
+                Some(tx) => {
+                    tx.record_range(range.0, range.1);
+                    let before = self.overlay_before();
+                    let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                    overlay.fold_rows_merged(
+                        &tx.snapshot,
+                        range,
+                        shorten,
+                        row_cost,
+                        single_core,
+                        init,
+                        fold,
+                        merge,
+                    )?
+                }
+                None => {
+                    let snap = self.statement_snapshot()?.0;
+                    Overlay::new().fold_rows_merged(
+                        &snap,
+                        range,
+                        shorten,
+                        row_cost,
+                        single_core,
+                        init,
+                        fold,
+                        merge,
+                    )?
+                }
             }
         };
         self.interrupt.check()?;
@@ -5673,20 +5769,24 @@ impl Session {
         let start = self.scope_physical_key(&start);
         let end = end.map(|k| self.scope_physical_key(&k));
         let range = (Some(start.as_slice()), end.as_deref());
-        let (snap, range_overlay) = match &self.tx {
-            Some(tx) => {
-                tx.record_range(range.0, range.1);
-                let before = self.overlay_before();
-                let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                (
-                    Arc::clone(&tx.snapshot),
-                    overlay.snapshot_range(range.0, range.1),
-                )
+        let (snap, range_overlay) = if let Some(snap) = self.as_of_snap() {
+            (snap, Overlay::new().snapshot_range(range.0, range.1))
+        } else {
+            match &self.tx {
+                Some(tx) => {
+                    tx.record_range(range.0, range.1);
+                    let before = self.overlay_before();
+                    let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                    (
+                        Arc::clone(&tx.snapshot),
+                        overlay.snapshot_range(range.0, range.1),
+                    )
+                }
+                None => (
+                    self.statement_snapshot()?.0,
+                    Overlay::new().snapshot_range(range.0, range.1),
+                ),
             }
-            None => (
-                self.statement_snapshot()?.0,
-                Overlay::new().snapshot_range(range.0, range.1),
-            ),
         };
         range_overlay.for_each_in_range(&snap, shorten, |k, raw| {
             self.interrupt.tick()?;
@@ -5727,6 +5827,9 @@ impl Session {
 
     /// Like `with_view`, but without what the running statement wrote to the tables, as in a scan.
     fn with_scan_view<T>(&self, f: impl FnOnce(&dyn KvView) -> SqlResult<T>) -> SqlResult<T> {
+        if self.has_as_of_override() {
+            return self.with_view(f);
+        }
         let (Some(tx), Some(overlay)) = (&self.tx, &self.overlay_before()) else {
             return self.with_view(f);
         };
@@ -5741,11 +5844,15 @@ impl Session {
         if !self.in_statement {
             return Ok(Arc::default());
         }
-        let (commit, version) = match &self.tx {
-            Some(tx) => (tx.snapshot.commit_id(), tx.cat_ver),
-            None => {
-                let (snapshot, version) = self.statement_snapshot()?;
-                (snapshot.commit_id(), version)
+        let (commit, version) = if let Some(snap) = self.as_of_snap() {
+            (snap.commit_id(), NO_CATALOG_VERSION)
+        } else {
+            match &self.tx {
+                Some(tx) => (tx.snapshot.commit_id(), tx.cat_ver),
+                None => {
+                    let (snapshot, version) = self.statement_snapshot()?;
+                    (snapshot.commit_id(), version)
+                }
             }
         };
         let has_version = self.has_catalog_version();
@@ -5775,6 +5882,9 @@ impl Session {
 
     /// Read from the whole store, across databases.
     fn with_root_view<T, F: FnOnce(&dyn KvView) -> SqlResult<T>>(&self, f: F) -> SqlResult<T> {
+        if let Some(snap) = self.as_of_snap() {
+            return f(&*snap);
+        }
         if let Some(tx) = &self.tx {
             return f(&tx.view());
         }
@@ -8359,7 +8469,7 @@ impl Session {
         }
 
         // Zero-Alloc OLTP Compiled PK Point-Lookup Fast Path (`SELECT cols FROM tbl WHERE pk = $1`)!
-        if !self.is_as_of_pinned()
+        if !self.is_historical_read()
             && !self.is_tracking_reads()
             && query.with.is_empty()
             && query.locking.is_none()
@@ -8370,6 +8480,12 @@ impl Session {
             && let Some(qr) = self.try_fast_pk_select(query, params)?
         {
             return Ok(qr);
+        }
+
+        // Uniform inline `AS OF`: resolve the commit once and reuse all pinned-snapshot fast paths.
+        let initial_ctes = self.initial_ctes();
+        if let Some((snap, stripped)) = self.resolve_uniform_as_of(query, &initial_ctes, true)? {
+            return self.with_as_of_snap_mut(snap, |s| s.exec_query(&stripped, params, offer));
         }
 
         if !query.with.is_empty() {
@@ -8661,6 +8777,10 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
+        if let Some((snap, stripped)) = self.resolve_uniform_as_of(query, ctes, true)? {
+            let _guard = self.push_as_of_snap(snap);
+            return self.exec_query_with_ctes(&stripped, params, ctes);
+        }
         if query.with.is_empty() {
             return self.exec_query_body(query, params, ctes, None);
         }
@@ -8721,6 +8841,10 @@ impl Session {
         offer: Option<&Offer>,
     ) -> SqlResult<QueryResult> {
         self.interrupt.check()?;
+        if let Some((snap, stripped)) = self.resolve_uniform_as_of(query, ctes, false)? {
+            let _guard = self.push_as_of_snap(snap);
+            return self.exec_query_body(&stripped, params, ctes, offer);
+        }
         if let Some((query, calls)) = functions::take_late_calls(query) {
             let result = self.exec_query_body(&query, params, ctes, None)?;
             return self.run_late_calls(&calls, result, params, ctes);
@@ -9579,7 +9703,7 @@ impl Session {
         }
         // In a transaction or at a pinned commit, the general path reads from indexes. That records
         // only what was read, so that fewer serializable transactions conflict.
-        if self.tx.is_some() || self.is_as_of_pinned() {
+        if !self.has_as_of_override() && (self.tx.is_some() || self.is_as_of_pinned()) {
             let plan = plan_table_scan(&planning(u64::MAX), table, alias, Some(filter), &[], None)?;
             let is_scan = matches!(plan, ScanPlan::SeqScan { .. });
             return Ok(is_scan.then_some(AggSource::Scan(plan, rows)));
@@ -11816,8 +11940,9 @@ impl Session {
                 }
 
                 // Resolve which snapshot view to read (`AS OF`, active tx, pinned commit, or this branch)
+                let is_as_of = as_of.is_some() || self.has_as_of_override();
                 let time_snap: Option<Arc<ReadSnapshot>> = if let Some(as_of_str) = as_of {
-                    let ts_ms = parse_as_of_timestamp_ms(as_of_str, now_epoch_ms())?;
+                    let ts_ms = parse_as_of_timestamp_ms(as_of_str, self.statement_now_ms())?;
                     Some(Arc::new(self.store.read_branch_as_of(&self.branch, ts_ms)?))
                 } else {
                     self.current_view_snapshot()?
@@ -11825,7 +11950,7 @@ impl Session {
 
                 let tracking_snap = time_snap
                     .as_deref()
-                    .filter(|_| self.tx.is_none() && self.track_reads && as_of.is_none())
+                    .filter(|_| self.tx.is_none() && self.track_reads && !is_as_of)
                     .map(|snap| TrackingSnapshotView {
                         snap,
                         read_set: &self.last_read_set,
@@ -11853,7 +11978,7 @@ impl Session {
                     if let Some(table) = self.scan_one_catalog_table(
                         views,
                         as_name,
-                        as_of.is_some(),
+                        is_as_of,
                         used,
                         where_clause,
                         params,
@@ -11865,7 +11990,7 @@ impl Session {
 
                 // The check of the statement has looked the table up already. A live query has to note
                 // that it reads the catalog.
-                let can_be_cached = as_of.is_none()
+                let can_be_cached = !is_as_of
                     && !self.is_tracking_reads()
                     && (self.in_statement || self.tx.is_some())
                     && self.has_catalog_version();
@@ -11897,8 +12022,8 @@ impl Session {
                         qualifier: Some(&qual),
                         columns: &[],
                     };
-                    let condition = where_clause.filter(|_| as_of.is_none());
-                    let limit = limit_hint.filter(|_| as_of.is_none() && asked.is_some());
+                    let condition = where_clause.filter(|_| !is_as_of);
+                    let limit = limit_hint.filter(|_| !is_as_of && asked.is_some());
                     let order = if limit.is_some() { order_by } else { &[] };
                     let res =
                         self.exec_derived(derived, condition, order, limit, params, &CteMap::new());
@@ -11926,7 +12051,7 @@ impl Session {
                         .unzip();
                     return Ok((names, types, vec![self.sequence_row(&seq)?]));
                 };
-                if as_of.is_some() || self.is_as_of_pinned() {
+                if is_as_of || self.is_as_of_pinned() {
                     // Prevent time-travel queries from bypassing RLS enabled, forced, or tightened
                     // after the historical snapshot: apply current branch HEAD's RLS policies.
                     tbl = self.with_head_rls(tbl)?;
@@ -11936,7 +12061,7 @@ impl Session {
                     &scoped_view,
                     time_snap.as_ref(),
                     tracking_snap.is_some(),
-                    as_of.is_some(),
+                    is_as_of,
                     &tbl,
                     &qual,
                     alias,
@@ -15726,11 +15851,19 @@ impl Session {
         }
         let mut lines = match inner {
             Statement::Query(q) => {
-                let changed = self.with_in_place(q, params, &CteMap::new())?;
+                let empty_ctes = CteMap::new();
+                let as_of_pinned = self.resolve_uniform_as_of(q, &empty_ctes, true)?;
+                let (_as_of_guard, q) = match &as_of_pinned {
+                    Some((snap, stripped)) => {
+                        (Some(self.push_as_of_snap(Arc::clone(snap))), stripped)
+                    }
+                    None => (None, q),
+                };
+                let changed = self.with_in_place(q, params, &empty_ctes)?;
                 let q = changed.as_ref().unwrap_or(q);
                 let mut tables: HashMap<String, TableSchema> = HashMap::new();
                 for t in self.with_view(|v| list_tables(v))? {
-                    let t = if self.is_as_of_pinned() {
+                    let t = if self.is_historical_read() {
                         (*self.with_head_rls(Arc::new(t))?).clone()
                     } else {
                         t

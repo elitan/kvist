@@ -149,6 +149,11 @@ impl Session {
         // `nextval` may change it in the same statement.
         count_volatile_call();
         let key = self.scope_physical_key(&seq.state_key());
+        if let Some(snap) = self.as_of_snap() {
+            let raw = snap.get(&key)?;
+            let state = raw.and_then(|raw| SequenceState::decode(&raw));
+            return Ok(state.unwrap_or(seq.initial_state()));
+        }
         if let Some(cid) = self.effective_as_of_commit() {
             let raw = self.store.read_commit(cid)?.get(&key)?;
             let state = raw.and_then(|raw| SequenceState::decode(&raw));

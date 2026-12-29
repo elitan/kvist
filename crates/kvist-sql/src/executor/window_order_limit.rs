@@ -1239,7 +1239,7 @@ mod tests {
         );
         s.execute_sql("SET kvist.as_of_commit = 'latest'").unwrap();
 
-        // Table-level AS OF stays off fast path and returns historical rows.
+        // Uniform table-level AS OF hits the fast path and returns historical rows.
         std::thread::sleep(std::time::Duration::from_millis(20));
         let before = exec(&mut s, "SELECT now()").rows[0][0].to_pg_text();
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1250,7 +1250,7 @@ mod tests {
             &format!(
                 "SELECT id, row_number() OVER (ORDER BY id) FROM t AS OF '{before}' ORDER BY id LIMIT 5"
             ),
-            false,
+            true,
         );
 
         // Prepared statement with parameters in WHERE, lead offset, LIMIT, OFFSET.

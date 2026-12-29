@@ -25,7 +25,7 @@ impl<'a> StatsVisibility<'a> {
     fn new(session: &'a Session, is_old: bool) -> Self {
         Self {
             session,
-            check_head: is_old || session.is_as_of_pinned(),
+            check_head: is_old || session.is_historical_read(),
             head_tables: OnceCell::new(),
         }
     }

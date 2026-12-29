@@ -1917,11 +1917,16 @@ impl Session {
         };
         // What a transaction has not committed does not matter here.
         let committed;
-        let snapshot = match &self.tx {
-            Some(tx) => &*tx.snapshot,
-            None => {
-                committed = self.statement_snapshot()?.0;
-                &*committed
+        let snapshot = if let Some(snap) = self.as_of_snap() {
+            committed = snap;
+            &*committed
+        } else {
+            match &self.tx {
+                Some(tx) => &*tx.snapshot,
+                None => {
+                    committed = self.statement_snapshot()?.0;
+                    &*committed
+                }
             }
         };
         let range = (start.as_deref(), end.as_deref());

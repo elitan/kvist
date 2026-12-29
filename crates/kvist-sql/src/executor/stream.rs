@@ -768,7 +768,10 @@ impl Session {
         let only_tables = query.with.is_empty()
             && match sel.joins.is_empty() {
                 true => matches!(&sel.from[..], [TableFactor::Table { .. }]),
-                false => may_stream_join(&sel.from, &sel.joins),
+                false => {
+                    may_stream_join(&sel.from, &sel.joins)
+                        || super::as_of::may_stream_uniform_as_of_join(&sel.from, &sel.joins)
+                }
             };
         // These need all rows before the first one comes out.
         let needs_all = sel.distinct
@@ -911,6 +914,9 @@ impl Session {
         start: Option<&[u8]>,
         end: Option<&[u8]>,
     ) -> SqlResult<Option<Arc<ReadSnapshot>>> {
+        if let Some(snap) = self.as_of_snap() {
+            return Ok(Some(snap));
+        }
         let Some(tx) = &self.tx else {
             return self.current_view_snapshot();
         };
