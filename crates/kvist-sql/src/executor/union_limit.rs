@@ -484,14 +484,14 @@ impl Session {
     #[allow(clippy::type_complexity)]
     fn exec_union_leaf_ordered(
         &self,
-        leaf: &SetExpr,
+        (leaf_idx, leaf): (usize, &SetExpr),
         sort_cols: &[(usize, OrderByExpr)],
         cap: usize,
-        leaf_types: &[Option<DataType>],
         schema: &UnionSchema,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+        let leaf_types = &schema.leaf_types[leaf_idx];
         match leaf {
             SetExpr::Select(sel) => {
                 if let Some(branch_order) =
@@ -762,10 +762,9 @@ impl Session {
             for (leaf_idx, leaf) in leaves.iter().enumerate() {
                 self.interrupt.check()?;
                 let (cols, mut rows) = self.exec_union_leaf_ordered(
-                    leaf,
+                    (leaf_idx, leaf),
                     &sort_cols,
                     cap,
-                    &schema.leaf_types[leaf_idx],
                     &schema,
                     params,
                     ctes,
@@ -823,10 +822,9 @@ impl Session {
         for (leaf_idx, leaf) in leaves.iter().enumerate() {
             self.interrupt.check()?;
             let (cols, mut rows) = self.exec_union_leaf_ordered(
-                leaf,
+                (leaf_idx, leaf),
                 &sort_cols,
                 cap,
-                &schema.leaf_types[leaf_idx],
                 &schema,
                 params,
                 ctes,
