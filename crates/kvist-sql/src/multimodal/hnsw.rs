@@ -38,6 +38,32 @@ const MAX_LINKS: usize = 2 * M;
 const EF_CONSTRUCTION: usize = 64;
 const MAX_LEVEL: usize = 4;
 
+/// Prototype toggle for PR B delete comparison (`KVIST_HNSW_DELETE_MODE=eager|no_shrink|lazy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HnswDeleteMode {
+    Eager,
+    NoShrink,
+    Lazy,
+}
+
+#[cfg(test)]
+thread_local!(static TEST_DELETE_MODE: std::cell::Cell<Option<HnswDeleteMode>> = const { std::cell::Cell::new(None) });
+
+pub fn current_delete_mode() -> HnswDeleteMode {
+    #[cfg(test)]
+    if let Some(m) = TEST_DELETE_MODE.get() {
+        return m;
+    }
+    static MODE: std::sync::OnceLock<HnswDeleteMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("KVIST_HNSW_DELETE_MODE").as_deref() {
+            Ok("no_shrink") => HnswDeleteMode::NoShrink,
+            Ok("lazy") => HnswDeleteMode::Lazy,
+            _ => HnswDeleteMode::Eager,
+        },
+    )
+}
+
 /// Row keys with their distances, nearest first.
 pub type Nearest = Vec<(Vec<u8>, f64)>;
 
@@ -1424,6 +1450,10 @@ impl<'a, 's, V: KvView + ?Sized> Graph<'a, 's, V> {
 
     /// Takes a loaded vector out of the graph.
     fn remove(&mut self, id: NodeId) -> SqlResult<()> {
+        self.remove_with_mode(id, HnswDeleteMode::Eager)
+    }
+
+    fn remove_with_mode(&mut self, id: NodeId, mode: HnswDeleteMode) -> SqlResult<()> {
         let was_entry_point = self.s.meta.entry_point.as_deref() == Some(&*self.s.slots[id].key);
         let mut heir = None;
         for layer in (0..self.node(id).links.layer_count()).rev() {
@@ -1431,7 +1461,7 @@ impl<'a, 's, V: KvView + ?Sized> Graph<'a, 's, V> {
             for &peer in &peers {
                 self.unlink(id, peer, layer);
             }
-            self.reconnect(&peers, layer)?;
+            self.reconnect_with_mode(&peers, layer, mode == HnswDeleteMode::NoShrink)?;
             // Layers are connected, so the first one with a link has the highest vectors left.
             heir = heir.or_else(|| peers.first().copied());
         }
@@ -1454,7 +1484,12 @@ impl<'a, 's, V: KvView + ?Sized> Graph<'a, 's, V> {
     }
 
     /// Links the former neighbors of a removed vector so that they still reach each other.
-    fn reconnect(&mut self, peers: &[NodeId], layer: usize) -> SqlResult<()> {
+    fn reconnect_with_mode(
+        &mut self,
+        peers: &[NodeId],
+        layer: usize,
+        avoid_shrink: bool,
+    ) -> SqlResult<()> {
         fn root(group: &mut [usize], mut i: usize) -> usize {
             while group[i] != i {
                 group[i] = group[group[i]];
@@ -1481,6 +1516,25 @@ impl<'a, 's, V: KvView + ?Sized> Graph<'a, 's, V> {
         }
         // `peers` is ordered the same way in every run, so sorting by distance is deterministic.
         pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if avoid_shrink {
+            // Pass 1: merge components preferring pairs where both peers have room (< MAX_LINKS),
+            // avoiding degree overflow and second-hop `shrink` cascades.
+            pairs.retain(|&(_, i, j)| {
+                let (a, b) = (root(&mut group, i), root(&mut group, j));
+                if a == b {
+                    return true;
+                }
+                if self.link_count(peers[i], layer) < MAX_LINKS
+                    && self.link_count(peers[j], layer) < MAX_LINKS
+                {
+                    group[a] = b;
+                    self.link(peers[i], peers[j], layer);
+                    return false;
+                }
+                true
+            });
+        }
+        // Merge any remaining disconnected components.
         pairs.retain(|&(_, i, j)| {
             let (a, b) = (root(&mut group, i), root(&mut group, j));
             if a == b {
@@ -1501,7 +1555,9 @@ impl<'a, 's, V: KvView + ?Sized> Graph<'a, 's, V> {
             }
         }
         for &peer in peers {
-            self.shrink(peer, layer)?;
+            if !avoid_shrink || self.link_count(peer, layer) > MAX_LINKS {
+                self.shrink(peer, layer)?;
+            }
         }
         Ok(())
     }
@@ -1836,7 +1892,25 @@ impl HnswBatch {
         row_key: &[u8],
         interrupt: &Interrupt,
     ) -> SqlResult<()> {
+        self.delete_ex(view, table_id, index_id, row_key, false, interrupt)
+    }
+
+    /// Removes `row_key` from `(table_id, index_id)` honoring `KVIST_HNSW_DELETE_MODE` (`UPDATE`
+    /// stays eager so reused row keys never retain stale incoming links to another vector).
+    pub fn delete_ex<V: KvView + ?Sized>(
+        &mut self,
+        view: &V,
+        table_id: u32,
+        index_id: u32,
+        row_key: &[u8],
+        for_update: bool,
+        interrupt: &Interrupt,
+    ) -> SqlResult<()> {
         interrupt.check()?;
+        let mode = match (current_delete_mode(), for_update) {
+            (HnswDeleteMode::Lazy, true) => HnswDeleteMode::NoShrink,
+            (m, _) => m,
+        };
         let state = match self.graphs.entry((table_id, index_id)) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
@@ -1846,12 +1920,38 @@ impl HnswBatch {
                 e.insert(opened)
             }
         };
+        if mode == HnswDeleteMode::Lazy && state.meta.entry_point.as_deref() != Some(row_key) {
+            let id = state.id_of(row_key);
+            let exists = match &state.slots[id].node {
+                SlotState::Loaded(_) => true,
+                SlotState::Missing => false,
+                SlotState::NotLoaded => {
+                    state.key_buf.truncate(state.prefix.len());
+                    state.key_buf.extend_from_slice(row_key);
+                    view.kv_get_with(&state.key_buf, &mut |_| Ok(()))?
+                }
+            };
+            if !exists {
+                return Ok(());
+            }
+            state.set_slot_node(id, SlotState::Missing);
+            state.changed.insert(id);
+            state.meta.node_count = state.meta.node_count.saturating_sub(1);
+            state.dirty_meta = true;
+            self.row_touched = true;
+            return Ok(());
+        }
         let mut graph = Graph::attach(view, interrupt, state);
         let id = graph.id_of(row_key);
         if !graph.load(id)? {
             return Ok(());
         }
-        graph.remove(id)?;
+        let remove_mode = if mode == HnswDeleteMode::Lazy {
+            HnswDeleteMode::NoShrink
+        } else {
+            mode
+        };
+        graph.remove_with_mode(id, remove_mode)?;
         self.row_touched = true;
         Ok(())
     }
@@ -2403,21 +2503,55 @@ pub fn hnsw_delete<V: KvView + ?Sized>(
     row_key: &[u8],
     interrupt: &Interrupt,
 ) -> SqlResult<()> {
+    hnsw_delete_ex(view, batch, table_id, index_id, row_key, false, interrupt)
+}
+
+/// Removes the vector of a row honoring `KVIST_HNSW_DELETE_MODE` (`for_update` stays eager).
+pub fn hnsw_delete_ex<V: KvView + ?Sized>(
+    view: &V,
+    batch: &mut WriteBatch,
+    table_id: u32,
+    index_id: u32,
+    row_key: &[u8],
+    for_update: bool,
+    interrupt: &Interrupt,
+) -> SqlResult<()> {
     interrupt.check()?;
+    let mode = match (current_delete_mode(), for_update) {
+        (HnswDeleteMode::Lazy, true) => HnswDeleteMode::NoShrink,
+        (m, _) => m,
+    };
     batch.enable_lookup_index();
     let (changes, meta) = {
         let view = BatchOverlayView { base: view, batch };
         let Some(mut state) = GraphState::open(&view, table_id, index_id)? else {
             return Ok(());
         };
-        let mut graph = Graph::attach(&view, interrupt, &mut state);
-        let id = graph.id_of(row_key);
-        if !graph.load(id)? {
-            return Ok(());
+        if mode == HnswDeleteMode::Lazy && state.meta.entry_point.as_deref() != Some(row_key) {
+            state.key_buf.truncate(state.prefix.len());
+            state.key_buf.extend_from_slice(row_key);
+            if !view.kv_get_with(&state.key_buf, &mut |_| Ok(()))? {
+                return Ok(());
+            }
+            let del_key = state.key_buf.clone();
+            state.meta.node_count = state.meta.node_count.saturating_sub(1);
+            let meta = (state.meta.node_count > 0).then(|| state.meta.encode());
+            (vec![(del_key, None)], meta)
+        } else {
+            let mut graph = Graph::attach(&view, interrupt, &mut state);
+            let id = graph.id_of(row_key);
+            if !graph.load(id)? {
+                return Ok(());
+            }
+            let remove_mode = if mode == HnswDeleteMode::Lazy {
+                HnswDeleteMode::NoShrink
+            } else {
+                mode
+            };
+            graph.remove_with_mode(id, remove_mode)?;
+            let meta = (state.meta.node_count > 0).then(|| state.meta.encode());
+            (state.into_changes(), meta)
         }
-        graph.remove(id)?;
-        let meta = (state.meta.node_count > 0).then(|| state.meta.encode());
-        (state.into_changes(), meta)
     };
     write_changes(batch, changes);
     match meta {

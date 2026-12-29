@@ -45,7 +45,7 @@ use crate::multimodal::{
     HnswBatch, HnswBuilder, HnswSearch, VectorMetric, add_fts_changes_from, fts_bm25_search,
     fts_delete_doc, fts_docs_of_totals, fts_index_prefix, fts_insert_doc, gin_delete_doc,
     gin_delete_lexemes, gin_entry_row_key, gin_index_prefix, gin_insert_doc, gin_insert_lexemes,
-    gin_search_contains, gin_search_trigrams, gin_search_tsquery, hnsw_delete,
+    gin_search_contains, gin_search_trigrams, gin_search_tsquery, hnsw_delete, hnsw_delete_ex,
     hnsw_force_graph_insert, hnsw_force_row_by_row, hnsw_index_prefix, hnsw_insert,
     hnsw_search_width, trigram_keys,
 };
@@ -16812,6 +16812,7 @@ fn replace_row(
             &mut effects.old_keys,
             &skip_indexes,
             hnsw.as_deref_mut(),
+            true,
         )?;
         step.delete(old_rk);
         ov.apply_batch(&step);
@@ -17152,6 +17153,7 @@ fn delete_all_indexes(
         odd,
         &[],
         hnsw,
+        false,
     )
 }
 
@@ -17165,6 +17167,7 @@ fn delete_indexes_except(
     odd: &mut OddKeys,
     skip: &[bool],
     mut hnsw: Option<&mut HnswBatch>,
+    for_update: bool,
 ) -> SqlResult<()> {
     let is_number = |c: &usize| schema.columns[*c].data_type == DataType::Numeric;
     // Most tables have no such keys, and then there is no need to read the row again.
@@ -17287,9 +17290,24 @@ fn delete_indexes_except(
                 if let Some(hnsw) = hnsw.as_deref_mut()
                     && !hnsw.is_bypassed((schema.id, idx.id))
                 {
-                    hnsw.delete(view, schema.id, idx.id, row_key, &session.interrupt)?;
+                    hnsw.delete_ex(
+                        view,
+                        schema.id,
+                        idx.id,
+                        row_key,
+                        for_update,
+                        &session.interrupt,
+                    )?;
                 } else {
-                    hnsw_delete(view, wb, schema.id, idx.id, row_key, &session.interrupt)?;
+                    hnsw_delete_ex(
+                        view,
+                        wb,
+                        schema.id,
+                        idx.id,
+                        row_key,
+                        for_update,
+                        &session.interrupt,
+                    )?;
                 }
             }
             IndexMethod::Gist => {}

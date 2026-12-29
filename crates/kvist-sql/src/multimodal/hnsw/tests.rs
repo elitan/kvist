@@ -3609,3 +3609,176 @@ fn hnsw_search_and_insert_handle_inline_and_heap_keys_identically() {
         assert_nearest_eq(&got, &want.unwrap(), &format!("mixed-keys q={q_i}"));
     }
 }
+
+#[test]
+#[ignore]
+fn hnsw_delete_variants_recall_and_churn_report() {
+    let interrupt = Interrupt::default();
+    let n = 2_000usize;
+    let dim = 128usize;
+    let n_queries = 80usize;
+    let k = 10usize;
+    let metric = VectorMetric::L2;
+
+    let mut rng = Random(0x0042_cafe_dead_beef);
+    let base_vecs: Vec<Vec<f32>> = (0..n).map(|_| rng.vector(dim)).collect();
+    let queries: Vec<Vec<f32>> = (0..n_queries).map(|_| rng.vector(dim)).collect();
+
+    // Build baseline 2,000 x 128d index once via HnswBuilder.
+    let mut base_store = Memory::default();
+    let mut builder = HnswBuilder::new(INDEX, metric, &interrupt);
+    for (i, v) in base_vecs.iter().enumerate() {
+        builder.insert(&key(i), v).unwrap();
+    }
+    let mut wb = WriteBatch::new("main");
+    builder.finish(&mut wb).unwrap();
+    base_store.apply(wb);
+
+    let eval_recall = |store: &Memory, live: &BTreeMap<Vec<u8>, Vec<f32>>| -> (f64, f64, usize) {
+        let mut hits = 0usize;
+        let mut total_reads = 0usize;
+        let mut short_results = 0usize;
+        for q in &queries {
+            store.reads.set(0);
+            let got = hnsw_search(store, INDEX.0, INDEX.1, q, k, metric, &interrupt).unwrap();
+            total_reads += store.reads.get();
+            if got.len() < k.min(live.len()) {
+                short_results += 1;
+            }
+            let mut truth: Vec<(f64, &[u8])> = live
+                .iter()
+                .map(|(rk, v)| (vector_distance(q, v, metric).unwrap(), rk.as_slice()))
+                .collect();
+            truth.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+            let top_k: BTreeSet<&[u8]> = truth.into_iter().take(k).map(|(_, rk)| rk).collect();
+            hits += got
+                .iter()
+                .filter(|(rk, _)| top_k.contains(rk.as_slice()))
+                .count();
+        }
+        (
+            hits as f64 / (n_queries * k) as f64,
+            total_reads as f64 / n_queries as f64,
+            short_results,
+        )
+    };
+
+    let mut base_live: BTreeMap<Vec<u8>, Vec<f32>> = BTreeMap::new();
+    for (i, v) in base_vecs.iter().enumerate() {
+        base_live.insert(key(i), v.clone());
+    }
+    let (r0, reads0, _) = eval_recall(&base_store, &base_live);
+    println!("BASE 2000x128d: recall@10={r0:.4} avg_kv_reads/query={reads0:.1}");
+
+    // Deterministic random order & clustered order (sorted by distance to vector 0).
+    let mut rand_ids: Vec<usize> = (0..n).collect();
+    for i in (1..n).rev() {
+        let j = rng.below(i + 1);
+        rand_ids.swap(i, j);
+    }
+    let center = &base_vecs[0];
+    let mut clust_ids: Vec<usize> = (0..n).collect();
+    clust_ids.sort_by(|&a, &b| {
+        let da = vector_distance(center, &base_vecs[a], metric).unwrap();
+        let db = vector_distance(center, &base_vecs[b], metric).unwrap();
+        da.total_cmp(&db)
+    });
+
+    for mode in [
+        HnswDeleteMode::Eager,
+        HnswDeleteMode::NoShrink,
+        HnswDeleteMode::Lazy,
+    ] {
+        TEST_DELETE_MODE.set(Some(mode));
+        println!("\n=== MODE {mode:?} ===");
+
+        for (label, order) in [("random", &rand_ids), ("clustered", &clust_ids)] {
+            let mut store = base_store.clone();
+            let mut live = base_live.clone();
+            let mut deleted_so_far = 0usize;
+            let mut del_reads = 0usize;
+            let mut del_bytes = 0usize;
+            let mut del_ops = 0usize;
+            for pct in [1usize, 10, 30, 50] {
+                let target = n * pct / 100;
+                let batch_ids = &order[deleted_so_far..target];
+                store.reads.set(0);
+                let mut hbatch = HnswBatch::new(0);
+                for &id in batch_ids {
+                    let rk = key(id);
+                    hbatch
+                        .delete_ex(&store, INDEX.0, INDEX.1, &rk, false, &interrupt)
+                        .unwrap();
+                    live.remove(&rk);
+                }
+                let mut wb = WriteBatch::new("main");
+                hbatch.flush_to_batch(&mut wb, &interrupt).unwrap();
+                del_reads += store.reads.get();
+                for op in wb.ops() {
+                    del_ops += 1;
+                    match op {
+                        KvOp::Put { key, value } => del_bytes += key.len() + value.len(),
+                        KvOp::Delete { key } => del_bytes += key.len(),
+                        _ => {}
+                    }
+                }
+                store.apply(wb);
+                deleted_so_far = target;
+                let (rec, qreads, shorts) = eval_recall(&store, &live);
+                println!(
+                    "  {label:9} {pct:2}% del: recall@10={rec:.4} q_reads={qreads:5.1} short={shorts} | del_reads/row={:.1} del_B/row={:.0} del_ops/row={:.1}",
+                    del_reads as f64 / deleted_so_far as f64,
+                    del_bytes as f64 / deleted_so_far as f64,
+                    del_ops as f64 / deleted_so_far as f64,
+                );
+            }
+        }
+
+        // 10 rounds of (delete 10% + insert 10%) without VACUUM.
+        let mut store = base_store.clone();
+        let mut live = base_live.clone();
+        let mut live_ids: Vec<usize> = (0..n).collect();
+        let mut next_id = n;
+        let mut churn_rng = Random(0x9876_5432_10ab_cdef);
+        for round in 1..=10usize {
+            let del_n = live_ids.len() / 10;
+            let mut hbatch = HnswBatch::new(0);
+            for _ in 0..del_n {
+                let idx = churn_rng.below(live_ids.len());
+                let id = live_ids.swap_remove(idx);
+                let rk = key(id);
+                hbatch
+                    .delete_ex(&store, INDEX.0, INDEX.1, &rk, false, &interrupt)
+                    .unwrap();
+                live.remove(&rk);
+            }
+            let mut wb = WriteBatch::new("main");
+            hbatch.flush_to_batch(&mut wb, &interrupt).unwrap();
+            store.apply(wb);
+
+            let mut hbatch = HnswBatch::new(0);
+            for _ in 0..del_n {
+                let id = next_id;
+                next_id += 1;
+                let rk = key(id);
+                let v = churn_rng.vector(dim);
+                hbatch
+                    .insert(&store, INDEX, metric, &rk, &v, &interrupt)
+                    .unwrap();
+                live.insert(rk, v);
+                live_ids.push(id);
+            }
+            let mut wb = WriteBatch::new("main");
+            hbatch.flush_to_batch(&mut wb, &interrupt).unwrap();
+            store.apply(wb);
+
+            if matches!(round, 1 | 5 | 10) {
+                let (rec, qreads, shorts) = eval_recall(&store, &live);
+                println!(
+                    "  churn r{round:2} (10% del+ins): recall@10={rec:.4} q_reads={qreads:5.1} short={shorts}"
+                );
+            }
+        }
+    }
+    TEST_DELETE_MODE.set(None);
+}
