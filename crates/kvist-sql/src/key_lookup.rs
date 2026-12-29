@@ -679,6 +679,8 @@ pub(crate) fn work_of(
             };
             (range, rows_per_lookup)
         }
+        ScanPlan::GinJsonbScan { est: Some(est), .. }
+        | ScanPlan::GinTextScan { est: Some(est), .. } => return Ok(Work::Lookups(est.cost)),
         ScanPlan::NoRows { .. } => return Ok(Work::Lookups(0)),
         ScanPlan::AnyOf(any) => return Ok(Work::Lookups(any.cost)),
         // Unknown.

@@ -349,6 +349,9 @@ pub(crate) fn cheapest_scan(
             }
             Some(Some(*index_id))
         }
+        ScanPlan::GinJsonbScan { index_id, .. } | ScanPlan::GinTextScan { index_id, .. } => {
+            Some(Some(*index_id))
+        }
         _ => return Ok(plan),
     };
     // Others may change rows that a scan reads and an index leaves out. Then this has to run again.
@@ -572,12 +575,33 @@ pub(crate) fn cheapest_scan(
             others.retain(|p| !is_secondary_prefix_only(p));
         }
     }
+    // A single exact GIN predicate with `LIMIT` and no `ORDER BY` streams postings and stops at
+    // `LIMIT` even if all matches lie at the end of the table, so don't replace it with `SeqScan`.
+    let gin_streams_to_limit = matches!(
+        &plan,
+        ScanPlan::GinJsonbScan {
+            est: Some(est),
+            ..
+        } | ScanPlan::GinTextScan {
+            est: Some(est),
+            ..
+        } if est.exact_postings
+    ) && order_by.is_empty()
+        && limit.is_some()
+        && !matches!(
+            filter,
+            Expr::Binary {
+                op: BinaryOp::And,
+                ..
+            }
+        );
     if !reads_table
         && !tracks_reads
         && walk.is_none()
         && may_read_others
         && !keeps_order
         && !plan_verified_selective
+        && !gin_streams_to_limit
     {
         others.push(ScanPlan::SeqScan {
             table: schema.name.clone(),
