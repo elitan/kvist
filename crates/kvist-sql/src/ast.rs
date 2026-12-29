@@ -136,6 +136,12 @@ pub enum Statement {
         if_exists: bool,
         new: String,
     },
+    Reindex {
+        target: ReindexTarget,
+        concurrently: bool,
+        verbose: bool,
+        tablespace: Option<String>,
+    },
     CreateView {
         schema: Option<String>,
         name: String,
@@ -1109,6 +1115,20 @@ pub struct AnalyzeTarget {
     pub schema: Option<String>,
     pub table: String,
     pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReindexTarget {
+    Index {
+        schema: Option<String>,
+        name: String,
+    },
+    Table {
+        schema: Option<String>,
+        name: String,
+    },
+    Schema(String),
+    Database(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
