@@ -12,7 +12,7 @@ jobs:
       matrix:
         include:
           - { name: main36a, sha: 36a2a7b302688459d4e02dda4e209b232538557e, with: "" }
-          - { name: vecbatch, sha: 140a40b696fd535ff7e25bd62b034d8a583ca2d9, with: "" }
+          - { name: jlimit2, sha: 9e46f80693a123d859df401e95802bee8119a31e, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
