@@ -1028,7 +1028,9 @@ impl KvView for OverlayView<'_> {
     }
 
     fn kv_pending_writes(&self, start: Option<&[u8]>, end: Option<&[u8]>, far: usize) -> usize {
-        self.base.kv_pending_writes(start, end, far) + self.pending.pending_writes(start, end, far)
+        self.base
+            .kv_pending_writes(start, end, far)
+            .saturating_add(self.pending.pending_writes(start, end, far))
     }
 }
 

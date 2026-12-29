@@ -147,8 +147,8 @@ impl Candidate {
             Work::Range((start, end), entries_per_lookup) => {
                 let view = planning.view;
                 let pending = view.kv_pending_writes(start.as_deref(), end.as_deref(), far);
-                let entries = self.stored + pending.min(far) as u64;
-                let cost = entries / entries_per_lookup + 1;
+                let entries = self.stored.saturating_add(pending.min(far) as u64);
+                let cost = (entries / entries_per_lookup).saturating_add(1);
                 match self.replaces_scan {
                     Some(_) if entries > MAX_ROWS_INSTEAD_OF_SCAN => (u64::MAX, true),
                     Some(lead) => (cost.saturating_mul(lead), pending < far),
