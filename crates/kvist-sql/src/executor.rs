@@ -4599,6 +4599,15 @@ impl Session {
                 if_exists,
                 new,
             } => self.exec_rename_index(schema.as_deref(), name, *if_exists, new),
+            Statement::Reindex {
+                target,
+                concurrently,
+                verbose,
+                tablespace: _,
+            } => {
+                kvist_store::check_blocking_allowed("reindex")?;
+                self.exec_reindex(target, *concurrently, *verbose)
+            }
             Statement::CreateView {
                 schema,
                 name,

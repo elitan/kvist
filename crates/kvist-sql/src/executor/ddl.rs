@@ -25,7 +25,7 @@ use crate::foreign_keys::{
     find_odd_key, fk_violation, has_unique_key, lookup_prefix, parent_lookup_range,
     referenced_columns, resolve_new_key, snap_has_int_pk, snap_has_prefix,
 };
-use crate::plpgsql::TriggerTime;
+use crate::plpgsql::{Notice, Severity, TriggerTime};
 use crate::types::encode_value;
 
 type Rows = Vec<(Vec<u8>, Vec<Value>)>;
@@ -3349,28 +3349,45 @@ impl Session {
         rows: &[(Vec<u8>, Vec<Value>)],
     ) -> SqlResult<()> {
         let forgotten = self.start_index(wb, schema, &idx)?;
+        self.populate_index_entries(wb, &forgotten, schema, &idx, rows)?;
+        schema.indexes.push(idx);
+        Ok(())
+    }
+
+    /// Populate all entries for `idx` on `schema` from `rows` into `wb`, after `cleared` wiped
+    /// any previous entries for `idx`.
+    fn populate_index_entries(
+        &self,
+        wb: &mut WriteBatch,
+        cleared: &WriteBatch,
+        schema: &TableSchema,
+        idx: &IndexSchema,
+        rows: &[(Vec<u8>, Vec<Value>)],
+    ) -> SqlResult<()> {
+        let reject_nulls = schema.pk_index_id == Some(idx.id);
         self.with_view(|v| {
             // HNSW nodes link to nodes added before them.
             let mut ov = OverlayView::new(v);
-            ov.apply_batch(&forgotten);
+            ov.apply_batch(cleared);
             let mut seen = HashSet::new();
             for (rk, row) in rows {
                 self.interrupt.tick()?;
-                let key = unique_prefix(self, schema, &idx, &as_column_types(schema, row))?;
+                if reject_nulls && let Some(&c) = idx.columns.iter().find(|&&c| row[c].is_null()) {
+                    return Err(SqlError::contains_nulls(schema, &schema.columns[c].name));
+                }
+                let key = unique_prefix(self, schema, idx, &as_column_types(schema, row))?;
                 if key.is_some_and(|p| !seen.insert(p)) {
-                    return Err(self.duplicate_key(schema, &idx, row)?);
+                    return Err(self.duplicate_key(schema, idx, row)?);
                 }
                 let mut step = WriteBatch::new(&self.branch);
-                insert_single_index_entry(self, &ov, &mut step, schema, &idx, rk, row, None)?;
+                insert_single_index_entry(self, &ov, &mut step, schema, idx, rk, row, None)?;
                 if idx.method == IndexMethod::Hnsw {
                     ov.apply_batch(&step);
                 }
                 copy_ops(&step, wb);
             }
             Ok(())
-        })?;
-        schema.indexes.push(idx);
-        Ok(())
+        })
     }
 
     /// Build a fresh HNSW index by streaming only the needed columns into one in-memory graph,
@@ -4847,6 +4864,227 @@ impl Session {
         save_table_to_batch(&mut wb, &table)?;
         self.commit_or_stage(wb, Effects::redefining(&table))?;
         Ok(true)
+    }
+
+    pub(super) fn exec_reindex(
+        &mut self,
+        target: &ReindexTarget,
+        concurrently: bool,
+        verbose: bool,
+    ) -> SqlResult<QueryResult> {
+        if concurrently {
+            self.reject_in_transaction("REINDEX CONCURRENTLY")?;
+        }
+        match target {
+            ReindexTarget::Index { schema, name } => {
+                let tables = self.with_view(|v| tables_with_index_or_key(v, name))?;
+                let mut found = None;
+                for s in self.schemas_of(schema.as_deref()) {
+                    if let Some(t) = tables.iter().find(|t| t.schema.eq_ignore_ascii_case(&s)) {
+                        found = Some(t.clone());
+                        break;
+                    }
+                    if self.with_view(|v| relation_kind(v, &s, name))?.is_some() {
+                        return Err(SqlError::Pg {
+                            code: "42809",
+                            message: format!("\"{name}\" is not an index"),
+                        });
+                    }
+                }
+                let Some(table) = found else {
+                    return Err(undefined_object("42704", "index", name));
+                };
+                self.check_reindex_owner("index", name)?;
+                self.keep_out_writers(table.id, concurrently)?;
+                if let Some(idx) = table
+                    .indexes
+                    .iter()
+                    .find(|i| i.name.eq_ignore_ascii_case(name))
+                {
+                    let mut wb = WriteBatch::new(&self.branch)
+                        .with_message(format!("REINDEX INDEX {}", idx.name));
+                    let effects = Effects {
+                        scanned: vec![table.id],
+                        catalog: vec![table.catalog_key()],
+                        ..Effects::default()
+                    };
+                    self.reindex_table_indexes(&mut wb, &table, &[idx])?;
+                    if !wb.is_empty() {
+                        self.commit_or_stage(wb, effects)?;
+                    }
+                    if verbose {
+                        self.emit_reindex_verbose(&table.schema, &idx.name);
+                    }
+                } else if verbose {
+                    self.emit_reindex_verbose(&table.schema, &table.primary_key_constraint_name());
+                }
+                Ok(QueryResult::empty("REINDEX"))
+            }
+            ReindexTarget::Table { schema, name } => {
+                let mut found = None;
+                for s in self.schemas_of(schema.as_deref()) {
+                    if let Some(t) = self.with_view(|v| load_table_in_schema(v, &s, name))? {
+                        found = Some(t);
+                        break;
+                    }
+                    let is_other = self.with_view(|v| {
+                        if relation_kind(v, &s, name)?.is_some() {
+                            return Ok(true);
+                        }
+                        Ok(tables_with_index_or_key(v, name)?
+                            .iter()
+                            .any(|t| t.schema.eq_ignore_ascii_case(&s)))
+                    })?;
+                    if is_other {
+                        return Err(SqlError::Pg {
+                            code: "42809",
+                            message: format!("\"{name}\" is not a table or materialized view"),
+                        });
+                    }
+                }
+                let Some(table) = found else {
+                    return Err(SqlError::undefined_table(name));
+                };
+                let kind = if table.is_matview() {
+                    "materialized view"
+                } else {
+                    "table"
+                };
+                self.check_reindex_owner(kind, &table.name)?;
+                let mut tables = vec![table];
+                let msg = format!("REINDEX TABLE {}", tables[0].name);
+                self.reindex_tables(&mut tables, &msg, concurrently, verbose)?;
+                Ok(QueryResult::empty("REINDEX"))
+            }
+            ReindexTarget::Schema(schema_name) => {
+                let schema = schema_name.to_ascii_lowercase();
+                let is_builtin = schema == "pg_catalog" || schema == "information_schema";
+                if !is_builtin && self.with_view(|v| Ok(load_schema(v, &schema)?.is_none()))? {
+                    return Err(undefined_schema(&schema));
+                }
+                self.check_reindex_owner("schema", schema_name)?;
+                let mut tables = self.with_view(|v| tables_in_schema(v, &schema))?;
+                let msg = format!("REINDEX SCHEMA {schema}");
+                self.reindex_tables(&mut tables, &msg, concurrently, verbose)?;
+                Ok(QueryResult::empty("REINDEX"))
+            }
+            ReindexTarget::Database(db_name) => {
+                if !db_name.eq_ignore_ascii_case(&self.database) {
+                    let lower = db_name.to_ascii_lowercase();
+                    let exists =
+                        self.with_root_view(|rv| Ok(load_database(rv, &lower)?.is_some()))?;
+                    if exists {
+                        return Err(SqlError::feature_not_supported(
+                            "can only reindex the currently open database",
+                        ));
+                    }
+                    return Err(SqlError::Pg {
+                        code: "3D000",
+                        message: format!("database \"{db_name}\" does not exist"),
+                    });
+                }
+                self.check_reindex_owner("database", db_name)?;
+                let mut tables = self.with_view(|v| list_tables(v))?;
+                let msg = format!("REINDEX DATABASE {}", self.database);
+                self.reindex_tables(&mut tables, &msg, concurrently, verbose)?;
+                Ok(QueryResult::empty("REINDEX"))
+            }
+        }
+    }
+
+    fn check_reindex_owner(&self, kind: &str, name: &str) -> SqlResult<()> {
+        if self.is_superuser() {
+            return Ok(());
+        }
+        Err(SqlError::Pg {
+            code: "42501",
+            message: format!("must be owner of {kind} \"{name}\""),
+        })
+    }
+
+    fn emit_reindex_verbose(&self, schema: &str, index_name: &str) {
+        self.add_notice(Notice {
+            severity: Severity::Info,
+            code: "00000",
+            message: format!("index \"{schema}.{index_name}\" was reindexed"),
+            fields: ErrorFields::default(),
+        });
+    }
+
+    fn reindex_tables(
+        &mut self,
+        tables: &mut [TableSchema],
+        message: &str,
+        concurrently: bool,
+        verbose: bool,
+    ) -> SqlResult<()> {
+        tables.sort_by_key(|t| t.id);
+        for table in tables.iter() {
+            self.keep_out_writers(table.id, concurrently)?;
+        }
+        let mut wb = WriteBatch::new(&self.branch).with_message(message);
+        let mut effects = Effects::default();
+        for table in tables.iter() {
+            if table.indexes.is_empty() {
+                continue;
+            }
+            effects.scanned.push(table.id);
+            effects.catalog.push(table.catalog_key());
+            let refs: Vec<&IndexSchema> = table.indexes.iter().collect();
+            self.reindex_table_indexes(&mut wb, table, &refs)?;
+        }
+        if !wb.is_empty() {
+            self.commit_or_stage(wb, effects)?;
+        }
+        if verbose {
+            for table in tables.iter() {
+                if table.has_pk_row_key() {
+                    self.emit_reindex_verbose(&table.schema, &table.primary_key_constraint_name());
+                }
+                for idx in &table.indexes {
+                    self.emit_reindex_verbose(&table.schema, &idx.name);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear and rebuild the given indexes of `table` into `wb`.
+    fn reindex_table_indexes(
+        &self,
+        wb: &mut WriteBatch,
+        table: &TableSchema,
+        indexes: &[&IndexSchema],
+    ) -> SqlResult<()> {
+        if indexes.is_empty() {
+            return Ok(());
+        }
+        let use_parallel = self.use_parallel_index(table)?;
+        let mut fallback: Vec<&IndexSchema> = Vec::new();
+        for &idx in indexes {
+            if index_entries::is_simple(table, idx) && use_parallel {
+                self.with_view(|v| delete_index_entries_for_method(v, wb, table.id, idx))?;
+                let reject_nulls = table.pk_index_id == Some(idx.id);
+                self.add_index_entries_checked(wb, table, idx, reject_nulls)?;
+            } else if idx.method == IndexMethod::Hnsw && !hnsw_force_row_by_row() {
+                self.with_view(|v| delete_index_entries_for_method(v, wb, table.id, idx))?;
+                self.build_hnsw_index(wb, table, idx)?;
+            } else {
+                fallback.push(idx);
+            }
+        }
+        if !fallback.is_empty() {
+            let rows = self.table_rows(table)?;
+            for idx in fallback {
+                let mut cleared = WriteBatch::new(&self.branch);
+                self.with_view(|v| {
+                    delete_index_entries_for_method(v, &mut cleared, table.id, idx)
+                })?;
+                copy_ops(&cleared, wb);
+                self.populate_index_entries(wb, &cleared, table, idx, &rows)?;
+            }
+        }
+        Ok(())
     }
 
     // ---- Views and types ----

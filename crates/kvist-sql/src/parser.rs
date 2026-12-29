@@ -1331,6 +1331,142 @@ impl Parser {
         Ok(targets)
     }
 
+    fn parse_reindex(&mut self) -> SqlResult<Statement> {
+        let mut concurrently = false;
+        let mut verbose = false;
+        let mut tablespace = None;
+        let mut seen_concurrently = false;
+        let mut seen_verbose = false;
+        let mut seen_tablespace = false;
+
+        if self.eat(&Token::LParen) {
+            loop {
+                // `parse_ident` lowercases unquoted identifiers and preserves quoted case,
+                // matching PostgreSQL's case-sensitive matching for quoted option names.
+                let opt = self.parse_ident()?;
+                match opt.as_str() {
+                    "verbose" => {
+                        if seen_verbose {
+                            return Err(SqlError::syntax("conflicting or redundant options"));
+                        }
+                        seen_verbose = true;
+                        verbose = self.parse_reindex_bool_option("VERBOSE")?;
+                    }
+                    "concurrently" => {
+                        if seen_concurrently {
+                            return Err(SqlError::syntax("conflicting or redundant options"));
+                        }
+                        seen_concurrently = true;
+                        concurrently = self.parse_reindex_bool_option("CONCURRENTLY")?;
+                    }
+                    "tablespace" => {
+                        if seen_tablespace {
+                            return Err(SqlError::syntax("conflicting or redundant options"));
+                        }
+                        seen_tablespace = true;
+                        let ts = match self.peek() {
+                            Token::Ident(_) | Token::QuotedIdent(_) => self.parse_ident()?,
+                            Token::StringLit(_) => match self.next() {
+                                Token::StringLit(s) => s,
+                                _ => unreachable!(),
+                            },
+                            other => {
+                                return Err(SqlError::syntax(format!(
+                                    "TABLESPACE requires a tablespace name, found {other:?}"
+                                )));
+                            }
+                        };
+                        if ts.is_empty() {
+                            return Err(SqlError::syntax(
+                                "TABLESPACE requires a non-empty tablespace name",
+                            ));
+                        }
+                        tablespace = Some(ts);
+                    }
+                    _ => {
+                        return Err(SqlError::syntax(format!(
+                            "unrecognized REINDEX option \"{opt}\""
+                        )));
+                    }
+                }
+                if !self.eat(&Token::Comma) {
+                    self.expect(&Token::RParen)?;
+                    break;
+                }
+            }
+        }
+
+        enum Kind {
+            Index,
+            Table,
+            Schema,
+            Database,
+        }
+        let kind = if self.eat_kw("INDEX") {
+            Kind::Index
+        } else if self.eat_kw("TABLE") {
+            Kind::Table
+        } else if self.eat_kw("SCHEMA") {
+            Kind::Schema
+        } else if self.eat_kw("DATABASE") {
+            Kind::Database
+        } else {
+            return Err(SqlError::syntax(format!(
+                "expected INDEX, TABLE, SCHEMA, or DATABASE after REINDEX, found {:?}",
+                self.peek()
+            )));
+        };
+
+        if self.eat_kw("CONCURRENTLY") {
+            if seen_concurrently {
+                return Err(SqlError::syntax("conflicting or redundant options"));
+            }
+            concurrently = true;
+        }
+
+        let target = match kind {
+            Kind::Index => {
+                let (schema, name) = self.parse_object_name()?;
+                ReindexTarget::Index { schema, name }
+            }
+            Kind::Table => {
+                let (schema, name) = self.parse_object_name()?;
+                ReindexTarget::Table { schema, name }
+            }
+            Kind::Schema => ReindexTarget::Schema(self.parse_ident()?),
+            Kind::Database => ReindexTarget::Database(self.parse_ident()?),
+        };
+
+        Ok(Statement::Reindex {
+            target,
+            concurrently,
+            verbose,
+            tablespace,
+        })
+    }
+
+    fn parse_reindex_bool_option(&mut self, opt: &str) -> SqlResult<bool> {
+        if matches!(self.peek(), Token::Comma | Token::RParen) {
+            return Ok(true);
+        }
+        match self.next() {
+            Token::Ident(s) if s.eq_ignore_ascii_case("TRUE") || s.eq_ignore_ascii_case("ON") => {
+                Ok(true)
+            }
+            Token::Ident(s) if s.eq_ignore_ascii_case("FALSE") || s.eq_ignore_ascii_case("OFF") => {
+                Ok(false)
+            }
+            Token::IntLit(1) => Ok(true),
+            Token::IntLit(0) => Ok(false),
+            Token::StringLit(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "t" | "on" | "1" | "yes" | "y" => Ok(true),
+                "false" | "f" | "off" | "0" | "no" | "n" => Ok(false),
+                _ => Err(SqlError::syntax(format!("{opt} requires a Boolean value"))),
+            },
+            _ => Err(SqlError::syntax(format!("{opt} requires a Boolean value"))),
+        }
+    }
+
     fn parse_string_lit(&mut self) -> SqlResult<String> {
         match self.next() {
             Token::StringLit(s) => Ok(s),
@@ -1467,6 +1603,9 @@ impl Parser {
         }
         if self.eat_kw("ANALYZE") || self.eat_kw("ANALYSE") {
             return self.parse_analyze();
+        }
+        if self.eat_kw("REINDEX") {
+            return self.parse_reindex();
         }
         if self.eat_kw("BEGIN") || self.eat_kw("START") {
             let _ = self.eat_kw("TRANSACTION") || self.eat_kw("WORK");

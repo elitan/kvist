@@ -4318,6 +4318,10 @@ fn runs_outside_transactions(stmt: &Statement) -> bool {
             | Statement::DiscardAll
             | Statement::CreateDatabase { .. }
             | Statement::DropDatabase { .. }
+            | Statement::Reindex {
+                concurrently: true,
+                ..
+            }
     )
 }
 
