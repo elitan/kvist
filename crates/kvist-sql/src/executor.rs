@@ -9546,8 +9546,19 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>, Vec<Vec<Value>>)> {
-        let (mut lcols, mut lrows) = self.exec_set_expr(left, params, ctes, &[], None, None)?;
-        let (rcols, mut rrows) = self.exec_set_expr(right, params, ctes, &[], None, None)?;
+        let (lcols, lrows) = self.exec_set_expr(left, params, ctes, &[], None, None)?;
+        let (rcols, rrows) = self.exec_set_expr(right, params, ctes, &[], None, None)?;
+        self.unify_operands(what, (left, lcols, lrows), (right, rcols, rrows), ctes)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) fn unify_operands(
+        &self,
+        what: &str,
+        (left, mut lcols, mut lrows): (&SetExpr, Vec<ColumnInfo>, Vec<Vec<Value>>),
+        (right, rcols, mut rrows): (&SetExpr, Vec<ColumnInfo>, Vec<Vec<Value>>),
+        ctes: &CteMap,
+    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>, Vec<Vec<Value>>)> {
         if lcols.len() != rcols.len() {
             return Err(unequal_width(what));
         }

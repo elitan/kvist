@@ -780,7 +780,6 @@ struct StreamSide {
     col_types: Vec<DataType>,
     col_displays: Vec<Option<String>>,
     filters: Vec<stream::Check>,
-    rough_rows: u64,
     is_seq_scan: bool,
 }
 
@@ -827,11 +826,11 @@ impl Session {
             && !self.read_all_columns.get();
 
         if can_stream_env
-            && let Some(r_side) = self.try_plan_stream_side(right, params, ctes)?
+            && let Some(r_side) =
+                self.try_plan_stream_side(right, parallel_filter::MIN_ROWS, params, ctes)?
             && r_side.is_seq_scan
-            && r_side.rough_rows >= parallel_filter::MIN_ROWS
         {
-            if let Some(l_side) = self.try_plan_stream_side(left, params, ctes)?
+            if let Some(l_side) = self.try_plan_stream_side(left, 0, params, ctes)?
                 && l_side.is_seq_scan
                 && l_side.col_indices.len() == r_side.col_indices.len()
             {
@@ -869,8 +868,11 @@ impl Session {
 
             // Stream right side only when left has concrete known types compatible with right
             // (skips untyped params `$1`, untyped string literals, and NULL literals).
-            let left_known = self.set_expr_types(left, ctes);
-            if left_known.len() == r_side.col_indices.len() {
+            let (left_known, left_sure) = self.known_types(left, ctes);
+            if kvist_store::offload_triggered() {
+                return Err(SqlError::needs_offload());
+            }
+            if left_sure && left_known.len() == r_side.col_indices.len() {
                 let mut common_types = Vec::with_capacity(left_known.len());
                 let mut compat = true;
                 for (i, lt) in left_known.iter().enumerate() {
@@ -924,19 +926,18 @@ impl Session {
                             SET_OP_HITS.set((a, b + 1, c));
                         }
                         return Ok((lcols, kept));
-                    } else if runtime_ok {
-                        // Streaming right side bailed on a retryable error -> run right normally.
-                        let (rcols, rrows) =
-                            self.exec_set_expr(right, params, ctes, &[], None, None)?;
-                        if rcols.len() != lcols.len() {
-                            return Err(unequal_width(what));
-                        }
-                        for (col, dt) in lcols.iter_mut().zip(common_types.iter()) {
-                            col.data_type = dt.clone();
-                        }
-                        let kept = self.exec_in_memory_set_op(is_except, &lcols, lrows, &rrows)?;
-                        return Ok((lcols, kept));
                     }
+                    // Never execute `left` twice: run `right` and unify with already-computed left.
+                    let (rcols, rrows) =
+                        self.exec_set_expr(right, params, ctes, &[], None, None)?;
+                    let (cols, lrows, rrows) = self.unify_operands(
+                        what,
+                        (left, lcols, lrows),
+                        (right, rcols, rrows),
+                        ctes,
+                    )?;
+                    let kept = self.exec_in_memory_set_op(is_except, &cols, lrows, &rrows)?;
+                    return Ok((cols, kept));
                 }
             }
         }
@@ -956,6 +957,7 @@ impl Session {
     fn try_plan_stream_side(
         &self,
         expr: &SetExpr,
+        min_rows: u64,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Option<StreamSide>> {
@@ -991,6 +993,10 @@ impl Session {
             return Ok(None);
         };
         if table.is_unpopulated_matview() {
+            return Ok(None);
+        }
+        // Bail out early on tiny tables before enum/RLS/plan setup.
+        if min_rows > 0 && self.rough_rows(&table)? < min_rows {
             return Ok(None);
         }
 
@@ -1067,7 +1073,6 @@ impl Session {
         }
 
         // Never turn a selective index lookup/range scan into a full-table scan.
-        let rough_rows = self.rough_rows(&table)?;
         let plan_where = match &rls_folded_for_plan {
             Some(rls_expr) => Some(rls_expr),
             None => user_folded_for_plan.as_ref(),
@@ -1094,7 +1099,6 @@ impl Session {
             col_types,
             col_displays,
             filters,
-            rough_rows,
             is_seq_scan,
         }))
     }
