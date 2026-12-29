@@ -61,6 +61,7 @@ mod tests {
         "FORCE_GRAPH_HNSW_INSERT",
         "FORCE_GRAPH_HNSW_SEARCH",
         "FORCE_HNSW_ROW_BY_ROW",
+        "FORCE_OLD_FK_SCAN",
         "FORCE_OLD_RLS_EVAL",
         "FORCE_PER_KEY_DELETE_RANGE",
         "FORCE_UPDATE_ALL_INDEXES",

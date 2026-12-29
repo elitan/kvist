@@ -3,8 +3,10 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
+use foldhash::HashMap as FastHashMap;
 use kvist_store::next_prefix;
 
 use crate::ast::{ForeignKeyAction, IndexMethod};
@@ -13,12 +15,35 @@ use crate::commit::{ChildRef, Effects};
 use crate::error::{SqlError, SqlResult, describe_key};
 use crate::interrupt::Interrupt;
 use crate::old_keys::{OddKeys, common_key, is_other_type, may_be_left_over};
-use crate::types::Value;
+use crate::types::{Columns, DataType, Value, encode_sort_key, row_not_loaded, split_shortened};
 
-/// Child tables larger than this many looked-up keys are scanned once instead.
+/// Lookup count up to which indexed children always use direct index probes without estimating
+/// child table size.
 const MAX_LOOKUPS: usize = 64;
+/// Upper bound on index probes for larger parent batches when the indexed child table is much
+/// larger than the batch.
+const MAX_INDEX_LOOKUPS: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// Force unindexed FK child scans onto the old `kv_scan_prefix` + `decode_row` path to
+    /// compare both paths in differential tests.
+    pub(crate) static FORCE_OLD_FK_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn force_old_fk_scan() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_OLD_FK_SCAN.get()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
 
 type Row = Vec<Value>;
+type CommonKeyMap<'a> = HashMap<Vec<u8>, Vec<&'a Vec<u8>>>;
 
 /// A parent row that was updated or, if `new` is `None`, deleted.
 pub(crate) struct ParentChange {
@@ -130,6 +155,21 @@ pub(crate) fn resolve_new_key(
         .map(|&i| parent.columns[i].name.clone())
         .collect();
     Ok((looked_up, other))
+}
+
+/// Whether `table` has a primary key or plain B-Tree index whose leading columns cover `cols`.
+fn has_lookup_index(table: &TableSchema, cols: &[usize]) -> bool {
+    let matches_lead = |key: &[usize]| {
+        key.get(..cols.len())
+            .is_some_and(|lead| lead.iter().all(|k| cols.contains(k)))
+    };
+    (table.has_pk_row_key() && matches_lead(&table.primary_key))
+        || table.indexes.iter().any(|i| {
+            i.method == IndexMethod::BTree
+                && !i.is_expression_index()
+                && i.where_clause.is_none()
+                && matches_lead(&i.columns)
+        })
 }
 
 /// Prefix of all row or index keys of rows with `cols = vals`, if the primary key or an index
@@ -398,7 +438,7 @@ struct Referenced<'a, V> {
     cols: &'a [usize],
     keys: &'a HashMap<Vec<u8>, (Row, V)>,
     /// The keys by [`common_key`], for rows of older versions. Made for the first one.
-    by_common_key: Option<HashMap<Vec<u8>, Vec<&'a Vec<u8>>>>,
+    by_common_key: Option<CommonKeyMap<'a>>,
 }
 
 impl<V> Referenced<'_, V> {
@@ -431,83 +471,363 @@ impl<V> Referenced<'_, V> {
     }
 }
 
+/// One matching child row from a streaming FK child scan.
+pub(crate) struct ChildMatch {
+    pub key: Vec<u8>,
+    /// Full decoded row when `!only_one` and the raw entry was not shortened; `None` when
+    /// `only_one` or when the matching row was shortened and needs a point `kv_get`.
+    pub row: Option<Row>,
+    pub enc: Vec<u8>,
+}
+
+/// Reusable per-worker buffers for [`ChildKeyMatcher::check`].
+pub(crate) struct MatchScratch {
+    row: Vec<Value>,
+    key_buf: Vec<u8>,
+}
+
+/// Tracks the earliest matching row in key order across parallel scan workers for `only_one`
+/// (`RESTRICT` / `NO ACTION`) scans.
+pub(crate) struct FirstHit {
+    found: AtomicBool,
+    first: Mutex<Option<ChildMatch>>,
+}
+
+impl FirstHit {
+    pub(crate) fn new() -> Self {
+        Self {
+            found: AtomicBool::new(false),
+            first: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_earlier(&self, key: &[u8]) -> bool {
+        if !self.found.load(Ordering::Relaxed) {
+            return false;
+        }
+        let guard = self.first.lock().unwrap();
+        guard.as_ref().is_some_and(|m| m.key.as_slice() < key)
+    }
+
+    pub(crate) fn record(&self, hit: ChildMatch) {
+        let mut guard = self.first.lock().unwrap();
+        if guard.as_ref().is_none_or(|m| hit.key < m.key) {
+            *guard = Some(hit);
+            self.found.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<ChildMatch> {
+        self.first.into_inner().unwrap().into_iter().collect()
+    }
+}
+
+/// Immutable, `Sync` matcher shared across parallel workers scanning an unindexed child table.
+pub(crate) struct ChildKeyMatcher<'a> {
+    child: &'a TableSchema,
+    cols: &'a [usize],
+    decoder: RowDecoder,
+    wanted: Vec<bool>,
+    max_col: usize,
+    keys: &'a HashMap<Vec<u8>, (Row, Option<Row>)>,
+    /// Fast path for single-column integer FKs: avoids `Vec<Value>` and key-buffer work per row.
+    single_int: Option<(usize, FastHashMap<i64, &'a Vec<u8>>)>,
+    /// Precomputed for `Float8`/`Numeric` FKs to match legacy mixed-type rows without locking.
+    by_common_key: Option<CommonKeyMap<'a>>,
+    only_one: bool,
+}
+
+impl<'a> ChildKeyMatcher<'a> {
+    fn new(
+        child: &'a TableSchema,
+        cols: &'a [usize],
+        keys: &'a HashMap<Vec<u8>, (Row, Option<Row>)>,
+        only_one: bool,
+    ) -> Self {
+        let mut wanted = vec![false; child.columns.len()];
+        let mut max_col = 0;
+        for &c in cols {
+            wanted[c] = true;
+            max_col = max_col.max(c + 1);
+        }
+        let single_int = if cols.len() == 1
+            && matches!(
+                child.columns[cols[0]].data_type,
+                DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Oid
+            )
+            && keys
+                .values()
+                .all(|(vals, _)| matches!(vals.as_slice(), [Value::Int64(_)]))
+        {
+            let mut map = FastHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+            for (enc, (vals, _)) in keys {
+                if let [Value::Int64(v)] = vals.as_slice() {
+                    map.insert(*v, enc);
+                }
+            }
+            Some((cols[0], map))
+        } else {
+            None
+        };
+        let needs_common = cols.iter().any(|&c| {
+            matches!(
+                child.columns[c].data_type,
+                DataType::Float8 | DataType::Numeric
+            )
+        });
+        let by_common_key = needs_common.then(|| {
+            let mut map: HashMap<Vec<u8>, Vec<&'a Vec<u8>>> = HashMap::with_capacity(keys.len());
+            for (enc, (vals, _)) in keys {
+                let types = cols.iter().map(|&c| &child.columns[c].data_type);
+                map.entry(common_key(vals.iter().zip(types)))
+                    .or_default()
+                    .push(enc);
+            }
+            map
+        });
+        Self {
+            child,
+            cols,
+            decoder: RowDecoder::new(child),
+            wanted,
+            max_col,
+            keys,
+            single_int,
+            by_common_key,
+            only_one,
+        }
+    }
+
+    pub(crate) fn scratch(&self) -> MatchScratch {
+        let row = if self.single_int.is_some() {
+            Vec::new()
+        } else {
+            row_not_loaded(self.child.id, self.child.columns.len())
+        };
+        MatchScratch {
+            row,
+            key_buf: Vec::with_capacity(32),
+        }
+    }
+
+    /// Decode only the FK column(s) of `(rk, raw)` and return `Some(ChildMatch)` if it references
+    /// one of `keys`.
+    pub(crate) fn check(
+        &self,
+        rk: &[u8],
+        raw: &[u8],
+        scratch: &mut MatchScratch,
+    ) -> SqlResult<Option<ChildMatch>> {
+        let matched: Option<&Vec<u8>> = if let Some((col, int_map)) = &self.single_int {
+            match self.decoder.decode_single(raw, *col)? {
+                Value::Int64(v) => int_map.get(&v).copied(),
+                _ => None,
+            }
+        } else {
+            self.decoder
+                .decode_into_mask(raw, &self.wanted, self.max_col, &mut scratch.row)?;
+            if self.cols.iter().any(|&c| scratch.row[c].is_null()) {
+                return Ok(None);
+            }
+            scratch.key_buf.clear();
+            scratch.key_buf.push(PREFIX_ROW);
+            scratch.key_buf.extend_from_slice(&0u32.to_be_bytes());
+            for &c in self.cols {
+                encode_sort_key(std::slice::from_ref(&scratch.row[c]), &mut scratch.key_buf);
+            }
+            if let Some((enc, _)) = self.keys.get_key_value(&scratch.key_buf) {
+                Some(enc)
+            } else if let Some(by_common) = &self.by_common_key
+                && self
+                    .cols
+                    .iter()
+                    .any(|&c| is_other_type(&scratch.row[c], &self.child.columns[c].data_type))
+            {
+                let vals: Vec<Value> = self.cols.iter().map(|&c| scratch.row[c].clone()).collect();
+                let types = self.cols.iter().map(|&c| &self.child.columns[c].data_type);
+                let ck = common_key(vals.iter().zip(types));
+                by_common
+                    .get(&ck)
+                    .and_then(|same| same.iter().find(|enc| self.keys[**enc].0 == vals).copied())
+            } else {
+                None
+            }
+        };
+
+        let Some(enc) = matched else {
+            return Ok(None);
+        };
+        let row = if self.only_one || split_shortened(raw).1.is_some() {
+            None
+        } else {
+            Some(self.decoder.decode(raw)?)
+        };
+        Ok(Some(ChildMatch {
+            key: rk.to_vec(),
+            row,
+            enc: enc.clone(),
+        }))
+    }
+}
+
 /// Rows of `child` whose `cols` hold one of `keys` (encoded as by `encode_row_key(0, ..)`). If
-/// `only_one`, any of them is enough.
+/// `only_one`, any of them is enough (and its returned `Row` may be empty because callers only
+/// need the matched parent key `enc`).
 #[allow(clippy::type_complexity)]
-fn referencing_rows<V>(
-    view: &dyn KvView,
+fn referencing_rows(
+    tables: &dyn Cascade,
     child: &TableSchema,
     cols: &[usize],
-    keys: &HashMap<Vec<u8>, (Row, V)>,
+    keys: &HashMap<Vec<u8>, (Row, Option<Row>)>,
     only_one: bool,
-    interrupt: &Interrupt,
 ) -> SqlResult<Vec<(Vec<u8>, Row, Vec<u8>)>> {
-    let mut out = Vec::new();
-    let mut referenced = Referenced {
-        child,
-        cols,
-        keys,
-        by_common_key: None,
-    };
-    if keys.len() <= MAX_LOOKUPS {
-        let prefixes: Option<Vec<_>> = (keys.iter())
-            .map(|(enc, (vals, _))| Some((enc, lookup_prefix(child, cols, vals)?)))
-            .collect();
-        if let Some(prefixes) = prefixes {
-            let mut odd = OddKeys::default();
-            let mut odd_entries = Vec::new();
-            // Rows that may have two entries. Only those are remembered.
-            let mut left_over = HashSet::new();
-            for (enc, prefix) in prefixes {
-                let mut entries = match only_one {
-                    true => {
-                        let end = next_prefix(&prefix);
-                        view.kv_range_limit(Some(&prefix), end.as_deref(), Some(1))?
+    let interrupt = tables.interrupt();
+    let old_scan = force_old_fk_scan();
+    let try_index = has_lookup_index(child, cols)
+        && (keys.len() <= MAX_LOOKUPS
+            || (!old_scan && only_one && keys.len() <= MAX_INDEX_LOOKUPS));
+    if try_index {
+        let mut use_index = keys.len() <= MAX_LOOKUPS;
+        if !use_index {
+            let pfx = row_prefix(child.id);
+            let end = next_prefix(&pfx);
+            let min_rows = keys.len().saturating_mul(32);
+            let mut rough = 0u64;
+            tables.read(&mut |view| {
+                rough = crate::key_lookup::rough_size(
+                    view,
+                    Some(&pfx),
+                    end.as_deref(),
+                    min_rows.saturating_add(1),
+                )?;
+                Ok(())
+            })?;
+            use_index = rough > min_rows as u64;
+        }
+        if use_index {
+            let prefixes: Option<Vec<_>> = (keys.iter())
+                .map(|(enc, (vals, _))| Some((enc, lookup_prefix(child, cols, vals)?)))
+                .collect();
+            if let Some(prefixes) = prefixes {
+                let mut out = Vec::new();
+                tables.read(&mut |view| {
+                    let mut referenced = Referenced {
+                        child,
+                        cols,
+                        keys,
+                        by_common_key: None,
+                    };
+                    let mut odd = OddKeys::default();
+                    let mut odd_entries = Vec::new();
+                    // Rows that may have two entries. Only those are remembered.
+                    let mut left_over = HashSet::new();
+                    for (enc, prefix) in &prefixes {
+                        interrupt.tick()?;
+                        let mut entries = match only_one {
+                            true => {
+                                let end = next_prefix(prefix);
+                                view.kv_range_limit(Some(prefix), end.as_deref(), Some(1))?
+                            }
+                            false => view.kv_scan_prefix(prefix)?,
+                        };
+                        if only_one && let Some((k, v)) = entries.first() {
+                            if let Some((rk, row)) = row_of(view, child, (k, v))? {
+                                out = vec![(rk, row, (*enc).clone())];
+                                return Ok(());
+                            }
+                            entries = view.kv_scan_prefix(prefix)?;
+                        }
+                        for (k, v) in entries {
+                            interrupt.tick()?;
+                            let row = row_of(view, child, (&k, &v))?;
+                            let Some((rk, row)) = row else { continue };
+                            if may_be_left_over(&k, &rk) {
+                                left_over.insert(rk.clone());
+                            }
+                            out.push((rk, row, (*enc).clone()));
+                        }
+                        odd_entries.extend(odd.next_to(view, prefix, values_start(prefix))?);
                     }
-                    false => view.kv_scan_prefix(&prefix)?,
-                };
-                if only_one && let Some((k, v)) = entries.first() {
-                    if let Some((rk, row)) = row_of(view, child, (k, v))? {
-                        return Ok(vec![(rk, row, enc.clone())]);
+                    for (k, v) in odd_entries {
+                        interrupt.tick()?;
+                        let Some((rk, row)) = row_of(view, child, (&k, &v))? else {
+                            continue;
+                        };
+                        if let Some(enc) = referenced.find(&row) {
+                            left_over.insert(rk.clone());
+                            out.push((rk, row, enc));
+                        }
                     }
-                    entries = view.kv_scan_prefix(&prefix)?;
-                }
-                for (k, v) in entries {
-                    interrupt.tick()?;
-                    let row = row_of(view, child, (&k, &v))?;
-                    let Some((rk, row)) = row else { continue };
-                    if may_be_left_over(&k, &rk) {
-                        left_over.insert(rk.clone());
-                    }
-                    out.push((rk, row, enc.clone()));
-                }
-                odd_entries.extend(odd.next_to(view, &prefix, values_start(&prefix))?);
+                    let mut seen = HashSet::new();
+                    out.retain(|(rk, ..)| !left_over.contains(rk) || seen.insert(rk.clone()));
+                    Ok(())
+                })?;
+                return Ok(out);
             }
-            for (k, v) in odd_entries {
+        }
+    }
+
+    if old_scan {
+        let mut out = Vec::new();
+        tables.read(&mut |view| {
+            let mut referenced = Referenced {
+                child,
+                cols,
+                keys,
+                by_common_key: None,
+            };
+            for (rk, raw) in view.kv_scan_prefix(&row_prefix(child.id))? {
                 interrupt.tick()?;
-                let Some((rk, row)) = row_of(view, child, (&k, &v))? else {
-                    continue;
-                };
+                let row = child.decode_row(&raw)?;
                 if let Some(enc) = referenced.find(&row) {
-                    left_over.insert(rk.clone());
                     out.push((rk, row, enc));
+                    if only_one {
+                        break;
+                    }
                 }
             }
-            let mut seen = HashSet::new();
-            out.retain(|(rk, ..)| !left_over.contains(rk) || seen.insert(rk.clone()));
-            return Ok(out);
-        }
+            Ok(())
+        })?;
+        return Ok(out);
     }
-    for (rk, raw) in view.kv_scan_prefix(&row_prefix(child.id))? {
-        interrupt.tick()?;
-        let row = child.decode_row(&raw)?;
-        if let Some(enc) = referenced.find(&row) {
-            out.push((rk, row, enc));
-            if only_one {
-                break;
-            }
-        }
+
+    let matcher = ChildKeyMatcher::new(child, cols, keys, only_one);
+    let columns = matcher
+        .wanted
+        .contains(&false)
+        .then(|| Columns::new(child.id, matcher.wanted.clone()));
+    let matches = tables.scan_child_rows(child, columns.as_ref(), only_one, &matcher)?;
+    if only_one {
+        return Ok(matches
+            .into_iter()
+            .map(|m| (m.key, Vec::new(), m.enc))
+            .collect());
     }
+    let needs_fetch = matches.iter().any(|m| m.row.is_none());
+    if !needs_fetch {
+        return Ok(matches
+            .into_iter()
+            .map(|m| (m.key, m.row.unwrap_or_default(), m.enc))
+            .collect());
+    }
+    let mut out = Vec::with_capacity(matches.len());
+    tables.read(&mut |view| {
+        for m in &matches {
+            interrupt.tick()?;
+            let row = match &m.row {
+                Some(row) => row.clone(),
+                None => {
+                    let Some(raw) = view.kv_get(&m.key)? else {
+                        continue;
+                    };
+                    child.decode_row(&raw)?
+                }
+            };
+            out.push((m.key.clone(), row, m.enc.clone()));
+        }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -560,6 +880,16 @@ pub(crate) trait Cascade {
     /// Read the tables as they are now.
     fn read(&self, f: &mut dyn FnMut(&dyn KvView) -> SqlResult<()>) -> SqlResult<()>;
 
+    /// Stream rows of `child` through `matcher` (possibly on several threads when the table is
+    /// large), stopping early on `only_one` and skipping unwanted overflow columns via `columns`.
+    fn scan_child_rows(
+        &self,
+        child: &TableSchema,
+        columns: Option<&Columns<'_>>,
+        only_one: bool,
+        matcher: &ChildKeyMatcher<'_>,
+    ) -> SqlResult<Vec<ChildMatch>>;
+
     /// The tables with a foreign key to `parent`.
     fn children(&self, parent: &TableSchema) -> SqlResult<Vec<Arc<TableSchema>>>;
 
@@ -604,6 +934,9 @@ pub(crate) fn cascade(
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => e.insert(tables.children(parent)?),
         };
+        // Collect work for `parent` so any leading read-only `RESTRICT` checks can probe indexed
+        // children before scanning unindexed ones without ever crossing a mutating action.
+        let mut work = Vec::new();
         for child in children.iter() {
             for fk in &child.foreign_keys {
                 if !fk.references(parent) {
@@ -663,84 +996,105 @@ pub(crate) fn cascade(
                 if action == ForeignKeyAction::NoAction {
                     continue;
                 }
-                let columns = match action {
-                    ForeignKeyAction::SetNull | ForeignKeyAction::SetDefault if deleted => {
-                        fk.set_on_delete()
+                work.push((
+                    Arc::clone(child),
+                    fk.clone(),
+                    ref_cols,
+                    keys,
+                    deleted,
+                    action,
+                ));
+            }
+        }
+        if !force_old_fk_scan() {
+            let leading_restrict = work
+                .iter()
+                .take_while(|(_, _, _, _, _, action)| *action == ForeignKeyAction::Restrict)
+                .count();
+            if leading_restrict > 1 {
+                work[..leading_restrict]
+                    .sort_by_key(|(child, fk, ..)| !has_lookup_index(child, &fk.columns));
+            }
+        }
+        for (child, fk, ref_cols, keys, deleted, action) in work {
+            let to_child = |key: &Row| -> SqlResult<Row> {
+                (key.iter().zip(&fk.columns))
+                    .map(|(v, &c)| v.cast_to(&child.columns[c].data_type))
+                    .collect()
+            };
+            let columns = match action {
+                ForeignKeyAction::SetNull | ForeignKeyAction::SetDefault if deleted => {
+                    fk.set_on_delete()
+                }
+                _ => &fk.columns,
+            };
+            // One is enough to refuse.
+            let only_one = action == ForeignKeyAction::Restrict;
+            let found = referencing_rows(tables, &child, &fk.columns, &keys, only_one)?;
+            let mut rows = Vec::with_capacity(found.len());
+            for (key, old, enc) in found {
+                let new_key = match action {
+                    ForeignKeyAction::Cascade => keys[&enc].1.as_ref().map(to_child).transpose()?,
+                    ForeignKeyAction::SetNull => Some(vec![Value::Null; columns.len()]),
+                    ForeignKeyAction::SetDefault => {
+                        let defaults = columns.iter().map(|&c| tables.default_value(&child, c));
+                        Some(defaults.collect::<SqlResult<_>>()?)
                     }
-                    _ => &fk.columns,
+                    ForeignKeyAction::Restrict | ForeignKeyAction::NoAction => {
+                        let (vals, _) = &keys[&enc];
+                        let parent = (&**parent, ref_cols.as_slice());
+                        return Err(still_referenced(parent, vals, &child, &fk, action));
+                    }
                 };
-                let mut found = Vec::new();
-                // One is enough to refuse.
-                let only_one = action == ForeignKeyAction::Restrict;
-                let interrupt = tables.interrupt();
-                tables.read(&mut |view| {
-                    found = referencing_rows(view, child, &fk.columns, &keys, only_one, interrupt)?;
-                    Ok(())
-                })?;
-                let mut rows = Vec::with_capacity(found.len());
-                for (key, old, enc) in found {
-                    let new_key = match action {
-                        ForeignKeyAction::Cascade => {
-                            keys[&enc].1.as_ref().map(to_child).transpose()?
-                        }
-                        ForeignKeyAction::SetNull => Some(vec![Value::Null; columns.len()]),
-                        ForeignKeyAction::SetDefault => {
-                            let defaults = columns.iter().map(|&c| tables.default_value(child, c));
-                            Some(defaults.collect::<SqlResult<_>>()?)
-                        }
-                        ForeignKeyAction::Restrict | ForeignKeyAction::NoAction => {
-                            let (vals, _) = &keys[&enc];
-                            let parent = (&**parent, ref_cols.as_slice());
-                            return Err(still_referenced(parent, vals, child, fk, action));
-                        }
-                    };
-                    let new = new_key.map(|new_key| {
-                        let mut row = old.clone();
-                        for (&c, v) in columns.iter().zip(new_key) {
-                            row[c] = v;
-                        }
-                        row
-                    });
-                    rows.push(ChildRow { key, old, new });
-                }
-                if rows.is_empty() {
-                    continue;
-                }
-                let old_keys: Vec<Vec<u8>> = match rows[0].new {
-                    Some(_) => rows.iter().map(|r| r.key.clone()).collect(),
-                    None => Vec::new(),
-                };
-                let changed = tables.change(child, columns, rows, effects)?;
-                if !old_keys.is_empty() {
-                    let (_, rows) = updated
-                        .entry(child.id)
-                        .or_insert_with(|| (Arc::clone(child), BTreeSet::new()));
-                    old_keys.iter().for_each(|key| _ = rows.remove(key));
-                    rows.extend(changed.iter().map(|(key, _)| key.clone()));
-                }
-                let child_changes: Vec<_> = changed.into_iter().map(|(_, c)| c).collect();
-                if !child_changes.is_empty() {
-                    pending.push((Arc::clone(child), child_changes));
-                }
+                let new = new_key.map(|new_key| {
+                    let mut row = old.clone();
+                    for (&c, v) in columns.iter().zip(new_key) {
+                        row[c] = v;
+                    }
+                    row
+                });
+                rows.push(ChildRow { key, old, new });
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            let old_keys: Vec<Vec<u8>> = match rows[0].new {
+                Some(_) => rows.iter().map(|r| r.key.clone()).collect(),
+                None => Vec::new(),
+            };
+            let changed = tables.change(&child, columns, rows, effects)?;
+            if !old_keys.is_empty() {
+                let (_, rows) = updated
+                    .entry(child.id)
+                    .or_insert_with(|| (Arc::clone(&child), BTreeSet::new()));
+                old_keys.iter().for_each(|key| _ = rows.remove(key));
+                rows.extend(changed.iter().map(|(key, _)| key.clone()));
+            }
+            let child_changes: Vec<_> = changed.into_iter().map(|(_, c)| c).collect();
+            if !child_changes.is_empty() {
+                pending.push((child, child_changes));
             }
         }
     }
-    tables.read(&mut |view| {
-        check_no_action(view, std::mem::take(&mut no_action), tables.interrupt())?;
-        // Cascaded columns may be part of other foreign keys, or not fit the new value exactly.
-        for (child, keys) in std::mem::take(&mut updated).into_values() {
-            let mut rows = Vec::new();
-            for rk in keys {
-                rows.extend(
-                    view.kv_get(&rk)?
-                        .map(|raw| child.decode_row(&raw))
-                        .transpose()?,
-                );
+    check_no_action(tables, std::mem::take(&mut no_action))?;
+    if !updated.is_empty() {
+        tables.read(&mut |view| {
+            // Cascaded columns may be part of other foreign keys, or not fit the new value exactly.
+            for (child, keys) in std::mem::take(&mut updated).into_values() {
+                let mut rows = Vec::new();
+                for rk in keys {
+                    rows.extend(
+                        view.kv_get(&rk)?
+                            .map(|raw| child.decode_row(&raw))
+                            .transpose()?,
+                    );
+                }
+                check_references(view, effects, &child, &rows, tables.interrupt())?;
             }
-            check_references(view, effects, &child, &rows, tables.interrupt())?;
-        }
-        Ok(())
-    })
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// A foreign key with `NO ACTION`: the parent, the columns that are referenced there, the child,
@@ -753,25 +1107,34 @@ type NoAction = (
     HashMap<Vec<u8>, (Row, Option<Row>)>,
 );
 
-fn check_no_action(view: &dyn KvView, keys: Vec<NoAction>, interrupt: &Interrupt) -> SqlResult<()> {
+fn check_no_action(tables: &dyn Cascade, mut keys: Vec<NoAction>) -> SqlResult<()> {
+    if !force_old_fk_scan() && keys.len() > 1 {
+        // All cascades and triggers have already finished; probe indexed children before scanning
+        // unindexed ones.
+        keys.sort_by_key(|(_, _, child, fk, _)| !has_lookup_index(child, &fk.columns));
+    }
+    let interrupt = tables.interrupt();
     let mut odd = OddKeys::default();
     for (parent, ref_cols, child, fk, mut keys) in keys {
         let mut gone = HashMap::new();
-        for (enc, (old, new)) in keys.drain() {
-            interrupt.tick()?;
-            let vals = (old.iter().zip(&ref_cols))
-                .map(|(v, &c)| v.cast_to(&parent.columns[c].data_type))
-                .collect::<SqlResult<Row>>()?;
-            let found = find_key(view, &parent, (&ref_cols, &vals), &mut odd, interrupt)?;
-            if found.is_none() {
-                gone.insert(enc, (old, new));
+        tables.read(&mut |view| {
+            for (enc, (old, new)) in keys.drain() {
+                interrupt.tick()?;
+                let vals = (old.iter().zip(&ref_cols))
+                    .map(|(v, &c)| v.cast_to(&parent.columns[c].data_type))
+                    .collect::<SqlResult<Row>>()?;
+                let found = find_key(view, &parent, (&ref_cols, &vals), &mut odd, interrupt)?;
+                if found.is_none() {
+                    gone.insert(enc, (old, new));
+                }
             }
-        }
+            Ok(())
+        })?;
         if gone.is_empty() {
             continue;
         }
         if let Some((_, _, enc)) =
-            referencing_rows(view, &child, &fk.columns, &gone, true, interrupt)?.first()
+            referencing_rows(tables, &child, &fk.columns, &gone, true)?.first()
         {
             let parent = (&*parent, ref_cols.as_slice());
             let action = ForeignKeyAction::NoAction;

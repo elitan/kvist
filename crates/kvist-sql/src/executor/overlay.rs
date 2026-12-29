@@ -566,7 +566,7 @@ impl Overlay {
     }
 
     /// Entries of `self.pending` with `start <= key < end`.
-    fn pending_range<'a>(
+    pub(super) fn pending_range<'a>(
         &'a self,
         start: Option<&[u8]>,
         end: Option<&[u8]>,
