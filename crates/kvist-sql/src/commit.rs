@@ -8,7 +8,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use kvist_store::{
-    DiffEntry, KvOp, KvistStore, ReadSnapshot, SequenceState, TableLockMode, WriteBatch,
+    DiffEntry, DiffRange, KvOp, KvistStore, ReadSnapshot, SequenceState, TableLockMode, WriteBatch,
     next_prefix,
 };
 
@@ -19,7 +19,7 @@ use crate::catalog::{
     list_views, row_key_table_id, strip_db_namespace, to_json, type_name_in,
 };
 use crate::entry_search::{Ids, Names, read_tables_where};
-use crate::error::SqlResult;
+use crate::error::{SqlError, SqlResult};
 use crate::interrupt::{Interrupt, Locker};
 use crate::multimodal::update_fts_stats;
 use crate::old_keys::OddKeys;
@@ -27,7 +27,20 @@ use crate::types::Value;
 
 /// Row locks only avoid needless retries and aborts; correctness comes from `still_valid`.
 /// Writes of more rows than this take no locks, but still wait for the locks of others.
-const MAX_LOCKS: usize = 1_000;
+pub(crate) const MAX_LOCKS: usize = 1_000;
+
+/// Maximum concurrently inserted survivor keys hole-punched under the branch commit lock.
+/// Beyond this cap, autocommit `DELETE FROM t` aborts and retries once on the per-key path so
+/// commit-lock work and memory stay strictly bounded.
+pub(crate) const MAX_HOLE_PUNCH_SURVIVORS: usize = 64;
+
+/// Result of validating a [`WriteSet`] against the latest branch head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValidCheck {
+    Valid,
+    Conflict,
+    TooManySurvivors,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -35,6 +48,16 @@ thread_local! {
     pub(crate) static KEEP_WHOLE_BATCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Disables bulk `WriteSet`/`net_changes` skips to test parity with the old path.
     pub(crate) static FORCE_FULL_COMMIT_CHECKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Lowers `MAX_HOLE_PUNCH_SURVIVORS` in tests to exercise the per-key fallback cleanly.
+    pub(crate) static MAX_HOLE_PUNCH_SURVIVORS_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn max_hole_punch_survivors() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = MAX_HOLE_PUNCH_SURVIVORS_OVERRIDE.get() {
+        return cap;
+    }
+    MAX_HOLE_PUNCH_SURVIVORS
 }
 
 pub(crate) fn force_full_commit_checks() -> bool {
@@ -181,6 +204,8 @@ pub(crate) struct Effects {
     pub parents: Vec<Vec<u8>>,
     /// Foreign keys to rows that are being deleted or re-keyed: no new references may appear.
     pub children: Vec<ChildRef>,
+    /// Empty child tables referencing a bulk-deleted parent: no non-NULL FK row may appear.
+    pub empty_children: Vec<EmptyChildRef>,
     /// Ids of tables that lost keys: no new foreign keys may reference them.
     pub rekeyed: Vec<u32>,
     /// Schemas and names of tables, views and sequences that were dropped or changed. Nobody else may
@@ -194,6 +219,9 @@ pub(crate) struct Effects {
     /// Every op in the batch is a distinct key that actually changes `base`, so `net_changes` can
     /// be skipped when committing this batch alone.
     pub all_changes_distinct: bool,
+    /// Concurrent `INSERT`s (`DiffEntry::Added`) inside this statement's `DeleteRange`s survive
+    /// instead of conflicting (`DELETE FROM t` semantics, unlike `TRUNCATE`).
+    pub preserve_concurrent_inserts: bool,
     /// Where the tables have keys of older versions. Not an effect, but known for as long.
     pub old_keys: OddKeys,
 }
@@ -241,6 +269,24 @@ impl ChildRef {
     }
 }
 
+/// Child table referencing a bulk-deleted parent that was empty at snapshot time: any concurrent
+/// row with all non-NULL values in `columns` conflicts.
+pub(crate) struct EmptyChildRef {
+    pub table_id: u32,
+    pub decoder: RowDecoder,
+    pub columns: Vec<usize>,
+}
+
+impl EmptyChildRef {
+    pub(crate) fn references_any(&self, row: &[Value]) -> bool {
+        !self.columns.is_empty()
+            && self
+                .columns
+                .iter()
+                .all(|&c| row.get(c).is_some_and(|v| !v.is_null()))
+    }
+}
+
 /// Everything one statement wrote, with the snapshot it was computed from.
 pub(crate) struct WriteSet {
     snapshot: Arc<ReadSnapshot>,
@@ -256,6 +302,7 @@ pub(crate) struct WriteSet {
     scanned: Vec<u32>,
     parents: BTreeSet<Vec<u8>>,
     children: Vec<ChildRef>,
+    empty_children: Vec<EmptyChildRef>,
     rekeyed: Vec<u32>,
     unread: Vec<(String, String)>,
     changes_type: bool,
@@ -266,6 +313,7 @@ pub(crate) struct WriteSet {
     /// Half-open `[start, end)` ranges deleted by `KvOp::DeleteRange` in this statement.
     deleted_ranges: Vec<(Vec<u8>, Vec<u8>)>,
     all_changes_distinct: bool,
+    preserve_concurrent_inserts: bool,
 }
 
 impl WriteSet {
@@ -352,6 +400,7 @@ impl WriteSet {
             scanned: effects.scanned,
             parents: scope(effects.parents),
             children: effects.children,
+            empty_children: effects.empty_children,
             rekeyed: effects.rekeyed,
             unread: effects.unread,
             changes_type: effects.changes_type,
@@ -359,6 +408,7 @@ impl WriteSet {
             scanned_bulk_rows,
             deleted_ranges,
             all_changes_distinct: effects.all_changes_distinct && !force_full,
+            preserve_concurrent_inserts: effects.preserve_concurrent_inserts,
         }
     }
 
@@ -375,6 +425,7 @@ impl WriteSet {
             scanned: Vec::new(),
             parents: BTreeSet::new(),
             children: Vec::new(),
+            empty_children: Vec::new(),
             rekeyed: Vec::new(),
             unread: Vec::new(),
             changes_type: false,
@@ -382,6 +433,7 @@ impl WriteSet {
             scanned_bulk_rows: false,
             deleted_ranges: Vec::new(),
             all_changes_distinct: false,
+            preserve_concurrent_inserts: false,
         }
     }
 
@@ -407,6 +459,15 @@ impl WriteSet {
 
     pub fn skips_net_changes(&self) -> bool {
         self.all_changes_distinct
+    }
+
+    #[cfg(test)]
+    pub fn deleted_ranges(&self) -> &[(Vec<u8>, Vec<u8>)] {
+        &self.deleted_ranges
+    }
+
+    pub fn deleted_ranges_contain(&self, key: &[u8]) -> bool {
+        ranges_contain(&self.deleted_ranges, key)
     }
 
     pub fn has_same_base(&self, other: &Self) -> bool {
@@ -464,7 +525,7 @@ impl WriteSet {
                     || (ranges_contain(&self.deleted_ranges, k)
                         && match strip_db_namespace(k).first() {
                             Some(&(0x01 | PREFIX_ROW)) => {
-                                self.snapshot.get(k).ok().flatten().is_some()
+                                self.snapshot.contains_key(k).unwrap_or(false)
                             }
                             Some(&PREFIX_VEC) => exists(&self.snapshot, k).unwrap_or(false),
                             _ => false,
@@ -551,39 +612,59 @@ impl WriteSet {
         store: &KvistStore,
         head: &ReadSnapshot,
         cat_ver: u64,
+        interrupt: &Interrupt,
     ) -> SqlResult<bool> {
+        let mut ignored = Vec::new();
+        Ok(
+            self.still_valid_collecting(store, head, cat_ver, interrupt, &mut ignored)?
+                == ValidCheck::Valid,
+        )
+    }
+
+    /// Like [`Self::still_valid`], streaming differences via `for_each_difference` without reading
+    /// overflow values. Collects up to `MAX_HOLE_PUNCH_SURVIVORS` concurrently inserted keys inside
+    /// `preserve_concurrent_inserts` `DeleteRange`s; stops immediately with
+    /// [`ValidCheck::TooManySurvivors`] if more are found so work under the commit lock stays O(1).
+    pub fn still_valid_collecting(
+        &self,
+        store: &KvistStore,
+        head: &ReadSnapshot,
+        cat_ver: u64,
+        interrupt: &Interrupt,
+        survivors: &mut Vec<Vec<u8>>,
+    ) -> SqlResult<ValidCheck> {
         let base = &*self.snapshot;
         if base.commit_id() == head.commit_id() {
-            return Ok(true);
+            return Ok(ValidCheck::Valid);
         }
         for key in self.keys.iter().chain(&self.locked) {
             if base.get(key)? != head.get(key)? {
-                return Ok(false);
+                return Ok(ValidCheck::Conflict);
             }
         }
         for prefix in &self.unique {
             if base.scan_prefix(prefix)? != head.scan_prefix(prefix)? {
-                return Ok(false);
+                return Ok(ValidCheck::Conflict);
             }
         }
         for prefix in &self.deferrable {
             // Those that were there may be gone. `leaves_duplicates` looks at the rest.
             let known = base.scan_prefix(prefix)?;
             if !(head.scan_prefix(prefix)?.iter()).all(|entry| known.contains(entry)) {
-                return Ok(false);
+                return Ok(ValidCheck::Conflict);
             }
         }
         for prefix in &self.parents {
             // A parent inserted by this very transaction is on neither side.
             if exists(base, prefix)? && !exists(head, prefix)? {
-                return Ok(false);
+                return Ok(ValidCheck::Conflict);
             }
         }
         if !self.rekeyed.is_empty() && self.cat_ver != cat_ver && self.has_new_foreign_key(head)? {
-            return Ok(false);
+            return Ok(ValidCheck::Conflict);
         }
         if !self.unread.is_empty() && self.cat_ver != cat_ver && self.has_new_reader(head)? {
-            return Ok(false);
+            return Ok(ValidCheck::Conflict);
         }
         if self.changes_type && self.cat_ver != cat_ver {
             for prefix in [
@@ -595,44 +676,110 @@ impl WriteSet {
             ] {
                 let prefix = [&self.db_prefix, prefix].concat();
                 if base.scan_prefix(&prefix)? != head.scan_prefix(&prefix)? {
-                    return Ok(false);
+                    return Ok(ValidCheck::Conflict);
                 }
             }
         }
-        if self.scanned.is_empty() && self.children.is_empty() && self.deleted_ranges.is_empty() {
-            return Ok(true);
+        if self.scanned.is_empty()
+            && self.children.is_empty()
+            && self.empty_children.is_empty()
+            && self.deleted_ranges.is_empty()
+        {
+            return Ok(ValidCheck::Valid);
         }
-        let (diffs, _) = store.diff_commits(base.commit_id(), head.commit_id())?;
-        for d in &diffs {
-            let full_key = diff_key(d).as_slice();
-            if ranges_contain(&self.deleted_ranges, full_key) {
-                return Ok(false);
+        let max_survivors = max_hole_punch_survivors();
+        // When only `deleted_ranges` need diffing, stream only those ranges in O(height) memory
+        // without reading overflow values so concurrent writes to unrelated tables are skipped.
+        if self.scanned.is_empty() && self.children.is_empty() && self.empty_children.is_empty() {
+            for (start, end) in &self.deleted_ranges {
+                let range = DiffRange {
+                    start: Some(start.as_slice()),
+                    end: Some(end.as_slice()),
+                };
+                let mut outcome = ValidCheck::Valid;
+                let mut seen = 0usize;
+                store.for_each_difference::<SqlError>(base, head, range, |d| {
+                    seen += 1;
+                    if seen.is_multiple_of(1024) {
+                        interrupt.tick()?;
+                    }
+                    if !self.preserve_concurrent_inserts || d.old.is_some() {
+                        outcome = ValidCheck::Conflict;
+                        return Ok(false);
+                    }
+                    if survivors.len() >= max_survivors {
+                        outcome = ValidCheck::TooManySurvivors;
+                        return Ok(false);
+                    }
+                    survivors.push(d.key.to_vec());
+                    Ok(true)
+                })?;
+                if outcome != ValidCheck::Valid {
+                    return Ok(outcome);
+                }
             }
-            let key = full_key.strip_prefix(self.db_prefix.as_slice());
+            return Ok(ValidCheck::Valid);
+        }
+        let mut outcome = ValidCheck::Valid;
+        let mut seen = 0usize;
+        store.for_each_difference::<SqlError>(base, head, DiffRange::default(), |d| {
+            seen += 1;
+            if seen.is_multiple_of(1024) {
+                interrupt.tick()?;
+            }
+            if ranges_contain(&self.deleted_ranges, d.key) {
+                if !self.preserve_concurrent_inserts || d.old.is_some() {
+                    outcome = ValidCheck::Conflict;
+                    return Ok(false);
+                }
+                if survivors.len() >= max_survivors {
+                    outcome = ValidCheck::TooManySurvivors;
+                    return Ok(false);
+                }
+                survivors.push(d.key.to_vec());
+            }
+            let key = d.key.strip_prefix(self.db_prefix.as_slice());
             let Some(tid) = key.and_then(row_key_table_id) else {
-                continue;
+                return Ok(true);
             };
             if self.scanned.contains(&tid) {
+                outcome = ValidCheck::Conflict;
                 return Ok(false);
             }
-            let (DiffEntry::Added { value: new, .. } | DiffEntry::Modified { new_value: new, .. }) =
-                d
-            else {
-                continue;
+            let Some(new) = d.new else {
+                return Ok(true);
             };
             let mut refs = self
                 .children
                 .iter()
                 .filter(|c| c.table_id == tid)
                 .peekable();
+            let mut empty_refs = self
+                .empty_children
+                .iter()
+                .filter(|c| c.table_id == tid)
+                .peekable();
+            if refs.peek().is_none() && empty_refs.peek().is_none() {
+                return Ok(true);
+            }
+            let raw = new.read()?;
             if let Some(first) = refs.peek() {
-                let row = first.decoder.decode(new)?;
+                let row = first.decoder.decode(&raw)?;
                 if refs.any(|c| c.matches(&row)) {
+                    outcome = ValidCheck::Conflict;
                     return Ok(false);
                 }
             }
-        }
-        Ok(true)
+            if let Some(first) = empty_refs.peek() {
+                let row = first.decoder.decode(&raw)?;
+                if empty_refs.any(|c| c.references_any(&row)) {
+                    outcome = ValidCheck::Conflict;
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(outcome)
     }
 }
 
@@ -730,6 +877,72 @@ pub(crate) fn diff_key(d: &DiffEntry) -> &Vec<u8> {
         | DiffEntry::Removed { key, .. }
         | DiffEntry::Modified { key, .. } => key,
     }
+}
+
+/// Split `KvOp::DeleteRange` ops in `ops` around concurrently inserted keys in `survivors` so
+/// rows inserted after a `DELETE`'s snapshot (and their index entries) are never deleted.
+pub(crate) fn preserve_survivors(
+    sets: &[WriteSet],
+    survivors: &mut Vec<Vec<u8>>,
+    ops: &mut Vec<KvOp>,
+) -> SqlResult<()> {
+    if survivors.is_empty() {
+        return Ok(());
+    }
+    survivors.sort();
+    survivors.dedup();
+    // Keep a key only if EVERY range-deleting WriteSet covering it allows concurrent inserts AND
+    // did not already see the key in its own snapshot.
+    let mut keep = Vec::with_capacity(survivors.len());
+    for key in survivors.drain(..) {
+        let mut deleted_by_any = false;
+        for ws in sets {
+            if ws.deleted_ranges_contain(&key)
+                && (!ws.preserve_concurrent_inserts || ws.snapshot.contains_key(&key)?)
+            {
+                deleted_by_any = true;
+                break;
+            }
+        }
+        if !deleted_by_any {
+            keep.push(key);
+        }
+    }
+    if keep.is_empty() {
+        return Ok(());
+    }
+    let old_ops = std::mem::take(ops);
+    ops.reserve(old_ops.len() + keep.len());
+    for op in old_ops {
+        match op {
+            KvOp::DeleteRange { start, end } if start < end => {
+                let lo = keep.partition_point(|k| k.as_slice() < start.as_slice());
+                let hi = keep.partition_point(|k| k.as_slice() < end.as_slice());
+                if lo == hi {
+                    ops.push(KvOp::DeleteRange { start, end });
+                    continue;
+                }
+                let mut cursor = start;
+                for k in &keep[lo..hi] {
+                    if cursor.as_slice() < k.as_slice() {
+                        ops.push(KvOp::DeleteRange {
+                            start: cursor,
+                            end: k.clone(),
+                        });
+                    }
+                    let mut next = Vec::with_capacity(k.len() + 1);
+                    next.extend_from_slice(k);
+                    next.push(0);
+                    cursor = next;
+                }
+                if cursor < end {
+                    ops.push(KvOp::DeleteRange { start: cursor, end });
+                }
+            }
+            other => ops.push(other),
+        }
+    }
+    Ok(())
 }
 
 /// Binary search over sorted, merged half-open `[start, end)` ranges.

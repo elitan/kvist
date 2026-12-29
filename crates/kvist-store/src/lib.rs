@@ -1099,4 +1099,96 @@ mod tests {
             "worker guard must drop even on worker panic"
         );
     }
+
+    #[test]
+    fn count_in_range_and_contains_key_match_exact_range_including_overflow() {
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+
+        let empty = store.read_branch("main").unwrap();
+        assert_eq!(
+            empty.count_in_range::<()>((None, None), || Ok(())).unwrap(),
+            0
+        );
+        assert!(!empty.contains_key(b"a").unwrap());
+
+        // Populate enough keys to span many leaves, mixing inline and multi-page overflow values.
+        let mut wb = WriteBatch::new("main");
+        for i in 0..2_500u32 {
+            let mut k = b"p/".to_vec();
+            k.extend_from_slice(&i.to_be_bytes());
+            let v = if i % 100 == 0 {
+                vec![b'X'; 9_000]
+            } else {
+                format!("val-{i}").into_bytes()
+            };
+            wb.put(k, v);
+        }
+        for i in 0..200u32 {
+            let mut k = b"q/".to_vec();
+            k.extend_from_slice(&i.to_be_bytes());
+            wb.put(k, b"other".to_vec());
+        }
+        store.commit(wb).unwrap();
+
+        let snap = store.read_branch("main").unwrap();
+        let p_end = next_prefix(b"p/").unwrap();
+        assert_eq!(
+            snap.count_in_range::<()>((Some(b"p/".as_slice()), Some(p_end.as_slice())), || Ok(()))
+                .unwrap(),
+            2_500
+        );
+        assert_eq!(
+            snap.count_in_range::<()>((None, None), || Ok(())).unwrap(),
+            2_700
+        );
+
+        // Partial subranges (including empty and reversed bounds) match `range().len()`.
+        for (lo, hi) in [
+            (0u32, 0u32),
+            (0, 1),
+            (17, 18),
+            (17, 999),
+            (500, 2_500),
+            (2_499, 2_500),
+            (1_000, 500),
+        ] {
+            let mut s = b"p/".to_vec();
+            s.extend_from_slice(&lo.to_be_bytes());
+            let mut e = b"p/".to_vec();
+            e.extend_from_slice(&hi.to_be_bytes());
+            let expected = if lo >= hi {
+                0
+            } else {
+                snap.range(Some(&s), Some(&e)).unwrap().len() as u64
+            };
+            let got = snap
+                .count_in_range::<()>((Some(s.as_slice()), Some(e.as_slice())), || Ok(()))
+                .unwrap();
+            assert_eq!(got, expected, "range [{lo}, {hi})");
+        }
+
+        // `contains_key` matches both inline and overflow keys without false positives.
+        for i in [0u32, 100, 1_234, 2_499] {
+            let mut k = b"p/".to_vec();
+            k.extend_from_slice(&i.to_be_bytes());
+            assert!(snap.contains_key(&k).unwrap(), "missing key {i}");
+        }
+        let mut absent = b"p/".to_vec();
+        absent.extend_from_slice(&2_500u32.to_be_bytes());
+        assert!(!snap.contains_key(&absent).unwrap());
+
+        // `tick` error propagates unchanged.
+        let mut ticks = 0usize;
+        let err = snap.count_in_range((None, None), || {
+            ticks += 1;
+            if ticks == 3 { Err("cancelled") } else { Ok(()) }
+        });
+        assert!(matches!(err, Err(Err("cancelled"))));
+    }
 }

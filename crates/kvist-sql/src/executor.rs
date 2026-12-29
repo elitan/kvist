@@ -17,7 +17,10 @@ use crate::builtins::{is_builtin, is_volatile_builtin};
 use crate::catalog::*;
 use crate::catalog_lookup::{CatalogLookup, Directory};
 use crate::columns::{LazyFilter, RowColumnsView, UsedNames};
-use crate::commit::{Effects, LockSet, WriteSet, diff_key, merge_counters};
+use crate::commit::{
+    Effects, EmptyChildRef, LockSet, MAX_LOCKS, ValidCheck, WriteSet, diff_key, merge_counters,
+    preserve_survivors,
+};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::composite::{RowType, eval_field};
 use crate::ctid::{CtidUse, expr_uses_ctid, query_uses_ctid, statement_uses_ctid};
@@ -109,10 +112,27 @@ mod update_skip_tests;
 use overlay::{FunctionChanges, Overlay, OverlayLookup, OverlayUndo, UndoLog};
 
 #[cfg(test)]
+type BeforeAutocommitStageHook = Box<dyn FnMut(bool)>;
+
+#[cfg(test)]
 thread_local! {
     /// Oracle test switch: turns every `delete_prefix` / `rekey_primary_key` range delete into
     /// per-key deletes so both paths can be compared end-to-end.
     pub(crate) static FORCE_PER_KEY_DELETE_RANGE: Cell<bool> = const { Cell::new(false) };
+    /// Lowers the minimum row count for `try_delete_all_range` in tests.
+    pub(crate) static DELETE_ALL_RANGE_MIN_ROWS: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Deterministic concurrency test hook invoked in `write_inner` right before `stage_commit`
+    /// with `true` when the batch contains `DeleteRange` ops.
+    pub(crate) static ON_BEFORE_AUTOCOMMIT_STAGE: RefCell<Option<BeforeAutocommitStageHook>> =
+        const { RefCell::new(None) };
+}
+
+fn delete_all_range_min_rows() -> u64 {
+    #[cfg(test)]
+    if let Some(min) = DELETE_ALL_RANGE_MIN_ROWS.get() {
+        return min;
+    }
+    MAX_LOCKS as u64
 }
 
 pub(crate) fn force_per_key_delete_range() -> bool {
@@ -531,7 +551,13 @@ impl TxState {
     }
 
     /// Fails if what the transaction has written does not fit `head` with catalog version `ver`.
-    fn check_fits(&self, store: &KvistStore, head: &ReadSnapshot, ver: u64) -> SqlResult<()> {
+    fn check_fits(
+        &self,
+        store: &KvistStore,
+        head: &ReadSnapshot,
+        ver: u64,
+        interrupt: &Interrupt,
+    ) -> SqlResult<()> {
         if ver == self.cat_ver {
             return Ok(());
         }
@@ -544,7 +570,7 @@ impl TxState {
         // Our row locks do not stop the branch from being reset or merged into, which changes the
         // version too. Our writes may not fit the new rows.
         for ws in &self.staged {
-            if !ws.still_valid(store, head, ver)? {
+            if !ws.still_valid(store, head, ver, interrupt)? {
                 return Err(SqlError::serialization_failure());
             }
         }
@@ -1279,6 +1305,9 @@ pub struct Session {
     first_rows_read: Cell<usize>,
     /// The running statement reads all columns, because it used one that was left out.
     pub(crate) read_all_columns: Cell<bool>,
+    /// The running autocommit `DELETE FROM t` exceeded the hole-punch survivor cap and fell back
+    /// to per-key deletes for the rest of this statement.
+    skip_delete_all_range: Cell<bool>,
     /// The running statement took or released a lock that it does not give back if it runs again.
     changed_session_locks: Cell<bool>,
     /// Re-entrant count of session-scoped advisory locks currently held by this session.
@@ -1915,6 +1944,7 @@ impl Session {
             makes_set: Cell::default(),
             first_rows_read: Cell::default(),
             read_all_columns: Cell::new(false),
+            skip_delete_all_range: Cell::new(false),
             changed_session_locks: Cell::new(false),
             session_advisory_locks: Cell::new(0),
             #[cfg(test)]
@@ -3308,6 +3338,7 @@ impl Session {
         });
         let mut attempt = 0;
         self.read_all_columns.set(false);
+        self.skip_delete_all_range.set(false);
         self.function_may_write.set(false);
         self.settings_may_change.set(true);
         self.stack_start.set(functions::stack_position());
@@ -3717,7 +3748,7 @@ impl Session {
             && !pinned
         {
             let (snap, ver) = self.store.read_branch_versioned(&self.branch)?;
-            tx.check_fits(&self.store, &snap, ver)?;
+            tx.check_fits(&self.store, &snap, ver, &self.interrupt)?;
             tx.snapshot = Arc::new(snap);
             tx.cat_ver = ver;
         }
@@ -4017,7 +4048,9 @@ impl Session {
                         .iter()
                         .rposition(|sp| sp.name.eq_ignore_ascii_case(sp_name))
                     {
-                        if tx.as_of_commit != tx.savepoints[pos].as_of_commit {
+                        if tx.as_of_commit != tx.savepoints[pos].as_of_commit
+                            || tx.overlay.has_deleted_ranges()
+                        {
                             interrupt::before_side_effect("rollback_savepoint_as_of")?;
                         }
                         // Newest first, so that the oldest value of a key wins.
@@ -4213,7 +4246,9 @@ impl Session {
                     return Err(SqlError::serialization_failure());
                 }
                 for ws in &tx.staged {
-                    if ws.is_blocked(&locker) || !ws.still_valid(&self.store, head, now)? {
+                    if ws.is_blocked(&locker)
+                        || !ws.still_valid(&self.store, head, now, &self.interrupt)?
+                    {
                         return Err(SqlError::serialization_failure());
                     }
                 }
@@ -4222,9 +4257,10 @@ impl Session {
                         return Err(SqlError::serialization_failure());
                     }
                 }
-                if tx.read_conflict(&self.store, head, &read_ranges)?
-                    || WriteSet::leaves_duplicates(&tx.staged, head, ops)?
-                {
+                if tx.read_conflict(&self.store, head, &read_ranges)? {
+                    return Err(SqlError::serialization_failure());
+                }
+                if WriteSet::leaves_duplicates(&tx.staged, head, ops)? {
                     return Err(SqlError::serialization_failure());
                 }
                 merge_counters(head, ops)
@@ -4984,6 +5020,20 @@ impl Session {
         }
         let (snap, cat_ver) = self.statement_snapshot()?;
         let ws = WriteSet::new((snap, cat_ver), db_prefix, &batch, effects);
+        #[cfg(test)]
+        {
+            let has_range = !ws.deleted_ranges().is_empty();
+            let hook = ON_BEFORE_AUTOCOMMIT_STAGE.with(|h| h.borrow_mut().take());
+            if let Some(mut hook) = hook {
+                hook(has_range);
+                ON_BEFORE_AUTOCOMMIT_STAGE.with(|h| {
+                    let mut slot = h.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some(hook);
+                    }
+                });
+            }
+        }
         // It may still have something to write that changes nothing. That is a commit, too.
         let only_locks = batch.is_empty();
         if batch.len() > 1 && !ws.skips_net_changes() {
@@ -4997,7 +5047,7 @@ impl Session {
         }
         if only_locks {
             let (head, now) = self.store.read_branch_versioned(&self.branch)?;
-            let is_valid = ws.still_valid(&self.store, &head, now)?;
+            let is_valid = ws.still_valid(&self.store, &head, now, &self.interrupt)?;
             self.statement_locks = locks;
             return if is_valid { Ok(()) } else { self.restart() };
         }
@@ -5031,18 +5081,35 @@ impl Session {
                 }
             });
         }
-        let (store, retry, locker) = (&self.store, &self.retry, self.locker());
+        let (store, retry, skip_range, locker, interrupt) = (
+            &self.store,
+            &self.retry,
+            &self.skip_delete_all_range,
+            self.locker(),
+            &self.interrupt,
+        );
         let why = Arc::<StopReason>::default();
         let res = store.stage_commit(
             (batch.for_branch_id(self.branch_id)).stop_if(self.must_stop(&why)),
             |head, ops| {
-                if self.catalog_version() != cat_ver
-                    || ws.is_blocked(&locker)
-                    || !ws.still_valid(store, head, cat_ver)?
-                {
+                let mut survivors = Vec::new();
+                if self.catalog_version() != cat_ver || ws.is_blocked(&locker) {
                     retry.set(true);
                     return Err(SqlError::serialization_failure());
                 }
+                match ws.still_valid_collecting(store, head, cat_ver, interrupt, &mut survivors)? {
+                    ValidCheck::Valid => {}
+                    ValidCheck::Conflict => {
+                        retry.set(true);
+                        return Err(SqlError::serialization_failure());
+                    }
+                    ValidCheck::TooManySurvivors => {
+                        skip_range.set(true);
+                        retry.set(true);
+                        return Err(SqlError::serialization_failure());
+                    }
+                }
+                preserve_survivors(std::slice::from_ref(&ws), &mut survivors, ops)?;
                 merge_counters(head, ops)
             },
             || locks.clear(),
@@ -5164,7 +5231,7 @@ impl Session {
             };
             ws.lock(&locker, &mut tx.held_locks)?;
             let (head, cat_ver) = self.store.read_branch_versioned(&self.branch)?;
-            if !ws.still_valid(&self.store, &head, cat_ver)? {
+            if !ws.still_valid(&self.store, &head, cat_ver, &self.interrupt)? {
                 // A tracking transaction keeps its snapshot, so trying again cannot help.
                 self.retry.set(!tx.track_reads);
                 return Err(SqlError::serialization_failure());
@@ -6191,7 +6258,7 @@ impl Session {
         loop {
             self.interrupt.check()?;
             let (head, ver) = self.store.read_branch_versioned(&self.branch)?;
-            tx.check_fits(&self.store, &head, ver)?;
+            tx.check_fits(&self.store, &head, ver, &self.interrupt)?;
             let head = Arc::new(head);
             // Reads for a check are not those of the transaction.
             let newest = TxState::new(
@@ -6937,6 +7004,23 @@ impl Session {
             reads_target,
         )?;
 
+        if self.tx.is_none()
+            && del.with.is_empty()
+            && ctes.is_empty()
+            && del.where_clause.is_none()
+            && del.using.is_empty()
+            && del.using_joins.is_empty()
+            && del.returning.is_empty()
+            && rls_filter.is_none()
+            && !is_view(&schema)
+            && !self.is_tracking_reads()
+            && self.overlay_before().is_none()
+            && self.fork.borrow().is_none()
+            && let Some(result) = self.try_delete_all_range(&schema)?
+        {
+            return Ok(result);
+        }
+
         let mut targets = self.scan_targets(
             &schema,
             del.alias.as_deref(),
@@ -6998,6 +7082,89 @@ impl Session {
         )?;
         self.fire_later(&triggers, events.into(), writes.fired.take());
         Ok(result)
+    }
+
+    /// Fast path for top-level autocommit unqualified `DELETE FROM t` with > `MAX_LOCKS` rows:
+    /// counts visible row keys without decoding values and deletes row/index prefixes via O(height)
+    /// `KvOp::DeleteRange`, preserving MVCC conflict checks and concurrently inserted rows.
+    /// Explicit transactions, functions, triggers, DO blocks, CTEs, and multi-statement/pipeline
+    /// transactions stay on the per-key path so no subsequent statement reads a range-deleted
+    /// overlay with concurrent survivors.
+    fn try_delete_all_range(&mut self, schema: &TableSchema) -> SqlResult<Option<QueryResult>> {
+        if self.tx.is_some()
+            || self.skip_delete_all_range.get()
+            || force_per_key_delete_range()
+            || self.is_as_of_pinned()
+            || self.is_read_only_tx()
+        {
+            return Ok(None);
+        }
+        // HNSW and BM25 mutate shared nodes/totals on concurrent INSERTs, so range hole-punching
+        // cannot preserve a concurrent INSERT on those index kinds.
+        if schema
+            .indexes
+            .iter()
+            .any(|idx| matches!(idx.method, IndexMethod::Hnsw | IndexMethod::Bm25))
+        {
+            return Ok(None);
+        }
+        // Count rows BEFORE scanning triggers or referencing child tables so small tables
+        // (1..=min_rows) incur zero extra catalog work or child reads.
+        let start = row_prefix(schema.id);
+        let end = next_prefix(&start);
+        let phys_start = self.scope_physical_key(&start);
+        let phys_end = end.as_ref().map(|e| self.scope_physical_key(e));
+        let snap = self.statement_snapshot()?.0;
+        let count = snap
+            .count_in_range((Some(&phys_start), phys_end.as_deref()), || {
+                self.interrupt.tick()
+            })
+            .map_err(|e| match e {
+                Ok(store_err) => SqlError::from(store_err),
+                Err(sql_err) => sql_err,
+            })?;
+        if count > 0 && count <= delete_all_range_min_rows() {
+            return Ok(None);
+        }
+        let events = [(TriggerEvent::Delete, Vec::new())];
+        if self.triggers_for(schema, &events)?.is_some() {
+            return Ok(None);
+        }
+        if count == 0 {
+            return Ok(Some(affected_rows("DELETE", 0)));
+        }
+        let children = self.referencing_tables()(schema)?;
+        let mut effects = Effects::on(schema);
+        let mut empty_children = Vec::new();
+        for child in &children {
+            if child.id == schema.id {
+                // Self-referential FK: a concurrent INSERT could reference a deleted row.
+                return Ok(None);
+            }
+            if self.table_has_rows(child.id)? {
+                return Ok(None);
+            }
+            effects.catalog.push(child.catalog_key());
+            let decoder = RowDecoder::new(child);
+            for fk in &child.foreign_keys {
+                if fk.references(schema) {
+                    empty_children.push(EmptyChildRef {
+                        table_id: child.id,
+                        decoder: decoder.clone(),
+                        columns: fk.columns.clone(),
+                    });
+                }
+            }
+        }
+        let mut wb =
+            WriteBatch::new(&self.branch).with_message(format!("DELETE FROM {}", schema.name));
+        self.delete_table_data(&mut wb, schema)?;
+        effects.rekeyed.push(schema.id);
+        effects.empty_children = empty_children;
+        effects.preserve_concurrent_inserts = true;
+        effects.all_changes_distinct = true;
+        self.commit_or_stage(wb, effects)?;
+        Ok(Some(affected_rows("DELETE", count)))
     }
 
     /// Rows to update or delete, each followed by the first matching row of `FROM` / `USING`.
