@@ -119,6 +119,10 @@ impl Session {
         let Some(first) = self.sorted_first_table(sel, ctes, order_by, limit)? else {
             return Ok(Tried::Not { is_sorted: false });
         };
+        // Rewrite enum comparisons to enum order before `first_rows` or `known_conditions`
+        // evaluates predicates on the first table (otherwise `<=` / `<` / `BETWEEN` run as text).
+        let sel = self.with_enum_order(sel, params, ctes)?;
+        let sel = &*sel;
         let mut is_sorted = true;
         let mut run = || {
             let known = self.known_conditions(sel, &first, params, ctes, true)?;
@@ -588,6 +592,8 @@ impl Session {
         let Some(first) = self.sorted_first_table(sel, &ctes, order_by, limit)? else {
             return Ok(None);
         };
+        let sel = self.with_enum_order(sel, params, &ctes)?;
+        let sel = &*sel;
         // The values are not known, but which conditions get one is.
         if (self.known_conditions(sel, &first, params, &ctes, false)?).is_none() {
             return Ok(None);
@@ -986,6 +992,47 @@ mod tests {
             assert_eq!(tries.joined, joined, "{subquery}");
             let rows = subquery::READS.take().0 + tries.gave_up.0;
             assert!(rows <= max_rows, "{subquery}: read {rows} rows");
+        }
+    }
+
+    #[test]
+    fn ordered_join_respects_enum_order() {
+        // Enum order: 'vip' < 'pro' < 'free' (opposite of lexicographical text order!).
+        // Row 1 is 'vip', rows 2..=3000 are 'pro': text `o.t <= 'pro'` skips row 1 ('vip') and
+        // returns 20 'pro' rows (ids 2..=21), which all pass enum `o.t <= 'pro'` in exec_select,
+        // silently dropping row 1 if `with_enum_order` hasn't rewritten `o.t <= 'pro'` first!
+        let mut s = session(
+            "CREATE TYPE tier AS ENUM ('vip', 'pro', 'free');
+             CREATE TABLE users (id INT PRIMARY KEY, t tier);
+             INSERT INTO users SELECT i,
+                 CASE WHEN i = 1 THEN 'vip'::tier ELSE 'pro'::tier END
+             FROM generate_series(1, 300) i;
+             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, t tier);
+             INSERT INTO orders SELECT i, 1 + ((i - 1) % 300),
+                 CASE WHEN i = 1 THEN 'vip'::tier ELSE 'pro'::tier END
+             FROM generate_series(1, 3000) i;
+             CREATE INDEX ON orders (t);
+             CREATE INDEX ON orders (user_id);",
+        );
+        for sql in [
+            "SELECT o.id, o.t FROM orders o JOIN users u ON u.id = o.user_id WHERE o.t <= 'pro' ORDER BY o.id LIMIT 20",
+            "SELECT o.id, o.t FROM orders o JOIN users u ON u.id = o.user_id WHERE o.t < 'pro' ORDER BY o.id LIMIT 20",
+            "SELECT o.id, o.t FROM orders o JOIN users u ON u.id = o.user_id WHERE o.t >= 'pro' ORDER BY o.id LIMIT 20",
+            "SELECT o.id, o.t FROM orders o JOIN users u ON u.id = o.user_id WHERE o.t > 'vip' ORDER BY o.id LIMIT 20",
+            "SELECT o.id, o.t FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.t <= 'pro' ORDER BY o.id LIMIT 20",
+            "SELECT o.id, o.t FROM orders o WHERE o.t <= 'pro' AND EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id) ORDER BY o.id LIMIT 20",
+            "SELECT o.id, o.t FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id AND u.t <= 'pro') ORDER BY o.id LIMIT 20",
+            "SELECT o.id, o.t FROM orders o JOIN users u ON u.id = o.user_id WHERE o.t BETWEEN 'vip' AND 'pro' ORDER BY o.id LIMIT 20",
+            "SELECT o.id, o.t FROM orders o JOIN users u ON u.id = o.user_id WHERE o.t IN ('vip', 'pro') ORDER BY o.id LIMIT 20",
+            "SELECT o.id, u.t FROM orders o JOIN users u ON u.id = o.user_id WHERE u.t <= 'pro' ORDER BY o.id LIMIT 20",
+            "SELECT o.id, u.t FROM orders o JOIN users u ON u.id = o.user_id WHERE u.t < 'pro' ORDER BY o.id LIMIT 20",
+            "SELECT o.id, o.t FROM orders o JOIN users u ON u.id = o.user_id ORDER BY o.t, o.id LIMIT 20",
+        ] {
+            let got = s.execute_sql(sql).unwrap()[0].rows.clone();
+            let full_sql = sql.strip_suffix(" LIMIT 20").unwrap();
+            let full = s.execute_sql(full_sql).unwrap()[0].rows.clone();
+            let want = full[..full.len().min(20)].to_vec();
+            assert_eq!(got, want, "wrong rows for: {sql}");
         }
     }
 }
