@@ -2081,6 +2081,49 @@ fn simple_statements_need_no_sql() {
     assert_eq!(db.executed, 0);
 }
 
+/// Simple scalar expressions evaluate directly without calling `PlPgSqlHost::eval`, while
+/// volatile, session, and subquery expressions still go through the host.
+#[test]
+fn simple_expressions_skip_host_eval() {
+    let mut db = Db::new("");
+    let out = db.run_do(
+        "DECLARE
+             s bigint := 0;
+             i int := 0;
+             buf text := '';
+             j jsonb := '{\"a\":{\"b\":\"ok\"}}'::jsonb;
+             arr int[] := ARRAY[10, 20, 30];
+             ts timestamptz;
+         BEGIN
+             FOR k IN 1..20 LOOP
+                 s := s + k;
+                 s := s + arr[(k % 3) + 1];
+             END LOOP;
+             WHILE i < 10 LOOP
+                 IF i % 2 = 0 THEN buf := buf || 'x'; END IF;
+                 i := i + 1;
+             END LOOP;
+             ts := now();
+             RAISE NOTICE '%|%|%|%', s, buf, j->'a'->>'b', ts IS NOT NULL;
+         END",
+    );
+    assert_eq!(out, "620|xxxxx|ok|t");
+    assert_eq!(db.executed, 0, "simple expressions must not invoke host");
+
+    // Non-simple expressions (volatile, session, subquery) MUST still invoke host.
+    let mut db2 = Db::new("");
+    db2.run_do("DECLARE x double precision; BEGIN x := random(); END");
+    assert_eq!(db2.executed, 1);
+
+    let mut db3 = Db::new("");
+    db3.run_do("DECLARE x text; BEGIN x := current_setting('timezone'); END");
+    assert_eq!(db3.executed, 1);
+
+    let mut db4 = Db::new("");
+    db4.run_do("DECLARE x int; BEGIN x := (SELECT 1); END");
+    assert_eq!(db4.executed, 1);
+}
+
 #[test]
 fn garbage_never_panics() {
     use rand::{Rng, SeedableRng};

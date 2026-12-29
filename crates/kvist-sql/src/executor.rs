@@ -13895,7 +13895,14 @@ impl Session {
                         && !matches!(domain.base_type, DataType::Array(_));
                     return self.check_domain_value(v, &domain, is_array);
                 }
-                crate::eval::eval_cast(v, data_type, *numeric_precision, *numeric_scale)
+                let v = crate::eval::eval_cast(v, data_type, *numeric_precision, *numeric_scale)?;
+                if let Some(name) = type_name {
+                    let is_array = matches!(data_type, DataType::Array(_));
+                    if let Some(enum_ty) = self.type_named(name, is_array)? {
+                        enum_ty.check(&v)?;
+                    }
+                }
+                Ok(v)
             }
             Expr::InList {
                 expr,
@@ -18595,7 +18602,7 @@ pub(crate) fn is_ordered_set(name: &str) -> bool {
 }
 
 /// Functions that need the session, so `eval_expr` does not know them.
-fn is_session_function(name: &str) -> bool {
+pub(crate) fn is_session_function(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "__kvist_regclass"

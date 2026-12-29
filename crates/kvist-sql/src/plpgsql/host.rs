@@ -83,6 +83,11 @@ pub trait PlPgSqlHost {
     /// Fail if the statement was cancelled or has run for too long. Called again and again while a
     /// function runs, also when it runs no SQL.
     fn check_interrupt(&mut self) -> SqlResult<()>;
+
+    /// The branch name, for `current_branch()` / `kvist_branch()`.
+    fn active_branch(&self) -> &str {
+        "main"
+    }
 }
 
 /// The values for `$1`, `$2`, ... with their types, as far as these are known.

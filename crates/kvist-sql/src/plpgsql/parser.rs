@@ -274,12 +274,26 @@ impl Parser<'_> {
 
     fn sql(&mut self, source: String, kind: SqlKind) -> SqlResult<Sql> {
         self.sql_count += 1;
-        Sql::new(self.sql_count, source, kind, &self.scopes, true)
+        Sql::new(
+            self.sql_count,
+            source,
+            kind,
+            &self.scopes,
+            &self.variables,
+            true,
+        )
     }
 
     fn sql_strict(&mut self, source: String, kind: SqlKind) -> SqlResult<Sql> {
         self.sql_count += 1;
-        Sql::new(self.sql_count, source, kind, &self.scopes, false)
+        Sql::new(
+            self.sql_count,
+            source,
+            kind,
+            &self.scopes,
+            &self.variables,
+            false,
+        )
     }
 
     fn expression(&mut self, tokens: Range<usize>) -> SqlResult<Sql> {
@@ -320,6 +334,7 @@ impl Parser<'_> {
             ty,
             constant: false,
             not_null: false,
+            dynamic_type: false,
             cursor: None,
         });
         self.variables.len() - 1
@@ -1536,7 +1551,9 @@ impl Parser<'_> {
             true => None,
             false => {
                 let value = self.expression_until(&["when"], &[])?;
-                Some((self.declare(&hidden, DataType::Text)?, value))
+                let var = self.declare(&hidden, DataType::Text)?;
+                self.variables[var].dynamic_type = true;
+                Some((var, value))
             }
         };
         let mut branches = Vec::new();

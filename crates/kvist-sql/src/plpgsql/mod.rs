@@ -24,6 +24,7 @@ mod host;
 mod interpreter;
 mod lexer;
 mod parser;
+mod simple;
 mod value;
 
 pub use ast::*;

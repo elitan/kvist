@@ -3229,6 +3229,10 @@ impl PlPgSqlHost for Host<'_> {
     fn check_interrupt(&mut self) -> SqlResult<()> {
         self.target.session().interrupt.check()
     }
+
+    fn active_branch(&self) -> &str {
+        &self.target.session().branch
+    }
 }
 
 impl TxState {

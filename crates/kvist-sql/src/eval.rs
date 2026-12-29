@@ -285,6 +285,26 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
                 };
             }
 
+            if matches!(op, BinaryOp::JsonGet | BinaryOp::JsonGetText) {
+                let lv = eval_ref(left, env)?;
+                let rv = eval_expr(right, env)?;
+                if lv.is_null() || rv.is_null() {
+                    return Ok(Value::Null);
+                }
+                if let Value::Jsonb(j) = &*lv {
+                    let found = match &rv {
+                        Value::Int64(0 | -1) if json_number::is_scalar(j) => Some(j.clone()),
+                        _ => jsonb_get(j, &rv),
+                    };
+                    return Ok(match found {
+                        None => Value::Null,
+                        Some(j) if *op == BinaryOp::JsonGetText => jsonb_as_text(j),
+                        Some(j) => Value::Jsonb(j),
+                    });
+                }
+                return eval_binary(*op, lv.into_owned(), rv);
+            }
+
             let lv = eval_expr(left, env)?;
             let rv = eval_expr(right, env)?;
             if op.is_shift() {
