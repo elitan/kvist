@@ -286,6 +286,7 @@ impl Session {
             params,
             ctes,
             may_have_sets,
+            true,
             barrier_prefix,
         )?;
         let Some(check) = check else {
@@ -450,6 +451,7 @@ impl Session {
             params,
             ctes,
             true,
+            false,
             barrier_prefix,
         )?
         else {
@@ -519,7 +521,7 @@ impl Session {
                 let chunk = match chunk {
                     Ok(c) => c,
                     Err(e) => {
-                        err = Err(e.into());
+                        err = Err(e);
                         break;
                     }
                 };
@@ -574,6 +576,7 @@ impl Session {
     }
 
     /// `None` if the first condition already needs more than a thread has.
+    #[allow(clippy::too_many_arguments)]
     fn row_check<'a>(
         &'a self,
         (table, names, types): Source<'a>,
@@ -581,6 +584,7 @@ impl Session {
         params: &'a [Value],
         ctes: &CteMap,
         may_have_sets: bool,
+        allow_exists: bool,
         barrier_prefix: usize,
     ) -> SqlResult<Option<RowCheck<'a>>> {
         let mut conjuncts = Vec::new();
@@ -598,6 +602,10 @@ impl Session {
                 .into_iter()
                 .map_while(|(_, c)| Check::new(c, names, params, may_have_sets))
                 .collect();
+        // Keep `EXISTS ... LIMIT` on its lazy per-row probe instead of materializing all of `EXISTS`.
+        if !allow_exists && (conditions.len() < all || conditions.iter().any(Check::has_exists)) {
+            return Ok(None);
+        }
         let conditions = self.with_known_sets(table, conditions, (names, types), params, ctes)?;
         if conditions.is_empty() && all > 0 {
             return Ok(None);

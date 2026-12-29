@@ -284,12 +284,16 @@ impl Session {
             max_cost = max_cost.min(max_pk.max(FEW_LOOKUPS));
         }
         // On a large table, a single-threaded secondary-index KeyLookup over thousands of keys
-        // loses to parallel_filter / streaming_agg with a typed foldhash set.
+        // loses to parallel_filter / streaming_agg with a typed foldhash set. Keep SERIALIZABLE
+        // on narrow index lookups to avoid widening SSI conflict ranges.
+        let is_serializable =
+            (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
         let secondary_cap = if let Some((_, max_sec)) = caps {
             Some(max_sec.max(FEW_LOOKUPS))
         } else if others.is_none()
             && rows >= super::parallel_filter::MIN_ROWS
             && !self.is_tracking_reads()
+            && !is_serializable
             && matches!(
                 own,
                 Some(ScanPlan::SeqScan {
@@ -298,7 +302,7 @@ impl Session {
                 })
             )
         {
-            Some((rows / 32).max(FEW_LOOKUPS))
+            Some((rows / 64).max(128))
         } else {
             None
         };

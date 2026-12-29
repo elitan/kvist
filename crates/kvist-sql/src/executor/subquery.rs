@@ -307,19 +307,17 @@ impl TypedSet {
                 interrupt.tick()?;
                 match &r[0] {
                     Value::Null => has_null = true,
-                    Value::Text(s) => {
-                        if !set.contains(s.as_str()) {
-                            let owned = s.clone();
-                            let heap = if tracking {
-                                owned.capacity() + PER_ALLOCATION
-                            } else {
-                                0
-                            };
-                            set.insert(owned);
-                            track_cap!(set, last_cap, reserved);
-                            if tracking {
-                                mem.try_grow(heap)?;
-                            }
+                    Value::Text(s) if !set.contains(s.as_str()) => {
+                        let owned = s.clone();
+                        let heap = if tracking {
+                            owned.capacity() + PER_ALLOCATION
+                        } else {
+                            0
+                        };
+                        set.insert(owned);
+                        track_cap!(set, last_cap, reserved);
+                        if tracking {
+                            mem.try_grow(heap)?;
                         }
                     }
                     _ => {}
