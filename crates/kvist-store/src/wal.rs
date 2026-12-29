@@ -165,6 +165,91 @@ fn decode_str(src: &[u8], pos: &mut usize) -> Result<String> {
     String::from_utf8(b).map_err(|e| StoreError::Serialization(e.to_string()))
 }
 
+fn encode_kv_ops_into(ops: &[KvOp], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+    for kv in ops {
+        match kv {
+            KvOp::Put { key, value } => {
+                out.push(1);
+                encode_bytes(out, key);
+                encode_bytes(out, value);
+            }
+            KvOp::Delete { key } => {
+                out.push(2);
+                encode_bytes(out, key);
+            }
+            KvOp::DeleteRange { start, end } => {
+                out.push(3);
+                encode_bytes(out, start);
+                encode_bytes(out, end);
+            }
+        }
+    }
+}
+
+/// Validate size limits and pre-encode a [`WalOp::CommitBatch`] payload into `out` starting at
+/// byte [`WAL_HEADER_SIZE_V2`] (leaving 32 bytes of header headroom at the front for zero-copy
+/// in-place framing) with `timestamp_ms = 0`. Returns the byte offset in `out` of the 8-byte
+/// little-endian `timestamp_ms` field so the caller can patch it in O(1) under `write_state`.
+pub(crate) fn preencode_commit_batch_into(
+    branch: &str,
+    message: &str,
+    ops: &[KvOp],
+    out: &mut Vec<u8>,
+) -> Result<usize> {
+    let check_len = |n: usize| -> Result<()> {
+        if u32::try_from(n).is_err() {
+            return Err(StoreError::Serialization(
+                "WAL field exceeds 4 GiB limit".into(),
+            ));
+        }
+        Ok(())
+    };
+    let add = |acc: u64, n: usize| -> Result<u64> {
+        let next = acc.saturating_add(n as u64);
+        if next > u32::MAX as u64 {
+            return Err(StoreError::Serialization(
+                "WAL commit batch exceeds 4 GiB limit".into(),
+            ));
+        }
+        Ok(next)
+    };
+    check_len(branch.len())?;
+    check_len(message.len())?;
+    check_len(ops.len())?;
+    let mut len = 1u64;
+    len = add(len, 4 + branch.len() + 8 + 4 + message.len() + 4)?;
+    for kv in ops {
+        match kv {
+            KvOp::Put { key, value } => {
+                check_len(key.len())?;
+                check_len(value.len())?;
+                len = add(len, 1 + 4 + key.len() + 4 + value.len())?;
+            }
+            KvOp::Delete { key } => {
+                check_len(key.len())?;
+                len = add(len, 1 + 4 + key.len())?;
+            }
+            KvOp::DeleteRange { start, end } => {
+                check_len(start.len())?;
+                check_len(end.len())?;
+                len = add(len, 1 + 4 + start.len() + 4 + end.len())?;
+            }
+        }
+    }
+    out.clear();
+    out.reserve(WAL_HEADER_SIZE_V2 + len as usize);
+    out.resize(WAL_HEADER_SIZE_V2, 0);
+    out.push(1);
+    encode_str(out, branch);
+    let ts_offset = out.len();
+    out.extend_from_slice(&0u64.to_le_bytes());
+    encode_str(out, message);
+    encode_kv_ops_into(ops, out);
+    debug_assert_eq!(out.len(), WAL_HEADER_SIZE_V2 + len as usize);
+    Ok(ts_offset)
+}
+
 pub fn encode_wal_op_into(op: &WalOp, out: &mut Vec<u8>) {
     match op {
         WalOp::CommitBatch {
@@ -177,25 +262,7 @@ pub fn encode_wal_op_into(op: &WalOp, out: &mut Vec<u8>) {
             encode_str(out, branch);
             out.extend_from_slice(&timestamp_ms.to_le_bytes());
             encode_str(out, message);
-            out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
-            for kv in ops {
-                match kv {
-                    KvOp::Put { key, value } => {
-                        out.push(1);
-                        encode_bytes(out, key);
-                        encode_bytes(out, value);
-                    }
-                    KvOp::Delete { key } => {
-                        out.push(2);
-                        encode_bytes(out, key);
-                    }
-                    KvOp::DeleteRange { start, end } => {
-                        out.push(3);
-                        encode_bytes(out, start);
-                        encode_bytes(out, end);
-                    }
-                }
-            }
+            encode_kv_ops_into(ops, out);
         }
         WalOp::CreateBranch {
             name,
@@ -712,6 +779,55 @@ impl Wal {
         self.next_lsn += 1;
         self.write_offset += (hdr_size + payload_len) as u64;
         Ok((lsn, file_off))
+    }
+
+    /// Seal a v1 (`VLWL`, 24B) or v2 (`VLW2`, 32B) WAL frame header + checksum in-place into the
+    /// leading [`WAL_HEADER_SIZE_V2`] headroom bytes of `buf` (where payload starts at
+    /// `WAL_HEADER_SIZE_V2`), advancing `next_lsn` and `write_offset`.
+    ///
+    /// Returns `(lsn, file_off, frame_slice)` with zero extra copies.
+    #[inline]
+    pub(crate) fn seal_preencoded_frame<'a>(
+        &mut self,
+        buf: &'a mut [u8],
+    ) -> Result<(u64, u64, &'a [u8])> {
+        debug_assert!(buf.len() >= WAL_HEADER_SIZE_V2);
+        let payload_len = buf.len() - WAL_HEADER_SIZE_V2;
+        let Ok(payload_u32) = u32::try_from(payload_len) else {
+            return Err(StoreError::Serialization(
+                "WAL record payload exceeds 4 GiB limit".into(),
+            ));
+        };
+        let lsn = self.next_lsn;
+        let file_off = self.write_offset;
+        let term = self.term;
+
+        let (hdr_start, hdr_size) = if term == 0 {
+            let start = WAL_HEADER_SIZE_V2 - WAL_HEADER_SIZE;
+            let (head, payload) = buf.split_at_mut(WAL_HEADER_SIZE_V2);
+            let dst = &mut head[start..WAL_HEADER_SIZE_V2];
+            dst[0..4].copy_from_slice(&WAL_MAGIC);
+            dst[4..8].copy_from_slice(&payload_u32.to_le_bytes());
+            dst[8..16].copy_from_slice(&lsn.to_le_bytes());
+            let hdr16: &[u8; 16] = dst[0..16].try_into().unwrap();
+            let csum = checksum64_prefix16(hdr16, payload);
+            dst[16..24].copy_from_slice(&csum.to_le_bytes());
+            (start, WAL_HEADER_SIZE)
+        } else {
+            let (head, payload) = buf.split_at_mut(WAL_HEADER_SIZE_V2);
+            head[0..4].copy_from_slice(&WAL_MAGIC_V2);
+            head[4..8].copy_from_slice(&payload_u32.to_le_bytes());
+            head[8..16].copy_from_slice(&lsn.to_le_bytes());
+            head[16..24].copy_from_slice(&term.to_le_bytes());
+            let hdr24: &[u8; 24] = head[0..24].try_into().unwrap();
+            let csum = checksum64_prefix24(hdr24, payload);
+            head[24..32].copy_from_slice(&csum.to_le_bytes());
+            (0, WAL_HEADER_SIZE_V2)
+        };
+
+        self.next_lsn += 1;
+        self.write_offset += (hdr_size + payload_len) as u64;
+        Ok((lsn, file_off, &buf[hdr_start..]))
     }
 
     /// Append a batch of operations (group commit) in a single sequential write + optional sync,

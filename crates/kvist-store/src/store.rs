@@ -9,13 +9,13 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Mutex, MutexGuard, ReentrantMutex, RwLock, RwLockReadGuard};
+use parking_lot::{Mutex, MutexGuard, ReentrantMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, Difference, Gap, MergeConflict, PageAlloc,
-    ScanWork, Shorten, TreeCheck, btree_bulk_put_sorted, btree_collect_range_subtrees,
-    btree_count_exclusive_pages, btree_delete, btree_diff, btree_estimate_range,
-    btree_flatten_if_high, btree_for_each_difference, btree_for_each_range,
+    ScanWork, SharedPagePool, Shorten, TreeCheck, btree_bulk_put_sorted,
+    btree_collect_range_subtrees, btree_count_exclusive_pages, btree_delete, btree_diff,
+    btree_estimate_range, btree_flatten_if_high, btree_for_each_difference, btree_for_each_range,
     btree_for_each_range_rev, btree_get, btree_get_ascending, btree_get_with, btree_levels_above,
     btree_put, btree_range_limit, btree_range_rev_limit, btree_read_ahead, btree_rough_range_size,
     btree_scan_work, btree_split_keys, btree_three_way_merge, collect_reachable_pages,
@@ -41,7 +41,7 @@ use crate::reactive::{CommitEvent, KeyRange, ReactiveRegistry};
 use crate::read_ahead::PagesAhead;
 use crate::superblock::{FIRST_DATA_PAGE, StoreRole, Superblock, SuperblockRole};
 use crate::table_locks::{TableLockGuard, TableLockMode};
-use crate::wal::{KvOp, Wal, WalOp, WalReader, decode_wal_frame};
+use crate::wal::{KvOp, Wal, WalOp, WalReader, decode_wal_frame, preencode_commit_batch_into};
 use crate::writeback::{
     DEFAULT_PROTECTED_ACTIVE_WINDOW, DEFAULT_STANDARD_DIRTY_LIMIT_PCT, WriteTier, Writeback,
 };
@@ -231,6 +231,14 @@ struct PointReads([CacheLine<RwLock<()>>; 16]);
 #[derive(Default)]
 struct CacheLine<T>(T);
 
+impl<T> Deref for CacheLine<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 impl PointReads {
     fn enter(&self) -> RwLockReadGuard<'_, ()> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -349,18 +357,16 @@ pub struct MergeReport {
 }
 
 /// Write-side state protected by a mutex ONLY for writers/checkpoints (never blocks MVCC readers!).
+///
+/// Page allocation (`next_page_id`, `free_pages`, `free_pages_sorted`, `next_tx_id`) lives in
+/// `StoreCore::page_pool` / `StoreCore::next_tx_id` so parallel cross-branch writers can build CoW
+/// B+Tree pages off `write_state` while holding `prep_gate.read()` + per-branch `branch_lock`.
 struct WriteState {
     superblock: Superblock,
     /// Last superblock durably written to `data_io` (keeps on-disk `next_page_id`/`commit_seq`/
     /// `dag_meta_page`/`wal_checkpoint_lsn` separate from in-memory uncheckpointed allocations).
     on_disk_superblock: Superblock,
     wal: Wal,
-    next_tx_id: u64,
-    /// Kept here, and not in `DagState`, while the store is open.
-    free_pages: Vec<PageId>,
-    /// `true` when `free_pages` is known to be sorted strictly descending (largest at index 0,
-    /// smallest popped from the back). Cleared on `PageAlloc::release` / `rollback`.
-    free_pages_sorted: bool,
     /// The metadata of the last checkpoint.
     meta_pages: Vec<PageId>,
     /// Metadata of earlier checkpoints, which someone may still be reading.
@@ -370,7 +376,7 @@ struct WriteState {
     freed_meta: Vec<PageId>,
     /// `true` when `freed_meta` is sorted descending with no duplicates.
     freed_meta_sorted: bool,
-    /// [`Self::pages_in_use`] after the last checkpoint.
+    /// `page_pool.pages_in_use()` after the last checkpoint.
     pages_in_use_before: u64,
     /// This many [`Self::replay_steps`] call for a checkpoint.
     max_replay_steps: u64,
@@ -397,28 +403,24 @@ enum Need {
 const PAGES_PER_META_PAGE: u64 = 20;
 
 impl WriteState {
-    fn pages_in_use(&self) -> u64 {
-        self.superblock.next_page_id - self.free_pages.len() as u64
-    }
-
     /// How much work recovery has after a crash right now: the WAL records to apply, the pages
     /// that this creates, and the kilobytes to read. About 12 µs each, for small commits as well as
     /// for large ones. The size of the WAL alone says little: a commit of one row copies as many
     /// pages as one of a hundred rows next to each other.
-    fn replay_steps(&self) -> u64 {
+    fn replay_steps(&self, pages_in_use: u64) -> u64 {
         let records = self.wal.current_lsn() - self.superblock.wal_checkpoint_lsn;
-        let new_pages = (self.pages_in_use()).saturating_sub(self.pages_in_use_before);
+        let new_pages = pages_in_use.saturating_sub(self.pages_in_use_before);
         records + new_pages + self.wal.write_offset() / 1024
     }
 
-    fn checkpoint_need(&self, config: &StoreConfig) -> Need {
+    fn checkpoint_need(&self, config: &StoreConfig, pages_in_use: u64) -> Need {
         let limit = config.auto_checkpoint_wal_bytes;
         let wal_bytes = self.wal.write_offset();
         if limit == 0 {
             Need::No
         } else if wal_bytes / 2 >= limit {
             Need::AtOnce
-        } else if wal_bytes >= limit || self.replay_steps() >= self.max_replay_steps {
+        } else if wal_bytes >= limit || self.replay_steps(pages_in_use) >= self.max_replay_steps {
             Need::InBackground
         } else {
             Need::No
@@ -426,30 +428,85 @@ impl WriteState {
     }
 
     /// Call this after a checkpoint.
-    fn start_counting_steps(&mut self, config: &StoreConfig) {
-        self.pages_in_use_before = self.pages_in_use();
+    fn start_counting_steps(&mut self, config: &StoreConfig, pages_in_use: u64) {
+        self.pages_in_use_before = pages_in_use;
         let meta_pages = self.meta_pages.len() as u64;
         self.max_replay_steps = config
             .max_replay_steps
             .max(meta_pages * PAGES_PER_META_PAGE);
     }
+}
 
-    fn alloc_page(&mut self) -> PageId {
-        self.free_pages.pop().unwrap_or_else(|| {
-            self.superblock.next_page_id += 1;
-            self.superblock.next_page_id - 1
-        })
+/// Holds `write_state` (Level 6) inside `prep_gate.write()` (Level 4).
+///
+/// Rust drops struct fields in declaration order, guaranteeing `ws` always releases before `_prep`.
+struct ExclusiveWriteGuard<'a> {
+    ws: MutexGuard<'a, WriteState>,
+    _prep: RwLockWriteGuard<'a, ()>,
+}
+
+thread_local! {
+    static WAL_PREENCODE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Thread-local reusable buffer for off-lock WAL payload pre-encoding (zero heap allocs in steady
+/// state; caps retained TLS capacity at 64 KiB).
+struct PreencodeBuf(Vec<u8>);
+
+impl PreencodeBuf {
+    #[inline]
+    fn take() -> Self {
+        let buf = WAL_PREENCODE_BUF
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .map(|mut b| std::mem::take(&mut *b))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        Self(buf)
+    }
+}
+
+impl Drop for PreencodeBuf {
+    #[inline]
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.0);
+        if buf.capacity() > 64 * 1024 {
+            buf.clear();
+            buf.shrink_to(64 * 1024);
+        } else {
+            buf.clear();
+        }
+        let _ = WAL_PREENCODE_BUF.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.capacity() < buf.capacity()
+            {
+                *slot = buf;
+            }
+        });
     }
 }
 
 /// The old part of the commit history, written before the checkpoint that it is for.
-struct WrittenHistory {
-    /// Starts with a preliminary head.
-    start: ChainStart,
+///
+/// Automatically returns unconsumed allocated pages back to `page_pool` on drop (including panic
+/// unwinds or early aborts on `fence()`/`demote_to_standby()`).
+struct WrittenHistory<'a> {
+    /// Starts with a preliminary head; `None` once consumed by `write_meta`.
+    start: Option<ChainStart>,
     head_len: usize,
     commits: usize,
     /// Commits from this id on are not included.
     end: u64,
+    page_pool: &'a SharedPagePool,
+}
+
+impl Drop for WrittenHistory<'_> {
+    fn drop(&mut self) {
+        if let Some(start) = self.start.take() {
+            self.page_pool.release_many(start.into_allocated_pages());
+        }
+    }
 }
 
 /// Return the branch whose B+Tree pages are dirtied by `op`, or `None` for metadata-only DAG ops.
@@ -786,7 +843,24 @@ struct PageGcSnapshot {
 /// Callback invoked whenever the store's PacificA [`StoreRole`] transitions.
 pub type RoleListener = Arc<dyn Fn(StoreRole) + Send + Sync>;
 
-/// Shared immutable/concurrent resources enabling lock-free parallel MVCC reads!
+/// Shared immutable/concurrent resources enabling lock-free parallel MVCC reads and parallel
+/// cross-branch CoW writes.
+///
+/// Strict global lock hierarchy (never acquire an earlier lock while holding a later one):
+/// 1. `role_transition_lock`
+/// 2. `gc_lock`
+/// 3. `checkpoint_lock`
+/// 4. `prep_gate` (`.read()` for parallel `CommitBatch` prep; `.write()` for checkpoint inner,
+///    GC snapshots, metadata ops, `CommitMergeBatch`, audit, role transitions, standby apply)
+/// 5. per-branch `branch_lock` (`default_branch_lock` or `branch_locks[branch_id]`, at most one)
+/// 6. `write_state`
+/// 7. `writeback.next` -> `writeback.file` (held across `write_meta` / `flusher.reset` in
+///    `checkpoint_inner`; `Writeback` never takes `dag`, `page_pool`, or `flusher`)
+/// 8. `dag`
+/// 9. `page_pool` (leaf lock — never acquires any lock above or `cache`)
+/// 10. leaf locks (`cache` shards, `flusher.file` -> `flusher.state`, `writeback.state`,
+///     `pinned_readers`, `quotas`, `standard_branches`, `sequences`, `pending_notifies`,
+///     `branch_locks` map)
 struct StoreCore {
     /// Dropped first: these finish writing before `_dir_lock` lets another process in.
     flusher: Flusher,
@@ -806,7 +880,7 @@ struct StoreCore {
     /// Taken for writing by GC. Taken before `checkpoint_lock`.
     gc_lock: RwLock<GcState>,
     /// Held during a checkpoint. Commits can be added meanwhile, but none removed. Taken before
-    /// `write_state`.
+    /// `prep_gate` and `write_state`.
     checkpoint_lock: Mutex<()>,
     online_checkpoints: AtomicU64,
     /// Active history retention / thinning policy applied by [`KvistStore::vacuum`].
@@ -814,10 +888,29 @@ struct StoreCore {
     /// Incremented whenever tiered thinning drops commits or `undone` edges, so cached branch
     /// timelines refresh cleanly even when `history_floor_ms` did not move.
     history_prune_epoch: AtomicU64,
-    /// Serialized write/checkpoint coordinator.
-    write_state: Mutex<WriteState>,
+    /// Cross-branch parallel CoW preparation gate (Level 4): `CommitBatch` writers take `.read()`,
+    /// while exclusive operations (checkpoint finalize, GC window snapshots, metadata ops, audit,
+    /// role transitions) take `.write()`. Padded to avoid false sharing with `write_state`.
+    prep_gate: CacheLine<RwLock<()>>,
+    /// Immutable default branch name and ID for zero-HashMap fast-path locking on `"main"`.
+    default_branch_name: String,
+    default_branch_id: u64,
+    /// Per-branch serialization lock for the default branch (Level 5), cache-line padded.
+    default_branch_lock: CacheLine<Mutex<()>>,
+    /// Per-branch serialization locks keyed by immutable `BranchInfo::id` (Level 5).
+    /// The map mutex is a leaf lock held only to clone the `Arc<Mutex<()>>` (or remove on delete).
+    branch_locks: Mutex<FxHashMap<u64, Arc<Mutex<()>>>>,
+    /// Thread-safe leaf page allocator shared by parallel CoW writers and online checkpoints
+    /// (Level 8), cache-line padded.
+    page_pool: CacheLine<SharedPagePool>,
+    /// Lock-free monotonic transaction ID for transient CoW page ownership tracking.
+    next_tx_id: CacheLine<AtomicU64>,
+    /// Serialized commit-stamp & WAL coordinator (Level 6), cache-line padded.
+    write_state: CacheLine<Mutex<WriteState>>,
+    /// Lock-free fast-path writability mirror (`!read_only && !poisoned && Primary`).
+    writable_fast: AtomicBool,
     /// Lock-free cached B+Tree root PageId for `"main"` (1ns Acquire read, zero RwLock contention!).
-    main_root_page: AtomicU64,
+    main_root_page: CacheLine<AtomicU64>,
     /// 64-shard per-row lock table for `READ COMMITTED` EvalPlanQual concurrency.
     locks: Arc<LockTable>,
     /// Lock-free monotonic counter for keyless table implicit rowids (zero `seq_key` contention!).
@@ -851,6 +944,8 @@ struct StoreCore {
     reactive: Arc<ReactiveRegistry>,
     /// In-memory per-branch CoW delta storage quotas and fast-path byte estimates (leaf lock).
     quotas: Mutex<BranchQuotas>,
+    /// Lock-free fast-path flag (`true` iff `default_limit.is_some() || !overrides.is_empty()`).
+    has_branch_quotas: AtomicBool,
     /// Immutable `BranchInfo::id` set for branches assigned [`WriteTier::Standard`] (leaf lock).
     standard_branches: Mutex<FxHashSet<u64>>,
     /// Lock-free count of [`WriteTier::Standard`] branches (fast-path skip when `0`).
@@ -875,14 +970,73 @@ struct StoreCore {
     role_listeners: RwLock<Vec<(u64, RoleListener)>>,
     /// Serializes PacificA role/term transitions (`promote_to_primary`, `demote_to_standby`,
     /// `fence`) WITHOUT blocking on `checkpoint_lock` during online `write_in_advance()`.
-    /// Lock order: `role_transition_lock` -> `checkpoint_lock` -> `write_state`.
+    /// Lock order: `role_transition_lock` -> `checkpoint_lock` -> `prep_gate` -> `write_state`.
     role_transition_lock: Mutex<()>,
 }
 
 impl StoreCore {
+    #[inline]
+    fn lock_exclusive_write(&self) -> ExclusiveWriteGuard<'_> {
+        let _prep = self.prep_gate.write();
+        let ws = self.write_state.lock();
+        ExclusiveWriteGuard { ws, _prep }
+    }
+
+    #[inline]
     fn has_listeners(&self) -> bool {
         self.has_commit_listeners.load(Ordering::Acquire)
             || self.has_commit_event_listeners.load(Ordering::Acquire)
+    }
+
+    /// Build `PendingNotify` for a `CommitBatch` (`commit_id` and `timestamp_ms` are filled in at
+    /// stamp time). Populates `written_keys` / `deleted_ranges` iff `include_event_keys` is true.
+    fn build_notify_meta_batch(
+        &self,
+        branch: &str,
+        ops: &[KvOp],
+        include_event_keys: bool,
+    ) -> PendingNotify {
+        let mut written_keys = Vec::new();
+        let mut deleted_ranges = Vec::new();
+        if include_event_keys {
+            for kv in ops {
+                match kv {
+                    KvOp::Put { key, .. } | KvOp::Delete { key } => {
+                        written_keys.push(key.clone());
+                    }
+                    KvOp::DeleteRange { start, end } if start < end => {
+                        deleted_ranges.push(KeyRange::new(Some(start.clone()), Some(end.clone())));
+                    }
+                    KvOp::DeleteRange { .. } => {}
+                }
+            }
+            written_keys.sort();
+            written_keys.dedup();
+            KeyRange::merge(&mut deleted_ranges);
+        }
+        PendingNotify {
+            branch: branch.to_string(),
+            commit_id: CommitId(0),
+            timestamp_ms: 0,
+            written_keys,
+            deleted_ranges,
+            full_branch_invalidation: false,
+            rewound: false,
+        }
+    }
+
+    #[inline]
+    fn touches_schema(ops: &[KvOp]) -> bool {
+        ops.iter().any(|kv| match kv {
+            KvOp::Put { key, .. } | KvOp::Delete { key } => is_schema_key(key),
+            KvOp::DeleteRange { start, end } => {
+                start < end
+                    && (is_schema_key(start)
+                        || strip_database_prefix(start)
+                            .first()
+                            .is_none_or(|&b| b <= 0x01))
+            }
+        })
     }
 
     /// What to tell commit listeners about `op`; `commit_id` is filled in once it is applied.
@@ -1008,7 +1162,16 @@ impl StoreCore {
         }
     }
 
+    #[inline]
     fn check_writable(&self) -> Result<()> {
+        if self.writable_fast.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.check_writable_slow()
+    }
+
+    #[cold]
+    fn check_writable_slow(&self) -> Result<()> {
         if let Some(e) = self.poisoned.get() {
             return Err(StoreError::Poisoned(e.clone()));
         }
@@ -1023,6 +1186,12 @@ impl StoreCore {
                 fenced_term,
             }),
         }
+    }
+
+    fn mark_poisoned(&self, msg: String) {
+        let _ = self.poisoned.set(msg);
+        self.writable_fast.store(false, Ordering::SeqCst);
+        self.writeback.mark_poisoned();
     }
 
     /// Writable handle check for maintenance operations (checkpoints, standby WAL apply) that are
@@ -1047,7 +1216,21 @@ impl StoreCore {
     fn set_role_in_memory(&self, new_role: StoreRole, term: u64, fenced_term: u64) {
         self.current_term.store(term, Ordering::Release);
         self.fenced_term.store(fenced_term, Ordering::Release);
-        *self.role.write() = new_role;
+        {
+            let mut role = self.role.write();
+            *role = new_role;
+            if !self.read_only_handle
+                && self.poisoned.get().is_none()
+                && matches!(new_role, StoreRole::Primary { .. })
+            {
+                self.writable_fast.store(true, Ordering::SeqCst);
+                if self.poisoned.get().is_some() {
+                    self.writable_fast.store(false, Ordering::SeqCst);
+                }
+            } else {
+                self.writable_fast.store(false, Ordering::SeqCst);
+            }
+        }
         self.role_epoch.fetch_add(1, Ordering::AcqRel);
         let listeners: Vec<RoleListener> = self
             .role_listeners
@@ -1117,10 +1300,21 @@ impl StoreCore {
     /// Refuse all further writes if `res` failed.
     fn poison_on_err<T>(&self, res: Result<T>) -> Result<T> {
         if let Err(e) = &res {
-            let _ = self.poisoned.set(e.to_string());
-            self.writeback.mark_poisoned();
+            self.mark_poisoned(e.to_string());
         }
         res
+    }
+
+    #[inline]
+    fn write_tier_for_branch_id(&self, branch_id: u64) -> WriteTier {
+        if self.standard_branch_count.load(Ordering::Acquire) == 0 {
+            return WriteTier::Protected;
+        }
+        if self.standard_branches.lock().contains(&branch_id) {
+            WriteTier::Standard
+        } else {
+            WriteTier::Protected
+        }
     }
 
     #[inline]
@@ -1131,11 +1325,7 @@ impl StoreCore {
         let Some(branch_id) = self.dag.read().branches.get(branch).map(|b| b.id) else {
             return WriteTier::Protected;
         };
-        if self.standard_branches.lock().contains(&branch_id) {
-            WriteTier::Standard
-        } else {
-            WriteTier::Protected
-        }
+        self.write_tier_for_branch_id(branch_id)
     }
 
     fn unpin(&self, commit: CommitId) {
@@ -1174,6 +1364,9 @@ impl StoreCore {
         use_fast_path: bool,
         base_root_fn: impl FnOnce() -> Result<PageId>,
     ) -> Result<Option<u64>> {
+        if !self.has_branch_quotas.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let (limit, cached_estimate) = {
             let quotas = self.quotas.lock();
             (
@@ -1226,17 +1419,9 @@ impl StoreCore {
             let head_node = dag.commit(head)?;
             (b.id, head, head_node.timestamp_ms, head_node.root_page)
         };
-        let tx_id = ws.next_tx_id;
-        ws.next_tx_id += 1;
+        let tx_id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
 
-        let mut alloc = PageAlloc::new(
-            &*self.data_io,
-            &self.cache,
-            &mut ws.superblock.next_page_id,
-            &mut ws.free_pages,
-            tx_id,
-        );
-        alloc.free_pages_sorted = Some(&mut ws.free_pages_sorted);
+        let mut alloc = PageAlloc::new_pooled(&*self.data_io, &self.cache, &self.page_pool, tx_id);
         alloc.skip_hashes = true;
         alloc.stop = limits.stop;
         let mut applied = Self::apply_ops_staged(&mut alloc, root, ops);
@@ -1297,16 +1482,7 @@ impl StoreCore {
             return Err(e);
         }
 
-        let touches_schema = ops.iter().any(|kv| match kv {
-            KvOp::Put { key, .. } | KvOp::Delete { key } => is_schema_key(key),
-            KvOp::DeleteRange { start, end } => {
-                start < end
-                    && (is_schema_key(start)
-                        || strip_database_prefix(start)
-                            .first()
-                            .is_none_or(|&b| b <= 0x01))
-            }
-        });
+        let touches_schema = Self::touches_schema(ops);
         let mut dag = self.dag.write();
         let cid = dag.add_commit(
             Some(head),
@@ -1322,7 +1498,8 @@ impl StoreCore {
                 b.catalog.bump();
             }
         }
-        {
+        alloc.commit();
+        if self.has_branch_quotas.load(Ordering::Acquire) {
             let mut quotas = self.quotas.lock();
             if second_parent.is_some() {
                 quotas.invalidate_dependents(branch_id, branch == dag.default_branch, false);
@@ -1481,7 +1658,15 @@ impl StoreCore {
                 let Some(removed) = dag.branches.remove(name) else {
                     return Err(StoreError::BranchNotFound(name.clone()));
                 };
-                self.quotas.lock().on_branch_deleted(removed.id);
+                {
+                    let mut quotas = self.quotas.lock();
+                    quotas.on_branch_deleted(removed.id);
+                    self.has_branch_quotas.store(
+                        quotas.default_limit.is_some() || !quotas.overrides.is_empty(),
+                        Ordering::Release,
+                    );
+                }
+                self.branch_locks.lock().remove(&removed.id);
                 if self.standard_branch_count.load(Ordering::Acquire) > 0 {
                     let mut tiers = self.standard_branches.lock();
                     if tiers.remove(&removed.id) {
@@ -1576,16 +1761,9 @@ impl StoreCore {
                 let tgt_root = dag.commit(tgt_head)?.root_page;
                 let src_root = dag.commit(src_head)?.root_page;
 
-                let tx_id = ws.next_tx_id;
-                ws.next_tx_id += 1;
-                let mut alloc = PageAlloc::new(
-                    &*self.data_io,
-                    &self.cache,
-                    &mut ws.superblock.next_page_id,
-                    &mut ws.free_pages,
-                    tx_id,
-                );
-                alloc.free_pages_sorted = Some(&mut ws.free_pages_sorted);
+                let tx_id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
+                let mut alloc =
+                    PageAlloc::new_pooled(&*self.data_io, &self.cache, &self.page_pool, tx_id);
                 let outcome =
                     btree_three_way_merge(&mut alloc, base_root, tgt_root, src_root, *strategy);
                 if outcome.is_err() {
@@ -1640,6 +1818,7 @@ impl StoreCore {
                 let b = dag.branches.get_mut(target).unwrap();
                 b.head = cid;
                 b.catalog.bump();
+                alloc.commit();
                 {
                     let mut quotas = self.quotas.lock();
                     quotas.invalidate_dependents(tgt_branch_id, is_default, false);
@@ -1729,29 +1908,37 @@ impl StoreCore {
     fn checkpoint_if_needed(&self) -> Result<()> {
         let running = self.checkpoint_lock.lock();
         // Somebody else may have been faster.
-        let need = self.write_state.lock().checkpoint_need(&self.config);
+        let need = self
+            .write_state
+            .lock()
+            .checkpoint_need(&self.config, self.page_pool.pages_in_use_approx());
         if need != Need::No {
             drop(self.checkpoint(&running)?);
         }
         Ok(())
     }
 
-    /// Make everything committed so far part of the data file, and empty the WAL. Returns with the
-    /// writer lock still held, so nothing has been committed since.
+    /// Make everything committed so far part of the data file, and empty the WAL. Returns with
+    /// `prep_gate.write()` and `write_state` still held, so nothing has been committed since.
     ///
     /// Readers and writers carry on while the bulk of the pages is written. Nothing on disk refers
     /// to these pages yet, so a crash in the meantime leaves the last checkpoint and the WAL,
     /// which are both unchanged. `checkpoint_inner` does the rest, with writers locked out.
-    fn checkpoint(&self, _: &MutexGuard<'_, ()>) -> Result<MutexGuard<'_, WriteState>> {
+    fn checkpoint(&self, _: &MutexGuard<'_, ()>) -> Result<ExclusiveWriteGuard<'_>> {
+        crate::worker_guard::check_blocking_allowed("checkpoint")?;
         self.check_not_fenced_or_readonly_handle()?;
         let _slow_down = self.writeback.slow_down();
         let res = self.write_in_advance();
         let history = self.poison_on_err(res)?;
-        let mut ws = self.write_state.lock();
-        self.check_not_fenced_or_readonly_handle()?;
-        let res = self.checkpoint_inner(&mut ws, history);
+        let mut excl = self.lock_exclusive_write();
+        if let Err(e) = self.check_not_fenced_or_readonly_handle() {
+            // Release allocated history pages while holding `excl` (`prep_gate.write()`).
+            drop(history);
+            return Err(e);
+        }
+        let res = self.checkpoint_inner(&mut excl.ws, history);
         self.poison_on_err(res)?;
-        Ok(ws)
+        Ok(excl)
     }
 
     /// Like `checkpoint`, but does everything with writers locked out. Also needs
@@ -1763,11 +1950,11 @@ impl StoreCore {
     }
 
     /// Write what a checkpoint can write without locking out writers, if it is worth it.
-    fn write_in_advance(&self) -> Result<Option<WrittenHistory>> {
+    fn write_in_advance(&self) -> Result<Option<WrittenHistory<'_>>> {
         let mut history = None;
         if self.dag.read().commit_count() >= self.config.online_checkpoint.min_commits {
             let written = self.write_history()?;
-            let any = u64::from(written.start.has_pages());
+            let any = u64::from(written.start.as_ref().is_some_and(ChainStart::has_pages));
             self.online_checkpoints.fetch_add(any, Ordering::Relaxed);
             history = Some(written);
         }
@@ -1787,7 +1974,11 @@ impl StoreCore {
         Ok(history)
     }
 
-    fn checkpoint_inner(&self, ws: &mut WriteState, history: Option<WrittenHistory>) -> Result<()> {
+    fn checkpoint_inner(
+        &self,
+        ws: &mut WriteState,
+        history: Option<WrittenHistory<'_>>,
+    ) -> Result<()> {
         crate::worker_guard::check_blocking_allowed("checkpoint")?;
         let file = self.writeback.pause()?;
         let (meta_page, meta_len, meta_pages) = self.write_meta(ws, history)?;
@@ -1822,7 +2013,7 @@ impl StoreCore {
 
         // 4. Start the WAL over now that all records up to `wal_checkpoint_lsn` are durable in data file.
         self.flusher.reset(&mut ws.wal)?;
-        ws.start_counting_steps(&self.config);
+        ws.start_counting_steps(&self.config, self.page_pool.pages_in_use_approx());
         Ok(())
     }
 
@@ -1846,22 +2037,40 @@ impl StoreCore {
     }
 
     /// Write all commits made so far to unused pages, while others may add new ones.
-    fn write_history(&self) -> Result<WrittenHistory> {
+    fn write_history(&self) -> Result<WrittenHistory<'_>> {
+        struct HistoryAllocGuard<'a> {
+            pool: &'a SharedPagePool,
+            pages: RefCell<Vec<PageId>>,
+            armed: Cell<bool>,
+        }
+        impl Drop for HistoryAllocGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed.get() {
+                    let pages = self.pages.get_mut();
+                    if !pages.is_empty() {
+                        self.pool.release_many(std::mem::take(pages));
+                    }
+                }
+            }
+        }
+
         // Commits never change, and only GC removes them, which waits for us.
         let end = self.dag.read().next_commit_id;
+        let guard = HistoryAllocGuard {
+            pool: &self.page_pool,
+            pages: RefCell::new(Vec::new()),
+            armed: Cell::new(true),
+        };
         let mut alloc = |n: usize| {
-            let mut ws = self.write_state.lock();
-            let mut pages: Vec<PageId> = (0..n).map(|_| ws.alloc_page()).collect();
-            drop(ws);
+            let mut pages = self.page_pool.alloc_many(n);
+            guard.pages.borrow_mut().extend_from_slice(&pages);
             // Neighbours can be written together.
             pages.sort_unstable();
             pages
         };
-        let (tx_id, first_page) = {
-            let mut ws = self.write_state.lock();
-            ws.next_tx_id += 1;
-            (ws.next_tx_id - 1, ws.alloc_page())
-        };
+        let tx_id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
+        let first_page = self.page_pool.alloc_one();
+        guard.pages.borrow_mut().push(first_page);
         let write = |offset: u64, bytes: &[u8]| {
             let _file = self.writeback.pause()?;
             self.data_io.write_at(offset, bytes)
@@ -1887,40 +2096,34 @@ impl StoreCore {
             from = last + 1;
         }
         let start = out.pause(first_page)?;
+        // Transfer page ownership from `guard` to `WrittenHistory`'s `Drop`.
+        guard.armed.set(false);
         Ok(WrittenHistory {
-            start,
+            start: Some(start),
             head_len,
             commits,
             end: from,
+            page_pool: &self.page_pool,
         })
     }
 
     /// Write the DAG and the free list. Of the commits, only those that `history` does not include.
-    /// Returns the first page, the number of bytes, and all pages. Writeback must be paused.
+    /// Returns the first page, the number of bytes, and all pages. Writeback must be paused and
+    /// `prep_gate.write()` + `write_state` must be held.
     fn write_meta(
         &self,
         ws: &mut WriteState,
-        history: Option<WrittenHistory>,
+        mut history: Option<WrittenHistory<'_>>,
     ) -> Result<(PageId, u64, Vec<PageId>)> {
-        let tx_id = ws.next_tx_id;
-        ws.next_tx_id += 1;
-        // In front, so that the metadata only gets these if there is nothing else.
-        let has_freed = !ws.freed_meta.is_empty();
-        if has_freed {
-            if !ws.freed_meta_sorted {
-                sort_free_pages(&mut ws.freed_meta);
-            }
-            ws.free_pages.splice(0..0, ws.freed_meta.drain(..));
-            ws.freed_meta_sorted = true;
-            ws.free_pages_sorted = false;
-        }
+        let tx_id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
 
         {
             let mut dag = self.dag.write();
             let rowid = self.implicit_rowid_seq.load(Ordering::Acquire);
             dag.next_implicit_rowid = dag.next_implicit_rowid.max(rowid);
         }
-        // Commits need `write_state`, so none can come in between. Readers can go on.
+        // Exclusive `prep_gate.write()` + `write_state` are held, so no commits or allocations can
+        // come in between. Readers can go on.
         let dag = self.dag.read();
         let (from, written) = history.as_ref().map_or((0, 0), |h| (h.end, h.commits));
         let mut head = Vec::new();
@@ -1940,43 +2143,56 @@ impl StoreCore {
         // the others would be missing in the list on disk. Each one makes the list shorter.
         // The history already has the page that its last bytes go to.
         let (before, has_page) = match &history {
-            Some(h) => (h.start.pending_len(), 1),
+            Some(h) => (h.start.as_ref().unwrap().pending_len(), 1),
             None => (head.len(), 0),
         };
         let mut end_without_list = Vec::new();
         dag.encode_tail(&[], &mut end_without_list);
         let bytes = before + tail.len() + end_without_list.len();
-        let need = |from_free_list: usize| {
-            let list = 8 * (ws.free_pages.len() - from_free_list);
-            (bytes + list).div_ceil(Page::OVERFLOW_CAPACITY) - has_page
-        };
-        let mut from_free_list = need(0).min(ws.free_pages.len());
-        while need(from_free_list) < from_free_list {
-            from_free_list -= 1;
-        }
-        let new_pages = need(from_free_list) - from_free_list;
-        let keep = ws.free_pages.len() - from_free_list;
-        let mut pages = ws.free_pages.split_off(keep);
-        let end = ws.superblock.next_page_id;
-        pages.extend(end..end + new_pages as u64);
-        ws.superblock.next_page_id += new_pages as u64;
-        pages.sort_unstable();
-        dag.encode_tail(&ws.free_pages, &mut tail);
+
+        // Acquire `page_pool` (Level 8) inside `dag.read()` (Level 7).
+        let mut pages = self.page_pool.with_locked(|pool| {
+            // In front, so that the metadata only gets these if there is nothing else.
+            let has_freed = !ws.freed_meta.is_empty();
+            if has_freed {
+                if !ws.freed_meta_sorted {
+                    sort_free_pages(&mut ws.freed_meta);
+                }
+                pool.free_pages.splice(0..0, ws.freed_meta.drain(..));
+                ws.freed_meta_sorted = true;
+                *pool.free_pages_sorted = false;
+            }
+            let need = |from_free_list: usize| {
+                let list = 8 * (pool.free_pages.len() - from_free_list);
+                (bytes + list).div_ceil(Page::OVERFLOW_CAPACITY) - has_page
+            };
+            let mut from_free_list = need(0).min(pool.free_pages.len());
+            while need(from_free_list) < from_free_list {
+                from_free_list -= 1;
+            }
+            let new_pages = need(from_free_list) - from_free_list;
+            let keep = pool.free_pages.len() - from_free_list;
+            let mut pages = pool.free_pages.split_off(keep);
+            let end = *pool.next_page_id;
+            pages.extend(end..end + new_pages as u64);
+            *pool.next_page_id += new_pages as u64;
+            ws.superblock.next_page_id = *pool.next_page_id;
+            pages.sort_unstable();
+            dag.encode_tail(pool.free_pages, &mut tail);
+            if has_freed {
+                sort_free_pages(pool.free_pages);
+                *pool.free_pages_sorted = true;
+            }
+            pages
+        });
         drop(dag);
-        if has_freed {
-            sort_free_pages(&mut ws.free_pages);
-            ws.free_pages_sorted = true;
-        }
 
         let mut alloc = |n: usize| pages.drain(..n).collect::<Vec<_>>();
         let write = |offset: u64, bytes: &[u8]| self.data_io.write_at(offset, bytes);
-        let (first_page, mut out) = match history {
-            Some(h) => {
-                let first_page = h.start.first_page;
-                (
-                    first_page,
-                    h.start.resume(&head, &write, tx_id, &mut alloc)?,
-                )
+        let (first_page, mut out) = match history.as_mut().and_then(|h| h.start.take()) {
+            Some(start) => {
+                let first_page = start.first_page;
+                (first_page, start.resume(&head, &write, tx_id, &mut alloc)?)
             }
             None => {
                 let first_page = alloc(1)[0];
@@ -2134,18 +2350,18 @@ impl StoreCore {
         gc: &mut GcState,
         known_refs: Option<PageRefs>,
         running: &MutexGuard<'_, ()>,
-        mut ws: MutexGuard<'_, WriteState>,
+        mut excl: ExclusiveWriteGuard<'_>,
     ) -> Result<VacuumReport> {
-        let pages_freed = self.release_old_meta(&mut ws);
-        let (pages_truncated, ws) = self.shrink_data_file(running, ws)?;
+        let pages_freed = self.release_old_meta(&mut excl.ws);
+        let (pages_truncated, excl) = self.shrink_data_file(running, excl)?;
         gc.refs = known_refs;
         let report = VacuumReport {
             commits_removed: 0,
             pages_freed,
             pages_truncated,
         };
-        let lsn = ws.wal.current_lsn();
-        drop(ws);
+        let lsn = excl.ws.wal.current_lsn();
+        drop(excl);
         // Like after a checkpoint, everything is durable once GC is done.
         if gc.durable_lsn != lsn {
             self.sync_wal()?;
@@ -2154,12 +2370,27 @@ impl StoreCore {
         Ok(report)
     }
 
-    /// Snapshot `(not_in_trees, end, next_commit)` atomically under `checkpoint_lock + write_state
-    /// + dag`.
-    fn snapshot_page_gc_window(ws: &WriteState, dag: &DagState) -> (Vec<PageId>, PageId, u64) {
-        let lists = [&ws.free_pages, &ws.freed_meta, &ws.old_meta, &ws.meta_pages];
-        let not_in_trees: Vec<PageId> = lists.into_iter().flatten().copied().collect();
-        (not_in_trees, ws.superblock.next_page_id, dag.next_commit_id)
+    /// Snapshot `(not_in_trees, end, next_commit)` atomically under `checkpoint_lock +
+    /// prep_gate.write() + write_state + dag + page_pool`.
+    ///
+    /// Holding `prep_gate.write()` guarantees zero parallel writers have uncommitted pages
+    /// allocated from `page_pool`, so every page `< end` is either in `not_in_trees` or reachable
+    /// from some commit `< next_commit`.
+    fn snapshot_page_gc_window(
+        &self,
+        ws: &WriteState,
+        dag: &DagState,
+    ) -> (Vec<PageId>, PageId, u64) {
+        self.page_pool.read_locked(|pool| {
+            let lists: [&[PageId]; 4] = [
+                pool.free_pages,
+                &ws.freed_meta,
+                &ws.old_meta,
+                &ws.meta_pages,
+            ];
+            let not_in_trees: Vec<PageId> = lists.into_iter().flatten().copied().collect();
+            (not_in_trees, pool.next_page_id, dag.next_commit_id)
+        })
     }
 
     /// Forget commits and make every page nothing refers to any more reusable.
@@ -2174,6 +2405,7 @@ impl StoreCore {
     /// `dag.write()` chunks while holding `checkpoint_lock` so no checkpoint writes a half-applied
     /// DAG. Page-ref updates also read commit roots in chunks off-lock.
     fn collect_garbage(&self, policy: Option<HistoryPolicy>) -> Result<VacuumReport> {
+        crate::worker_guard::check_blocking_allowed("gc")?;
         let mut gc = self.gc_lock.write();
         // If anything goes wrong, the next GC looks at everything.
         let known_refs = gc.refs.take();
@@ -2182,7 +2414,7 @@ impl StoreCore {
         // locked fallback after `MAX_CONSECUTIVE_ABORTED_VACUUMS` consecutive deferred vacuums.
         let phase1: Option<PageGcSnapshot> = {
             let running = self.checkpoint_lock.lock();
-            let mut ws = self.write_state.lock();
+            let mut excl = self.lock_exclusive_write();
             self.check_writable()?;
             let prune = self.build_prune(policy.as_ref());
             let (skipped, debug_pins) = {
@@ -2190,10 +2422,10 @@ impl StoreCore {
                 let skipped = gc.can_skip(
                     &prune,
                     &PruneCheck {
-                        lsn: ws.wal.current_lsn(),
-                        prune_epoch: ws.prune_epoch,
-                        min_commit_ts: ws.min_commit_ts_since_prune,
-                        max_commit_ts: ws.max_commit_ts_since_prune,
+                        lsn: excl.ws.wal.current_lsn(),
+                        prune_epoch: excl.ws.prune_epoch,
+                        min_commit_ts: excl.ws.min_commit_ts_since_prune,
+                        max_commit_ts: excl.ws.max_commit_ts_since_prune,
                         pinned: &pins,
                     },
                 );
@@ -2218,10 +2450,10 @@ impl StoreCore {
                 let _ = debug_pins;
                 gc.consecutive_aborted_vacuums = 0;
                 if known_refs.is_some() {
-                    return self.finish_noop_vacuum(&mut gc, known_refs, &running, ws);
+                    return self.finish_noop_vacuum(&mut gc, known_refs, &running, excl);
                 }
                 let dag = self.dag.read();
-                let (not_in_trees, end, next_commit) = Self::snapshot_page_gc_window(&ws, &dag);
+                let (not_in_trees, end, next_commit) = self.snapshot_page_gc_window(&excl.ws, &dag);
                 Some(PageGcSnapshot {
                     dropped: Vec::new(),
                     not_in_trees,
@@ -2232,13 +2464,13 @@ impl StoreCore {
                 || self.dag.read().commit_count() >= (u32::MAX - 1) as usize
             {
                 let mut dag = self.dag.write();
-                let dropped = self.prune_commits(&mut gc, &mut ws, &mut dag, prune);
+                let dropped = self.prune_commits(&mut gc, &mut excl.ws, &mut dag, prune);
                 gc.consecutive_aborted_vacuums = 0;
                 if dropped.is_empty() && known_refs.is_some() {
                     drop(dag);
-                    return self.finish_noop_vacuum(&mut gc, known_refs, &running, ws);
+                    return self.finish_noop_vacuum(&mut gc, known_refs, &running, excl);
                 }
-                let (not_in_trees, end, next_commit) = Self::snapshot_page_gc_window(&ws, &dag);
+                let (not_in_trees, end, next_commit) = self.snapshot_page_gc_window(&excl.ws, &dag);
                 Some(PageGcSnapshot {
                     dropped,
                     not_in_trees,
@@ -2295,7 +2527,7 @@ impl StoreCore {
                         drop(self.checkpoint(&running)?);
                     }
 
-                    let mut ws = self.write_state.lock();
+                    let mut excl = self.lock_exclusive_write();
                     self.check_writable()?;
                     let mut dag = self.dag.write();
                     let pins = self.pinned_readers.lock();
@@ -2303,22 +2535,22 @@ impl StoreCore {
                     else {
                         drop(pins);
                         drop(dag);
-                        drop(ws);
+                        drop(excl);
                         drop(running);
                         continue;
                     };
                     drop(pins);
 
                     if plan.is_noop(dag.history_floor_ms) {
-                        ws.min_commit_ts_since_prune = plan_min_ts;
-                        ws.max_commit_ts_since_prune = plan_max_ts;
-                        self.finish_gc_pruned(&mut gc, &mut ws, &plan);
+                        excl.ws.min_commit_ts_since_prune = plan_min_ts;
+                        excl.ws.max_commit_ts_since_prune = plan_max_ts;
+                        self.finish_gc_pruned(&mut gc, &mut excl.ws, &plan);
                         gc.consecutive_aborted_vacuums = 0;
                         if known_refs.is_some() {
                             drop(dag);
-                            return self.finish_noop_vacuum(&mut gc, known_refs, &running, ws);
+                            return self.finish_noop_vacuum(&mut gc, known_refs, &running, excl);
                         }
-                        cold_noop = Some(Self::snapshot_page_gc_window(&ws, &dag));
+                        cold_noop = Some(self.snapshot_page_gc_window(&excl.ws, &dag));
                         break;
                     }
 
@@ -2328,10 +2560,10 @@ impl StoreCore {
                     if plan.bump_history_prune_epoch {
                         self.history_prune_epoch.fetch_add(1, Ordering::Release);
                     }
-                    ws.min_commit_ts_since_prune = plan_min_ts;
-                    ws.max_commit_ts_since_prune = plan_max_ts;
+                    excl.ws.min_commit_ts_since_prune = plan_min_ts;
+                    excl.ws.max_commit_ts_since_prune = plan_max_ts;
                     drop(dag);
-                    drop(ws);
+                    drop(excl);
                     committed_plan = Some((plan, running));
                     break;
                 }
@@ -2375,26 +2607,27 @@ impl StoreCore {
 
                     // Final chunk: detach `pending_prune`, update `gc.pruned`, snapshot page GC
                     // window, and drop the detached overlay only after releasing the locks.
-                    let mut ws = self.write_state.lock();
+                    let mut excl = self.lock_exclusive_write();
                     let mut dag = self.dag.write();
                     let old_pending = dag.finish_chunked_prune();
                     if let Err(err) = self.check_writable() {
                         drop(dag);
-                        drop(ws);
+                        drop(excl);
                         drop(old_pending);
                         return Err(err);
                     }
-                    self.finish_gc_pruned(&mut gc, &mut ws, &plan);
+                    self.finish_gc_pruned(&mut gc, &mut excl.ws, &plan);
                     gc.consecutive_aborted_vacuums = 0;
                     if dropped.is_empty() && known_refs.is_some() {
                         drop(dag);
-                        let res = self.finish_noop_vacuum(&mut gc, known_refs, &running, ws);
+                        let res = self.finish_noop_vacuum(&mut gc, known_refs, &running, excl);
                         drop(old_pending);
                         return res;
                     }
-                    let (not_in_trees, end, next_commit) = Self::snapshot_page_gc_window(&ws, &dag);
+                    let (not_in_trees, end, next_commit) =
+                        self.snapshot_page_gc_window(&excl.ws, &dag);
                     drop(dag);
-                    drop(ws);
+                    drop(excl);
                     drop(running);
                     drop(old_pending);
                     PageGcSnapshot {
@@ -2446,16 +2679,18 @@ impl StoreCore {
             .collect();
 
         let running = self.checkpoint_lock.lock();
-        let mut ws = self.write_state.lock();
-        // Only a damaged list has pages that were in use before we started.
-        ws.free_pages.retain(|&pid| !refs.is_used(pid));
-        drop(ws);
+        {
+            let _excl = self.lock_exclusive_write();
+            // Only a damaged list has pages that were in use before we started.
+            self.page_pool
+                .with_locked(|pool| pool.free_pages.retain(|&pid| !refs.is_used(pid)));
+        }
         // Checkpoint BEFORE adding `garbage` into `free_pages` so dual-superblock atomicity holds!
-        let mut ws = self.checkpoint(&running)?;
-        let pages_freed = garbage.len() + self.release_old_meta(&mut ws);
+        let mut excl = self.checkpoint(&running)?;
+        let pages_freed = garbage.len() + self.release_old_meta(&mut excl.ws);
         if !garbage.is_empty() {
-            // Release `write_state` before waiting on point reads and evicting `garbage` from
-            // `PageCache`. No reader can re-insert a page in `garbage` afterwards:
+            // Release `write_state` and `prep_gate` before waiting on point reads and evicting
+            // `garbage` from `PageCache`. No reader can re-insert a page in `garbage` afterwards:
             // - Every commit that could reach `garbage` was already removed from `dag` before
             //   `snapshot_page_gc_window` and persisted by the checkpoint above, and `garbage` is
             //   not in `free_pages` yet so no writer can allocate it.
@@ -2466,26 +2701,29 @@ impl StoreCore {
             // - Unpinned point reads (`get`/`get_with`) enter `point_reads` before reading
             //   `head_root` (`main_root_page` or `dag.branch`), so any read starting now only sees
             //   live heads; `wait_for_all()` waits for every earlier point read to finish.
-            drop(ws);
+            drop(excl);
             self.point_reads.wait_for_all();
             for &pid in &garbage {
                 self.cache.remove(pid);
             }
             self.cache.bump_gc_epoch();
             // `garbage` was collected in ascending order; reverse off-lock so it is a single
-            // descending run that stable `sort_free_pages` merges with `ws.free_pages` in O(n).
+            // descending run that stable `sort_free_pages` merges with `pool.free_pages` in O(n).
             garbage.reverse();
-            ws = self.write_state.lock();
-            self.check_writable()?;
-            ws.free_pages.extend(&garbage);
-            sort_free_pages(&mut ws.free_pages);
-            ws.free_pages_sorted = true;
-            drop(ws);
-            ws = self.checkpoint(&running)?;
-            self.release_old_meta(&mut ws);
+            {
+                let _excl = self.lock_exclusive_write();
+                self.check_writable()?;
+                self.page_pool.with_locked(|pool| {
+                    pool.free_pages.extend(&garbage);
+                    sort_free_pages(pool.free_pages);
+                    *pool.free_pages_sorted = true;
+                });
+            }
+            excl = self.checkpoint(&running)?;
+            self.release_old_meta(&mut excl.ws);
         }
-        let (pages_truncated, ws) = self.shrink_data_file(&running, ws)?;
-        drop(ws);
+        let (pages_truncated, excl) = self.shrink_data_file(&running, excl)?;
+        drop(excl);
         gc.refs = Some(refs);
         gc.counted_until = next_commit;
         Ok(VacuumReport {
@@ -2643,78 +2881,93 @@ impl StoreCore {
         unused
     }
 
-    /// Run an online checkpoint (`write_in_advance` without `write_state`), then under `write_state`
-    /// merge `freed_meta` and trim any contiguous free tail right before `checkpoint_inner` syncs
-    /// both superblock slots.
+    /// Run an online checkpoint (`write_in_advance` without `prep_gate` / `write_state`), then
+    /// under `prep_gate.write()` + `write_state` merge `freed_meta` and trim any contiguous free
+    /// tail right before `checkpoint_inner` syncs both superblock slots.
     ///
     /// Keeping `freed_meta` and `next_page_id` untouched during `write_in_advance` means concurrent
     /// commits cannot allocate `freed_meta` pages before the superblock flip, and any pages
     /// allocated by concurrent commits or `write_history` are accounted for when `unused` is
-    /// recomputed under `write_state`. If `checkpoint_inner` fails before flipping the superblock,
-    /// the drained tail and `next_page_id` are restored into `WriteState` before poisoning.
+    /// recomputed under `prep_gate.write()` + `write_state`. If `checkpoint_inner` fails before
+    /// flipping the superblock, the drained tail and `next_page_id` are restored into `PagePool`
+    /// before poisoning.
     fn checkpoint_and_trim_tail(
         &self,
         _: &MutexGuard<'_, ()>,
-    ) -> Result<(MutexGuard<'_, WriteState>, usize)> {
+    ) -> Result<(ExclusiveWriteGuard<'_>, usize)> {
+        crate::worker_guard::check_blocking_allowed("checkpoint")?;
         self.check_writable()?;
         let _slow_down = self.writeback.slow_down();
         let res = self.write_in_advance();
         let history = self.poison_on_err(res)?;
-        let mut ws = self.write_state.lock();
-        self.check_writable()?;
-
-        let prev_gen = ws.superblock.generation;
-        let prev_end = ws.superblock.next_page_id;
-        let mut prev_freed_meta = std::mem::take(&mut ws.freed_meta);
-        let prev_freed_meta_sorted = std::mem::replace(&mut ws.freed_meta_sorted, true);
-        let mut restored_meta_on_err = prev_freed_meta.clone();
-        if !prev_freed_meta.is_empty() {
-            if !prev_freed_meta_sorted {
-                sort_free_pages(&mut prev_freed_meta);
-            }
-            ws.free_pages.extend(prev_freed_meta);
-            sort_free_pages(&mut ws.free_pages);
-            ws.free_pages.dedup();
-            ws.free_pages_sorted = true;
-        } else if !ws.free_pages_sorted {
-            sort_free_pages(&mut ws.free_pages);
-            ws.free_pages.dedup();
-            ws.free_pages_sorted = true;
+        let mut excl = self.lock_exclusive_write();
+        if let Err(e) = self.check_writable() {
+            // Release allocated history pages while holding `excl` (`prep_gate.write()`).
+            drop(history);
+            return Err(e);
         }
-        let unused = (ws.free_pages.iter().zip((FIRST_DATA_PAGE..prev_end).rev()))
+
+        let prev_gen = excl.ws.superblock.generation;
+        let mut prev_freed_meta = std::mem::take(&mut excl.ws.freed_meta);
+        let prev_freed_meta_sorted = std::mem::replace(&mut excl.ws.freed_meta_sorted, true);
+        let mut restored_meta_on_err = prev_freed_meta.clone();
+        let (prev_end, drained_tail) = self.page_pool.with_locked(|pool| {
+            let prev_end = *pool.next_page_id;
+            if !prev_freed_meta.is_empty() {
+                if !prev_freed_meta_sorted {
+                    sort_free_pages(&mut prev_freed_meta);
+                }
+                pool.free_pages.extend(prev_freed_meta);
+                sort_free_pages(pool.free_pages);
+                pool.free_pages.dedup();
+                *pool.free_pages_sorted = true;
+            } else if !*pool.free_pages_sorted {
+                sort_free_pages(pool.free_pages);
+                pool.free_pages.dedup();
+                *pool.free_pages_sorted = true;
+            }
+            let unused = (pool
+                .free_pages
+                .iter()
+                .zip((FIRST_DATA_PAGE..prev_end).rev()))
             .take_while(|(free, last)| *free == last)
             .count();
-        let drained_tail: Vec<PageId> = ws.free_pages.drain(..unused).collect();
-        ws.superblock.next_page_id = prev_end - unused as u64;
+            let drained_tail: Vec<PageId> = pool.free_pages.drain(..unused).collect();
+            *pool.next_page_id = prev_end - unused as u64;
+            (prev_end, drained_tail)
+        });
 
-        let res = self.checkpoint_inner(&mut ws, history);
-        if res.is_err() && ws.superblock.generation == prev_gen {
-            ws.superblock.next_page_id = ws.superblock.next_page_id.max(prev_end);
-            ws.free_pages.extend(drained_tail);
-            if !restored_meta_on_err.is_empty() {
-                let meta_set: HashSet<PageId> = restored_meta_on_err.iter().copied().collect();
-                ws.free_pages.retain(|p| !meta_set.contains(p));
-                ws.freed_meta.append(&mut restored_meta_on_err);
-                ws.freed_meta_sorted = false;
-            }
-            sort_free_pages(&mut ws.free_pages);
-            ws.free_pages.dedup();
-            ws.free_pages_sorted = true;
+        let res = self.checkpoint_inner(&mut excl.ws, history);
+        if res.is_err() && excl.ws.superblock.generation == prev_gen {
+            self.page_pool.with_locked(|pool| {
+                *pool.next_page_id = (*pool.next_page_id).max(prev_end);
+                pool.free_pages.extend(drained_tail);
+                if !restored_meta_on_err.is_empty() {
+                    let meta_set: HashSet<PageId> = restored_meta_on_err.iter().copied().collect();
+                    pool.free_pages.retain(|p| !meta_set.contains(p));
+                    excl.ws.freed_meta.append(&mut restored_meta_on_err);
+                    excl.ws.freed_meta_sorted = false;
+                }
+                sort_free_pages(pool.free_pages);
+                pool.free_pages.dedup();
+                *pool.free_pages_sorted = true;
+            });
+            excl.ws.superblock.next_page_id = excl.ws.superblock.next_page_id.max(prev_end);
         }
         self.poison_on_err(res)?;
-        let cut = prev_end.saturating_sub(ws.superblock.next_page_id) as usize;
-        Ok((ws, cut))
+        let cut = prev_end.saturating_sub(excl.ws.superblock.next_page_id) as usize;
+        Ok((excl, cut))
     }
 
-    /// Cut unused pages off the end of the data file. Returns `(pages_truncated, ws)`.
+    /// Cut unused pages off the end of the data file. Returns `(pages_truncated, excl)`.
     ///
-    /// Only for GC, right after [`Self::release_old_meta`], holding `gc_lock` (write) and
-    /// `checkpoint_lock`.
+    /// Only for GC, right after [`Self::release_old_meta`], holding `gc_lock` (write),
+    /// `checkpoint_lock`, `prep_gate` (write), and `write_state`.
     fn shrink_data_file<'a>(
         &'a self,
         running: &MutexGuard<'_, ()>,
-        mut ws: MutexGuard<'a, WriteState>,
-    ) -> Result<(usize, MutexGuard<'a, WriteState>)> {
+        mut excl: ExclusiveWriteGuard<'a>,
+    ) -> Result<(usize, ExclusiveWriteGuard<'a>)> {
         // Avoid paying an extra full-history checkpoint just to trim a handful of trailing
         // `old_meta` pages: skip when the contiguous free tail is both `< 1 MiB` and `< 1%` of the
         // file. Those pages remain reusable in `free_pages`/`freed_meta` and will be truncated once
@@ -2726,53 +2979,59 @@ impl StoreCore {
         // The metadata moves with each checkpoint. That can leave more unused pages at the end, but
         // not for long: it goes to the first free pages.
         for _ in 0..MAX_SHRINK_ITERS {
-            let w = &mut *ws;
-            let end = w.superblock.next_page_id;
-            let unused = Self::count_free_tail(
-                end,
-                &mut w.free_pages,
-                &mut w.free_pages_sorted,
-                &mut w.freed_meta,
-                &mut w.freed_meta_sorted,
-            );
+            let (end, unused) = self.page_pool.with_locked(|pool| {
+                let end = *pool.next_page_id;
+                let w = &mut *excl.ws;
+                let unused = Self::count_free_tail(
+                    end,
+                    pool.free_pages,
+                    pool.free_pages_sorted,
+                    &mut w.freed_meta,
+                    &mut w.freed_meta_sorted,
+                );
+                (end, unused)
+            });
             if unused == 0 {
                 break;
             }
             if unused < MIN_SHRINK_PAGES && (unused as u64).saturating_mul(100) < end {
                 break;
             }
-            // The superblocks must be durable before the file shrinks. Drop `write_state` so the
-            // checkpoint writes commit history off-lock instead of blocking writers.
-            drop(ws);
-            let (next_ws, cut) = self.checkpoint_and_trim_tail(running)?;
-            ws = next_ws;
+            // The superblocks must be durable before the file shrinks. Drop `write_state` and
+            // `prep_gate` so the checkpoint writes commit history off-lock instead of blocking
+            // writers.
+            drop(excl);
+            let (next_excl, cut) = self.checkpoint_and_trim_tail(running)?;
+            excl = next_excl;
             total_truncated += cut;
-            self.release_old_meta(&mut ws);
+            self.release_old_meta(&mut excl.ws);
             if cut == 0 {
                 break;
             }
         }
         // Also longer if we crashed right here the last time.
         //
-        // Read the truncation bound under `write_state` right now, never from a length planned
-        // before `drop(ws)`:
-        // 1. We hold `write_state`, `checkpoint_lock`, and `gc_lock` (write), so no commit, online
-        //    checkpoint, or `CheckpointReader` can allocate or reference a new page.
+        // Read the truncation bound under `prep_gate.write()` + `write_state` right now, never
+        // from a length planned before `drop(excl)`:
+        // 1. We hold `write_state`, `prep_gate.write()`, `checkpoint_lock`, and `gc_lock` (write),
+        //    so no commit, parallel prep, online checkpoint, or `CheckpointReader` can allocate or
+        //    reference a new page.
         // 2. Both superblock slots on disk were already synced by `checkpoint_inner` before it
         //    returned (and `next_page_id` only grows between shrink checkpoints), so neither valid
         //    superblock slot, nor any live head, nor any commit since the last checkpoint can
-        //    reference a page `>= ws.superblock.next_page_id`.
+        //    reference a page `>= pool.next_page_id`.
         // 3. `self.writeback.pause()` acquires the exclusive data-file lock before `truncate`, so
         //    no background writeback write or sync can be in flight past the cut; every dirty page
-        //    in `PageCache` was allocated `< ws.superblock.next_page_id`.
+        //    in `PageCache` was allocated `< pool.next_page_id`.
         self.check_writable()?;
-        let len = ws.superblock.next_page_id * PAGE_SIZE as u64;
+        let end_page = self.page_pool.read_locked(|pool| pool.next_page_id);
+        let len = end_page * PAGE_SIZE as u64;
         if self.data_io.len()? > len {
             let _file = self.writeback.pause()?;
             let res = (self.data_io.truncate(len)).and_then(|()| self.data_io.sync());
             self.poison_on_err(res)?;
         }
-        Ok((total_truncated, ws))
+        Ok((total_truncated, excl))
     }
 }
 
@@ -4065,14 +4324,20 @@ impl KvistStore {
         // Replaying the log changes the one in memory.
         let on_disk = superblock.clone();
         let flusher = Flusher::new(Arc::clone(&wal_io));
+        let default_branch_name = dag.default_branch.clone();
+        let default_branch_id = dag
+            .branches
+            .get(&default_branch_name)
+            .map(|b| b.id)
+            .unwrap_or(1);
+        let page_pool =
+            SharedPagePool::new(superblock.next_page_id, std::mem::take(&mut dag.free_pages));
+        let init_pages_in_use = page_pool.pages_in_use_approx();
         let mut ws = WriteState {
-            free_pages: std::mem::take(&mut dag.free_pages),
-            free_pages_sorted: false,
             on_disk_superblock: superblock.clone(),
             superblock,
             // Set after replaying it.
             wal: Wal::with_term(ckpt_lsn + 1, 0, sb_term),
-            next_tx_id: 1,
             meta_pages,
             old_meta: Vec::new(),
             freed_meta: Vec::new(),
@@ -4083,7 +4348,7 @@ impl KvistStore {
             min_commit_ts_since_prune: u64::MAX,
             max_commit_ts_since_prune: 0,
         };
-        ws.start_counting_steps(&config);
+        ws.start_counting_steps(&config, init_pages_in_use);
 
         let init_main_root = dag
             .branches
@@ -4101,6 +4366,7 @@ impl KvistStore {
         );
         let history_policy = config.effective_history_policy();
         let default_branch_quota = config.max_branch_bytes;
+        let init_writable = !read_only && matches!(initial_role, StoreRole::Primary { .. });
         let core = Arc::new(StoreCore {
             flusher,
             writeback,
@@ -4117,8 +4383,16 @@ impl KvistStore {
             gc_lock: RwLock::default(),
             checkpoint_lock: Mutex::new(()),
             online_checkpoints: AtomicU64::new(0),
-            write_state: Mutex::new(ws),
-            main_root_page: AtomicU64::new(init_main_root),
+            prep_gate: CacheLine(RwLock::new(())),
+            default_branch_name,
+            default_branch_id,
+            default_branch_lock: CacheLine(Mutex::new(())),
+            branch_locks: Mutex::default(),
+            page_pool: CacheLine(page_pool),
+            next_tx_id: CacheLine(AtomicU64::new(1)),
+            write_state: CacheLine(Mutex::new(ws)),
+            writable_fast: AtomicBool::new(init_writable),
+            main_root_page: CacheLine(AtomicU64::new(init_main_root)),
             locks: Arc::new(LockTable::new()),
             implicit_rowid_seq: AtomicU64::new(0),
             commit_listeners: RwLock::new(Vec::new()),
@@ -4136,6 +4410,7 @@ impl KvistStore {
             branch_deletes: AtomicU64::new(0),
             reactive: Arc::new(ReactiveRegistry::new()),
             quotas: Mutex::new(BranchQuotas::new(default_branch_quota)),
+            has_branch_quotas: AtomicBool::new(default_branch_quota.is_some()),
             standard_branches: Mutex::default(),
             standard_branch_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -4260,12 +4535,13 @@ impl KvistStore {
         if !read_only && !matches!(*shared.role.read(), StoreRole::Fenced { .. }) {
             let need = {
                 let mut ws = shared.write_state.lock();
+                let in_use = shared.page_pool.pages_in_use_approx();
                 let long = shared.config.max_replay_steps / 10;
-                if ws.replay_steps() >= long {
+                if ws.replay_steps(in_use) >= long {
                     // Until the next checkpoint.
                     ws.max_replay_steps = long;
                 }
-                ws.checkpoint_need(&shared.config)
+                ws.checkpoint_need(&shared.config, in_use)
             };
             shared.maybe_auto_checkpoint(need)?;
         }
@@ -4288,6 +4564,9 @@ impl KvistStore {
     }
 
     /// Fails if `stop` returns true during the apply.
+    ///
+    /// Exclusive path (`prep_gate.write()` -> `write_state`) used by DAG metadata ops and
+    /// two-parent `CommitMergeBatch` commits.
     fn stage_unless<E: From<StoreError>>(
         &self,
         stop: Option<&dyn Fn() -> bool>,
@@ -4299,12 +4578,13 @@ impl KvistStore {
         crate::worker_guard::disarm_offload_demote();
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let shared = &*self.shared;
-        // Fail closed immediately in memory before waiting on `write_state` (e.g. while `fence()`
-        // or `demote_to_standby()` is syncing superblocks to disk).
+        // Fail closed immediately in memory before waiting on `prep_gate` / `write_state`
+        // (e.g. while `fence()` or `demote_to_standby()` is syncing superblocks to disk).
         shared.check_writable()?;
         let sync = shared.config.sync_wal_on_commit;
         let (commit, lsn, term, need, unsynced_tap, data_write_tier) = {
-            let mut ws = shared.write_state.lock();
+            let mut excl = shared.lock_exclusive_write();
+            let ws = &mut *excl.ws;
             shared.check_writable()?;
             validate(&mut op)?;
             shared.stamp_timestamp(&mut op);
@@ -4315,7 +4595,7 @@ impl KvistStore {
                 enforce_quota: true,
                 stop,
             };
-            let commit = shared.apply_op_locked(&mut ws, &op, limits)?;
+            let commit = shared.apply_op_locked(ws, &op, limits)?;
             let data_write_tier =
                 dirtying_branch(&op).map(|branch| shared.write_tier_for_branch(branch));
             let commit_id = commit.map_or(0, |c| c.0);
@@ -4324,6 +4604,7 @@ impl KvistStore {
                 let appended = shared.flusher.append(&mut ws.wal, &op, commit_id);
                 (shared.poison_on_err(appended)?, None)
             } else if shared.flusher.has_tap() {
+                shared.poison_on_err(shared.check_writable())?;
                 let mut frame_bytes = Vec::with_capacity(64);
                 let appended = ws.wal.encode_op_into(&op, &mut frame_bytes);
                 let (lsn, start_off) = shared.poison_on_err(appended)?;
@@ -4339,6 +4620,7 @@ impl KvistStore {
                     }),
                 )
             } else {
+                shared.poison_on_err(shared.check_writable())?;
                 let appended = ws.wal.append_batch(&*shared.wal_io, &[op], false);
                 let lsn = shared.poison_on_err(appended)?;
                 shared.flusher.mark_synced(lsn);
@@ -4353,7 +4635,7 @@ impl KvistStore {
                 commit,
                 lsn,
                 term,
-                ws.checkpoint_need(&shared.config),
+                ws.checkpoint_need(&shared.config, shared.page_pool.pages_in_use_approx()),
                 unsynced_tap,
                 data_write_tier,
             )
@@ -4380,6 +4662,305 @@ impl KvistStore {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             done: false,
         })
+    }
+
+    /// Parallel cross-branch CoW commit path for linear `WriteBatch` commits
+    /// (`second_parent.is_none()`).
+    ///
+    /// Holds `prep_gate.read()` (Level 4) + per-branch `branch_lock` (Level 5) while executing
+    /// validation, WAL payload pre-encoding, CoW B+Tree construction (`apply_ops_staged`), quota
+    /// checks, `PageCache` dirty insertion, and notification prep **off** the global `write_state`
+    /// mutex. Writers on different branches prepare CoW pages in parallel across cores; writers on
+    /// the same branch serialize cleanly on `branch_lock` with zero speculative CAS livelock.
+    ///
+    /// Global `write_state` (Level 6) is held ONLY for the brief atomic stamp:
+    /// `check_writable` -> monotonic `timestamp_ms` -> `dag.write()` head update -> pre-encoded
+    /// WAL append -> `pending_notifies` insert.
+    fn stage_batch_parallel<E, V, const HAS_VALIDATE: bool>(
+        &self,
+        batch: WriteBatch,
+        validate: V,
+        on_applied: impl FnOnce(),
+    ) -> std::result::Result<(CommitId, WalSyncFuture), E>
+    where
+        E: From<StoreError>,
+        V: FnOnce(&ReadSnapshot, &mut Vec<KvOp>) -> std::result::Result<(), E>,
+    {
+        crate::worker_guard::check_blocking_allowed("wal_stage_commit")?;
+        crate::worker_guard::disarm_offload_demote();
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let shared = &*self.shared;
+        // Fail closed immediately in memory before waiting on `prep_gate` / `branch_lock`.
+        shared.check_writable()?;
+
+        let WriteBatch {
+            branch,
+            branch_id: expected_branch_id,
+            second_parent: _,
+            mut ops,
+            lookup_index: _,
+            message,
+            stop,
+        } = batch;
+        let stop_ref = stop.as_ref().map(|s| &**s as &dyn Fn() -> bool);
+        let sync = shared.config.sync_wal_on_commit;
+
+        let (commit, lsn, term, need, unsynced_tap, branch_id) = {
+            // Level 4: shared preparation gate (excludes checkpoint finalize, GC snapshots,
+            // branch deletes/resets/restores/merges, audit, and role transitions).
+            let _prep = shared.prep_gate.read();
+            shared.check_writable()?;
+
+            // Level 5: per-branch serialization lock (zero HashMap / Arc overhead on default
+            // branch; `other_lock` drops AFTER `_branch_guard`).
+            let other_lock: Option<Arc<Mutex<()>>>;
+            let branch_id: u64;
+            let _branch_guard: MutexGuard<'_, ()> = if branch == shared.default_branch_name {
+                branch_id = shared.default_branch_id;
+                if expected_branch_id.is_some_and(|exp| exp != branch_id) {
+                    return Err(StoreError::BranchNotFound(branch).into());
+                }
+                shared.default_branch_lock.lock()
+            } else {
+                branch_id = shared.dag.read().branch(&branch)?.id;
+                if expected_branch_id.is_some_and(|exp| exp != branch_id) {
+                    return Err(StoreError::BranchNotFound(branch).into());
+                }
+                let lock = {
+                    let mut map = shared.branch_locks.lock();
+                    Arc::clone(
+                        map.entry(branch_id)
+                            .or_insert_with(|| Arc::new(Mutex::new(()))),
+                    )
+                };
+                other_lock = Some(lock);
+                other_lock.as_ref().unwrap().lock()
+            };
+
+            // Read branch head once under `prep_gate.read()` + `branch_lock` (immutable until
+            // `_branch_guard` drops). Skip `pinned_readers` entirely when no `validate` runs.
+            let (head, parent_ts, mut root, snap) = {
+                let dag = shared.dag.read();
+                let b = dag.branch(&branch)?;
+                let head = b.head;
+                let head_node = dag.commit(head)?;
+                let snap = if HAS_VALIDATE {
+                    Some(self.shared.pin(&dag, head)?)
+                } else {
+                    None
+                };
+                (head, head_node.timestamp_ms, head_node.root_page, snap)
+            };
+
+            if HAS_VALIDATE {
+                let snap = snap.expect("pinned when HAS_VALIDATE");
+                validate(&snap, &mut ops)?;
+                drop(snap);
+            }
+
+            // Off-lock WAL size validation & payload pre-encoding into reusable TLS buffer.
+            let mut payload = PreencodeBuf::take();
+            let ts_offset = preencode_commit_batch_into(&branch, &message, &ops, &mut payload.0)?;
+
+            // Off-lock notification metadata & schema-touch scan.
+            let notify_has_events = shared.has_commit_event_listeners.load(Ordering::Acquire);
+            let mut notify_meta =
+                if notify_has_events || shared.has_commit_listeners.load(Ordering::Acquire) {
+                    Some(shared.build_notify_meta_batch(&branch, &ops, notify_has_events))
+                } else {
+                    None
+                };
+            let touches_schema = StoreCore::touches_schema(&ops);
+
+            // Off-lock CoW B+Tree construction using thread-safe `SharedPagePool`.
+            let tx_id = shared.next_tx_id.fetch_add(1, Ordering::Relaxed);
+            let mut alloc =
+                PageAlloc::new_pooled(&*shared.data_io, &shared.cache, &shared.page_pool, tx_id);
+            alloc.skip_hashes = true;
+            alloc.stop = stop_ref;
+            let mut applied = StoreCore::apply_ops_staged(&mut alloc, root, &ops);
+            if let Err(StoreError::CorruptPage { .. }) = applied {
+                alloc.rollback();
+                let keys = ops
+                    .iter()
+                    .flat_map(|op| match op {
+                        KvOp::Put { key, .. } | KvOp::Delete { key } => {
+                            [Some(key.as_slice()), None]
+                        }
+                        KvOp::DeleteRange { start, end } => {
+                            [Some(start.as_slice()), Some(end.as_slice())]
+                        }
+                    })
+                    .flatten();
+                if let Ok(flat) = btree_flatten_if_high(&mut alloc, root, keys)
+                    && flat != root
+                {
+                    applied = StoreCore::apply_ops_staged(&mut alloc, flat, &ops);
+                }
+            }
+            if applied.is_err() {
+                alloc.rollback();
+            }
+            root = applied?;
+
+            // Off-lock per-branch CoW delta quota check (skipped in 1 atomic load when no branch
+            // quotas are configured).
+            let new_estimate = if shared.has_branch_quotas.load(Ordering::Acquire) {
+                let commit_bytes =
+                    (alloc.owned_in_tx.len() as u64).saturating_mul(PAGE_SIZE as u64);
+                let checked = shared.check_branch_quota(
+                    &branch,
+                    branch_id,
+                    root,
+                    Some(&alloc.staged),
+                    commit_bytes,
+                    true,
+                    || {
+                        let dag = shared.dag.read();
+                        let b = dag.branch(&branch)?;
+                        Ok(dag
+                            .find_fork_base(b, None)
+                            .and_then(|cid| dag.commit(cid).ok())
+                            .map_or(0, |c| c.root_page))
+                    },
+                );
+                match checked {
+                    Ok(est) => est,
+                    Err(e) => {
+                        alloc.rollback();
+                        return Err(e.into());
+                    }
+                }
+            } else {
+                None
+            };
+
+            // Publish staged dirty pages into the 64-shard `PageCache` off `write_state`, BEFORE
+            // making `root` visible in `dag`.
+            if let Err(e) = alloc.finish_batch(root) {
+                alloc.rollback();
+                return Err(e.into());
+            }
+
+            let is_main = branch == "main";
+
+            // Level 6: Brief global commit stamp (`check_writable` -> timestamp -> DAG head
+            // update -> pre-encoded WAL append -> notify queue).
+            let mut ws = shared.write_state.lock();
+            if let Err(e) = shared.check_writable() {
+                drop(ws);
+                alloc.rollback();
+                return Err(e.into());
+            }
+
+            let timestamp_ms = shared.clock.now_ms().max(parent_ts);
+            payload.0[ts_offset..ts_offset + 8].copy_from_slice(&timestamp_ms.to_le_bytes());
+
+            let cid = {
+                let mut dag = shared.dag.write();
+                let cid = dag.add_commit(Some(head), None, root, timestamp_ms, message);
+                if let Some(b) = dag.branches.get_mut(&branch) {
+                    b.head = cid;
+                    if touches_schema {
+                        // Before anyone can see the new head: they must never use it with the old
+                        // version.
+                        b.catalog.bump();
+                    }
+                }
+                if is_main {
+                    shared.main_root_page.store(root, Ordering::Release);
+                }
+                // Root is now live in `dag`; disarm `PageAlloc` unwind rollback.
+                alloc.commit();
+                cid
+            };
+
+            ws.superblock.commit_seq = cid.0;
+            ws.min_commit_ts_since_prune = ws
+                .min_commit_ts_since_prune
+                .min(timestamp_ms)
+                .min(parent_ts);
+            ws.max_commit_ts_since_prune = ws.max_commit_ts_since_prune.max(timestamp_ms);
+
+            if shared.has_branch_quotas.load(Ordering::Acquire) {
+                let mut quotas = shared.quotas.lock();
+                match new_estimate {
+                    Some(est) => {
+                        quotas.estimated_delta.insert(branch_id, est);
+                    }
+                    None => {
+                        quotas.estimated_delta.remove(&branch_id);
+                    }
+                }
+            }
+
+            let term = ws.wal.current_term();
+            let (lsn, unsynced_tap) = if sync {
+                let appended = shared
+                    .flusher
+                    .append_preencoded(&mut ws.wal, &mut payload.0, cid.0);
+                (shared.poison_on_err(appended)?, None)
+            } else {
+                shared.poison_on_err(shared.check_writable())?;
+                let sealed = ws.wal.seal_preencoded_frame(&mut payload.0);
+                let (lsn, start_off, frame) = shared.poison_on_err(sealed)?;
+                shared.poison_on_err(shared.wal_io.write_at(start_off, frame))?;
+                shared.flusher.mark_synced(lsn);
+                let tap = if shared.flusher.has_tap() {
+                    Some(WalFrame {
+                        term,
+                        lsn,
+                        commit_id: cid.0,
+                        bytes: frame.to_vec(),
+                    })
+                } else {
+                    None
+                };
+                (lsn, tap)
+            };
+
+            // Re-check listener registration flags under `write_state` so a subscriber registered
+            // during off-lock preparation (having observed `head`) never misses this commit or
+            // receives an empty `CommitEvent` without `written_keys` / `deleted_ranges`.
+            let now_has_events = shared.has_commit_event_listeners.load(Ordering::Acquire);
+            let now_has_any = now_has_events || shared.has_commit_listeners.load(Ordering::Acquire);
+            if now_has_any && (notify_meta.is_none() || (now_has_events && !notify_has_events)) {
+                notify_meta = Some(shared.build_notify_meta_batch(&branch, &ops, now_has_events));
+            }
+            if let Some(mut pending) = notify_meta {
+                pending.commit_id = cid;
+                pending.timestamp_ms = timestamp_ms;
+                shared.pending_notifies.lock().insert(lsn, pending);
+            }
+
+            let need = ws.checkpoint_need(&shared.config, shared.page_pool.pages_in_use_approx());
+            (cid, lsn, term, need, unsynced_tap, branch_id)
+        };
+
+        on_applied();
+        if let Some(frame) = unsynced_tap {
+            shared.flusher.emit_tapped_frames(&[frame]);
+        }
+        if sync {
+            shared.flusher.flush();
+        }
+        shared.maybe_auto_checkpoint(need)?;
+        let data_write_tier = shared.write_tier_for_branch_id(branch_id);
+        if data_write_tier == WriteTier::Protected {
+            shared.writeback.note_protected_write();
+        }
+        shared.writeback.throttle(data_write_tier);
+        Ok((
+            commit,
+            WalSyncFuture {
+                store: self.clone(),
+                commit: Some(commit),
+                lsn,
+                term,
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                done: false,
+            },
+        ))
     }
 
     /// Tell the listeners about all commits up to `up_to_lsn`, in order.
@@ -4820,7 +5401,17 @@ impl KvistStore {
         batch: WriteBatch,
         on_applied: impl FnOnce(),
     ) -> Result<CommitId> {
-        self.commit_validated(batch, |_, _| Ok(()), on_applied)
+        if batch.second_parent.is_none() {
+            let (commit, staged) = self.stage_batch_parallel::<StoreError, _, false>(
+                batch,
+                |_, _| Ok(()),
+                on_applied,
+            )?;
+            staged.wait()?;
+            Ok(commit)
+        } else {
+            self.commit_validated(batch, |_, _| Ok(()), on_applied)
+        }
     }
 
     /// Commit `batch` only if `validate` accepts it. `validate` sees the current branch head and
@@ -4844,21 +5435,16 @@ impl KvistStore {
         validate: impl FnOnce(&ReadSnapshot, &mut Vec<KvOp>) -> std::result::Result<(), E>,
         on_applied: impl FnOnce(),
     ) -> std::result::Result<(CommitId, WalSyncFuture), E> {
+        if batch.second_parent.is_none() {
+            return self.stage_batch_parallel::<E, _, true>(batch, validate, on_applied);
+        }
         let expect_branch = batch.branch_id.map(|id| (batch.branch.clone(), id));
-        let wal_op = match batch.second_parent {
-            Some(second_parent) => WalOp::CommitMergeBatch {
-                branch: batch.branch,
-                second_parent,
-                ops: batch.ops,
-                timestamp_ms: 0,
-                message: batch.message,
-            },
-            None => WalOp::CommitBatch {
-                branch: batch.branch,
-                ops: batch.ops,
-                timestamp_ms: 0,
-                message: batch.message,
-            },
+        let wal_op = WalOp::CommitMergeBatch {
+            branch: batch.branch,
+            second_parent: batch.second_parent.unwrap(),
+            ops: batch.ops,
+            timestamp_ms: 0,
+            message: batch.message,
         };
         let check = |op: &mut WalOp| {
             if let Some((name, id)) = expect_branch
@@ -5470,6 +6056,7 @@ impl KvistStore {
 
     /// Wait until everything that is visible now is on disk. Commits are visible a bit earlier.
     pub fn wait_durable(&self) -> Result<()> {
+        crate::worker_guard::check_blocking_allowed("wal_sync")?;
         // A writer holds this until its commit is in the log.
         drop(self.shared.write_state.lock());
         self.shared.sync_wal()
@@ -5481,6 +6068,7 @@ impl KvistStore {
     }
 
     pub fn checkpoint(&self) -> Result<()> {
+        crate::worker_guard::check_blocking_allowed("checkpoint")?;
         let running = self.shared.checkpoint_lock.lock();
         drop(self.shared.checkpoint(&running)?);
         Ok(())
@@ -5531,9 +6119,11 @@ impl KvistStore {
     /// Persist `cluster_id` into the dual-superblock. Refuses changing an already-set non-zero
     /// cluster identifier to a different value.
     pub fn set_cluster_id(&self, cluster_id: u128) -> Result<()> {
+        crate::worker_guard::check_blocking_allowed("role_transition")?;
         let _role_tx = self.shared.role_transition_lock.lock();
         let _running = self.shared.checkpoint_lock.lock();
-        let mut ws = self.shared.write_state.lock();
+        let mut excl = self.shared.lock_exclusive_write();
+        let ws = &mut *excl.ws;
         if let Some(e) = self.shared.poisoned.get() {
             return Err(StoreError::Poisoned(e.clone()));
         }
@@ -5553,7 +6143,7 @@ impl KvistStore {
         let fenced_term = ws.superblock.fenced_term;
         let role = ws.superblock.role;
         self.shared
-            .persist_superblock_metadata(&mut ws, cluster_id, term, fenced_term, role)?;
+            .persist_superblock_metadata(ws, cluster_id, term, fenced_term, role)?;
         *self.shared.cluster_id.write() = cluster_id;
         Ok(())
     }
@@ -5564,9 +6154,11 @@ impl KvistStore {
     /// superblock slots BEFORE enabling writes in memory. Checkpoints any uncheckpointed older-term
     /// WAL records so all subsequent active WAL records carry `new_term`.
     pub fn promote_to_primary(&self, new_term: u64) -> Result<()> {
+        crate::worker_guard::check_blocking_allowed("role_transition")?;
         let _role_tx = self.shared.role_transition_lock.lock();
         let _running = self.shared.checkpoint_lock.lock();
-        let mut ws = self.shared.write_state.lock();
+        let mut excl = self.shared.lock_exclusive_write();
+        let ws = &mut *excl.ws;
         if let Some(e) = self.shared.poisoned.get() {
             return Err(StoreError::Poisoned(e.clone()));
         }
@@ -5586,8 +6178,7 @@ impl KvistStore {
         if self.shared.flusher.needs_checkpoint_after_fence() {
             let msg =
                 "cannot promote store after fencing aborted unsynced writes; reopen to recover";
-            let _ = self.shared.poisoned.set(msg.into());
-            self.shared.writeback.mark_poisoned();
+            self.shared.mark_poisoned(msg.into());
             return Err(StoreError::Poisoned(msg.into()));
         }
         // Drain any already-appended local WAL records before advancing term (propagating real I/O
@@ -5605,14 +6196,14 @@ impl KvistStore {
             let prev = (ws.superblock.term, ws.superblock.role);
             ws.superblock.term = new_term;
             ws.superblock.role = SuperblockRole::Primary;
-            let res = self.shared.checkpoint_inner(&mut ws, None);
+            let res = self.shared.checkpoint_inner(ws, None);
             if res.is_err() {
                 (ws.superblock.term, ws.superblock.role) = prev;
                 return self.shared.poison_on_err(res);
             }
         } else {
             self.shared.persist_superblock_metadata(
-                &mut ws,
+                ws,
                 cluster_id,
                 new_term,
                 fenced_term,
@@ -5636,6 +6227,7 @@ impl KvistStore {
     /// writes immediately in memory (without waiting behind online checkpoints), then durably
     /// persists both superblock slots.
     pub fn demote_to_standby(&self, new_term: u64) -> Result<()> {
+        crate::worker_guard::check_blocking_allowed("role_transition")?;
         let _role_tx = self.shared.role_transition_lock.lock();
         if let Some(e) = self.shared.poisoned.get() {
             return Err(StoreError::Poisoned(e.clone()));
@@ -5676,7 +6268,8 @@ impl KvistStore {
         let _unfence_wb = UnfenceWriteback(&self.shared.writeback);
 
         let _running = self.shared.checkpoint_lock.lock();
-        let mut ws = self.shared.write_state.lock();
+        let mut excl = self.shared.lock_exclusive_write();
+        let ws = &mut *excl.ws;
         let cluster_id = ws.superblock.cluster_id;
         let fenced_term = ws.superblock.fenced_term;
         let had_dirty_fence =
@@ -5688,7 +6281,7 @@ impl KvistStore {
             }
         }
         self.shared.persist_superblock_metadata(
-            &mut ws,
+            ws,
             cluster_id,
             new_term,
             fenced_term,
@@ -5699,8 +6292,7 @@ impl KvistStore {
             // Unsynced ELR writes were discarded: poison this in-memory handle so it cannot
             // resurrect aborted writes or write past a WAL hole; reopening recovers cleanly.
             let msg = "store demoted after aborting unsynced writes; reopen to recover cleanly";
-            let _ = self.shared.poisoned.set(msg.into());
-            self.shared.writeback.mark_poisoned();
+            self.shared.mark_poisoned(msg.into());
             return Ok(());
         }
         self.shared.flusher.unfence();
@@ -5711,6 +6303,7 @@ impl KvistStore {
     /// (without waiting behind online checkpoints) and durably persists `fenced_term` to both
     /// superblock slots.
     pub fn fence(&self, new_term: u64) -> Result<()> {
+        crate::worker_guard::check_blocking_allowed("role_transition")?;
         let _role_tx = self.shared.role_transition_lock.lock();
         if let Some(e) = self.shared.poisoned.get() {
             return Err(StoreError::Poisoned(e.clone()));
@@ -5739,24 +6332,23 @@ impl KvistStore {
         self.shared.writeback.fence();
 
         let _running = self.shared.checkpoint_lock.lock();
-        let mut ws = self.shared.write_state.lock();
+        let mut excl = self.shared.lock_exclusive_write();
+        let ws = &mut *excl.ws;
         let cluster_id = ws.superblock.cluster_id;
         let current_term = ws.superblock.term;
         self.shared.persist_superblock_metadata(
-            &mut ws,
+            ws,
             cluster_id,
             current_term,
             new_term,
             SuperblockRole::Fenced,
         )?;
-        if aborted_unsynced {
+        if aborted_unsynced || self.shared.flusher.needs_checkpoint_after_fence() {
             // Unsynced in-memory ELR mutations were aborted; poison this handle so they can never
             // be resurrected by an in-place checkpoint or promote without a clean reopen.
-            let _ = self
-                .shared
-                .poisoned
-                .set("store fenced while unsynced writes were in flight; reopen to recover".into());
-            self.shared.writeback.mark_poisoned();
+            self.shared.mark_poisoned(
+                "store fenced while unsynced writes were in flight; reopen to recover".into(),
+            );
         }
         Ok(())
     }
@@ -5845,9 +6437,11 @@ impl KvistStore {
     /// Strictly fences stale terms (`frame.term < standby.term` or `frame.term < fenced_term`)
     /// and verifies every frame's checksum before mutating state.
     pub fn apply_replicated_wal_frames(&self, frames: &[WalFrame]) -> Result<(u64, u64)> {
+        crate::worker_guard::check_blocking_allowed("wal_replicate")?;
         let _running = self.shared.checkpoint_lock.lock();
         let (flush_lsn, latest_commit_id, need) = {
-            let mut ws = self.shared.write_state.lock();
+            let mut excl = self.shared.lock_exclusive_write();
+            let ws = &mut *excl.ws;
             if let Some(e) = self.shared.poisoned.get() {
                 return Err(StoreError::Poisoned(e.clone()));
             }
@@ -5934,7 +6528,7 @@ impl KvistStore {
                 standby_term = max_frame_term;
                 let cluster_id = ws.superblock.cluster_id;
                 self.shared.persist_superblock_metadata(
-                    &mut ws,
+                    ws,
                     cluster_id,
                     standby_term,
                     fenced_term,
@@ -5972,7 +6566,7 @@ impl KvistStore {
                     }
                 }
                 let applied = self.shared.poison_on_err(self.shared.apply_op_locked(
-                    &mut ws,
+                    ws,
                     &rec.op,
                     Limits::default(),
                 ))?;
@@ -6000,7 +6594,10 @@ impl KvistStore {
             (
                 flush_lsn,
                 latest_cid,
-                ws.checkpoint_need(&self.shared.config),
+                ws.checkpoint_need(
+                    &self.shared.config,
+                    self.shared.page_pool.pages_in_use_approx(),
+                ),
             )
         };
         drop(_running);
@@ -6116,7 +6713,16 @@ impl KvistStore {
     /// Set the default per-branch CoW delta byte quota for branches without an explicit override.
     /// `None` disables the default quota (unlimited).
     pub fn set_default_branch_quota(&self, max_bytes: Option<u64>) {
-        self.shared.quotas.lock().default_limit = max_bytes;
+        let mut q = self.shared.quotas.lock();
+        let was_active = q.default_limit.is_some() || !q.overrides.is_empty();
+        q.default_limit = max_bytes;
+        let now_active = q.default_limit.is_some() || !q.overrides.is_empty();
+        if !was_active || !now_active {
+            q.estimated_delta.clear();
+        }
+        self.shared
+            .has_branch_quotas
+            .store(now_active, Ordering::Release);
     }
 
     /// Set an explicit per-branch CoW delta byte quota override for `branch`.
@@ -6126,11 +6732,13 @@ impl KvistStore {
     pub fn set_branch_quota(&self, branch: &str, max_bytes: Option<u64>) -> Result<()> {
         let dag = self.shared.dag.read();
         let branch_id = dag.branch(branch)?.id;
-        self.shared
-            .quotas
-            .lock()
-            .overrides
-            .insert(branch_id, max_bytes);
+        let mut q = self.shared.quotas.lock();
+        let was_active = q.default_limit.is_some() || !q.overrides.is_empty();
+        q.overrides.insert(branch_id, max_bytes);
+        if !was_active {
+            q.estimated_delta.clear();
+        }
+        self.shared.has_branch_quotas.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -6157,7 +6765,7 @@ impl KvistStore {
             base_root,
         )?;
         let exact_bytes = exact_pages.saturating_mul(PAGE_SIZE as u64);
-        {
+        if self.shared.has_branch_quotas.load(Ordering::Acquire) {
             let dag = self.shared.dag.read();
             if let Some(b) = dag.branches.get(branch)
                 && b.id == branch_id
@@ -6197,16 +6805,17 @@ impl KvistStore {
 
     /// Write a checkpoint, if there is anything new, and read it for a backup or a replica.
     pub fn read_checkpoint(&self) -> Result<CheckpointReader<'_>> {
+        crate::worker_guard::check_blocking_allowed("read_checkpoint")?;
         let no_gc = self.shared.gc_lock.read();
         let running = self.shared.checkpoint_lock.lock();
-        let mut ws = self.shared.write_state.lock();
+        let mut excl = self.shared.lock_exclusive_write();
         // Later checkpoints make `freed_meta` reusable, so the free list of this one must have it.
         if self.shared.cache.dirty_count() > 0
-            || ws.wal.write_offset() > 0
-            || !ws.freed_meta.is_empty()
+            || excl.ws.wal.write_offset() > 0
+            || !excl.ws.freed_meta.is_empty()
         {
-            drop(ws);
-            ws = self.shared.checkpoint(&running)?;
+            drop(excl);
+            excl = self.shared.checkpoint(&running)?;
         }
         let branch_heads = self
             .shared
@@ -6218,7 +6827,7 @@ impl KvistStore {
             .collect();
         Ok(CheckpointReader {
             data_io: &*self.shared.data_io,
-            superblock: ws.superblock.clone(),
+            superblock: excl.ws.superblock.clone(),
             branch_heads,
             damage_is_unused: Cell::new(false),
             _no_gc: no_gc,
@@ -6228,11 +6837,13 @@ impl KvistStore {
     /// Check the trees of all commits and account for every page of the data file. Reads all of
     /// it, and blocks writers meanwhile: this is for tests and for looking into damaged databases.
     pub fn audit(&self) -> Result<PageAudit> {
+        crate::worker_guard::check_blocking_allowed("audit")?;
         let shared = &*self.shared;
         let _no_gc = shared.gc_lock.read();
         // A checkpoint in progress has pages that nothing refers to yet.
         let _checkpoint = shared.checkpoint_lock.lock();
-        let ws = shared.write_state.lock();
+        let excl = shared.lock_exclusive_write();
+        let ws = &*excl.ws;
         let dag = shared.dag.read();
         let (io, cache) = (&*shared.data_io, &shared.cache);
         let mut live = HashSet::new();
@@ -6249,8 +6860,11 @@ impl KvistStore {
                 reason: reason.into(),
             })
         };
+        let (free_pages_snapshot, end) = shared
+            .page_pool
+            .read_locked(|pool| (pool.free_pages.to_vec(), pool.next_page_id));
         let mut free = HashSet::new();
-        for &pid in ws.free_pages.iter().chain(&ws.freed_meta) {
+        for &pid in free_pages_snapshot.iter().chain(&ws.freed_meta) {
             if live.contains(&pid) {
                 return bad(pid, "a page in use is on the free list");
             }
@@ -6263,7 +6877,6 @@ impl KvistStore {
             free: free.len(),
             ..PageAudit::default()
         };
-        let end = ws.superblock.next_page_id;
         if let Some(&pid) = live.union(&free).find(|&&p| p >= end) {
             return bad(pid, "a page in use was never allocated");
         }
@@ -6284,16 +6897,19 @@ impl KvistStore {
 
     pub fn stats(&self) -> StoreStats {
         // One lock at a time, held only to copy a few numbers: polling must not slow down writers.
-        let (next_page_id, checkpoint_generation, wal_bytes, wal_lsn, free_pages) = {
+        let (checkpoint_generation, wal_bytes, wal_lsn, freed_meta_len) = {
             let ws = self.shared.write_state.lock();
             (
-                ws.superblock.next_page_id,
                 ws.superblock.generation,
                 ws.wal.write_offset(),
                 ws.wal.current_lsn(),
-                ws.free_pages.len() + ws.freed_meta.len(),
+                ws.freed_meta.len(),
             )
         };
+        let (next_page_id, free_pages) = self
+            .shared
+            .page_pool
+            .read_locked(|pool| (pool.next_page_id, pool.free_pages.len() + freed_meta_len));
         let (branches, snapshots, commits, history_floor_ms) = {
             let dag = self.shared.dag.read();
             (

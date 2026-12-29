@@ -3,6 +3,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+
+use parking_lot::Mutex;
 
 use crate::cache::{FxBuildHasher, FxHashMap, FxHashSet, Hit, PageCache};
 use crate::dag::MergeStrategy;
@@ -119,14 +122,220 @@ impl LeafOrder {
     }
 }
 
+/// Mutable view of [`SharedPagePool`] passed to exclusive `prep_gate.write()` callers.
+pub(crate) struct PagePoolMut<'a> {
+    pub(crate) next_page_id: &'a mut PageId,
+    pub(crate) free_pages: &'a mut Vec<PageId>,
+    /// `true` when `free_pages` is known to be sorted strictly descending (largest at index 0,
+    /// smallest popped from the back). Cleared on `PageAlloc::release` / `rollback`.
+    pub(crate) free_pages_sorted: &'a mut bool,
+}
+
+/// Read-only view of [`SharedPagePool`].
+pub(crate) struct PagePoolRef<'a> {
+    pub(crate) next_page_id: PageId,
+    pub(crate) free_pages: &'a [PageId],
+}
+
+struct FreeList {
+    free_pages: Vec<PageId>,
+    free_pages_sorted: bool,
+}
+
+/// Thread-safe leaf page allocator shared by parallel CoW writers and online checkpoints.
+///
+/// Fast path: when `free_pages` is empty (`free_count == 0`), [`Self::alloc_one`] bumps
+/// `next_page_id` with a single lock-free `fetch_add(1)` (zero mutex contention across cores).
+/// Lock hierarchy: leaf lock (Level 8, below `dag`, never acquires any other lock).
+pub(crate) struct SharedPagePool {
+    next_page_id: AtomicU64,
+    free_count: AtomicUsize,
+    free: Mutex<FreeList>,
+}
+
+impl SharedPagePool {
+    pub(crate) fn new(next_page_id: PageId, free_pages: Vec<PageId>) -> Self {
+        let free_count = free_pages.len();
+        Self {
+            next_page_id: AtomicU64::new(next_page_id),
+            free_count: AtomicUsize::new(free_count),
+            free: Mutex::new(FreeList {
+                free_pages,
+                free_pages_sorted: false,
+            }),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pages_in_use_approx(&self) -> u64 {
+        self.next_page_id
+            .load(AtomicOrdering::Relaxed)
+            .saturating_sub(self.free_count.load(AtomicOrdering::Relaxed) as u64)
+    }
+
+    #[inline]
+    pub(crate) fn alloc_one(&self) -> PageId {
+        if self.free_count.load(AtomicOrdering::Acquire) != 0 {
+            let mut fl = self.free.lock();
+            if let Some(pid) = fl.free_pages.pop() {
+                self.free_count
+                    .store(fl.free_pages.len(), AtomicOrdering::Release);
+                return pid;
+            }
+            self.free_count.store(0, AtomicOrdering::Release);
+        }
+        self.next_page_id.fetch_add(1, AtomicOrdering::Relaxed)
+    }
+
+    pub(crate) fn alloc_many(&self, n: usize) -> Vec<PageId> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut pages = Vec::with_capacity(n);
+        if self.free_count.load(AtomicOrdering::Acquire) != 0 {
+            let mut fl = self.free.lock();
+            while pages.len() < n {
+                let Some(pid) = fl.free_pages.pop() else {
+                    break;
+                };
+                pages.push(pid);
+            }
+            self.free_count
+                .store(fl.free_pages.len(), AtomicOrdering::Release);
+        }
+        let rem = n - pages.len();
+        if rem > 0 {
+            let start = self
+                .next_page_id
+                .fetch_add(rem as u64, AtomicOrdering::Relaxed);
+            pages.extend(start..start + rem as u64);
+        }
+        pages
+    }
+
+    #[inline]
+    pub(crate) fn release_one(&self, pid: PageId) {
+        let mut fl = self.free.lock();
+        fl.free_pages.push(pid);
+        fl.free_pages_sorted = false;
+        self.free_count
+            .store(fl.free_pages.len(), AtomicOrdering::Release);
+    }
+
+    pub(crate) fn release_many(&self, pids: impl IntoIterator<Item = PageId>) {
+        let mut fl = self.free.lock();
+        let before = fl.free_pages.len();
+        fl.free_pages.extend(pids);
+        if fl.free_pages.len() != before {
+            fl.free_pages_sorted = false;
+            self.free_count
+                .store(fl.free_pages.len(), AtomicOrdering::Release);
+        }
+    }
+
+    /// Exclusive mutation of `next_page_id` and `free_pages`.
+    ///
+    /// Caller MUST hold `checkpoint_lock` + `prep_gate.write()` + `write_state`, ensuring no
+    /// concurrent `alloc_one`/`alloc_many`/`release_*` calls can race on `next_page_id`.
+    #[inline]
+    pub(crate) fn with_locked<R>(&self, f: impl FnOnce(&mut PagePoolMut<'_>) -> R) -> R {
+        let mut fl_guard = self.free.lock();
+        let fl = &mut *fl_guard;
+        let mut next_page_id = self.next_page_id.load(AtomicOrdering::Acquire);
+        let mut view = PagePoolMut {
+            next_page_id: &mut next_page_id,
+            free_pages: &mut fl.free_pages,
+            free_pages_sorted: &mut fl.free_pages_sorted,
+        };
+        let out = f(&mut view);
+        self.next_page_id
+            .store(next_page_id, AtomicOrdering::Release);
+        self.free_count
+            .store(fl.free_pages.len(), AtomicOrdering::Release);
+        out
+    }
+
+    #[inline]
+    pub(crate) fn read_locked<R>(&self, f: impl FnOnce(PagePoolRef<'_>) -> R) -> R {
+        let fl = self.free.lock();
+        let next_page_id = self.next_page_id.load(AtomicOrdering::Acquire);
+        f(PagePoolRef {
+            next_page_id,
+            free_pages: &fl.free_pages,
+        })
+    }
+}
+
+enum PageSource<'a> {
+    Direct {
+        next_page_id: &'a mut PageId,
+        free_pages: &'a mut Vec<PageId>,
+        free_pages_sorted: Option<&'a mut bool>,
+    },
+    Pooled(&'a SharedPagePool),
+}
+
+impl PageSource<'_> {
+    #[inline]
+    fn alloc_one(&mut self) -> PageId {
+        match self {
+            PageSource::Direct {
+                next_page_id,
+                free_pages,
+                ..
+            } => free_pages.pop().unwrap_or_else(|| {
+                let pid = **next_page_id;
+                **next_page_id += 1;
+                pid
+            }),
+            PageSource::Pooled(pool) => pool.alloc_one(),
+        }
+    }
+
+    #[inline]
+    fn release_one(&mut self, pid: PageId) {
+        match self {
+            PageSource::Direct {
+                free_pages,
+                free_pages_sorted,
+                ..
+            } => {
+                free_pages.push(pid);
+                if let Some(sorted) = free_pages_sorted.as_deref_mut() {
+                    *sorted = false;
+                }
+            }
+            PageSource::Pooled(pool) => pool.release_one(pid),
+        }
+    }
+
+    fn release_many(&mut self, pids: impl IntoIterator<Item = PageId>) {
+        match self {
+            PageSource::Direct {
+                free_pages,
+                free_pages_sorted,
+                ..
+            } => {
+                let before = free_pages.len();
+                free_pages.extend(pids);
+                if free_pages.len() != before
+                    && let Some(sorted) = free_pages_sorted.as_deref_mut()
+                {
+                    *sorted = false;
+                }
+            }
+            PageSource::Pooled(pool) => pool.release_many(pids),
+        }
+    }
+}
+
 /// Page allocation context for a single CoW write transaction.
 /// Pages allocated inside the current `tx_id` live in `staged` (zero cache locks, zero Arc clones!)
 /// and have their Merkle-lite subtree hashes refreshed ONCE at batch commit (`finish_batch`).
 pub struct PageAlloc<'a> {
     pub io: &'a dyn StorageIo,
     pub cache: &'a PageCache,
-    pub next_page_id: &'a mut PageId,
-    pub free_pages: &'a mut Vec<PageId>,
+    source: PageSource<'a>,
     pub tx_id: u64,
     pub owned_in_tx: FxHashSet<PageId>,
     pub staged: FxHashMap<PageId, Page>,
@@ -136,8 +345,12 @@ pub struct PageAlloc<'a> {
     pub stop: Option<&'a dyn Fn() -> bool>,
     /// Whether values may need [`Self::release_overflow`].
     wrote_overflow: bool,
-    /// Cleared whenever pages are pushed back onto `free_pages` out of descending order.
-    pub(crate) free_pages_sorted: Option<&'a mut bool>,
+    /// True once any owned page in this tx has been inserted into `self.cache`.
+    flushed_to_cache: bool,
+    /// When `true` (set by `new_pooled`), dropping `PageAlloc` without calling [`Self::commit`]
+    /// automatically invokes [`Self::rollback`] so panic unwinds never leak pooled pages or orphan
+    /// dirty cache entries.
+    auto_rollback_on_drop: bool,
 }
 
 impl<'a> PageAlloc<'a> {
@@ -151,8 +364,11 @@ impl<'a> PageAlloc<'a> {
         Self {
             io,
             cache,
-            next_page_id,
-            free_pages,
+            source: PageSource::Direct {
+                next_page_id,
+                free_pages,
+                free_pages_sorted: None,
+            },
             tx_id,
             owned_in_tx: FxHashSet::with_hasher(FxBuildHasher),
             staged: FxHashMap::with_hasher(FxBuildHasher),
@@ -160,18 +376,42 @@ impl<'a> PageAlloc<'a> {
             skip_hashes: false,
             stop: None,
             wrote_overflow: false,
-            free_pages_sorted: None,
+            flushed_to_cache: false,
+            auto_rollback_on_drop: false,
         }
     }
 
+    pub(crate) fn new_pooled(
+        io: &'a dyn StorageIo,
+        cache: &'a PageCache,
+        pool: &'a SharedPagePool,
+        tx_id: u64,
+    ) -> Self {
+        Self {
+            io,
+            cache,
+            source: PageSource::Pooled(pool),
+            tx_id,
+            owned_in_tx: FxHashSet::with_hasher(FxBuildHasher),
+            staged: FxHashMap::with_hasher(FxBuildHasher),
+            defer_hashes: false,
+            skip_hashes: false,
+            stop: None,
+            wrote_overflow: false,
+            flushed_to_cache: false,
+            auto_rollback_on_drop: true,
+        }
+    }
+
+    /// Disarm automatic rollback on drop once the transaction's new root has been published.
+    #[inline]
+    pub fn commit(&mut self) {
+        self.auto_rollback_on_drop = false;
+        self.owned_in_tx.clear();
+    }
+
     pub fn alloc_page(&mut self) -> PageId {
-        let pid = if let Some(pid) = self.free_pages.pop() {
-            pid
-        } else {
-            let pid = *self.next_page_id;
-            *self.next_page_id += 1;
-            pid
-        };
+        let pid = self.source.alloc_one();
         self.owned_in_tx.insert(pid);
         pid
     }
@@ -188,13 +428,10 @@ impl<'a> PageAlloc<'a> {
     fn release(&mut self, pid: PageId) -> bool {
         let owned = self.owned_in_tx.remove(&pid);
         if owned {
-            if self.staged.remove(&pid).is_none() {
+            if self.staged.remove(&pid).is_none() && self.flushed_to_cache {
                 self.cache.remove(pid);
             }
-            self.free_pages.push(pid);
-            if let Some(sorted) = self.free_pages_sorted.as_deref_mut() {
-                *sorted = false;
-            }
+            self.source.release_one(pid);
         }
         owned
     }
@@ -205,7 +442,7 @@ impl<'a> PageAlloc<'a> {
             && let LeafValueRef::Overflow { mut first_page, .. } = leaf.leaf_entry(idx).1
         {
             while self.owned_in_tx.contains(&first_page) {
-                let next = self.cache.get(self.io, first_page)?.extra();
+                let next = self.read_page(first_page)?.extra();
                 self.release(first_page);
                 first_page = next;
             }
@@ -216,16 +453,17 @@ impl<'a> PageAlloc<'a> {
     /// Give back everything after a failure. Nothing may refer to pages of this transaction.
     pub fn rollback(&mut self) {
         let owned = std::mem::take(&mut self.owned_in_tx);
-        if !owned.is_empty() {
-            if let Some(sorted) = self.free_pages_sorted.as_deref_mut() {
-                *sorted = false;
-            }
-            for pid in owned {
-                self.cache.remove(pid);
-                self.free_pages.push(pid);
-            }
-        }
         self.staged.clear();
+        let flushed = std::mem::replace(&mut self.flushed_to_cache, false);
+        self.wrote_overflow = false;
+        if !owned.is_empty() {
+            if flushed {
+                for &pid in &owned {
+                    self.cache.remove(pid);
+                }
+            }
+            self.source.release_many(owned);
+        }
     }
 
     pub fn read_page(&self, pid: PageId) -> Result<PageRef<'_>> {
@@ -250,6 +488,7 @@ impl<'a> PageAlloc<'a> {
             _ => page.subtree_hash(),
         };
         page.set_subtree_hash(h);
+        self.flushed_to_cache = true;
         self.cache.put_dirty(pid, page);
         Ok(())
     }
@@ -281,6 +520,7 @@ impl<'a> PageAlloc<'a> {
         if !self.skip_hashes && root != 0 {
             self.rehash_staged_recursive(root, 0)?;
         }
+        self.flushed_to_cache = true;
         for (pid, page) in self.staged.drain() {
             self.cache.put_dirty(pid, page);
         }
@@ -373,10 +613,23 @@ impl<'a> PageAlloc<'a> {
             h.update_bytes(chunk);
             h.update_u64(next_pid);
             page.set_subtree_hash(h.finish());
-            self.cache.put_dirty(pid, page);
+            if self.skip_hashes {
+                self.staged.insert(pid, page);
+            } else {
+                self.flushed_to_cache = true;
+                self.cache.put_dirty(pid, page);
+            }
             next_pid = pid;
         }
         next_pid
+    }
+}
+
+impl Drop for PageAlloc<'_> {
+    fn drop(&mut self) {
+        if self.auto_rollback_on_drop {
+            self.rollback();
+        }
     }
 }
 

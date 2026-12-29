@@ -128,7 +128,9 @@ fn crash(before: &Files, log: &[Event], cut: usize, rng: &mut StdRng) -> Files {
 /// Open `files`, recording all changes to them.
 fn open(files: &Files, sync_time: Duration, retention: Option<Duration>) -> (KvistStore, Log) {
     let clock = Arc::new(SystemClock);
-    open_with(files, sync_time, retention, 16 * 1024, clock)
+    // 12 KiB ensures > 10 checkpoints even when parallel cross-branch writers finish the 1,000
+    // commits much faster during online `write_in_advance()`.
+    open_with(files, sync_time, retention, 12 * 1024, clock)
 }
 
 fn open_with(

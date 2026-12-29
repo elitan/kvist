@@ -64,6 +64,13 @@ impl ChainStart {
         self.pending.len()
     }
 
+    /// Return every page allocated for this unfinished chain (written pages plus the current
+    /// pending tail page) so an aborted checkpoint can release them cleanly back to `PagePool`.
+    pub fn into_allocated_pages(mut self) -> Vec<PageId> {
+        self.pages.push(self.page_id);
+        self.pages
+    }
+
     /// Replace the first bytes of the chain, and go on with it. The caller must not have synced a
     /// reference to it yet.
     pub fn resume<'a, A: FnMut(usize) -> Vec<PageId>>(
