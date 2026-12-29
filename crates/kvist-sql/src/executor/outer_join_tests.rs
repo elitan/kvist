@@ -164,9 +164,9 @@ fn joins_that_change_and_those_that_stay() {
     let mut wrong = Vec::new();
     for (from, expected) in [
         ("a RIGHT JOIN b ON b.id = a.b_id WHERE a.x = 1", "I"),
-        ("a RIGHT JOIN b ON b.id = a.b_id WHERE b.y = 1", "R"),
+        ("a RIGHT JOIN b ON b.id = a.b_id WHERE b.y = 1", "L"),
         ("a FULL JOIN b ON b.id = a.b_id WHERE a.x = 1", "L"),
-        ("a FULL JOIN b ON b.id = a.b_id WHERE b.y = 1", "R"),
+        ("a FULL JOIN b ON b.id = a.b_id WHERE b.y = 1", "L"),
         ("a FULL JOIN b ON b.id = a.b_id WHERE b.y = a.x", "I"),
         ("a FULL JOIN b ON b.id = a.b_id", "F"),
         // The condition on `c` also needs a row of `b`, to join with.
@@ -192,7 +192,7 @@ fn joins_that_change_and_those_that_stay() {
         ),
         (
             "a LEFT JOIN b ON b.id = a.b_id RIGHT JOIN c ON c.b_id = b.id",
-            "IR",
+            "L",
         ),
         (
             "a LEFT JOIN b ON b.id = a.b_id FULL JOIN c ON c.b_id = b.id",
@@ -200,7 +200,7 @@ fn joins_that_change_and_those_that_stay() {
         ),
         (
             "a LEFT JOIN b ON b.id = a.b_id FULL JOIN c ON c.b_id = b.id WHERE c.z = 1",
-            "IR",
+            "L",
         ),
         (
             "a LEFT JOIN b ON b.id = a.b_id FULL JOIN c ON c.b_id = b.id WHERE a.x = 1",
@@ -220,7 +220,7 @@ fn joins_that_change_and_those_that_stay() {
         // Its value could be another one that is equal.
         ("a FULL JOIN b USING (id) WHERE id = 1", "F"),
         ("a FULL JOIN b USING (id) WHERE a.x = 1", "F"),
-        ("a RIGHT JOIN b USING (id) WHERE a.x = 1", "R"),
+        ("a RIGHT JOIN b USING (id) WHERE a.x = 1", "L"),
         // Tables that are not plain.
         (
             "a LEFT JOIN (SELECT id AS k, y FROM b) u ON u.k = a.b_id WHERE u.y = 1",

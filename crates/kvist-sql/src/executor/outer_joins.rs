@@ -145,7 +145,7 @@ impl Session {
         let opened = self.open_groups(sel, ctes);
         let sel = &*opened;
         if !sel.joins.iter().any(|j| is_outer(j.join_type)) || self.as_written.get() {
-            return None;
+            return self.normalize_right_joins(sel, ctes);
         }
         // Commas are joins as well, so there is only one table in `from`. In a trigger, the names of
         // tables can stand for others, and with `AS OF` they may have had other columns.
@@ -217,11 +217,14 @@ impl Session {
         }
         let is_same = types.iter().zip(&sel.joins).all(|(t, j)| *t == j.join_type);
         if is_same || !matches!(Purity::new(self).select(sel), Ok(true)) {
-            return None;
+            return self.normalize_right_joins(sel, ctes);
         }
         let mut sel = Box::new(sel.clone());
         for (join, t) in sel.joins.iter_mut().zip(types) {
             join.join_type = t;
+        }
+        if let Some(normalized) = self.normalize_right_joins(&sel, ctes) {
+            return Some(normalized);
         }
         Some(sel)
     }

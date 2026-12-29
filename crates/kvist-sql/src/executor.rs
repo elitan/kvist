@@ -184,6 +184,9 @@ mod parallel_filter;
 mod procedures;
 #[cfg(test)]
 mod relation_name_tests;
+#[cfg(test)]
+mod right_join_tests;
+mod right_joins;
 mod rls;
 #[cfg(test)]
 mod savepoint_tests;

@@ -83,6 +83,7 @@ mod tests {
         "READS",
         "READ_EVERYTHING",
         "REWRITE_ON_ADD",
+        "RIGHT_JOIN_NORMALIZED",
         "ROWS",
         "SCAN_ALL_ON_DDL",
         "SCAN_BUDGET",

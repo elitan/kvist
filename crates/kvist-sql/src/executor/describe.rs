@@ -434,6 +434,11 @@ impl<'a> Describer<'a> {
         self.problems.borrow().unsure
     }
 
+    /// Did describing this query record an error?
+    pub(super) fn has_problem(&self) -> bool {
+        self.problems.borrow().first.is_some()
+    }
+
     /// The columns of a select list, for the tables in `from`.
     pub(super) fn outputs(&self, items: &[SelectItem], from: &Relation) -> Columns {
         let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
