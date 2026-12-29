@@ -34,7 +34,8 @@ use crate::key_lookup::{
     is_rounded,
 };
 use crate::multimodal::{
-    GinCost, GinEstimate, VectorMetric, gin_estimate_contains_ranked, gin_estimate_tsquery_ranked,
+    GinCost, GinEstimate, TsQueryTermEstimate, VectorMetric, gin_estimate_contains_ranked,
+    gin_estimate_tsquery_ranked,
 };
 use crate::partial_index::{has_entries_for_all, lists_all};
 use crate::range_scan::cheapest_scan;
@@ -172,7 +173,7 @@ pub enum ScanPlan {
         query_expr: Expr,
         est: Option<GinCost>,
         /// Per-term `(word, prefix, est)` counts captured at plan time.
-        term_estimates: Vec<(String, bool, u64)>,
+        term_estimates: Vec<TsQueryTermEstimate>,
     },
     GinTrigramScan {
         table: String,
@@ -1755,7 +1756,7 @@ fn plan_gin_scan(
         |idx: &IndexSchema,
          query_expr: &Expr,
          est: Option<GinCost>,
-         term_estimates: Vec<(String, bool, u64)>| ScanPlan::GinTextScan {
+         term_estimates: Vec<TsQueryTermEstimate>| ScanPlan::GinTextScan {
             table: schema.name.clone(),
             index_name: idx.name.clone(),
             index_id: idx.id,

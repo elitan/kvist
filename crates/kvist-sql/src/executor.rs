@@ -11979,7 +11979,13 @@ impl Session {
             }));
         }
         let eval_env = RowEnv::empty(params, &self.branch);
-        let page_hint = limit.clamp(128, 512);
+        let page_hint = limit.clamp(16, 64);
+        let exact_postings = match plan {
+            ScanPlan::GinJsonbScan { est, .. } | ScanPlan::GinTextScan { est, .. } => {
+                est.is_none_or(|e| e.exact_postings)
+            }
+            _ => false,
+        };
         let mut cursor = match plan {
             ScanPlan::GinJsonbScan {
                 index_id,
@@ -12045,7 +12051,13 @@ impl Session {
         }
         let conditions =
             self.compile_conditions_guarded(conjuncts, names, params, Some(ctes), barrier_prefix);
-        let mut mask = Some(vec![false; names.len()]);
+        let mut mask = if exact_postings {
+            // Exact GIN postings almost always pass `WHERE`, so decode each row once instead of
+            // partial-decoding the JSONB/text column and decoding the whole row again on acceptance.
+            None
+        } else {
+            Some(vec![false; names.len()])
+        };
         for (compiled, _) in &conditions {
             mask = mask.zip(compiled.as_ref()).map(|(mut mask, c)| {
                 c.mark_cols(&mut mask);
@@ -12066,7 +12078,7 @@ impl Session {
         let mut batch = Vec::new();
         let mut ahead = ReadAhead::default();
         let mut seen = 0usize;
-        let mut batch_size = page_hint;
+        let mut batch_size = limit.clamp(1, 64);
 
         loop {
             self.interrupt.check()?;

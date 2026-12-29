@@ -23,9 +23,11 @@ use super::{
 };
 
 /// Minimum sequential page size once a cursor advances past its initial page.
-const MIN_SEQ_PAGE: usize = 128;
+const MIN_SEQ_PAGE: usize = 32;
 /// Maximum posting entries fetched per `kv_range_limit` call.
 const MAX_POSTING_PAGE: usize = 512;
+/// Pre-computed FTS term selectivity estimate `(word, is_prefix, rough_postings)`.
+pub type TsQueryTermEstimate = (String, bool, u64);
 /// Ratio above which a secondary cursor in an intersection switches to single-key probe seeks.
 const PROBE_RATIO: u64 = 8;
 const PROBE_MIN_SIZE: u64 = 256;
@@ -223,7 +225,7 @@ fn estimate_tsquery_node<V: KvView + ?Sized>(
     node: &tsearch::Node,
     table_rows: u64,
     far: usize,
-    term_estimates: &mut Vec<(String, bool, u64)>,
+    term_estimates: &mut Vec<TsQueryTermEstimate>,
 ) -> SqlResult<Option<GinCost>> {
     match node {
         tsearch::Node::Term(term) => {
@@ -322,7 +324,7 @@ pub fn gin_estimate_tsquery_ranked<V: KvView + ?Sized>(
     query: &TsQuery,
     table_rows: &mut dyn FnMut() -> SqlResult<u64>,
     far: usize,
-) -> SqlResult<(GinEstimate, Vec<(String, bool, u64)>)> {
+) -> SqlResult<(GinEstimate, Vec<TsQueryTermEstimate>)> {
     let Some(root) = query.root() else {
         return Ok((GinEstimate::Empty, Vec::new()));
     };
@@ -963,7 +965,7 @@ fn build_tsquery_stream<V: KvView + ?Sized>(
     index_prefix: &[u8],
     node: &tsearch::Node,
     seek_page: usize,
-    term_estimates: Option<&[(String, bool, u64)]>,
+    term_estimates: Option<&[TsQueryTermEstimate]>,
     need_est: bool,
 ) -> SqlResult<Option<(PostingStream, u64)>> {
     match node {
@@ -1094,11 +1096,11 @@ impl GinCursor {
         ranked: &[(u64, String)],
         page_hint: usize,
     ) -> Self {
-        let seek_page = page_hint.clamp(MIN_SEQ_PAGE, MAX_POSTING_PAGE);
         if ranked.is_empty() {
             return Self::empty();
         }
         if ranked.len() == 1 {
+            let seek_page = page_hint.clamp(16, MAX_POSTING_PAGE);
             let stream = json_token_stream(table_id, index_id, &ranked[0].1, seek_page);
             return Self {
                 stream,
@@ -1106,6 +1108,7 @@ impl GinCursor {
                 done: false,
             };
         }
+        let seek_page = page_hint.clamp(64, MAX_POSTING_PAGE);
         let rarest = ranked[0].0;
         let probe_cutoff = rarest.saturating_mul(PROBE_RATIO).max(PROBE_MIN_SIZE);
         let mut streams = Vec::with_capacity(ranked.len());
@@ -1140,8 +1143,8 @@ impl GinCursor {
         if tokens.is_empty() || json_number::is_scalar(needle) {
             return Ok(None);
         }
-        let seek_page = page_hint.clamp(MIN_SEQ_PAGE, MAX_POSTING_PAGE);
         if tokens.len() == 1 {
+            let seek_page = page_hint.clamp(16, MAX_POSTING_PAGE);
             let stream = json_token_stream(table_id, index_id, &tokens[0], seek_page);
             return Ok(Some(Self {
                 stream,
@@ -1156,7 +1159,7 @@ impl GinCursor {
         }
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         Ok(Some(Self::for_contains_ranked(
-            table_id, index_id, &ranked, seek_page,
+            table_id, index_id, &ranked, page_hint,
         )))
     }
 
@@ -1167,14 +1170,14 @@ impl GinCursor {
         table_id: u32,
         index_id: u32,
         query: &TsQuery,
-        term_estimates: Option<&[(String, bool, u64)]>,
+        term_estimates: Option<&[TsQueryTermEstimate]>,
         page_hint: usize,
     ) -> SqlResult<Option<Self>> {
         let Some(root) = query.root() else {
             return Ok(Some(Self::empty()));
         };
         let index_prefix = gin_index_prefix(table_id, index_id);
-        let seek_page = page_hint.clamp(MIN_SEQ_PAGE, MAX_POSTING_PAGE);
+        let seek_page = page_hint.clamp(16, MAX_POSTING_PAGE);
         let need_est = !matches!(root, tsearch::Node::Term(_));
         let Some((stream, _)) = build_tsquery_stream(
             view,
@@ -1350,7 +1353,7 @@ pub fn gin_search_tsquery_with_estimates_with_interrupt<V: KvView + ?Sized>(
     table_id: u32,
     index_id: u32,
     query: &TsQuery,
-    term_estimates: Option<&[(String, bool, u64)]>,
+    term_estimates: Option<&[TsQueryTermEstimate]>,
     interrupt: &Interrupt,
 ) -> SqlResult<Option<Vec<Vec<u8>>>> {
     let Some(cursor) = GinCursor::for_tsquery_with_estimates(
