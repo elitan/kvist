@@ -1206,31 +1206,6 @@ pub fn current_query() -> Option<Arc<QueryMemoryBudget>> {
     LOCAL_BUDGET.with(|h| h.budget.borrow().clone())
 }
 
-/// Switch the active query budget on a worker thread (used by `thread_state::share()`).
-///
-/// If this thread already holds the exact same `Arc<QueryMemoryBudget>` (e.g. the main query
-/// thread participating in a parallel scan), this is a zero-cost no-op.
-pub(crate) fn switch_query(budget: Option<Arc<QueryMemoryBudget>>) {
-    let same = LOCAL_BUDGET.with(|h| match (&*h.budget.borrow(), &budget) {
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        (None, None) => true,
-        _ => false,
-    });
-    if same {
-        return;
-    }
-    let prev_pending = LOCAL_PENDING.replace(0);
-    let new_limit = budget.as_ref().map_or(0, |b| b.batch_limit_bytes());
-    LOCAL_BATCH_LIMIT.set(new_limit);
-    let prev = LOCAL_BUDGET.with(|h| h.budget.replace(budget));
-    if let Some(prev) = prev
-        && prev_pending != 0
-        && Arc::strong_count(&prev) > 1
-    {
-        let _ = prev.apply_delta(prev_pending, false);
-    }
-}
-
 /// Force-flush the current thread's local delta to its active [`QueryMemoryBudget`].
 pub fn flush_current_thread() -> SqlResult<()> {
     let pending = LOCAL_PENDING.get();

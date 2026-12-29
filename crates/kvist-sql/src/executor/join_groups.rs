@@ -1888,11 +1888,8 @@ impl Session {
         let decoder = RowDecoder::new(table);
         let [start, end] =
             [&range.0, &range.1].map(|k| k.as_ref().map(|k| self.scope_physical_key(k)));
-        let share_state = thread_state::share();
-        let new_part = || {
-            share_state();
-            (row_not_loaded(table.id, width), 0, T::default())
-        };
+        let share_worker = thread_state::share_worker();
+        let new_part = || (row_not_loaded(table.id, width), 0, T::default());
         let read = |(row, read, found): &mut (Vec<Value>, usize, T), _: &[u8], raw: &[u8]| {
             decoder.decode_into_mask(raw, &columns.wanted, columns.end, row)?;
             *read += 1;
@@ -1909,9 +1906,16 @@ impl Session {
             }
         };
         let range = (start.as_deref(), end.as_deref());
-        let parts =
-            (snapshot.parallel_for_each_in_range(range, Some(&shorten), ROW_COST, new_part, read))
-                .map_err(scan_error)?;
+        let parts = snapshot
+            .parallel_for_each_in_range_with_worker(
+                range,
+                Some(&shorten),
+                ROW_COST,
+                share_worker,
+                new_part,
+                read,
+            )
+            .map_err(scan_error)?;
         Ok(parts.into_iter().map(|p| (p.1, p.2)).collect())
     }
 

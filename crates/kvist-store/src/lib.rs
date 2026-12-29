@@ -985,4 +985,118 @@ mod tests {
         );
         assert!(matches!(err_merge, Err(Err("merge-boom"))));
     }
+
+    #[test]
+    fn parallel_scans_drop_worker_guard_before_returning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct WorkerGuard(Arc<AtomicUsize>);
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                std::thread::yield_now();
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SimClock::new(1000)),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut batch = WriteBatch::new("main");
+        for i in 0u32..10_000 {
+            batch.put(format!("k{i:06}").into_bytes(), vec![b'x'; 80]);
+        }
+        store.commit(batch).unwrap();
+        let snap = store.read_branch("main").unwrap();
+
+        let make_guard = |live: &Arc<AtomicUsize>| {
+            live.fetch_add(1, Ordering::AcqRel);
+            WorkerGuard(Arc::clone(live))
+        };
+
+        for round in 0..32 {
+            let live = Arc::new(AtomicUsize::new(0));
+            let res = snap.parallel_for_each_in_range_with_worker(
+                (None, None),
+                None,
+                1,
+                || make_guard(&live),
+                || 0usize,
+                |acc, _, _| -> std::result::Result<bool, usize> {
+                    *acc += 1;
+                    if round % 2 == 1 && *acc == 200 {
+                        return Err(200);
+                    }
+                    Ok(true)
+                },
+            );
+            assert_eq!(
+                live.load(Ordering::Acquire),
+                0,
+                "parallel_for_each_in_range_with_worker returned before worker guard dropped (round {round}, ok={})",
+                res.is_ok()
+            );
+
+            let live2 = Arc::new(AtomicUsize::new(0));
+            let res2 = snap.parallel_fold_in_range_with_worker(
+                (None, None),
+                None,
+                1,
+                || make_guard(&live2),
+                || 0usize,
+                |acc, _, _| -> std::result::Result<(), usize> {
+                    *acc += 1;
+                    if round % 2 == 1 && *acc == 200 {
+                        return Err(200);
+                    }
+                    Ok(())
+                },
+                |a, b| {
+                    *a += b;
+                    if round % 4 == 3 && *a > 2_000 {
+                        return Err(999);
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                live2.load(Ordering::Acquire),
+                0,
+                "parallel_fold_in_range_with_worker returned before worker guard dropped (round {round}, ok={})",
+                res2.is_ok()
+            );
+        }
+
+        // Worker panic must also drop the guard before `parallel_*_with_worker` unwinds.
+        let live_panic = Arc::new(AtomicUsize::new(0));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = snap.parallel_fold_in_range_with_worker(
+                (None, None),
+                None,
+                1,
+                || make_guard(&live_panic),
+                || 0usize,
+                |acc, _, _| -> std::result::Result<(), ()> {
+                    *acc += 1;
+                    if *acc == 100 {
+                        panic!("simulated worker panic");
+                    }
+                    Ok(())
+                },
+                |a, b| {
+                    *a += b;
+                    Ok(())
+                },
+            );
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            live_panic.load(Ordering::Acquire),
+            0,
+            "worker guard must drop even on worker panic"
+        );
+    }
 }

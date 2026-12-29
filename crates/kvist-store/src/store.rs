@@ -3512,7 +3512,7 @@ impl ReadSnapshot {
     /// `fold` takes about `row_cost` times as long as counting a row.
     pub fn parallel_for_each_in_range<Acc, E, Init, Fold>(
         &self,
-        (start, end): (Option<&[u8]>, Option<&[u8]>),
+        range: (Option<&[u8]>, Option<&[u8]>),
         shorten: Option<&Shorten<'_>>,
         row_cost: usize,
         init: Init,
@@ -3521,6 +3521,28 @@ impl ReadSnapshot {
     where
         Acc: Send,
         E: Send,
+        Init: Fn() -> Acc + Sync,
+        Fold: Fn(&mut Acc, &[u8], &[u8]) -> std::result::Result<bool, E> + Sync,
+    {
+        self.parallel_for_each_in_range_with_worker(range, shorten, row_cost, || (), init, fold)
+    }
+
+    /// Like [`Self::parallel_for_each_in_range`], running `on_worker` once on each spawned helper
+    /// thread and dropping its returned guard before the helper thread exits (on normal return,
+    /// error, or panic) so thread-local resources are released before `std::thread::scope` returns.
+    pub fn parallel_for_each_in_range_with_worker<Acc, E, G, Worker, Init, Fold>(
+        &self,
+        (start, end): (Option<&[u8]>, Option<&[u8]>),
+        shorten: Option<&Shorten<'_>>,
+        row_cost: usize,
+        on_worker: Worker,
+        init: Init,
+        fold: Fold,
+    ) -> std::result::Result<Vec<Acc>, std::result::Result<StoreError, E>>
+    where
+        Acc: Send,
+        E: Send,
+        Worker: Fn() -> G + Sync,
         Init: Fn() -> Acc + Sync,
         Fold: Fn(&mut Acc, &[u8], &[u8]) -> std::result::Result<bool, E> + Sync,
     {
@@ -3584,14 +3606,17 @@ impl ReadSnapshot {
         let (sender, results) = std::sync::mpsc::channel();
         let mut done = std::thread::scope(|s| {
             let scan_next = &scan_next;
+            let on_worker = &on_worker;
             let start = |core: Option<BusyCore>| {
                 let sender = SendAtEnd(sender.clone());
                 s.spawn(move || {
+                    let _sender = sender;
                     let _core = core.map(BusyCore::for_this_thread);
+                    let _worker = on_worker();
                     let mut begin = Instant::now();
                     while let Some(part) = scan_next(&mut |_| ()) {
                         let now = Instant::now();
-                        let _ = sender.0.send(Some((part, now - begin)));
+                        let _ = _sender.0.send(Some((part, now - begin)));
                         begin = now;
                     }
                 });
@@ -3670,9 +3695,33 @@ impl ReadSnapshot {
     /// accumulators, and all parts are merged in strict key order.
     pub fn parallel_fold_in_range<Acc, E, Init, Fold, Merge>(
         &self,
+        range: (Option<&[u8]>, Option<&[u8]>),
+        shorten: Option<&Shorten<'_>>,
+        row_cost: usize,
+        init: Init,
+        fold: Fold,
+        merge: Merge,
+    ) -> std::result::Result<Option<Acc>, std::result::Result<StoreError, E>>
+    where
+        Acc: Send,
+        E: Send,
+        Init: Fn() -> Acc + Sync,
+        Fold: Fn(&mut Acc, &[u8], &[u8]) -> std::result::Result<(), E> + Sync,
+        Merge: FnMut(&mut Acc, Acc) -> std::result::Result<(), E>,
+    {
+        self.parallel_fold_in_range_with_worker(range, shorten, row_cost, || (), init, fold, merge)
+    }
+
+    /// Like [`Self::parallel_fold_in_range`], running `on_worker` once on each spawned helper
+    /// thread and dropping its returned guard before the helper thread exits (on normal return,
+    /// error, or panic) so thread-local resources are released before `std::thread::scope` returns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn parallel_fold_in_range_with_worker<Acc, E, G, Worker, Init, Fold, Merge>(
+        &self,
         (start, end): (Option<&[u8]>, Option<&[u8]>),
         shorten: Option<&Shorten<'_>>,
         row_cost: usize,
+        on_worker: Worker,
         init: Init,
         fold: Fold,
         mut merge: Merge,
@@ -3680,6 +3729,7 @@ impl ReadSnapshot {
     where
         Acc: Send,
         E: Send,
+        Worker: Fn() -> G + Sync,
         Init: Fn() -> Acc + Sync,
         Fold: Fn(&mut Acc, &[u8], &[u8]) -> std::result::Result<(), E> + Sync,
         Merge: FnMut(&mut Acc, Acc) -> std::result::Result<(), E>,
@@ -3744,14 +3794,17 @@ impl ReadSnapshot {
         let mut first_err: Option<(usize, std::result::Result<StoreError, E>)> = None;
         std::thread::scope(|s| {
             let scan_next = &scan_next;
+            let on_worker = &on_worker;
             let start = |core: Option<BusyCore>| {
                 let sender = SendAtEnd(sender.clone());
                 s.spawn(move || {
+                    let _sender = sender;
                     let _core = core.map(BusyCore::for_this_thread);
+                    let _worker = on_worker();
                     let mut begin = Instant::now();
                     while let Some(part) = scan_next() {
                         let now = Instant::now();
-                        let _ = sender.0.send(Some((part, now - begin)));
+                        let _ = _sender.0.send(Some((part, now - begin)));
                         begin = now;
                     }
                 });
