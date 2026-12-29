@@ -75,6 +75,9 @@ async fn fault_injected_inline_matches_offload_only_across_fixed_seeds() {
              INSERT INTO fi_feed
                SELECT g, (g % 3) + 1, CASE WHEN g % 7 = 0 THEN NULL ELSE (g % 5) * 10 END, 'f_' || g::text
                FROM generate_series(1, 40) g;
+             INSERT INTO fi_feed
+               SELECT 1000 + g, 9, 50, 'tie_' || g::text
+               FROM generate_series(1, 60) g;
              CREATE VIEW fi_v AS SELECT id, grp, owner, val FROM fi_a WHERE val >= 100;
              ALTER TABLE fi_a ENABLE ROW LEVEL SECURITY;
              CREATE POLICY fi_own ON fi_a USING (owner = current_user);
@@ -100,6 +103,12 @@ async fn fault_injected_inline_matches_offload_only_across_fixed_seeds() {
             .unwrap();
         let p_order = c
             .prepare("SELECT id, ts, label FROM fi_feed WHERE grp = $1 ORDER BY ts DESC LIMIT 5")
+            .await
+            .unwrap();
+        let p_order_big_tie = c
+            .prepare(
+                "SELECT id, ts, label FROM fi_feed WHERE grp = $1 ORDER BY ts DESC LIMIT 10 OFFSET 5",
+            )
             .await
             .unwrap();
         let p_view = c
@@ -146,6 +155,13 @@ async fn fault_injected_inline_matches_offload_only_across_fixed_seeds() {
                 let jvals: Vec<(i32, String)> = jr.iter().map(|r| (r.get(0), r.get(1))).collect();
                 out.push(format!("{role}:join({grp})={jvals:?}"));
             }
+            let trows = c.query(&p_order_big_tie, &[&9i32]).await.unwrap();
+            let tvals: Vec<(i32, Option<i32>, String)> = trows
+                .iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+                .collect();
+            out.push(format!("{role}:order_big_tie={tvals:?}"));
+
             let cat: i64 = c
                 .query_one(
                     "SELECT count(*)::bigint FROM pg_class WHERE relname IN ('fi_a', 'fi_b', 'fi_v')",

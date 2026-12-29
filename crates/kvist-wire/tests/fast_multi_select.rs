@@ -1807,3 +1807,103 @@ async fn index_prefix_order_by_differential_ties_nulls_overlay_and_bailout() {
     assert_eq!(f_ov.rows.len(), 2);
     assert_eq!(f_ov.rows[0][0], Some(b"40001".to_vec()));
 }
+
+#[tokio::test]
+async fn index_prefix_order_by_large_tie_groups_forward_scan() {
+    let servers = DualServers::start().await;
+    let mut fast = servers.connect_fast("postgres").await;
+    let mut slow = servers.connect_slow("postgres").await;
+
+    // Seed tie groups of 129, 256, 257, and 5,000 rows, plus consecutive 60-row tie groups
+    // (to exercise continuing the reverse scan after a forward-scanned tie group finishes
+    // without hitting LIMIT) and a 200-row NULL tie group (0xFF next_prefix edge case).
+    assert_eq!(
+        fast.simple(
+            "CREATE TABLE day_feed (
+                id INT8 PRIMARY KEY,
+                user_id INT4 NOT NULL,
+                day DATE,
+                title TEXT NOT NULL
+             );
+             -- user 129: 5 newer rows + 129-row tie group + 5 older rows
+             INSERT INTO day_feed
+               SELECT i, 129, DATE '2025-07-01' + i::int, 'top_' || i FROM generate_series(1, 5) i;
+             INSERT INTO day_feed
+               SELECT 1000 + i, 129, DATE '2025-06-01', 't129_' || i FROM generate_series(1, 129) i;
+             INSERT INTO day_feed
+               SELECT 2000 + i, 129, DATE '2025-05-01' - i::int, 'old_' || i FROM generate_series(1, 5) i;
+
+             -- user 256: 256-row tie group + 10 older rows
+             INSERT INTO day_feed
+               SELECT 10000 + i, 256, DATE '2025-06-01', 't256_' || i FROM generate_series(1, 256) i;
+             INSERT INTO day_feed
+               SELECT 11000 + i, 256, DATE '2025-05-01', 'old256_' || i FROM generate_series(1, 10) i;
+
+             -- user 257: 257-row tie group + 10 older rows
+             INSERT INTO day_feed
+               SELECT 20000 + i, 257, DATE '2025-06-01', 't257_' || i FROM generate_series(1, 257) i;
+             INSERT INTO day_feed
+               SELECT 21000 + i, 257, DATE '2025-05-01', 'old257_' || i FROM generate_series(1, 10) i;
+
+             -- user 5000: 5,000-row tie group + 5 newer rows + 5 older rows
+             INSERT INTO day_feed
+               SELECT 30000 + i, 5000, DATE '2025-07-01' + i::int, 'top5k_' || i FROM generate_series(1, 5) i;
+             INSERT INTO day_feed
+               SELECT 40000 + i, 5000, DATE '2025-06-01', 't5k_' || i FROM generate_series(1, 5000) i;
+             INSERT INTO day_feed
+               SELECT 50000 + i, 5000, DATE '2025-05-01' - i::int, 'old5k_' || i FROM generate_series(1, 5) i;
+
+             -- user 602: two consecutive 60-row tie groups (60 + 60 = 120) + 10 older rows
+             INSERT INTO day_feed
+               SELECT 60000 + i, 602, DATE '2025-06-02', 'g1_' || i FROM generate_series(1, 60) i;
+             INSERT INTO day_feed
+               SELECT 61000 + i, 602, DATE '2025-06-01', 'g2_' || i FROM generate_series(1, 60) i;
+             INSERT INTO day_feed
+               SELECT 62000 + i, 602, DATE '2025-05-01', 'g3_' || i FROM generate_series(1, 10) i;
+
+             -- user 999: 200 NULL tie rows (0xFF order_bytes) + 10 non-NULL rows
+             INSERT INTO day_feed
+               SELECT 70000 + i, 999, NULL, 'null_' || i FROM generate_series(1, 200) i;
+             INSERT INTO day_feed
+               SELECT 71000 + i, 999, DATE '2025-06-01', 'nonnull_' || i FROM generate_series(1, 10) i;
+
+             CREATE INDEX day_feed_u_day ON day_feed (user_id, day);"
+        )
+        .await
+        .error_code,
+        None
+    );
+
+    let users = vec![
+        vec![p_str("129")],
+        vec![p_str("256")],
+        vec![p_str("257")],
+        vec![p_str("5000")],
+        vec![p_str("602")],
+        vec![p_str("999")],
+    ];
+    for (name, query) in [
+        (
+            "lim20",
+            "SELECT id, day, title FROM day_feed WHERE user_id = $1 ORDER BY day DESC LIMIT 20",
+        ),
+        (
+            "lim20_off10",
+            "SELECT id, day, title FROM day_feed WHERE user_id = $1 ORDER BY day DESC LIMIT 20 OFFSET 10",
+        ),
+        (
+            "lim20_off50",
+            "SELECT id, day, title FROM day_feed WHERE user_id = $1 ORDER BY day DESC LIMIT 20 OFFSET 50",
+        ),
+        (
+            "lim20_off108",
+            "SELECT id, day, title FROM day_feed WHERE user_id = $1 ORDER BY day DESC LIMIT 20 OFFSET 108",
+        ),
+        (
+            "lim100_off20",
+            "SELECT id, day, title FROM day_feed WHERE user_id = $1 ORDER BY day DESC LIMIT 100 OFFSET 20",
+        ),
+    ] {
+        assert_same_prepared(&mut fast, &mut slow, name, query, &[23], &users).await;
+    }
+}
