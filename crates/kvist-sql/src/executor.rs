@@ -101,6 +101,8 @@ mod ddl_validation_tests;
 mod deferrable_tests;
 #[cfg(test)]
 mod delete_range_tests;
+#[cfg(test)]
+mod fk_scan_tests;
 mod overlay;
 #[cfg(test)]
 mod update_skip_tests;
