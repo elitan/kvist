@@ -412,6 +412,9 @@ impl Session {
         // How many values a column has.
         let mut counts = HashMap::new();
         for &(column, other) in &equal {
+            if self.has_many_column_values(others.rows, other, max)? {
+                continue;
+            }
             let values = others.rows.iter().map(|r| &r[other]);
             let list = self.value_list((table, qual), column, values, max)?;
             if let Some(Expr::InList { list, .. }) = &list {
@@ -443,6 +446,41 @@ impl Session {
             known.rows.extend(rows);
         }
         Ok(known)
+    }
+
+    /// Do `rows` most likely have more than `max` different non-NULL values in column `other`?
+    /// Sampling avoids building a `max`-entry map when a large source is mostly distinct.
+    fn has_many_column_values(
+        &self,
+        rows: &[Vec<Value>],
+        other: usize,
+        max: u64,
+    ) -> SqlResult<bool> {
+        if rows.len() as u64 <= max {
+            return Ok(false);
+        }
+        // If they are any of `2 * max` values, about 16 of these came before.
+        let sample = 8 * max.isqrt() as usize;
+        if sample >= max as usize {
+            return Ok(false);
+        }
+        let (mut seen, mut non_null, mut again) = (HashSet::with_capacity(sample), 0usize, 0usize);
+        let mut key = Vec::new();
+        for row in rows {
+            self.interrupt.tick()?;
+            let v = row[other].loaded()?;
+            if v.is_null() {
+                continue;
+            }
+            key.clear();
+            encode_sort_key(std::slice::from_ref(v), &mut key);
+            again += usize::from(!seen.insert(key.clone()));
+            non_null += 1;
+            if non_null >= sample {
+                return Ok(again < 16);
+            }
+        }
+        Ok(false)
     }
 
     /// Do `others` most likely have more different rows than lookups of that cost may find? A few of them

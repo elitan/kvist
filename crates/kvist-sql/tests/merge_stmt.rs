@@ -2,8 +2,12 @@
 
 mod common;
 
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
 use common::{code, q, rows, run, sess, store};
-use kvist_sql::{Value, parse_one};
+use kvist_sql::{SqlError, Value, parse_one};
+use kvist_store::{KvistStore, RegisterSummary};
 
 #[test]
 fn merge_classic_upsert_sources_and_command_tag() {
@@ -770,4 +774,704 @@ fn merge_review_regressions_meddling_action_scope_ctid_and_subquery() {
     );
     assert_eq!(q(&mut s, "SELECT id FROM items WHERE v = 200"), "");
     assert_eq!(q(&mut s, "SELECT id FROM items WHERE v = 20"), "2");
+}
+
+/// Does a MERGE statement depend on an unrelated new row in `t`, proving it did a full scan?
+fn merge_scans_full_table(st: &KvistStore, sql: &str) -> bool {
+    let mut s = sess(st);
+    run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    run(&mut s, sql);
+    let mut other = sess(st);
+    run(
+        &mut other,
+        "INSERT INTO t VALUES (7777, 'k7777', 77, 77, 7777)",
+    );
+    let res = code(&mut s, "COMMIT");
+    run(&mut other, "DELETE FROM t WHERE id = 7777");
+    assert!(["ok", "40001"].contains(&res), "{res}: {sql}");
+    res != "ok"
+}
+
+fn tracked_reads(s: &mut kvist_sql::Session) -> usize {
+    let summary = q(s, "SELECT kvist_register_read_set('merge_idx')");
+    let summary: RegisterSummary = serde_json::from_str(&summary).unwrap();
+    summary.keys + summary.ranges
+}
+
+/// Proves indexed target fetch is used for selective MERGE on PK, secondary index, composite key,
+/// and empty source, while keeping full scans for WHEN NOT MATCHED BY SOURCE, unindexed columns,
+/// and large sources. Fails without the indexed-target-fetch optimization.
+#[test]
+fn merge_indexed_lookup_avoids_full_table_scan() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, code TEXT, a INT, b INT, v INT);
+         CREATE INDEX t_code ON t (code);
+         CREATE INDEX t_ab ON t (a, b);
+         INSERT INTO t SELECT i, 'k' || i, i / 50, i % 50, i FROM generate_series(1, 2000) i;",
+    );
+
+    // 1. Selective PK, secondary index, composite index, and empty source skip full scan.
+    for sql in [
+        "MERGE INTO t USING (VALUES (1, 10), (2, 20), (3, 30), (9999, 40)) AS s(id, v)
+         ON t.id = s.id
+         WHEN MATCHED THEN UPDATE SET v = s.v
+         WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'new', 0, 0, s.v)",
+        "MERGE INTO t USING (VALUES ('k10', 1), ('k20', 2), ('missing', 3)) AS s(code, v)
+         ON t.code = s.code
+         WHEN MATCHED THEN UPDATE SET v = s.v",
+        "MERGE INTO t USING (VALUES (1, 5, 99), (2, 7, 88)) AS s(a, b, v)
+         ON t.a = s.a AND t.b = s.b
+         WHEN MATCHED THEN UPDATE SET v = s.v",
+        "MERGE INTO t USING (SELECT 1 AS id WHERE false) AS s
+         ON t.id = s.id
+         WHEN MATCHED THEN DELETE",
+    ] {
+        assert!(
+            !merge_scans_full_table(&st, sql),
+            "expected indexed lookup, got full scan: {sql}"
+        );
+    }
+
+    // Read-set tracking confirms PK lookup touches only the looked-up keys, not a full-table range.
+    run(&mut s, "BEGIN; SET LOCAL kvist.track_reads = on;");
+    run(
+        &mut s,
+        "MERGE INTO t USING (VALUES (1, 10), (2, 20), (3, 30)) AS s(id, v)
+         ON t.id = s.id
+         WHEN MATCHED THEN UPDATE SET v = s.v",
+    );
+    let r = tracked_reads(&mut s);
+    run(&mut s, "ROLLBACK;");
+    assert!((3..=12).contains(&r), "expected ~3 key reads, got {r}");
+
+    // 2. WHEN NOT MATCHED BY SOURCE, unindexed ON, and large source keep the full scan.
+    for sql in [
+        "MERGE INTO t USING (VALUES (1, 10)) AS s(id, v)
+         ON t.id = s.id
+         WHEN MATCHED THEN UPDATE SET v = s.v
+         WHEN NOT MATCHED BY SOURCE AND t.id = 2 THEN UPDATE SET v = -1",
+        "MERGE INTO t USING (VALUES (10, 1)) AS s(v, nv)
+         ON t.v = s.v
+         WHEN MATCHED THEN UPDATE SET v = s.nv",
+        "MERGE INTO t USING (SELECT i AS id, i AS v FROM generate_series(1, 900) i) AS s
+         ON t.id = s.id
+         WHEN MATCHED THEN UPDATE SET v = s.v",
+    ] {
+        assert!(
+            merge_scans_full_table(&st, sql),
+            "expected full scan: {sql}"
+        );
+    }
+}
+
+/// Compares indexed MERGE against forced-full-scan MERGE (via `COALESCE(on, false)`) across edge
+/// cases: 21000 cardinality violations, NULL keys, duplicates, cross-type comparisons, UTF-8 /
+/// collations, enums, target-only ON predicates, RETURNING + merge_action(), ctid, triggers,
+/// generated/identity columns, FK cascades, intra-tx writes, savepoints, and prepared statements.
+#[test]
+fn merge_indexed_matches_full_scan_across_edge_cases() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TYPE prio AS ENUM ('urgent', 'high', 'low');
+         CREATE TYPE tag_list AS (i INT, vals NUMERIC[]);
+         CREATE TABLE parents (id INT PRIMARY KEY, label TEXT);
+         CREATE TABLE tgt (
+             id INT PRIMARY KEY,
+             code VARCHAR(32),
+             num NUMERIC,
+             flt FLOAT8,
+             p prio,
+             a INT,
+             b INT,
+             tl tag_list,
+             parent_id INT REFERENCES parents(id) ON DELETE CASCADE,
+             val INT NOT NULL DEFAULT 0,
+             doubled INT GENERATED ALWAYS AS (val * 2) STORED
+         );
+         CREATE INDEX tgt_code ON tgt (code);
+         CREATE INDEX tgt_num ON tgt (num);
+         CREATE INDEX tgt_flt ON tgt (flt);
+         CREATE INDEX tgt_p ON tgt (p);
+         CREATE INDEX tgt_ab ON tgt (a, b);
+         CREATE INDEX tgt_tl ON tgt (tl);
+         INSERT INTO parents SELECT i, 'p' || i FROM generate_series(1, 200) i;
+         INSERT INTO tgt (id, code, num, flt, p, a, b, tl, parent_id, val)
+         SELECT
+             i,
+             CASE WHEN i = 10 THEN 'åäö' WHEN i = 11 THEN '日本語' WHEN i = 12 THEN NULL ELSE 'c' || (i % 80) END,
+             CASE WHEN i = 20 THEN 'NaN'::numeric ELSE (i::numeric + 0.00) END,
+             CASE WHEN i = 30 THEN '-0.0'::float8 WHEN i = 31 THEN 'NaN'::float8 ELSE i::float8 END,
+             CASE i % 3 WHEN 0 THEN 'urgent'::prio WHEN 1 THEN 'high'::prio ELSE 'low'::prio END,
+             i / 20,
+             i % 20,
+             ROW(i, '{1.00}'::numeric[])::tag_list,
+             1 + (i % 200),
+             i
+         FROM generate_series(1, 200) i;",
+    );
+
+    let compare = |s: &mut kvist_sql::Session, on_fast: &str, body: &str| {
+        let sql_fast = format!("MERGE INTO tgt t {body}").replace("ON_COND", on_fast);
+        let sql_slow = format!("MERGE INTO tgt t {body}")
+            .replace("ON_COND", &format!("COALESCE({on_fast}, false)"));
+
+        let run_one = |s: &mut kvist_sql::Session, sql: &str| {
+            run(s, "BEGIN");
+            // Intra-transaction writes visible to MERGE before it runs.
+            run(
+                s,
+                "UPDATE tgt SET val = 999, code = 'edited' WHERE id = 5;
+                 DELETE FROM tgt WHERE id = 6;
+                 INSERT INTO tgt (id, code, num, flt, p, a, b, tl, parent_id, val)
+                 VALUES (205, 'tx_new', 205.00, 205.0, 'urgent', 10, 5, ROW(205, '{1.00}')::tag_list, 1, 50);",
+            );
+            let res = s.execute_sql(sql).map(|v| {
+                let r = v.last().unwrap();
+                (r.command_tag.clone(), format!("{:?}", r.rows))
+            });
+            let outcome = match res {
+                Ok(ok) => Ok(ok),
+                Err(e) => Err(e.sqlstate()),
+            };
+            let state = outcome.is_ok().then(|| {
+                rows(
+                    s,
+                    "SELECT id, code, num, flt, p, a, b, val, doubled FROM tgt ORDER BY id",
+                )
+            });
+            run(s, "ROLLBACK");
+            (outcome, state)
+        };
+
+        let (fast_res, fast_state) = run_one(s, &sql_fast);
+        let (slow_res, slow_state) = run_one(s, &sql_slow);
+        assert_eq!(fast_res, slow_res, "outcome mismatch for:\n{sql_fast}");
+        assert_eq!(
+            fast_state, slow_state,
+            "table state mismatch for:\n{sql_fast}"
+        );
+    };
+
+    // 1. Cross-type int4 vs int8 (including out-of-int4-range key) + NULLs + RETURNING merge_action()
+    compare(
+        &mut s,
+        "t.id = s.id",
+        "USING (VALUES (1::bigint, 100), (5::bigint, 200), (6::bigint, 300), (205::bigint, 400),
+                       (NULL::bigint, 500), (5000000000::bigint, 600)) AS s(id, nv)
+         ON ON_COND
+         WHEN MATCHED AND t.val = 999 THEN UPDATE SET val = s.nv
+         WHEN MATCHED THEN DELETE
+         WHEN NOT MATCHED AND s.id IS NOT NULL AND s.id < 1000 THEN
+             INSERT (id, code, num, flt, p, a, b, parent_id, val)
+             VALUES (s.id::int, 'ins', s.id, s.id, 'low', 0, 0, 1, s.nv)
+         WHEN NOT MATCHED THEN DO NOTHING
+         RETURNING merge_action(), t.id, t.val, t.doubled, s.nv",
+    );
+
+    // 2. int4 target vs numeric source (1.00 matches 1, 1.5 does not, NaN falls back cleanly)
+    compare(
+        &mut s,
+        "t.id = s.k",
+        "USING (VALUES (1.00::numeric, 11), (2.5::numeric, 22), ('NaN'::numeric, 33)) AS s(k, nv)
+         ON ON_COND
+         WHEN MATCHED THEN UPDATE SET val = s.nv
+         RETURNING merge_action(), t.id, t.val",
+    );
+
+    // 3. numeric target vs int4 source
+    compare(
+        &mut s,
+        "t.num = s.k",
+        "USING (VALUES (3, 333), (20, 444), (NULL::int, 555)) AS s(k, nv)
+         ON ON_COND
+         WHEN MATCHED THEN UPDATE SET val = s.nv
+         RETURNING merge_action(), t.id, t.val",
+    );
+
+    // 4. TEXT vs VARCHAR + UTF-8 + COLLATE "C" + non-unique secondary index matching multiple rows
+    compare(
+        &mut s,
+        "t.code COLLATE \"C\" = s.c",
+        "USING (VALUES ('åäö'::text, 701), ('日本語'::text, 702), ('edited'::text, 703),
+                       ('c1'::text, 704), (NULL::text, 705)) AS s(c, nv)
+         ON ON_COND
+         WHEN MATCHED THEN UPDATE SET val = s.nv
+         RETURNING merge_action(), t.id, t.code, t.val",
+    );
+
+    // 5. Target-only extra condition in ON (decides matched vs not matched) + enum ordering!
+    // Note: in `prio`, 'urgent' < 'high' < 'low' (NOT alphabetical order!).
+    compare(
+        &mut s,
+        "t.id = s.id AND t.p > 'urgent'::prio",
+        "USING (VALUES (1, 10), (2, 20), (3, 30), (4, 40)) AS s(id, nv)
+         ON ON_COND
+         WHEN MATCHED THEN UPDATE SET val = s.nv
+         WHEN NOT MATCHED THEN DO NOTHING
+         RETURNING merge_action(), t.id, t.p, t.val",
+    );
+
+    // 6. Enum equality in ON (indexed enum column)
+    compare(
+        &mut s,
+        "t.p = s.p AND t.id <= 10",
+        "USING (VALUES ('urgent'::prio, 888)) AS s(p, nv)
+         ON ON_COND
+         WHEN MATCHED THEN UPDATE SET val = s.nv
+         RETURNING merge_action(), t.id, t.val",
+    );
+
+    // 7. Target row matched twice -> 21000 (PK and secondary index)
+    compare(
+        &mut s,
+        "t.id = s.id",
+        "USING (VALUES (1, 10), (2, 20), (2, 30)) AS s(id, nv)
+         ON ON_COND
+         WHEN MATCHED THEN UPDATE SET val = s.nv",
+    );
+    compare(
+        &mut s,
+        "t.code = s.c",
+        "USING (VALUES ('c1', 10), ('c1', 20)) AS s(c, nv)
+         ON ON_COND
+         WHEN MATCHED THEN DELETE",
+    );
+
+    // 8. DO NOTHING on first duplicate match + UPDATE on second match succeeds!
+    compare(
+        &mut s,
+        "t.id = s.id",
+        "USING (VALUES (2, 0), (2, 777), (2, 0)) AS s(id, nv)
+         ON ON_COND
+         WHEN MATCHED AND s.nv = 0 THEN DO NOTHING
+         WHEN MATCHED THEN UPDATE SET val = s.nv
+         RETURNING merge_action(), t.id, t.val",
+    );
+
+    // 9. Duplicate non-existent keys -> 23505 on second insert
+    compare(
+        &mut s,
+        "t.id = s.id",
+        "USING (VALUES (900, 1), (900, 2)) AS s(id, nv)
+         ON ON_COND
+         WHEN NOT MATCHED THEN INSERT (id, parent_id, val) VALUES (s.id, 1, s.nv)",
+    );
+
+    // 10. All-NULL source keys
+    compare(
+        &mut s,
+        "t.id = s.id",
+        "USING (VALUES (NULL::int, 1), (NULL::int, 2)) AS s(id, nv)
+         ON ON_COND
+         WHEN MATCHED THEN DELETE
+         WHEN NOT MATCHED THEN DO NOTHING
+         RETURNING merge_action(), s.nv",
+    );
+
+    // 11. Float8 -0.0 / 0.0 / NaN and composite with numeric[] (non-single-key fallbacks)
+    compare(
+        &mut s,
+        "t.flt = s.f",
+        "USING (VALUES (0.0::float8, 111), ('NaN'::float8, 222), (4.0::float8, 333)) AS s(f, nv)
+         ON ON_COND
+         WHEN MATCHED THEN UPDATE SET val = s.nv
+         RETURNING merge_action(), t.id, t.val",
+    );
+    compare(
+        &mut s,
+        "t.tl = s.tl",
+        "USING (VALUES (ROW(7, '{1.0}'::numeric[])::tag_list, 444)) AS s(tl, nv)
+         ON ON_COND
+         WHEN MATCHED THEN UPDATE SET val = s.nv
+         RETURNING merge_action(), t.id, t.val",
+    );
+
+    // 12. Composite index (a, b) with duplicates and NULLs
+    compare(
+        &mut s,
+        "t.a = s.a AND t.b = s.b",
+        "USING (VALUES (1, 2, 501), (NULL::int, 2, 502), (1, NULL::int, 503), (3, 4, 504)) AS s(a, b, nv)
+         ON ON_COND
+         WHEN MATCHED THEN UPDATE SET val = s.nv
+         RETURNING merge_action(), t.id, t.val",
+    );
+
+    // 13. Positional ctid on PK table stays exact (falls back to full scan)
+    compare(
+        &mut s,
+        "t.id = s.id",
+        "USING (VALUES (50, 999)) AS s(id, nv)
+         ON ON_COND
+         WHEN MATCHED THEN UPDATE SET val = s.nv
+         RETURNING t.ctid, merge_action(), t.id, t.val",
+    );
+
+    // 14. Target-only predicate that would error on non-matching row must not fail when skipped
+    compare(
+        &mut s,
+        "t.id = s.id AND 1 / (t.val - 100) <> 999",
+        "USING (VALUES (1, 10), (2, 20)) AS s(id, nv)
+         ON ON_COND
+         WHEN MATCHED THEN UPDATE SET val = s.nv
+         RETURNING merge_action(), t.id, t.val",
+    );
+
+    // 15. Non-PK (implicit rowid) table with secondary index + ctid
+    run(
+        &mut s,
+        "CREATE TABLE no_pk (k INT, v INT);
+         CREATE INDEX no_pk_k ON no_pk (k);
+         INSERT INTO no_pk SELECT i, i * 10 FROM generate_series(1, 200) i;",
+    );
+    let want_ctid = q(&mut s, "SELECT ctid FROM no_pk WHERE k + 0 = 42");
+    let got_ctid = q(
+        &mut s,
+        "MERGE INTO no_pk t USING (VALUES (42, 999)) AS s(k, v) ON t.k = s.k
+         WHEN MATCHED THEN UPDATE SET v = s.v RETURNING t.ctid",
+    );
+    assert_eq!(got_ctid, want_ctid);
+
+    // 16. FK ON DELETE CASCADE on > 64 row parent table via indexed MERGE
+    let res = s
+        .execute_sql(
+            "MERGE INTO parents p USING (VALUES (1), (2)) AS s(id) ON p.id = s.id
+             WHEN MATCHED THEN DELETE;",
+        )
+        .unwrap();
+    assert_eq!(res[0].command_tag, "MERGE 2");
+    assert_eq!(
+        q(&mut s, "SELECT count(*) FROM tgt WHERE parent_id IN (1, 2)"),
+        "0"
+    );
+
+    // 17. Parameterized / prepared statement executed multiple times
+    let stmt = parse_one(
+        "MERGE INTO tgt t USING (VALUES ($1::int, $2::int)) AS s(id, nv) ON t.id = s.id
+         WHEN MATCHED THEN UPDATE SET val = s.nv
+         RETURNING merge_action(), t.id, t.val",
+    )
+    .unwrap();
+    for (id, nv) in [(10, 1001), (11, 1002)] {
+        let r = s
+            .execute_stmt(&stmt, &[Value::Int64(id), Value::Int64(nv)])
+            .unwrap();
+        assert_eq!(
+            r.rows,
+            vec![vec![
+                Value::Text("UPDATE".into()),
+                Value::Int64(id),
+                Value::Int64(nv),
+            ]]
+        );
+    }
+
+    // 18. Savepoint + ROLLBACK TO SAVEPOINT + writable CTE snapshot visibility
+    run(
+        &mut s,
+        "BEGIN;
+         SAVEPOINT sp1;
+         MERGE INTO tgt t USING (VALUES (15, 7777)) AS s(id, nv) ON t.id = s.id
+         WHEN MATCHED THEN UPDATE SET val = s.nv;
+         ROLLBACK TO SAVEPOINT sp1;
+         COMMIT;",
+    );
+    assert_eq!(q(&mut s, "SELECT val FROM tgt WHERE id = 15"), "15");
+
+    run(
+        &mut s,
+        "BEGIN;
+         WITH w AS (UPDATE tgt SET val = 5555 WHERE id = 16 RETURNING id)
+         MERGE INTO tgt t USING (VALUES (16, 1)) AS s(id, d) ON t.id = s.id
+         WHEN MATCHED THEN UPDATE SET val = t.val + s.d;
+         ROLLBACK;",
+    );
+}
+
+/// Triggers (BEFORE STATEMENT, BEFORE ROW meddling -> 27000, AFTER ROW) and RLS (no leak through
+/// errors) on > 64 row tables where the indexed MERGE path is eligible.
+#[test]
+fn merge_indexed_triggers_and_rls_no_leak() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL);
+         INSERT INTO t SELECT i, i FROM generate_series(1, 200) i;
+         CREATE TABLE audit (msg TEXT);
+         CREATE FUNCTION bs_mod() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             IF pg_trigger_depth() = 1 THEN
+                 UPDATE t SET v = v + 1000 WHERE id = 10;
+             END IF;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER t_bs BEFORE UPDATE ON t
+             FOR EACH STATEMENT EXECUTE FUNCTION bs_mod();
+         CREATE FUNCTION br_meddle() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.id = 20 THEN
+                 UPDATE t SET v = 9999 WHERE id = 21;
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER t_br BEFORE UPDATE ON t
+             FOR EACH ROW EXECUTE FUNCTION br_meddle();
+         CREATE FUNCTION ar_log() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO audit VALUES (TG_OP || ':' || NEW.id || ':' || NEW.v);
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER t_ar AFTER UPDATE ON t
+             FOR EACH ROW EXECUTE FUNCTION ar_log();",
+    );
+
+    // BEFORE STATEMENT change to id=10 is visible to indexed MERGE target lookup.
+    run(
+        &mut s,
+        "MERGE INTO t USING (VALUES (10, 5)) AS s(id, d) ON t.id = s.id
+         WHEN MATCHED THEN UPDATE SET v = t.v + s.d;",
+    );
+    assert_eq!(q(&mut s, "SELECT v FROM t WHERE id = 10"), "1015");
+    assert_eq!(
+        q(&mut s, "SELECT msg FROM audit WHERE msg LIKE 'UPDATE:10:%'"),
+        "UPDATE:10:1010;UPDATE:10:1015"
+    );
+
+    // BEFORE ROW meddling with another matched row raises 27000 and rolls back atomically.
+    assert_eq!(
+        code(
+            &mut s,
+            "MERGE INTO t USING (VALUES (20, 1), (21, 1)) AS s(id, d) ON t.id = s.id
+             WHEN MATCHED THEN UPDATE SET v = t.v + s.d;"
+        ),
+        "27000"
+    );
+    assert_eq!(q(&mut s, "SELECT v FROM t WHERE id = 20"), "20");
+    assert_eq!(q(&mut s, "SELECT v FROM t WHERE id = 21"), "21");
+
+    // RLS on > 64 row table: hidden row must NOT leak via error in ON condition!
+    run(
+        &mut s,
+        "CREATE TABLE sec (id INT PRIMARY KEY, owner TEXT NOT NULL, secret INT NOT NULL, v INT NOT NULL);
+         INSERT INTO sec SELECT i, CASE WHEN i <= 100 THEN 'tenant_a' ELSE 'tenant_b' END,
+             CASE WHEN i = 150 THEN 0 ELSE i END, i
+         FROM generate_series(1, 200) i;
+         ALTER TABLE sec ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY own_rows ON sec FOR ALL TO tenant_a
+             USING (owner = current_user) WITH CHECK (owner = current_user);",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE tenant_a;");
+    // Row 150 belongs to tenant_b and has secret = 0; 1 / secret must NOT fire on hidden row!
+    let res = s
+        .execute_sql(
+            "MERGE INTO sec t USING (VALUES (5, 500), (150, 600)) AS s(id, nv)
+             ON t.id = s.id AND (1 / t.secret) >= 0
+             WHEN MATCHED THEN UPDATE SET v = s.nv
+             WHEN NOT MATCHED THEN DO NOTHING
+             RETURNING merge_action(), t.id, t.v;",
+        )
+        .unwrap();
+    assert_eq!(res[0].command_tag, "MERGE 1");
+    assert_eq!(res[0].rows.len(), 1);
+    assert_eq!(res[0].rows[0][1], Value::Int64(5));
+    run(&mut s, "ROLLBACK;");
+}
+
+/// Concurrent updates under READ COMMITTED (EvalPlanQual re-check), REPEATABLE READ, and
+/// SERIALIZABLE (conflict detection on matched, missing, and secondary-index keys).
+#[test]
+fn merge_indexed_concurrent_read_committed_and_serializable() {
+    let make_store = || {
+        let st = store();
+        run(
+            &mut sess(&st),
+            "CREATE TABLE t (id INT PRIMARY KEY, code TEXT, v INT NOT NULL);
+             CREATE INDEX t_code ON t (code);
+             INSERT INTO t SELECT i, 'k' || i, i FROM generate_series(1, 500) i;",
+        );
+        st
+    };
+
+    // 1. READ COMMITTED re-check on PK update: sees concurrent commit and adds delta to new value.
+    {
+        let st = make_store();
+        let mut first = sess(&st);
+        run(&mut first, "BEGIN; UPDATE t SET v = 1000 WHERE id = 2;");
+        let (tx, started) = channel();
+        std::thread::scope(|scope| {
+            let st = &st;
+            let second = scope.spawn(move || {
+                let mut s = sess(st);
+                run(&mut s, "SET lock_timeout = '20s'");
+                run(&mut s, "BEGIN ISOLATION LEVEL READ COMMITTED");
+                tx.send(()).unwrap();
+                run(
+                    &mut s,
+                    "MERGE INTO t USING (VALUES (2, 5)) AS s(id, d) ON t.id = s.id
+                     WHEN MATCHED THEN UPDATE SET v = t.v + s.d;",
+                );
+                run(&mut s, "COMMIT");
+            });
+            started.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            run(&mut first, "COMMIT");
+            second.join().unwrap();
+        });
+        assert_eq!(q(&mut sess(&st), "SELECT v FROM t WHERE id = 2"), "1005");
+    }
+
+    // 2. READ COMMITTED re-check when concurrent tx changes indexed key so row no longer matches.
+    {
+        let st = make_store();
+        let mut first = sess(&st);
+        run(
+            &mut first,
+            "BEGIN; UPDATE t SET code = 'moved' WHERE id = 3;",
+        );
+        let (tx, started) = channel();
+        std::thread::scope(|scope| {
+            let st = &st;
+            let second = scope.spawn(move || {
+                let mut s = sess(st);
+                run(&mut s, "SET lock_timeout = '20s'");
+                run(&mut s, "BEGIN ISOLATION LEVEL READ COMMITTED");
+                tx.send(()).unwrap();
+                let res = s
+                    .execute_sql(
+                        "MERGE INTO t USING (VALUES ('k3', 999)) AS s(code, nv) ON t.code = s.code
+                         WHEN MATCHED THEN UPDATE SET v = s.nv
+                         WHEN NOT MATCHED THEN INSERT VALUES (900, s.code, s.nv);",
+                    )
+                    .unwrap();
+                run(&mut s, "COMMIT");
+                res[0].rows_affected
+            });
+            started.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            run(&mut first, "COMMIT");
+            assert_eq!(second.join().unwrap(), 1);
+        });
+        assert_eq!(q(&mut sess(&st), "SELECT v FROM t WHERE id = 3"), "3");
+        assert_eq!(q(&mut sess(&st), "SELECT v FROM t WHERE id = 900"), "999");
+    }
+
+    // 3. REPEATABLE READ fails with 40001 on concurrent update to matched row.
+    {
+        let st = make_store();
+        let mut first = sess(&st);
+        run(&mut first, "BEGIN; UPDATE t SET v = 1000 WHERE id = 2;");
+        let (tx, started) = channel();
+        std::thread::scope(|scope| {
+            let st = &st;
+            let second = scope.spawn(move || {
+                let mut s = sess(st);
+                run(&mut s, "SET lock_timeout = '20s'");
+                run(
+                    &mut s,
+                    "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 FROM t WHERE id = 1;",
+                );
+                tx.send(()).unwrap();
+                let res = s.execute_sql(
+                    "MERGE INTO t USING (VALUES (2, 5)) AS s(id, d) ON t.id = s.id
+                     WHEN MATCHED THEN UPDATE SET v = t.v + s.d;",
+                );
+                match res {
+                    Ok(_) => code(&mut s, "COMMIT"),
+                    Err(e) => e.sqlstate(),
+                }
+            });
+            started.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            run(&mut first, "COMMIT");
+            assert_eq!(second.join().unwrap(), "40001");
+        });
+    }
+
+    // 4. SERIALIZABLE conflict detection: must conflict on matched PK, missing PK, and secondary
+    //    index keys, while allowing concurrent changes to unrelated rows.
+    for (sql, other, want) in [
+        // Matched PK modified concurrently -> 40001
+        (
+            "MERGE INTO t USING (VALUES (2, 5)) AS s(id, d) ON t.id = s.id
+             WHEN MATCHED THEN DO NOTHING",
+            "UPDATE t SET v = 99 WHERE id = 2",
+            "40001",
+        ),
+        // Missing PK inserted concurrently -> 40001
+        (
+            "MERGE INTO t USING (VALUES (777, 5)) AS s(id, d) ON t.id = s.id
+             WHEN MATCHED THEN UPDATE SET v = s.d
+             WHEN NOT MATCHED THEN DO NOTHING",
+            "INSERT INTO t VALUES (777, 'k777', 1)",
+            "40001",
+        ),
+        // Secondary index key inserted concurrently -> 40001
+        (
+            "MERGE INTO t USING (VALUES ('k888', 5)) AS s(code, d) ON t.code = s.code
+             WHEN MATCHED THEN UPDATE SET v = s.d
+             WHEN NOT MATCHED THEN DO NOTHING",
+            "INSERT INTO t VALUES (888, 'k888', 1)",
+            "40001",
+        ),
+        // Unrelated row updated concurrently -> ok (indexed lookup did not scan whole table)
+        (
+            "MERGE INTO t USING (VALUES (2, 5)) AS s(id, d) ON t.id = s.id
+             WHEN MATCHED THEN UPDATE SET v = s.d",
+            "UPDATE t SET v = 99 WHERE id = 400",
+            "ok",
+        ),
+    ] {
+        let st = make_store();
+        let mut s = sess(&st);
+        run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        run(&mut s, sql);
+        run(&mut sess(&st), other);
+        // Ensure txn has a write so SSI commit check runs even when MERGE did DO NOTHING.
+        run(&mut s, "UPDATE t SET v = v WHERE id = 1");
+        assert_eq!(code(&mut s, "COMMIT"), want, "{sql} vs {other}");
+    }
+}
+
+/// Injects `StoreError::NeedsOffload` at every read step during indexed MERGE (PK and secondary
+/// index) to verify `NeedsOffload` propagates unchanged and is never swallowed.
+#[test]
+fn merge_indexed_needs_offload_propagates_unchanged() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, code TEXT, v INT);
+         CREATE INDEX t_code ON t (code);
+         INSERT INTO t SELECT i, 'k' || i, i FROM generate_series(1, 300) i;",
+    );
+
+    for sql in [
+        "MERGE INTO t USING (VALUES (5, 100), (6, 200)) AS s(id, nv) ON t.id = s.id
+         WHEN MATCHED THEN UPDATE SET v = s.nv",
+        "MERGE INTO t USING (VALUES ('k5', 100), ('k6', 200)) AS s(code, nv) ON t.code = s.code
+         WHEN MATCHED THEN UPDATE SET v = s.nv",
+    ] {
+        let stmt = parse_one(sql).unwrap();
+        let mut bailed = false;
+        for every in 1..=60u64 {
+            run(&mut s, "BEGIN");
+            let _fault = kvist_store::enter_thread_inline_fault_inject(every);
+            let _guard = kvist_store::enter_inline_guard();
+            let res = s.execute_stmt(&stmt, &[]);
+            drop(_guard);
+            drop(_fault);
+            if res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                bailed = true;
+            } else {
+                res.unwrap_or_else(|e| panic!("unexpected non-offload error (every={every}): {e}"));
+            }
+            run(&mut s, "ROLLBACK");
+        }
+        assert!(bailed, "expected at least one NeedsOffload bail for: {sql}");
+    }
 }
