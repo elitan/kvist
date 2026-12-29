@@ -2758,7 +2758,7 @@ fn rls_time_travel_enforces_current_policies_across_all_query_shapes() {
             &mut s,
             &format!("BEGIN; {role_sql} SET LOCAL kvist.as_of_commit = {cid};"),
         );
-        for (&(name, sql), &(_, ref want)) in shapes.iter().zip(&expected) {
+        for (&(name, sql), (_, want)) in shapes.iter().zip(&expected) {
             let got = rows(&mut s, sql);
             assert_eq!(got, *want, "{label} [pin] {name}: {sql}");
         }
@@ -2793,7 +2793,7 @@ fn rls_time_travel_enforces_current_policies_across_all_query_shapes() {
 
         // 2. Inline `AS OF '<ts>'`.
         run(&mut s, &format!("BEGIN; {role_sql}"));
-        for (&(name, sql), &(_, ref want)) in shapes.iter().zip(&expected) {
+        for (&(name, sql), (_, want)) in shapes.iter().zip(&expected) {
             let sql_as_of = sql
                 .replace("FROM t", &format!("FROM t AS OF '{ts}'"))
                 .replace("JOIN t ", &format!("JOIN t AS OF '{ts}' "));
