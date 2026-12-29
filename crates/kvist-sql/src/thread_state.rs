@@ -51,6 +51,7 @@ mod tests {
     /// uses, and what tests set or count. One name per line, so that two changes rarely conflict.
     #[rustfmt::skip]
     const OWN: &[&str] = &[
+        "ANTI_JOIN_HITS",
         "ASKED",
         "BEFORE_DISTINCT_ON_SCAN",
         "BEFORE_GROUP_TOPK_SCAN",
@@ -63,6 +64,7 @@ mod tests {
         "DECODED_TABLES",
         "DECODED_VIEWS",
         "DECODE_ALL",
+        "DISABLE_ANTI_JOIN",
         "DISABLE_DISTINCT_ON",
         "DISABLE_GROUP_TOPK",
         "DISABLE_STREAMING_AGG",

@@ -310,11 +310,13 @@ pub struct JoinKeys {
     zoned: bool,
 }
 
-const INT: u32 = 1;
-const NUMERIC: u32 = 1 << 1;
-const FLOAT: u32 = 1 << 2;
+pub(crate) const INT: u32 = 1;
+pub(crate) const NUMERIC: u32 = 1 << 1;
+pub(crate) const FLOAT: u32 = 1 << 2;
 const TIME: u32 = 1 << 3;
 pub(crate) const ARRAY: u32 = 1 << 4;
+pub(crate) const TEXT: u32 = 1 << 6;
+pub(crate) const UUID: u32 = 1 << 9;
 /// A `timestamptz`. In UTC it has the same keys as [`TIME`].
 const ZONED: u32 = 1 << 18;
 
@@ -329,10 +331,10 @@ pub(crate) fn kinds(v: &Value) -> u32 {
         Value::Timestamp(_) => ZONED,
         Value::Vector(_) => 1 << 5,
         Value::Array(items) => items.iter().fold(ARRAY, |all, item| all | kinds(item)),
-        Value::Text(_) => 1 << 6,
+        Value::Text(_) => TEXT,
         Value::Bool(_) => 1 << 7,
         Value::Bytea(_) => 1 << 8,
-        Value::Uuid(_) => 1 << 9,
+        Value::Uuid(_) => UUID,
         Value::Interval(_) => 1 << 10,
         Value::Jsonb(_) => 1 << 11,
         Value::TsVector(_) => 1 << 12,
