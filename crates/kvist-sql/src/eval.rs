@@ -1358,8 +1358,8 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         }
         "pg_backend_pid" => Ok(Value::Int64(std::process::id() as i64)),
         "pg_table_is_visible" => Ok(Value::Bool(true)),
-        "lower" => Ok(map_text(eval_arg(args, 0, env)?, |s| s.to_lowercase())),
-        "upper" => Ok(map_text(eval_arg(args, 0, env)?, |s| s.to_uppercase())),
+        "lower" => Ok(map_text(eval_arg(args, 0, env)?, sql_lower)),
+        "upper" => Ok(map_text(eval_arg(args, 0, env)?, sql_upper)),
         "length" | "char_length" | "character_length" => match eval_arg(args, 0, env)? {
             Value::Null => Ok(Value::Null),
             Value::Text(s) => Ok(Value::Int64(s.chars().count() as i64)),
@@ -2905,6 +2905,53 @@ fn regexp_replace(args: &[Value]) -> SqlResult<Value> {
         flags,
     )
     .map(Value::Text)
+}
+
+/// Lowercase `s` into `out` (reusing `out`'s buffer for pure ASCII) with the exact semantics of
+/// SQL `lower(text)` (`str::to_lowercase`, including context-sensitive rules such as Greek final
+/// sigma). Shared by `eval_expr` and parallel index builds so indexed keys and queries never differ.
+#[inline]
+pub(crate) fn sql_lower_into(s: &str, out: &mut String) {
+    out.clear();
+    if s.is_ascii() {
+        out.push_str(s);
+        out.make_ascii_lowercase();
+    } else {
+        *out = s.to_lowercase();
+    }
+}
+
+/// Uppercase `s` into `out` (reusing `out`'s buffer for pure ASCII) with the exact semantics of
+/// SQL `upper(text)` (`str::to_uppercase`). Shared by `eval_expr` and parallel index builds.
+#[inline]
+pub(crate) fn sql_upper_into(s: &str, out: &mut String) {
+    out.clear();
+    if s.is_ascii() {
+        out.push_str(s);
+        out.make_ascii_uppercase();
+    } else {
+        *out = s.to_uppercase();
+    }
+}
+
+#[inline]
+fn sql_lower(mut s: String) -> String {
+    if s.is_ascii() {
+        s.make_ascii_lowercase();
+        s
+    } else {
+        s.to_lowercase()
+    }
+}
+
+#[inline]
+fn sql_upper(mut s: String) -> String {
+    if s.is_ascii() {
+        s.make_ascii_uppercase();
+        s
+    } else {
+        s.to_uppercase()
+    }
 }
 
 fn map_text<F: FnOnce(String) -> String>(v: Value, f: F) -> Value {

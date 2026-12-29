@@ -409,12 +409,14 @@ pub fn compile_expr(
         } if *all == (*op == BinaryOp::Neq) => {
             let e = Box::new(compile_expr(expr, col_bindings, params)?);
             let list = compile_list(right, params).filter(|l| !is_array_text(l))?;
+            // Only fold away `e` when `e` cannot raise an evaluation error (e.g. `(10 / x)`).
+            let infallible = matches!(e.as_ref(), CompiledExpr::Col(_) | CompiledExpr::Lit(_));
             let Some(items) = any_all_items(list, DataType::Text).ok()? else {
-                return Some(CompiledExpr::Lit(Value::Null));
+                return infallible.then_some(CompiledExpr::Lit(Value::Null));
             };
             if items.is_empty() {
                 // Even if `expr` is NULL.
-                return Some(CompiledExpr::Lit(Value::Bool(*all)));
+                return infallible.then_some(CompiledExpr::Lit(Value::Bool(*all)));
             }
             let list = items.into_iter().map(CompiledExpr::Lit).collect();
             Some(in_list(e, list, *all))
@@ -703,8 +705,9 @@ impl CompiledExpr {
                 high,
                 negated,
             } => {
+                let val = expr.eval_val(row)?;
                 let (low, high) = (low.eval_val(row)?, high.eval_val(row)?);
-                crate::eval::eval_between(expr.eval_val(row)?, low, high, *negated)
+                crate::eval::eval_between(val, low, high, *negated)
             }
             CompiledExpr::Cast(a, ty) => a.eval_val(row)?.into_type(ty),
             CompiledExpr::InList {
