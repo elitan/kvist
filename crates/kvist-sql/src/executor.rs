@@ -232,6 +232,9 @@ mod rls;
 mod savepoint_tests;
 mod select;
 mod sequences;
+mod set_ops;
+#[cfg(test)]
+mod set_ops_tests;
 mod settings;
 mod shown_types;
 mod sliding;
@@ -9427,6 +9430,9 @@ impl Session {
                 Ok((cols, rows))
             }
             SetExpr::Intersect { left, right, all } => {
+                if !*all {
+                    return self.exec_set_op_distinct(false, left, right, params, ctes);
+                }
                 let (cols, mut rows, right) =
                     self.exec_operands("INTERSECT", left, right, params, ctes)?;
                 let mut set_mem = MemoryReservation::new();
@@ -9448,8 +9454,7 @@ impl Session {
                 }
                 rows.retain(|r| match counts.get_mut(&row_key(r)) {
                     Some(n) if *n > 0 => {
-                        // Without `ALL`, each row comes out once.
-                        *n = if *all { *n - 1 } else { 0 };
+                        *n -= 1;
                         true
                     }
                     _ => false,
@@ -9457,6 +9462,9 @@ impl Session {
                 Ok((cols, rows))
             }
             SetExpr::Except { left, right, all } => {
+                if !*all {
+                    return self.exec_set_op_distinct(true, left, right, params, ctes);
+                }
                 let (cols, rows, right) =
                     self.exec_operands("EXCEPT", left, right, params, ctes)?;
                 let mut set_mem = MemoryReservation::new();
@@ -9480,27 +9488,11 @@ impl Session {
                 for r in rows {
                     self.interrupt.tick()?;
                     let gk = row_key(&r);
-                    let kbytes = if tracking {
-                        estimate_group_key_bytes(&gk.0) + 24
-                    } else {
-                        0
-                    };
                     match counts.entry(gk) {
                         Entry::Occupied(mut n) if *n.get() > 0 => {
-                            if *all {
-                                *n.get_mut() -= 1;
-                            }
+                            *n.get_mut() -= 1;
                         }
-                        Entry::Occupied(_) => kept.push(r),
-                        Entry::Vacant(n) => {
-                            if !*all {
-                                if tracking {
-                                    set_mem.try_grow(kbytes)?;
-                                }
-                                n.insert(1);
-                            }
-                            kept.push(r);
-                        }
+                        _ => kept.push(r),
                     }
                 }
                 Ok((cols, kept))
