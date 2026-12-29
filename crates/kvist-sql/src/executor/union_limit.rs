@@ -535,6 +535,7 @@ impl Session {
     /// Bounded `SetExpr::Union` without outer `ORDER BY` (callable from both `exec_query_body`
     /// and nested `exec_set_expr`). Returns `Ok(None)` to fall back to full execution.
     #[allow(clippy::type_complexity)]
+    #[inline(never)]
     pub(super) fn try_exec_union_unordered(
         &self,
         body: &SetExpr,
