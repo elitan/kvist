@@ -11,8 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: maincab, sha: cab4defe3d6de73dbd931473dc363b0e90cc0561, with: "" }
-          - { name: jlimit, sha: dc147b433dd02854574ccfd56a6af92e74074a2e, with: "" }
+          - { name: main36a, sha: 36a2a7b302688459d4e02dda4e209b232538557e, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
