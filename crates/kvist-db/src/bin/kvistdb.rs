@@ -299,8 +299,14 @@ impl StoreResolver for HaStoreResolver {
         _user: &str,
         route_token: Option<&str>,
     ) -> Result<(KvistStore, String), String> {
+        let st = self.coord.status();
+        if !matches!(st.role, HaRole::Primary | HaRole::Standby) {
+            return Err(format!(
+                "HA node '{}' is currently {:?} and not accepting client connections",
+                st.node_id, st.role
+            ));
+        }
         let store = self.coord.store().ok_or_else(|| {
-            let st = self.coord.status();
             format!(
                 "HA node '{}' is currently {:?} and has no active store",
                 st.node_id, st.role
@@ -375,14 +381,28 @@ async fn serve_ha(
     let epoch_coord = Arc::clone(&coord);
     let epoch_task = tokio::spawn(async move {
         let mut rx = epoch_coord.subscribe_status();
-        let mut last_role = rx.borrow().role;
+        let init = rx.borrow().clone();
+        let mut last_role = init.role;
+        let mut last_primary_id = init.primary_id;
+        let mut last_primary_repl = init.primary_repl_addr;
         while rx.changed().await.is_ok() {
-            let role = rx.borrow().role;
-            // Evict active PG sessions whenever the node steps down, is fenced, or stops so
-            // no idle connection pins a stale `KvistStore` / `DirLock` during KREP rejoin.
+            let snap = rx.borrow().clone();
+            let role = snap.role;
+            // Evict active PG sessions whenever the node steps down, is fenced, stops, rejoins
+            // from fenced, or retargets a standby follower so no idle connection pins a stale
+            // `KvistStore` / `DirLock`. (`Standby -> Primary` promotion is intentionally kept
+            // open so `pg_is_in_recovery()` flips `true -> false` on live connections.)
+            let standby_retargeted = role == HaRole::Standby
+                && last_role == HaRole::Standby
+                && (snap.primary_id != last_primary_id
+                    || snap.primary_repl_addr != last_primary_repl);
             let should_evict = matches!(role, HaRole::Fenced | HaRole::Stopped)
-                || (last_role == HaRole::Primary && role != HaRole::Primary);
+                || (last_role == HaRole::Primary && role != HaRole::Primary)
+                || (last_role == HaRole::Fenced && role == HaRole::Standby)
+                || standby_retargeted;
             last_role = role;
+            last_primary_id = snap.primary_id;
+            last_primary_repl = snap.primary_repl_addr;
             if should_evict {
                 session_epoch_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
             }
@@ -393,7 +413,9 @@ async fn serve_ha(
         coord: Arc::clone(&coord),
         default_branch: "main".to_string(),
     });
-    let mut server = PgWireServer::with_resolver(resolver).with_session_epoch(session_epoch_rx);
+    let mut server = PgWireServer::with_resolver(resolver)
+        .with_session_epoch(session_epoch_rx)
+        .with_commit_durability(coord.clone());
     if let Some(tls) = tls {
         server = server.with_tls(tls);
     }

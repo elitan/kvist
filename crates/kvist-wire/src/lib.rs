@@ -27,8 +27,9 @@ pub use kvist_sql::{
 pub use offload::{inline_exec_enabled, offload_demotions_total, setpriority_was_refused};
 pub use runtime::server_runtime;
 pub use server::{
-    DEFAULT_MAX_CONNECTIONS, MAX_PORTALS_PER_CONN, MAX_PREPARED_STATEMENTS_PER_CONN, NotifyHub,
-    PgWireServer, PinnedBranchResolver, SingleStoreResolver, StoreResolver,
+    CommitDurabilityError, CommitDurabilityFuture, CommitDurabilityHook, DEFAULT_MAX_CONNECTIONS,
+    MAX_PORTALS_PER_CONN, MAX_PREPARED_STATEMENTS_PER_CONN, NotifyHub, PgWireServer,
+    PinnedBranchResolver, SingleStoreResolver, StoreResolver,
 };
 pub use telemetry::BranchTelemetry;
 pub use tls::load_tls_acceptor;
