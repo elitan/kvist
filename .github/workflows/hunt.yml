@@ -11,9 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: mainfee, sha: fee503d0eacc8a687a117cf09523ff63a3f29a1f, with: "" }
-          - { name: aggfilter, sha: 7393a3fef2dc67a70a2146a74744d01f0b74992d, with: "" }
-          - { name: wingroup, sha: 9bdc6419a595e4fb4c1e07bc1715f0fb9bec0261, with: "" }
+          - { name: unionlimit, sha: 6975dfd4867e0693e8448e082968a538557a823c, with: "" }
+          - { name: rightjoin, sha: d1aed1f6a208aa16a3d7784126a62bc1e31ba0a6, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
