@@ -9280,17 +9280,18 @@ impl Session {
                 }
                 (None, Some(source)) => {
                     let has_agg_filter = agg_filters_c.iter().any(Option::is_some);
-                    let agg_filters_ref = agg_filters_c;
-                    let partials = match self.fold_agg_source(
-                        (agg, source),
-                        params,
-                        || (row_not_loaded(schema.id, num_cols), init_states.clone()),
-                        |(scratch, _)| scratch,
-                        |(scratch, states)| {
-                            if !where_holds(scratch)? {
-                                return Ok(());
-                            }
-                            if !has_agg_filter {
+                    // Keep the unfiltered closure identical to the non-FILTER fast path so LLVM
+                    // inlines the hot global aggregation loop with zero extra captures or code size.
+                    let fold_res = if !has_agg_filter {
+                        self.fold_agg_source(
+                            (agg, source),
+                            params,
+                            || (row_not_loaded(schema.id, num_cols), init_states.clone()),
+                            |(scratch, _)| scratch,
+                            |(scratch, states)| {
+                                if !where_holds(scratch)? {
+                                    return Ok(());
+                                }
                                 for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
                                     match ac {
                                         None => st.update(&Value::Int64(1))?,
@@ -9307,7 +9308,20 @@ impl Session {
                                         }
                                     }
                                 }
-                            } else {
+                                Ok(())
+                            },
+                        )
+                    } else {
+                        let agg_filters_ref = agg_filters_c;
+                        self.fold_agg_source(
+                            (agg, source),
+                            params,
+                            || (row_not_loaded(schema.id, num_cols), init_states.clone()),
+                            |(scratch, _)| scratch,
+                            |(scratch, states)| {
+                                if !where_holds(scratch)? {
+                                    return Ok(());
+                                }
                                 for ((st, ac), fc) in states
                                     .iter_mut()
                                     .zip(agg_args_ref.iter())
@@ -9333,10 +9347,11 @@ impl Session {
                                         }
                                     }
                                 }
-                            }
-                            Ok(())
-                        },
-                    ) {
+                                Ok(())
+                            },
+                        )
+                    };
+                    let partials = match fold_res {
                         Ok(p) => p,
                         // Let the sequential general path raise the exact error of the first
                         // failing row in table order (while propagating cancel/store/column bugs).

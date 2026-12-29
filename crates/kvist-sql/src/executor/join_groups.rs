@@ -137,8 +137,8 @@ impl Totals {
         env: &RowEnv<'_>,
         strict_size: bool,
     ) -> SqlResult<(usize, usize)> {
-        if let Some(filter) = &of.filter
-            && !super::stream::holds(filter.0.as_ref(), &filter.1, row, env)?
+        if let Some(filter) = of.filter.as_deref()
+            && !eval_agg_filter(filter, row, env)?
         {
             return Ok((0, 0));
         }
@@ -245,6 +245,13 @@ impl Totals {
             Self::Any(all) => all[group].finalize_ref(),
         }
     }
+}
+
+/// Out-of-line aggregate `FILTER (WHERE ...)` check so `Totals::add` stays small and register-lean
+/// for unfiltered aggregates.
+#[inline(never)]
+fn eval_agg_filter(filter: &Check, row: &[Value], env: &RowEnv<'_>) -> SqlResult<bool> {
+    super::stream::holds(filter.0.as_ref(), &filter.1, row, env)
 }
 
 /// What the state of an aggregate has allocated. Only `min` and `max` keep a value that may be large.
