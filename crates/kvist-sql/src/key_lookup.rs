@@ -584,8 +584,12 @@ fn lookup_cost(
             } else {
                 FEW_PENDING_WRITES
             };
-            let rows = rough_size(planning.view, Some(key), end.as_deref(), far);
-            cost = cost.saturating_add(rows.unwrap_or(u64::MAX) / rows_per_lookup);
+            let rows = match rough_size(planning.view, Some(key), end.as_deref(), far) {
+                Ok(rows) => rows,
+                Err(e) if e.is_needs_offload() => return Err(e),
+                Err(_) => u64::MAX,
+            };
+            cost = cost.saturating_add(rows / rows_per_lookup);
         }
     }
     Ok((cost <= max).then_some(cost))
@@ -949,7 +953,10 @@ fn encoded_values(
     planning: &Planning<'_>,
 ) -> SqlResult<Option<EncodedValues>> {
     let mut values = Vec::new();
-    if constants(condition, dt, planning, &mut values).is_err() {
+    if let Err(e) = constants(condition, dt, planning, &mut values) {
+        if e.is_needs_offload() {
+            return Err(e);
+        }
         // Unless the statement has to stop.
         planning.interrupt.check()?;
         return Ok(None);

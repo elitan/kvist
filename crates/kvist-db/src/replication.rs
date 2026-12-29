@@ -1056,6 +1056,7 @@ impl ReplicationPrimary {
                 "replication without a secret is only allowed on loopback addresses",
             ));
         }
+        let mut conn_tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -1072,22 +1073,28 @@ impl ReplicationPrimary {
                             continue;
                         }
                     };
+                    // Reap completed connection tasks so finished connections never accumulate.
+                    while conn_tasks.try_join_next().is_some() {}
                     let store = self.store.clone();
                     let secret = self.secret.clone();
                     let tls = self.tls.clone();
                     let watermark = self.watermark.clone();
                     let ack_timeout = self.ack_timeout;
                     let wal_hub = Arc::clone(&self.wal_hub);
-                    let conn_shutdown = shutdown.clone();
-                    tokio::spawn(async move {
+                    let mut conn_shutdown = shutdown.clone();
+                    conn_tasks.spawn(async move {
                         let res = match tls {
                             Some(acceptor) => {
-                                match tokio::time::timeout(
+                                let accept_fut = tokio::time::timeout(
                                     HANDSHAKE_TIMEOUT,
                                     acceptor.accept(stream),
-                                )
-                                .await
-                                {
+                                );
+                                let tls_res = tokio::select! {
+                                    biased;
+                                    _ = wait_for_shutdown(&mut conn_shutdown) => return,
+                                    res = accept_fut => res,
+                                };
+                                match tls_res {
                                     Ok(Ok(tls_stream)) => {
                                         handle_replica_conn(
                                             tls_stream,
@@ -1124,6 +1131,14 @@ impl ReplicationPrimary {
                 }
             }
         }
+        // Drain active replica connection tasks before returning so every `KvistStore` clone
+        // (and its `DirLock`) is guaranteed dropped on coordinator `stop()`/`crash()`.
+        let _ = tokio::time::timeout(Duration::from_millis(300), async {
+            while conn_tasks.join_next().await.is_some() {}
+        })
+        .await;
+        conn_tasks.abort_all();
+        while conn_tasks.join_next().await.is_some() {}
         Ok(())
     }
 }

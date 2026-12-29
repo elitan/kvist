@@ -61,8 +61,9 @@ pub use kvist_store::{
 };
 pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};
 pub use kvist_wire::{
-    AdmissionConfig, AdmissionStats, DEFAULT_MAX_ACTIVE_QUERIES_PER_STANDARD_BRANCH, Drain,
-    QueryAdmission, redact_sql, server_runtime,
+    AdmissionConfig, AdmissionStats, CommitDurabilityError, CommitDurabilityFuture,
+    CommitDurabilityHook, DEFAULT_MAX_ACTIVE_QUERIES_PER_STANDARD_BRANCH, Drain, QueryAdmission,
+    redact_sql, server_runtime,
 };
 pub use manager::{
     BackupExport, BranchBackend, KvistDbBenchStep, KvistDbBranchCreated, KvistDbManager,

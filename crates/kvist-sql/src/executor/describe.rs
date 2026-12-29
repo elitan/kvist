@@ -650,12 +650,22 @@ impl<'a> Describer<'a> {
                 alias,
                 as_of,
             } => {
-                let columns = self.table(schema.as_deref(), name);
-                if as_of.is_some() {
-                    // It could have had other columns.
+                let columns = if as_of.is_some() {
+                    // It could have been renamed, dropped, or had other columns.
                     self.mark_as_of();
                     self.unsure();
-                }
+                    let had_err = self.problems.borrow().first.is_some();
+                    let cols = self.table(schema.as_deref(), name);
+                    if !had_err {
+                        let mut p = self.problems.borrow_mut();
+                        if p.first.as_ref().is_some_and(|e| !e.is_needs_offload()) {
+                            p.first = None;
+                        }
+                    }
+                    cols
+                } else {
+                    self.table(schema.as_deref(), name)
+                };
                 let qualifier = Some(alias.clone().unwrap_or_else(|| name.clone()));
                 (columns.into_iter())
                     .map(|c| ((qualifier.clone(), c.name), c.data_type))

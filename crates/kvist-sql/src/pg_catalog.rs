@@ -261,7 +261,7 @@ const GEOGRAPHY_OID: i64 = 499_002;
 
 /// The built-in types: OID, name, length, category, element type and array type. The array types
 /// follow from these.
-const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 46] = [
+const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 50] = [
     (16, "bool", 1, "B", 0, 1000),
     (17, "bytea", -1, "U", 0, 1001),
     (18, "char", 1, "S", 0, 1002),
@@ -295,8 +295,12 @@ const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 46] = [
     (2205, "regclass", 4, "N", 0, 2210),
     (2206, "regtype", 4, "N", 0, 2211),
     (2249, "record", -1, "P", 0, 2287),
+    (2276, "any", 4, "P", 0, 0),
+    (2277, "anyarray", -1, "P", 0, 0),
     (2278, "void", 4, "P", 0, 0),
     (2279, "trigger", 4, "P", 0, 0),
+    (2283, "anyelement", 4, "P", 0, 0),
+    (2776, "anynonarray", 4, "P", 0, 0),
     (2950, "uuid", 16, "U", 0, 2951),
     (3614, "tsvector", -1, "U", 0, 3643),
     (3615, "tsquery", -1, "U", 0, 3645),

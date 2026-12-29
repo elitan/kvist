@@ -600,6 +600,55 @@ fn attach_store_notifications(store: &KvistStore, hub: &NotifyHub) {
     });
 }
 
+/// Error returned by [`CommitDurabilityHook::wait_commit_durable`] when a locally committed WAL
+/// LSN could not be confirmed durable (e.g., primary self-fenced, strict sync standby timeout,
+/// or S3 WAL fallback I/O failure).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitDurabilityError {
+    /// Five-character PostgreSQL SQLSTATE (e.g. `"25006"`, `"57014"`, `"58030"`).
+    pub sqlstate: &'static str,
+    /// Human-readable diagnostic message emitted in the PG `ErrorResponse`.
+    pub message: String,
+}
+
+impl CommitDurabilityError {
+    pub fn new(sqlstate: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            sqlstate,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for CommitDurabilityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.sqlstate)
+    }
+}
+
+impl std::error::Error for CommitDurabilityError {}
+
+/// Boxed future returned by [`CommitDurabilityHook::wait_commit_durable`].
+pub type CommitDurabilityFuture<'a> =
+    Pin<Box<dyn std::future::Future<Output = Result<(), CommitDurabilityError>> + Send + 'a>>;
+
+/// Opt-in async durability barrier invoked after a SQL statement or transaction commits locally
+/// to WAL and before `CommandComplete` / `ReadyForQuery` are flushed to the PostgreSQL client.
+///
+/// Used by HA clusters (`HaCoordinator`) to wait asynchronously on synchronous standby `KACK`
+/// or `s3-wal-fallback` durability without blocking Tokio worker threads or offload pool slots.
+/// Read-only queries that do not commit WAL never invoke this hook.
+pub trait CommitDurabilityHook: Send + Sync + 'static {
+    /// Wait until WAL LSN `lsn` is durably replicated, or return a PostgreSQL SQLSTATE error.
+    fn wait_commit_durable(&self, lsn: u64) -> CommitDurabilityFuture<'_>;
+}
+
+impl<T: CommitDurabilityHook + ?Sized> CommitDurabilityHook for Arc<T> {
+    fn wait_commit_durable(&self, lsn: u64) -> CommitDurabilityFuture<'_> {
+        (**self).wait_commit_durable(lsn)
+    }
+}
+
 /// Native async Tokio PostgreSQL Wire Protocol v3 server.
 /// Supports Simple Query, Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`),
 /// Text & Binary codecs, `COPY ... FROM STDIN`, `LISTEN`/`NOTIFY` + reactive branch commit notifications,
@@ -618,6 +667,7 @@ pub struct PgWireServer {
     admission: Option<Arc<QueryAdmission>>,
     admission_branch_id: Option<Arc<str>>,
     telemetry: Option<Arc<BranchTelemetry>>,
+    commit_durability: Option<Arc<dyn CommitDurabilityHook>>,
     drain: Drain,
     fast_multi_enabled: bool,
     inline_exec: bool,
@@ -669,6 +719,7 @@ impl PgWireServer {
             admission: None,
             admission_branch_id: None,
             telemetry: None,
+            commit_durability: None,
             drain: Drain::default(),
             fast_multi_enabled: true,
             inline_exec: inline_exec_enabled(),
@@ -691,6 +742,7 @@ impl PgWireServer {
             admission: None,
             admission_branch_id: None,
             telemetry: None,
+            commit_durability: None,
             drain: Drain::default(),
             fast_multi_enabled: true,
             inline_exec: inline_exec_enabled(),
@@ -802,6 +854,15 @@ impl PgWireServer {
         self
     }
 
+    /// Attach an opt-in async commit durability barrier (e.g. HA sync `KACK` / `s3-wal-fallback`)
+    /// awaited after local WAL commit and before `CommandComplete` / `ReadyForQuery` are flushed.
+    ///
+    /// Standalone servers leave this unset (`None`) for zero overhead.
+    pub fn with_commit_durability(mut self, hook: Arc<dyn CommitDurabilityHook>) -> Self {
+        self.commit_durability = Some(hook);
+        self
+    }
+
     /// End the sessions of this server together with those of others.
     pub fn with_drain(mut self, drain: Drain) -> Self {
         self.drain = drain;
@@ -910,6 +971,7 @@ impl PgWireServer {
         let admission = self.admission.clone();
         let admission_branch_id = self.admission_branch_id.clone();
         let telemetry = self.telemetry.clone();
+        let commit_durability = self.commit_durability.clone();
         let drain = self.drain.clone();
         let fast_multi_enabled = self.fast_multi_enabled;
         let inline_exec = self.inline_exec;
@@ -951,6 +1013,7 @@ impl PgWireServer {
                         telemetry,
                         admission,
                         admission_branch_id,
+                        commit_durability,
                         inline_exec,
                     )
                     .await
@@ -1331,7 +1394,8 @@ impl FastPlan {
         portal: &Portal,
         out: &mut BytesMut,
         permit: &mut Option<FastPermit<'a>>,
-    ) -> SqlResult<FastRunOutcome> {
+        durability: Option<CommitDurabilityWait<'_>>,
+    ) -> Result<FastRunOutcome, Stop> {
         if !session.allows_fast_path() {
             return Ok(FastRunOutcome::Fallback);
         }
@@ -1364,7 +1428,7 @@ impl FastPlan {
                         out.truncate(out_len);
                         Ok(FastRunOutcome::Offload(reason))
                     }
-                    Err(e) => Err(e),
+                    Err(e) => Err(Stop::Sql(e)),
                 };
             }
             Self::MultiSelect(plan) => {
@@ -1387,20 +1451,20 @@ impl FastPlan {
                         out.truncate(out_len);
                         Ok(FastRunOutcome::Offload(reason))
                     }
-                    Err(e) => Err(e),
+                    Err(e) => Err(Stop::Sql(e)),
                 };
             }
             Self::PkUpdate(plan) if session.allows_fast_write() => {
                 if !plan.scope.matches(session) {
                     return Ok(FastRunOutcome::Fallback);
                 }
-                (plan.run(session, Some(portal), permit).await?).map(|n| ("UPDATE", n))
+                (plan.run(session, Some(portal), permit, durability).await?).map(|n| ("UPDATE", n))
             }
             Self::KeylessInsert(plan) if session.allows_fast_write() => {
                 if !plan.scope.matches(session) {
                     return Ok(FastRunOutcome::Fallback);
                 }
-                (plan.run(session, portal, permit).await?).map(|n| ("INSERT 0", n))
+                (plan.run(session, portal, permit, durability).await?).map(|n| ("INSERT 0", n))
             }
             Self::PkUpdate(_) | Self::KeylessInsert(_) => return Ok(FastRunOutcome::Fallback),
         };
@@ -1638,7 +1702,8 @@ impl PkUpdatePlan {
         session: &mut Session,
         portal: Option<&Portal>,
         permit: &mut Option<FastPermit<'a>>,
-    ) -> SqlResult<Option<u64>> {
+        durability: Option<CommitDurabilityWait<'_>>,
+    ) -> Result<Option<u64>, Stop> {
         let (Some(pk), Some(value)) = (self.pk.get(portal), self.value.get(portal)) else {
             return Ok(None);
         };
@@ -1649,7 +1714,7 @@ impl PkUpdatePlan {
         let key = encode_row_key_i64_stack(self.table_id, pk);
         if let Err(e) = lock_row(session, &key, permit).await {
             session.fail_transaction();
-            return Err(e);
+            return Err(Stop::Sql(e));
         }
         let table = CompiledFor {
             catalog_key: &self.catalog_key,
@@ -1664,8 +1729,10 @@ impl PkUpdatePlan {
             is_add: self.is_add,
             negate: self.negate,
         };
-        let Some(n) =
-            run_write_async_wal(session, permit, |s| s.fast_update(&table, &update)).await?
+        let Some(n) = run_write_async_wal(session, permit, durability, |s| {
+            s.fast_update(&table, &update)
+        })
+        .await?
         else {
             return Ok(None);
         };
@@ -1679,7 +1746,8 @@ impl KeylessInsertPlan {
         session: &mut Session,
         portal: &Portal,
         permit: &mut Option<FastPermit<'a>>,
-    ) -> SqlResult<Option<u64>> {
+        durability: Option<CommitDurabilityWait<'_>>,
+    ) -> Result<Option<u64>, Stop> {
         let mut row = Vec::with_capacity(2 + self.cols.len() * 9);
         row.extend_from_slice(&(self.cols.len() as u16).to_le_bytes());
         let now = session.now_us();
@@ -1708,7 +1776,7 @@ impl KeylessInsertPlan {
             catalog_key: &self.catalog_key,
             catalog_ver: self.scope.catalog_ver,
         };
-        let Some(n) = run_write_async_wal(session, permit, |s| {
+        let Some(n) = run_write_async_wal(session, permit, durability, |s| {
             s.fast_insert(&table, self.table_id, &row)
         })
         .await?
@@ -1824,19 +1892,179 @@ fn offload_priority(session: &Session, demotable_read: bool, was_heavy: bool) ->
     }
 }
 
+#[derive(Clone, Copy)]
+enum DurabilityDeadlineKind {
+    Statement,
+    Transaction,
+}
+
+#[derive(Clone, Copy)]
+struct DurabilityDeadline {
+    at: Instant,
+    kind: DurabilityDeadlineKind,
+}
+
+/// Snapshot the effective statement/transaction deadline BEFORE statement execution or
+/// `stage_commit()` clears `self.tx`, `SET LOCAL statement_timeout`, and `interrupt.deadline`.
+/// Only called when a [`CommitDurabilityHook`] is configured.
+fn capture_durability_deadline(session: &Session) -> Option<DurabilityDeadline> {
+    let stmt_deadline = session
+        .interrupt()
+        .remaining_statement_timeout()
+        .or_else(|| session.statement_timeout())
+        .and_then(|d| Instant::now().checked_add(d));
+    let tx_deadline = session.transaction_deadline();
+    match (stmt_deadline, tx_deadline) {
+        (Some(s), Some(t)) if t <= s => Some(DurabilityDeadline {
+            at: t,
+            kind: DurabilityDeadlineKind::Transaction,
+        }),
+        (Some(s), _) => Some(DurabilityDeadline {
+            at: s,
+            kind: DurabilityDeadlineKind::Statement,
+        }),
+        (None, Some(t)) => Some(DurabilityDeadline {
+            at: t,
+            kind: DurabilityDeadlineKind::Transaction,
+        }),
+        (None, None) => None,
+    }
+}
+
+/// Borrowed context for awaiting an opt-in [`CommitDurabilityHook`] without conflicting with
+/// [`FastPermit`]'s immutable borrow of `Link::gate`.
+struct CommitDurabilityWait<'a> {
+    hook: &'a Arc<dyn CommitDurabilityHook>,
+    revocation: &'a mut Revocation,
+    tracker: &'a Tracker,
+    deadline: Option<DurabilityDeadline>,
+}
+
+impl CommitDurabilityWait<'_> {
+    #[cold]
+    async fn wait(self, lsn: u64, session: &mut Session) -> Result<(), Stop> {
+        let interrupt = session.interrupt();
+        interrupt.check()?;
+
+        let earliest = self.deadline;
+        let deadline_err = |kind: DurabilityDeadlineKind| match kind {
+            DurabilityDeadlineKind::Statement => Stop::Sql(SqlError::Pg {
+                code: "57014",
+                message: "canceling statement due to statement timeout".into(),
+            }),
+            DurabilityDeadlineKind::Transaction => {
+                Stop::Sql(kvist_sql::transaction_timeout_error())
+            }
+        };
+        if let Some(d) = earliest
+            && Instant::now() >= d.at
+        {
+            return Err(deadline_err(d.kind));
+        }
+
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
+        let wake_notify = Arc::clone(&cancel_notify);
+        let _wait_guard = interrupt.begin_queued_wait(Arc::new(move || {
+            wake_notify.notify_waiters();
+        }));
+        // Re-check interrupt after registering the cancel callback so a concurrent cancel is
+        // never missed.
+        interrupt.check()?;
+
+        let durability_fut = self.hook.wait_commit_durable(lsn);
+        tokio::pin!(durability_fut);
+        let shutdown_fut = ended(self.revocation, self.tracker, None);
+        tokio::pin!(shutdown_fut);
+        let deadline_sleep = async {
+            match earliest {
+                Some(d) => tokio::time::sleep_until(d.at.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(deadline_sleep);
+
+        loop {
+            let cancel_fut = cancel_notify.notified();
+            tokio::pin!(cancel_fut);
+            cancel_fut.as_mut().enable();
+
+            interrupt.check()?;
+            if let Some(d) = earliest
+                && Instant::now() >= d.at
+            {
+                return Err(deadline_err(d.kind));
+            }
+
+            tokio::select! {
+                biased;
+                res = &mut durability_fut => {
+                    return res.map_err(|e| {
+                        Stop::Sql(SqlError::Pg {
+                            code: e.sqlstate,
+                            message: e.message,
+                        })
+                    });
+                }
+                reason = &mut shutdown_fut => return Err(revoked(reason)),
+                () = &mut cancel_fut => {
+                    interrupt.check()?;
+                }
+                () = &mut deadline_sleep => {
+                    if let Some(d) = earliest {
+                        return Err(deadline_err(d.kind));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Complete local WAL `fsync` and (when configured) the opt-in async [`CommitDurabilityHook`]
+/// barrier for `synced`. Pure read-only statements (`synced == None`) and standalone servers
+/// (`durability == None`) pay zero allocations and zero extra awaits.
+#[inline]
+async fn finish_wal_sync<'a>(
+    synced: Option<kvist_store::WalSyncFuture>,
+    permit: &mut Option<FastPermit<'a>>,
+    durability: Option<CommitDurabilityWait<'_>>,
+    session: &mut Session,
+) -> Result<(), Stop> {
+    let Some(synced) = synced else {
+        return Ok(());
+    };
+    let lsn = synced.lsn();
+    // Release standard-tier admission slot before awaiting async WAL fsync so writers
+    // coalesce into WAL group commit instead of serializing behind the concurrency cap.
+    if permit.as_ref().is_some_and(|p| !p.is_protected()) {
+        let _ = permit.take();
+    }
+    synced.await.map_err(SqlError::from)?;
+    if let Some(wait) = durability {
+        // Release any remaining admission permit (including Protected) while awaiting remote HA
+        // replication so network latency never stalls other branches.
+        let _ = permit.take();
+        wait.wait(lsn, session).await?;
+    }
+    Ok(())
+}
+
 /// Run a statement on the offload pool at `priority` while deferring any autocommit WAL `fsync`
 /// until after the offload thread returns and any standard-tier admission slot is released.
 /// Returns `(result, exceeded_cpu_threshold)`.
 async fn run_offloaded_async_wal<'a, T, F>(
     slot: &mut SessionSlot,
     permit: &mut Option<FastPermit<'a>>,
+    mut durability: Option<CommitDurabilityWait<'_>>,
     priority: OffloadPriority,
     f: F,
-) -> SqlResult<(T, bool)>
+) -> Result<(T, bool), Stop>
 where
     F: FnOnce(&mut Session) -> SqlResult<T> + Send + 'static,
     T: Send + 'static,
 {
+    if let Some(d) = durability.as_mut() {
+        d.deadline = capture_durability_deadline(slot);
+    }
     let mut session = slot.take();
     let ((session, res, synced), demoted) = OffloadPool::global()
         .run_with_priority(priority, move || {
@@ -1849,12 +2077,7 @@ where
         .await;
     slot.put(session);
     let val = res?;
-    if let Some(synced) = synced {
-        if permit.as_ref().is_some_and(|p| !p.is_protected()) {
-            let _ = permit.take();
-        }
-        synced.await?;
-    }
+    finish_wal_sync(synced, permit, durability, slot).await?;
     Ok((val, demoted))
 }
 
@@ -1863,21 +2086,18 @@ where
 async fn run_sync_async_wal<'a, T>(
     session: &mut Session,
     permit: &mut Option<FastPermit<'a>>,
+    mut durability: Option<CommitDurabilityWait<'_>>,
     f: impl FnOnce(&mut Session) -> SqlResult<T>,
-) -> SqlResult<T> {
+) -> Result<T, Stop> {
+    if let Some(d) = durability.as_mut() {
+        d.deadline = capture_durability_deadline(session);
+    }
     session.set_defer_wal_sync(true);
     let res = run_sync(|| f(session));
     session.set_defer_wal_sync(false);
     let synced = session.take_pending_wal_sync();
     let val = res?;
-    if let Some(synced) = synced {
-        // Release standard-tier admission slot before awaiting async WAL fsync so writers
-        // coalesce into WAL group commit instead of serializing behind the concurrency cap.
-        if permit.as_ref().is_some_and(|p| !p.is_protected()) {
-            let _ = permit.take();
-        }
-        synced.await?;
-    }
+    finish_wal_sync(synced, permit, durability, session).await?;
     Ok(val)
 }
 
@@ -1912,8 +2132,9 @@ fn verify_inline_handoff_session(
 async fn run_write_async_wal<'a, R>(
     session: &mut Session,
     permit: &mut Option<FastPermit<'a>>,
+    durability: Option<CommitDurabilityWait<'_>>,
     mut f: impl FnMut(&mut Session) -> SqlResult<R>,
-) -> SqlResult<R> {
+) -> Result<R, Stop> {
     if session.tx_status_byte() == b'T' {
         let pre_mark = session.inline_mark();
         let inline = kvist_store::enter_inline_guard();
@@ -1921,26 +2142,33 @@ async fn run_write_async_wal<'a, R>(
         let triggered = inline.offload_triggered();
         drop(inline);
         if !triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
-            return res;
+            return Ok(res?);
         }
         verify_inline_handoff_session(session, pre_mark, "run_write_async_wal")?;
-        run_sync(|| f(session))
+        Ok(run_sync(|| f(session))?)
     } else {
-        run_sync_async_wal(session, permit, f).await
+        run_sync_async_wal(session, permit, durability, f).await
     }
 }
 
 async fn commit<'a>(
     slot: &mut SessionSlot,
     permit: &mut Option<FastPermit<'a>>,
-) -> SqlResult<&'static str> {
-    commit_inner(slot, permit).await.map(|(tag, _)| tag)
+    durability: Option<CommitDurabilityWait<'_>>,
+) -> Result<&'static str, Stop> {
+    commit_inner(slot, permit, durability)
+        .await
+        .map(|(tag, _)| tag)
 }
 
 async fn commit_inner<'a>(
     slot: &mut SessionSlot,
     permit: &mut Option<FastPermit<'a>>,
-) -> SqlResult<(&'static str, bool)> {
+    mut durability: Option<CommitDurabilityWait<'_>>,
+) -> Result<(&'static str, bool), Stop> {
+    if let Some(d) = durability.as_mut() {
+        d.deadline = capture_durability_deadline(slot);
+    }
     let offloaded = slot.commit_may_block();
     let (tag, synced) = if offloaded {
         let mut session = slot.take();
@@ -1960,13 +2188,7 @@ async fn commit_inner<'a>(
         let _allow = kvist_store::enter_blocking_allowed();
         slot.stage_commit()?
     };
-    // Release standard-tier admission slot before awaiting async WAL fsync.
-    if permit.as_ref().is_some_and(|p| !p.is_protected()) {
-        let _ = permit.take();
-    }
-    if let Some(synced) = synced {
-        synced.await?;
-    }
+    finish_wal_sync(synced, permit, durability, slot).await?;
     Ok((tag, offloaded))
 }
 
@@ -4143,6 +4365,7 @@ struct Connection {
     link: Link,
     session: SessionSlot,
     listener: Listener,
+    commit_durability: Option<Arc<dyn CommitDurabilityHook>>,
     prepared: HashMap<String, Arc<PreparedStmt>>,
     /// The statement of the last Bind, which is likely that of the next one.
     last_stmt: Option<(String, Arc<PreparedStmt>)>,
@@ -4196,6 +4419,25 @@ impl ReportedSettings {
     }
 }
 
+/// Construct a [`CommitDurabilityWait`] borrowing disjoint fields of [`Connection`] so it never
+/// conflicts with [`FastPermit`]'s immutable borrow of `link.gate` or `portal` borrows.
+/// The effective `statement_timeout` / `transaction_timeout` deadline is captured right before
+/// statement execution or `stage_commit()` runs.
+macro_rules! durability_wait {
+    ($conn:expr) => {
+        $conn
+            .commit_durability
+            .as_ref()
+            .map(|hook| CommitDurabilityWait {
+                hook,
+                revocation: &mut $conn.link.revocation,
+                tracker: &$conn.link.tracker,
+                deadline: None,
+            })
+    };
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     client: Client,
     hub: NotifyHub,
@@ -4203,6 +4445,7 @@ async fn handle_connection(
     telemetry: Option<Arc<BranchTelemetry>>,
     admission: Option<Arc<QueryAdmission>>,
     admission_branch_id: Option<Arc<str>>,
+    commit_durability: Option<Arc<dyn CommitDurabilityHook>>,
     inline_exec: bool,
 ) -> std::io::Result<()> {
     let Client {
@@ -4272,6 +4515,7 @@ async fn handle_connection(
             channels: HashSet::new(),
             subscription: None,
         },
+        commit_durability,
         prepared: HashMap::new(),
         last_stmt: None,
         portals: HashMap::new(),
@@ -4626,7 +4870,7 @@ impl Connection {
         } else {
             None
         };
-        let res = commit(&mut self.session, &mut permit).await;
+        let res = commit(&mut self.session, &mut permit, durability_wait!(self)).await;
         drop(permit);
         if !self.session.in_implicit_transaction() {
             let committed = matches!(res, Ok("COMMIT"));
@@ -4866,7 +5110,9 @@ impl Connection {
                 drop(inline);
                 if triggered { None } else { plan }
             }
-            && let Some(n) = plan.run(&mut self.session, None, &mut permit).await?
+            && let Some(n) = plan
+                .run(&mut self.session, None, &mut permit, durability_wait!(self))
+                .await?
         {
             return Ok(format!("UPDATE {n}").into());
         }
@@ -4943,14 +5189,20 @@ impl Connection {
                 let out = match stmt {
                     stmt if self.session.can_stream(stmt) => {
                         let stmt_owned = stmt.clone();
-                        run_offloaded_async_wal(&mut self.session, &mut permit, prio, move |s| {
-                            s.execute_in_parts(&stmt_owned, &[], Vec::new(), |_| Ok(()))
-                        })
+                        run_offloaded_async_wal(
+                            &mut self.session,
+                            &mut permit,
+                            durability_wait!(self),
+                            prio,
+                            move |s| s.execute_in_parts(&stmt_owned, &[], Vec::new(), |_| Ok(())),
+                        )
                         .await?
                         .0
                     }
                     Statement::Commit => (
-                        QueryResult::empty(commit(&mut self.session, &mut permit).await?),
+                        QueryResult::empty(
+                            commit(&mut self.session, &mut permit, durability_wait!(self)).await?,
+                        ),
                         None,
                     ),
                     Statement::Begin { .. }
@@ -4974,6 +5226,7 @@ impl Connection {
                             let (qr, _) = run_offloaded_async_wal(
                                 &mut self.session,
                                 &mut permit,
+                                durability_wait!(self),
                                 OffloadPriority::Normal,
                                 move |s| s.execute_typed(&stmt_owned, &[], Vec::new()),
                             )
@@ -5001,6 +5254,7 @@ impl Connection {
                             let (qr, _) = run_offloaded_async_wal(
                                 &mut self.session,
                                 &mut permit,
+                                durability_wait!(self),
                                 OffloadPriority::Normal,
                                 move |s| s.execute_typed(&stmt_owned, &[], Vec::new()),
                             )
@@ -5029,6 +5283,7 @@ impl Connection {
                             let (qr, _) = run_offloaded_async_wal(
                                 &mut self.session,
                                 &mut permit,
+                                durability_wait!(self),
                                 OffloadPriority::Normal,
                                 move |s| s.execute_typed(&stmt_owned, &[], Vec::new()),
                             )
@@ -5041,6 +5296,7 @@ impl Connection {
                         let (qr, _) = run_offloaded_async_wal(
                             &mut self.session,
                             &mut permit,
+                            durability_wait!(self),
                             prio,
                             move |s| s.execute_typed(&stmt_owned, &[], Vec::new()),
                         )
@@ -5631,8 +5887,19 @@ impl Connection {
                 .all(|&f| check_format(f).is_ok())
         {
             let pre_mark = self.session.inline_mark();
+            let fast_durability = if fast_select {
+                None
+            } else {
+                durability_wait!(self)
+            };
             match plan
-                .run(&mut self.session, portal, &mut self.link.out, &mut permit)
+                .run(
+                    &mut self.session,
+                    portal,
+                    &mut self.link.out,
+                    &mut permit,
+                    fast_durability,
+                )
                 .await?
             {
                 FastRunOutcome::Done(done) => {
@@ -5803,6 +6070,7 @@ impl Connection {
                     run_offloaded_async_wal(
                         &mut self.session,
                         &mut permit,
+                        durability_wait!(self),
                         OffloadPriority::Normal,
                         move |s| {
                             run_encodable_write(s, &ps_owned, &params, &formats_owned, &told_owned)
@@ -5813,8 +6081,12 @@ impl Connection {
                     let ps_owned = Arc::clone(ps);
                     let params = portal.params().into_owned();
                     let told_owned = told.to_vec();
-                    let ((qr, r), demoted) =
-                        run_offloaded_async_wal(&mut self.session, &mut permit, prio, move |s| {
+                    let ((qr, r), demoted) = run_offloaded_async_wal(
+                        &mut self.session,
+                        &mut permit,
+                        durability_wait!(self),
+                        prio,
+                        move |s| {
                             let check = |s: &Session| match told_owned.as_slice() {
                                 [] => Ok(()),
                                 t => ps_owned.check_columns(s, t),
@@ -5826,14 +6098,18 @@ impl Connection {
                                 &ps_owned.check_cache,
                                 check,
                             )
-                        })
-                        .await?;
+                        },
+                    )
+                    .await?;
                     rest = r;
                     (qr, demoted)
                 } else if told.is_empty() {
                     match &ps.stmt {
                         Statement::Commit => (
-                            QueryResult::empty(commit(&mut self.session, &mut permit).await?),
+                            QueryResult::empty(
+                                commit(&mut self.session, &mut permit, durability_wait!(self))
+                                    .await?,
+                            ),
                             false,
                         ),
                         Statement::Begin { .. }
@@ -5864,6 +6140,7 @@ impl Connection {
                                 run_offloaded_async_wal(
                                     &mut self.session,
                                     &mut permit,
+                                    durability_wait!(self),
                                     OffloadPriority::Normal,
                                     move |s| {
                                         s.execute_typed_cached(
@@ -5904,6 +6181,7 @@ impl Connection {
                                 run_offloaded_async_wal(
                                     &mut self.session,
                                     &mut permit,
+                                    durability_wait!(self),
                                     OffloadPriority::Normal,
                                     move |s| {
                                         s.execute_typed_cached(
@@ -5945,6 +6223,7 @@ impl Connection {
                                 run_offloaded_async_wal(
                                     &mut self.session,
                                     &mut permit,
+                                    durability_wait!(self),
                                     OffloadPriority::Normal,
                                     move |s| {
                                         s.execute_typed_cached(
@@ -5964,6 +6243,7 @@ impl Connection {
                             run_offloaded_async_wal(
                                 &mut self.session,
                                 &mut permit,
+                                durability_wait!(self),
                                 prio,
                                 move |s| {
                                     s.execute_typed_cached(
@@ -5981,16 +6261,22 @@ impl Connection {
                     let ps_owned = Arc::clone(ps);
                     let params = portal.params().into_owned();
                     let told_owned = told.to_vec();
-                    run_offloaded_async_wal(&mut self.session, &mut permit, prio, move |s| {
-                        let check = |s: &Session| ps_owned.check_columns(s, &told_owned);
-                        s.execute_checked_cached(
-                            &ps_owned.stmt,
-                            &params,
-                            &ps_owned.param_types,
-                            &ps_owned.check_cache,
-                            check,
-                        )
-                    })
+                    run_offloaded_async_wal(
+                        &mut self.session,
+                        &mut permit,
+                        durability_wait!(self),
+                        prio,
+                        move |s| {
+                            let check = |s: &Session| ps_owned.check_columns(s, &told_owned);
+                            s.execute_checked_cached(
+                                &ps_owned.stmt,
+                                &params,
+                                &ps_owned.param_types,
+                                &ps_owned.check_cache,
+                                check,
+                            )
+                        },
+                    )
                     .await?
                 };
                 handoff.disarm();
@@ -6613,6 +6899,7 @@ mod tests {
                 channels: HashSet::new(),
                 subscription: None,
             },
+            commit_durability: None,
             prepared: HashMap::new(),
             last_stmt: None,
             portals: HashMap::new(),
@@ -6846,6 +7133,7 @@ mod tests {
                 channels: HashSet::new(),
                 subscription: None,
             },
+            commit_durability: None,
             prepared: HashMap::new(),
             last_stmt: None,
             portals: HashMap::new(),
@@ -7089,7 +7377,7 @@ mod tests {
             !dev_slot.commit_may_block(),
             "small preview COMMIT below dirty limit must stay inline"
         );
-        let (tag, offloaded) = commit_inner(&mut dev_slot, &mut None).await.unwrap();
+        let (tag, offloaded) = commit_inner(&mut dev_slot, &mut None, None).await.unwrap();
         assert_eq!(tag, "COMMIT");
         assert!(
             !offloaded,
@@ -7133,7 +7421,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             io_release.set_hold(false);
         });
-        let (tag, offloaded) = commit_inner(&mut dev_slot, &mut None).await.unwrap();
+        let (tag, offloaded) = commit_inner(&mut dev_slot, &mut None, None).await.unwrap();
         releaser.await.unwrap();
         assert_eq!(tag, "COMMIT");
         assert!(

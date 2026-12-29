@@ -39,12 +39,15 @@ use crate::memory::{
     self, GlobalMemoryBudget, MemoryReservation, QueryMemoryBudget, estimate_group_key_bytes,
     estimate_row_bytes, estimate_value_bytes,
 };
+#[cfg(test)]
+use crate::multimodal::record_hnsw_batch_spill;
 use crate::multimodal::{
-    HnswBuilder, HnswSearch, VectorMetric, add_fts_changes_from, fts_bm25_search, fts_delete_doc,
-    fts_docs_of_totals, fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes,
-    gin_entry_row_key, gin_index_prefix, gin_insert_doc, gin_insert_lexemes, gin_search_contains,
-    gin_search_trigrams, gin_search_tsquery, hnsw_delete, hnsw_force_row_by_row, hnsw_index_prefix,
-    hnsw_insert, hnsw_search_width, trigram_keys,
+    HnswBatch, HnswBuilder, HnswSearch, VectorMetric, add_fts_changes_from, fts_bm25_search,
+    fts_delete_doc, fts_docs_of_totals, fts_index_prefix, fts_insert_doc, gin_delete_doc,
+    gin_delete_lexemes, gin_entry_row_key, gin_index_prefix, gin_insert_doc, gin_insert_lexemes,
+    gin_search_contains, gin_search_trigrams, gin_search_tsquery, hnsw_delete,
+    hnsw_force_graph_insert, hnsw_force_row_by_row, hnsw_index_prefix, hnsw_insert,
+    hnsw_search_width, trigram_keys,
 };
 use crate::numeric::PgNumeric;
 use crate::old_keys::{
@@ -2766,6 +2769,94 @@ impl Session {
         Ok(found)
     }
 
+    /// Look up `tbl` on current branch HEAD (plus uncommitted DDL in the active transaction)
+    /// to enforce today's RLS flags and policies during time-travel reads.
+    ///
+    /// Matches by `(schema, name)` first; if missing or the table id changed (renamed, moved
+    /// schema, or dropped and recreated), searches by `tbl.id` first so `RENAME`/`SET SCHEMA`
+    /// cannot bypass RLS, falling back to the same-name match if dropped and recreated.
+    fn find_head_table_for_rls(
+        &self,
+        head_view: &dyn KvView,
+        tbl: &TableSchema,
+    ) -> SqlResult<Option<TableSchema>> {
+        let name_key =
+            self.scope_physical_key(&table_catalog_key_in_schema(&tbl.schema, &tbl.name));
+        let by_name = match self.tx.as_ref().map(|tx| tx.overlay.lookup(&name_key)) {
+            Some(OverlayLookup::Put(raw)) => Some(crate::catalog::read_table(raw)?),
+            Some(OverlayLookup::Deleted) => None,
+            Some(OverlayLookup::Unchanged) | None => {
+                load_table_in_schema(head_view, &tbl.schema, &tbl.name)?
+            }
+        };
+        if by_name.as_ref().is_some_and(|h| h.id == tbl.id) {
+            return Ok(by_name);
+        }
+        if let Some(tx) = &self.tx
+            && !tx.overlay.is_empty()
+        {
+            let start = self.scope_physical_key(PREFIX_CAT_TABLE);
+            let end = next_prefix(&start);
+            for (_, raw) in tx.overlay.pending_puts_in(&start, end.as_deref()) {
+                let head = crate::catalog::read_table(raw)?;
+                if head.id == tbl.id {
+                    return Ok(Some(head));
+                }
+            }
+        }
+        for head in list_tables(head_view)? {
+            if head.id == tbl.id {
+                let key =
+                    self.scope_physical_key(&table_catalog_key_in_schema(&head.schema, &head.name));
+                let deleted = self
+                    .tx
+                    .as_ref()
+                    .is_some_and(|tx| matches!(tx.overlay.lookup(&key), OverlayLookup::Deleted));
+                if !deleted {
+                    return Ok(Some(head));
+                }
+            }
+        }
+        Ok(by_name)
+    }
+
+    /// Apply current branch HEAD's RLS flags and policies to a historical table schema so
+    /// time-travel reads (`kvist.as_of_commit` or inline `AS OF`) cannot bypass RLS enabled,
+    /// forced, or tightened after the historical snapshot.
+    pub(super) fn with_head_rls(&self, tbl: Arc<TableSchema>) -> SqlResult<Arc<TableSchema>> {
+        let head_snap = self.store.read_branch(&self.branch)?;
+        let head_view = DbScopedView {
+            inner: &head_snap,
+            prefix: &self.db_prefix,
+        };
+        if let Some(mut head_tbl) = self.find_head_table_for_rls(&head_view, &tbl)?
+            && head_tbl.row_security_enabled
+        {
+            if !head_tbl.name.eq_ignore_ascii_case(&tbl.name)
+                || !head_tbl.schema.eq_ignore_ascii_case(&tbl.schema)
+            {
+                let mut policies = std::mem::take(&mut head_tbl.policies);
+                for p in &mut policies {
+                    if let Some(u) = &p.using_expr {
+                        p.using_expr =
+                            Some(rls::qualify_policy_expr(self, u, &head_tbl, &tbl.name));
+                    }
+                    if let Some(wc) = &p.with_check_expr {
+                        p.with_check_expr =
+                            Some(rls::qualify_policy_expr(self, wc, &head_tbl, &tbl.name));
+                    }
+                }
+                head_tbl.policies = policies;
+            }
+            let mut merged = (*tbl).clone();
+            merged.row_security_enabled = head_tbl.row_security_enabled;
+            merged.row_security_forced = head_tbl.row_security_forced;
+            merged.policies = head_tbl.policies;
+            return Ok(Arc::new(merged));
+        }
+        Ok(tbl)
+    }
+
     /// Does a catalog version describe the schemas that the session sees? If not, they must not be
     /// cached: they are historical, or this transaction has changed them.
     fn has_catalog_version(&self) -> bool {
@@ -2787,7 +2878,11 @@ impl Session {
             Ok(resolve_table_in_search_path(v, schema, name, &path)?.map(Arc::new))
         };
         if !self.has_catalog_version() {
-            return self.with_view(load);
+            let found = self.with_view(load)?;
+            return match found {
+                Some(tbl) if self.is_as_of_pinned() => Ok(Some(self.with_head_rls(tbl)?)),
+                other => Ok(other),
+            };
         }
         let key = table_cache_key(schema, name);
         kvist_store::maybe_inject_inline_offload()?;
@@ -5919,6 +6014,16 @@ impl Session {
         writes.touched = update.is_some().then(HashSet::new);
         let upsert = (ins.on_conflict.is_some()).then_some(Upsert { arbiter, update });
         let upsert = upsert.as_ref();
+        let upsert_reads = upsert.and_then(|u| u.update.as_ref()).is_some_and(|u| {
+            u.assignments
+                .iter()
+                .map(|(_, e)| e)
+                .chain(&u.condition)
+                .any(|e| functions::has_user_call(e) || has_real_subquery(e))
+        });
+        if !upsert_reads && !triggers.as_ref().is_some_and(|t| t.fires_by_row(&events)) {
+            writes.enable_hnsw_batch(self, input_rows.len())?;
+        }
 
         if let Some(triggers) = &triggers {
             self.insert_firing(&mut writes, triggers, &events, upsert, input_rows, ctes)?;
@@ -6741,6 +6846,9 @@ impl Session {
         let branch = self.branch.clone();
         let mut writes = Writes::new((&schema, &rules), params, &branch, "UPDATE");
         writes.returned = (!upd.returning.is_empty()).then(Vec::new);
+        if !triggers.as_ref().is_some_and(|t| t.fires_by_row(&events)) {
+            writes.enable_hnsw_batch(self, rows.len())?;
+        }
         if let Some(triggers) = &triggers {
             let rows = (rows.into_iter().zip(new_rows))
                 .map(|((key, values), new)| (key, values, Some(new)))
@@ -6836,6 +6944,9 @@ impl Session {
         let mut writes = Writes::new((&schema, &rules), params, &branch, "DELETE FROM");
         writes.returned = (!del.returning.is_empty()).then(Vec::new);
         let rows = std::mem::take(&mut targets.rows);
+        if !triggers.as_ref().is_some_and(|t| t.fires_by_row(&events)) {
+            writes.enable_hnsw_batch(self, rows.len())?;
+        }
         // Delete all matching rows first, then follow foreign keys: rows of this table may
         // reference each other.
         if let Some(triggers) = &triggers {
@@ -10986,24 +11097,9 @@ impl Session {
                     return Ok((names, types, vec![self.sequence_row(&seq)?]));
                 };
                 if as_of.is_some() || self.is_as_of_pinned() {
-                    // Prevent time-travel queries from bypassing RLS enabled or tightened after
-                    // the historical snapshot: apply current branch HEAD's RLS flags and policies.
-                    let head_snap = self.store.read_branch(&self.branch)?;
-                    let head_view = DbScopedView {
-                        inner: &head_snap,
-                        prefix: &self.db_prefix,
-                    };
-                    if let Some(head_tbl) =
-                        load_table_in_schema(&head_view, &tbl.schema, &tbl.name)?
-                        && head_tbl.row_security_enabled
-                        && self.rls_enforced(&head_tbl)?
-                    {
-                        let mut merged = (*tbl).clone();
-                        merged.row_security_enabled = head_tbl.row_security_enabled;
-                        merged.row_security_forced = head_tbl.row_security_forced;
-                        merged.policies = head_tbl.policies;
-                        tbl = Arc::new(merged);
-                    }
+                    // Prevent time-travel queries from bypassing RLS enabled, forced, or tightened
+                    // after the historical snapshot: apply current branch HEAD's RLS policies.
+                    tbl = self.with_head_rls(tbl)?;
                 }
                 let alias = alias.as_deref();
                 self.scan_table(
@@ -14786,11 +14882,15 @@ impl Session {
             Statement::Query(q) => {
                 let changed = self.with_in_place(q, params, &CteMap::new())?;
                 let q = changed.as_ref().unwrap_or(q);
-                let tables: HashMap<String, TableSchema> = self
-                    .with_view(|v| list_tables(v))?
-                    .into_iter()
-                    .map(|t| (t.name.to_ascii_lowercase(), t))
-                    .collect();
+                let mut tables: HashMap<String, TableSchema> = HashMap::new();
+                for t in self.with_view(|v| list_tables(v))? {
+                    let t = if self.is_as_of_pinned() {
+                        (*self.with_head_rls(Arc::new(t))?).clone()
+                    } else {
+                        t
+                    };
+                    tables.insert(t.name.to_ascii_lowercase(), t);
+                }
                 let has_known = Cell::new(false);
                 let tables = ExplainTables {
                     find: &|name| tables.get(&name.to_ascii_lowercase()).cloned(),
@@ -16688,6 +16788,7 @@ fn replace_row(
     (old_rk, old_row): (&[u8], &[Value]),
     new_row: &[Value],
     pending: Option<&mut Vec<DeferredUniqueCheck>>,
+    mut hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<Vec<u8>> {
     let new_rk = primary_key_of(schema, new_row).unwrap_or_else(|| old_rk.to_vec());
     let skip_indexes: Vec<bool> = if new_rk == old_rk && !schema.indexes.is_empty() {
@@ -16710,6 +16811,7 @@ fn replace_row(
             (old_rk, old_row),
             &mut effects.old_keys,
             &skip_indexes,
+            hnsw.as_deref_mut(),
         )?;
         step.delete(old_rk);
         ov.apply_batch(&step);
@@ -16726,6 +16828,7 @@ fn replace_row(
         &new_rk,
         new_row,
         &skip_indexes,
+        hnsw,
     )?;
     ov.apply_batch(&step);
     copy_ops(&step, total_wb);
@@ -16806,10 +16909,12 @@ fn insert_all_indexes(
     schema: &TableSchema,
     row_key: &[u8],
     row: &[Value],
+    hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<()> {
-    insert_indexes_except(session, view, wb, schema, row_key, row, &[])
+    insert_indexes_except(session, view, wb, schema, row_key, row, &[], hnsw)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_indexes_except(
     session: &Session,
     view: &dyn KvView,
@@ -16818,16 +16923,27 @@ fn insert_indexes_except(
     row_key: &[u8],
     row: &[Value],
     skip: &[bool],
+    mut hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<()> {
     for (i, idx) in schema.indexes.iter().enumerate() {
         if skip.get(i).copied().unwrap_or(false) {
             continue;
         }
-        insert_single_index_entry(session, view, wb, schema, idx, row_key, row)?;
+        insert_single_index_entry(
+            session,
+            view,
+            wb,
+            schema,
+            idx,
+            row_key,
+            row,
+            hnsw.as_deref_mut(),
+        )?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_single_index_entry(
     session: &Session,
     view: &dyn KvView,
@@ -16836,6 +16952,7 @@ fn insert_single_index_entry(
     idx: &IndexSchema,
     row_key: &[u8],
     row: &[Value],
+    hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<()> {
     if !index_matches_where(session, schema, idx, row)? {
         return Ok(());
@@ -16877,15 +16994,28 @@ fn insert_single_index_entry(
             if let Some(&cidx) = idx.columns.first()
                 && let Value::Vector(vec) = &row[cidx]
             {
-                hnsw_insert(
-                    view,
-                    wb,
-                    (table_id, idx.id),
-                    idx.metric,
-                    row_key,
-                    vec,
-                    &session.interrupt,
-                )?;
+                if let Some(hnsw) = hnsw
+                    && hnsw.accepts_insert((table_id, idx.id), vec.len())
+                {
+                    hnsw.insert(
+                        view,
+                        (table_id, idx.id),
+                        idx.metric,
+                        row_key,
+                        vec,
+                        &session.interrupt,
+                    )?;
+                } else {
+                    hnsw_insert(
+                        view,
+                        wb,
+                        (table_id, idx.id),
+                        idx.metric,
+                        row_key,
+                        vec,
+                        &session.interrupt,
+                    )?;
+                }
             }
         }
         IndexMethod::Gist => {}
@@ -16930,6 +17060,7 @@ fn is_fatal_delete_error(session: &Session, e: &SqlError) -> bool {
 /// Remove every entry of `row_key` from `idx` by scanning it, for when a user function changed
 /// (`CREATE OR REPLACE`) or broke (`DROP FUNCTION` of a callee) after the row was indexed.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn delete_row_from_index(
     session: &Session,
     view: &dyn KvView,
@@ -16937,6 +17068,7 @@ fn delete_row_from_index(
     schema: &TableSchema,
     idx: &IndexSchema,
     row_key: &[u8],
+    hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<()> {
     match idx.method {
         IndexMethod::BTree => {
@@ -16958,7 +17090,13 @@ fn delete_row_from_index(
             }
         }
         IndexMethod::Hnsw => {
-            hnsw_delete(view, wb, schema.id, idx.id, row_key, &session.interrupt)?;
+            if let Some(hnsw) = hnsw
+                && !hnsw.is_bypassed((schema.id, idx.id))
+            {
+                hnsw.delete(view, schema.id, idx.id, row_key, &session.interrupt)?;
+            } else {
+                hnsw_delete(view, wb, schema.id, idx.id, row_key, &session.interrupt)?;
+            }
         }
         IndexMethod::Bm25 | IndexMethod::Gist => {}
     }
@@ -17003,10 +17141,21 @@ fn delete_all_indexes(
     schema: &TableSchema,
     (row_key, old_row): (&[u8], &[Value]),
     odd: &mut OddKeys,
+    hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<()> {
-    delete_indexes_except(session, view, wb, schema, (row_key, old_row), odd, &[])
+    delete_indexes_except(
+        session,
+        view,
+        wb,
+        schema,
+        (row_key, old_row),
+        odd,
+        &[],
+        hnsw,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn delete_indexes_except(
     session: &Session,
     view: &dyn KvView,
@@ -17015,6 +17164,7 @@ fn delete_indexes_except(
     (row_key, old_row): (&[u8], &[Value]),
     odd: &mut OddKeys,
     skip: &[bool],
+    mut hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<()> {
     let is_number = |c: &usize| schema.columns[*c].data_type == DataType::Numeric;
     // Most tables have no such keys, and then there is no need to read the row again.
@@ -17034,12 +17184,28 @@ fn delete_indexes_except(
                     .as_ref()
                     .is_some_and(functions::has_user_call)
                 {
-                    delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                    delete_row_from_index(
+                        session,
+                        view,
+                        wb,
+                        schema,
+                        idx,
+                        row_key,
+                        hnsw.as_deref_mut(),
+                    )?;
                 }
                 continue;
             }
             Err(e) if has_udf && !is_fatal_delete_error(session, &e) => {
-                delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                delete_row_from_index(
+                    session,
+                    view,
+                    wb,
+                    schema,
+                    idx,
+                    row_key,
+                    hnsw.as_deref_mut(),
+                )?;
                 continue;
             }
             Err(e) => return Err(e),
@@ -17054,18 +17220,42 @@ fn delete_indexes_except(
                         has_old_numbers = odd.has_other_type(view, &ik, values)?;
                     }
                     if has_udf && view.kv_get(&ik)?.is_none() {
-                        delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                        delete_row_from_index(
+                            session,
+                            view,
+                            wb,
+                            schema,
+                            idx,
+                            row_key,
+                            hnsw.as_deref_mut(),
+                        )?;
                     } else {
                         wb.delete(ik);
                     }
                 }
                 Err(e) if has_udf && !is_fatal_delete_error(session, &e) => {
-                    delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                    delete_row_from_index(
+                        session,
+                        view,
+                        wb,
+                        schema,
+                        idx,
+                        row_key,
+                        hnsw.as_deref_mut(),
+                    )?;
                 }
                 Err(e) => return Err(e),
             },
             IndexMethod::Gin if has_udf => {
-                delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                delete_row_from_index(
+                    session,
+                    view,
+                    wb,
+                    schema,
+                    idx,
+                    row_key,
+                    hnsw.as_deref_mut(),
+                )?;
             }
             IndexMethod::Gin => {
                 for key in row_trigram_keys(session, schema, idx, row_key, old_row)? {
@@ -17094,7 +17284,13 @@ fn delete_indexes_except(
                 }
             }
             IndexMethod::Hnsw => {
-                hnsw_delete(view, wb, schema.id, idx.id, row_key, &session.interrupt)?;
+                if let Some(hnsw) = hnsw.as_deref_mut()
+                    && !hnsw.is_bypassed((schema.id, idx.id))
+                {
+                    hnsw.delete(view, schema.id, idx.id, row_key, &session.interrupt)?;
+                } else {
+                    hnsw_delete(view, wb, schema.id, idx.id, row_key, &session.interrupt)?;
+                }
             }
             IndexMethod::Gist => {}
         }
@@ -17116,6 +17312,23 @@ pub(crate) fn copy_ops(src: &WriteBatch, dst: &mut WriteBatch) {
             }
             KvOp::DeleteRange { start, end } => {
                 dst.delete_range(start.clone(), end.clone());
+            }
+        }
+    }
+}
+
+pub(crate) fn move_ops(src: WriteBatch, dst: &mut WriteBatch) {
+    dst.reserve(src.len());
+    for op in src.into_ops() {
+        match op {
+            KvOp::Put { key, value } => {
+                dst.put(key, value);
+            }
+            KvOp::Delete { key } => {
+                dst.delete(key);
+            }
+            KvOp::DeleteRange { start, end } => {
+                dst.delete_range(start, end);
             }
         }
     }

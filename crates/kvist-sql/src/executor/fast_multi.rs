@@ -1,13 +1,16 @@
 //! Compiled fast-path execution for short single-table reads that bypass full SQL planning:
 //! - Full-key equality on a plain, non-partial, non-deferrable B-Tree index (unique or non-unique
 //!   with `LIMIT`), with optional `ORDER BY` satisfied by the index and `LIMIT`/`OFFSET`.
+//! - Leading-key equality on a plain B-Tree index with `ORDER BY` on the exact following index
+//!   columns (all ascending or all descending, matching index `NULLS` order) and `LIMIT`/`OFFSET`,
+//!   reversing `DESC` tie groups to match the general executor's ascending row-key tie order.
 //! - Single-column primary-key `IN (list)` and `= ANY($1)` / `= ANY(ARRAY[...])` lookups with
 //!   deduplicated keys in exact ascending (or `ORDER BY pk DESC` descending) row-key order.
 //!
 //! Every row is decoded through [`RowDecoder`], every index entry is re-checked against the live
 //! row's indexed columns (to ignore stale or deleted index entries), and any unusual session
-//! state, type coercion, NULL/negative limit, or >128-row bound falls back cleanly (`Ok(None)`)
-//! to the general SQL executor.
+//! state, type coercion, NULL/negative limit, >128-row bound, or oversized tie group falls back
+//! cleanly (`Ok(None)`) to the general SQL executor.
 
 use kvist_store::next_prefix;
 
@@ -21,17 +24,153 @@ use crate::catalog::{
     encode_row_key_i64_stack, index_entry_row_key, row_prefix,
 };
 use crate::error::{SqlError, SqlResult};
-use crate::types::{DataType, Value, encode_sort_key};
+use crate::types::{DataType, Value, encode_sort_key, sort_key_value_len};
 
 /// Maximum expected output/key count handled on the fast path (`offset + limit` or deduped keys).
 const MAX_FAST_ROWS: usize = 128;
 /// Maximum raw index entries scanned before bailing out to the general executor (guards against
 /// heavy stale-entry accumulation).
 const MAX_INDEX_SCAN_ENTRIES: usize = 256;
+/// Maximum entries buffered in a single `DESC` tie group before bailing out to the general
+/// executor.
+const MAX_TIE_GROUP: usize = 128;
 /// Maximum syntactic items accepted in `IN (...)` or `ARRAY[...]` lists.
 const MAX_IN_LIST_ITEMS: usize = 256;
 /// Inline stack buffer width for decoded/projected `Value` slices.
 const STACK_COLS: usize = 16;
+
+/// Stack-backed byte slot that avoids heap allocation for keys up to 64 bytes.
+struct SmallBytes {
+    stack: [u8; 64],
+    stack_len: usize,
+    heap: Vec<u8>,
+}
+
+impl SmallBytes {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            stack: [0u8; 64],
+            stack_len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.stack_len = 0;
+        self.heap.clear();
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.stack_len == 0 && self.heap.is_empty()
+    }
+
+    #[inline]
+    fn set(&mut self, bytes: &[u8]) {
+        if bytes.len() <= self.stack.len() {
+            self.heap.clear();
+            self.stack[..bytes.len()].copy_from_slice(bytes);
+            self.stack_len = bytes.len();
+        } else {
+            self.stack_len = 0;
+            self.heap.clear();
+            self.heap.extend_from_slice(bytes);
+        }
+    }
+
+    #[inline]
+    fn set_prefixed(&mut self, prefix: &[u8], suffix: &[u8]) {
+        let total = prefix.len() + suffix.len();
+        if total <= self.stack.len() {
+            self.heap.clear();
+            self.stack[..prefix.len()].copy_from_slice(prefix);
+            self.stack[prefix.len()..total].copy_from_slice(suffix);
+            self.stack_len = total;
+        } else {
+            self.stack_len = 0;
+            self.heap.clear();
+            self.heap.extend_from_slice(prefix);
+            self.heap.extend_from_slice(suffix);
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        if self.stack_len > 0 {
+            &self.stack[..self.stack_len]
+        } else {
+            &self.heap
+        }
+    }
+}
+
+#[inline]
+fn split_order_and_row_key(
+    entry_key: &[u8],
+    order_offset: usize,
+    order_col_count: usize,
+) -> SqlResult<(&[u8], &[u8])> {
+    let mut pos = order_offset;
+    for _ in 0..order_col_count {
+        let rest = entry_key
+            .get(pos..)
+            .ok_or_else(|| SqlError::internal("corrupt index entry"))?;
+        let len =
+            sort_key_value_len(rest).ok_or_else(|| SqlError::internal("corrupt index entry"))?;
+        pos += len;
+    }
+    if pos >= entry_key.len() {
+        return Err(SqlError::internal("corrupt index entry"));
+    }
+    Ok((&entry_key[order_offset..pos], &entry_key[pos..]))
+}
+
+#[inline]
+fn live_order_matches(
+    row: &[Value],
+    order_cols: &[usize],
+    expected_bytes: &[u8],
+    scratch: &mut Vec<u8>,
+) -> bool {
+    if let &[ci] = order_cols {
+        match &row[ci] {
+            Value::Null => return expected_bytes == [0xFF],
+            Value::Bool(b) => return expected_bytes == [0x01, u8::from(*b)],
+            Value::Int64(i) => {
+                let mut buf = [0u8; 9];
+                buf[0] = 0x02;
+                buf[1..9].copy_from_slice(&((*i as u64) ^ (1u64 << 63)).to_be_bytes());
+                return expected_bytes == buf;
+            }
+            Value::Timestamp(us) | Value::LocalTimestamp(us) => {
+                let mut buf = [0u8; 9];
+                buf[0] = 0x08;
+                buf[1..9].copy_from_slice(&((*us as u64) ^ (1u64 << 63)).to_be_bytes());
+                return expected_bytes == buf;
+            }
+            Value::Date(d) => {
+                let mut buf = [0u8; 5];
+                buf[0] = 0x07;
+                buf[1..5].copy_from_slice(&((*d as u32) ^ (1u32 << 31)).to_be_bytes());
+                return expected_bytes == buf;
+            }
+            Value::Uuid(u) => {
+                let mut buf = [0u8; 17];
+                buf[0] = 0x06;
+                buf[1..17].copy_from_slice(u.as_bytes());
+                return expected_bytes == buf;
+            }
+            _ => {}
+        }
+    }
+    scratch.clear();
+    for &ci in order_cols {
+        encode_sort_key(std::slice::from_ref(&row[ci]), scratch);
+    }
+    scratch.as_slice() == expected_bytes
+}
 
 #[allow(clippy::large_enum_variant)]
 enum ValueBuf {
@@ -528,6 +667,17 @@ enum MultiShape {
         key_args: Vec<FastKeyArg>,
         desc: bool,
     },
+    IndexOrder {
+        index_id: u32,
+        eq_cols: Vec<usize>,
+        order_cols: Vec<usize>,
+        key_args: Vec<FastKeyArg>,
+        desc: bool,
+        /// True when scanning in `DESC` order and multiple live rows may share identical
+        /// `(eq_cols, order_cols)`, requiring each tie group to be reversed to ascending
+        /// `row_key` order.
+        reverse_ties: bool,
+    },
     PkInSelect {
         pk_type: FastKeyType,
         source: PkInSource,
@@ -833,6 +983,101 @@ fn is_plain_btree_index(idx: &IndexSchema) -> bool {
         && !idx.columns.is_empty()
 }
 
+/// Column types with exact bijection sort-key ordering (no float `-0.0`/`NaN`, no numeric odd
+/// keys, no enum/bpchar). `DataType::Timestamp` (without time zone) is also exact for `ORDER BY`.
+fn is_exact_order_column(col: &ColumnDef) -> bool {
+    FastKeyType::of(col).is_some() || col.data_type == DataType::Timestamp
+}
+
+/// Verify that `order_by` matches `order_cols` (the exact trailing index columns after `eq_cols`)
+/// in all-ASC or all-DESC direction with matching `NULLS` order.
+/// Returns `Some((desc, reverse_ties))` if supported.
+fn check_index_prefix_order_by(
+    order_by: &[OrderByExpr],
+    schema: &TableSchema,
+    qual: &str,
+    eq_cols: &[usize],
+    order_cols: &[usize],
+    idx_unique: bool,
+    explicit_aliases: &[&str],
+) -> Option<(bool, bool)> {
+    if order_by.is_empty() || order_cols.is_empty() {
+        return None;
+    }
+    if !order_cols
+        .iter()
+        .all(|&c| !eq_cols.contains(&c) && is_exact_order_column(&schema.columns[c]))
+    {
+        return None;
+    }
+    let mut rem: Vec<(usize, bool, Option<bool>)> = Vec::with_capacity(order_by.len());
+    for item in order_by {
+        let ci = order_col_ref(&item.expr, schema, qual, explicit_aliases)?;
+        if eq_cols.contains(&ci) {
+            continue;
+        }
+        rem.push((ci, item.asc, item.nulls_first));
+    }
+    if rem.len() < order_cols.len() {
+        return None;
+    }
+    let first_asc = rem[0].1;
+    if !rem.iter().all(|&(_, asc, _)| asc == first_asc) {
+        return None;
+    }
+    let desc = !first_asc;
+
+    // `Value::Null` encodes as 0xFF -> index gives ASC NULLS LAST and DESC NULLS FIRST.
+    for (&(ci, asc, nulls_first), &expected) in rem.iter().zip(order_cols) {
+        if ci != expected {
+            return None;
+        }
+        let col = &schema.columns[ci];
+        let has_nulls = col.nullable && !schema.primary_key.contains(&ci);
+        if has_nulls && nulls_first.is_some_and(|first| first == asc) {
+            return None;
+        }
+    }
+
+    let tail = &rem[order_cols.len()..];
+    if tail.is_empty() {
+        let unique_no_ties = idx_unique
+            && order_cols
+                .iter()
+                .all(|&c| !schema.columns[c].nullable || schema.primary_key.contains(&c));
+        return Some((desc, desc && !unique_no_ties));
+    }
+
+    if !schema.has_pk_row_key() || schema.primary_key.is_empty() {
+        return None;
+    }
+    if !schema
+        .primary_key
+        .iter()
+        .all(|&c| !schema.columns[c].nullable && FastKeyType::of(&schema.columns[c]).is_some())
+    {
+        return None;
+    }
+    if !desc {
+        if tail.len() <= schema.primary_key.len()
+            && tail
+                .iter()
+                .zip(&schema.primary_key)
+                .all(|(&(c, _, _), &pk)| c == pk)
+        {
+            return Some((false, false));
+        }
+    } else if tail.len() == schema.primary_key.len()
+        && tail
+            .iter()
+            .zip(&schema.primary_key)
+            .all(|(&(c, _, _), &pk)| c == pk)
+    {
+        return Some((true, false));
+    }
+    None
+}
+
 fn compile_index_select(
     schema: &TableSchema,
     qual: &str,
@@ -867,23 +1112,79 @@ fn compile_index_select(
         eq_pairs.push((ci, val_expr));
     }
 
-    // Prefer a unique index when multiple plain B-Tree indexes cover the exact bound column set.
-    let mut best: Option<MultiShape> = None;
+    // Prefer a full-key match (unique first, then non-unique) over a leading-prefix + ORDER BY
+    // match, since full-key equality is at least as selective and avoids tie buffering.
+    let mut best_full: Option<MultiShape> = None;
+    let mut best_order: Option<(bool, usize, MultiShape)> = None;
     for idx in &schema.indexes {
-        if !is_plain_btree_index(idx) || idx.columns.len() != eq_pairs.len() {
+        if !is_plain_btree_index(idx) || idx.columns.len() < eq_pairs.len() {
             continue;
         }
-        if !idx.unique && !has_limit {
+        if idx.columns.len() == eq_pairs.len() {
+            if !idx.unique && !has_limit {
+                continue;
+            }
+            let Some(desc) =
+                check_index_order_by(order_by, schema, qual, &idx.columns, explicit_aliases)
+            else {
+                continue;
+            };
+            let mut key_args = Vec::with_capacity(idx.columns.len());
+            let mut ok = true;
+            for &col_idx in &idx.columns {
+                let Some(ty) = FastKeyType::of(&schema.columns[col_idx]) else {
+                    ok = false;
+                    break;
+                };
+                let Some(&(_, val_expr)) = eq_pairs.iter().find(|&&(c, _)| c == col_idx) else {
+                    ok = false;
+                    break;
+                };
+                let Some(arg) = FastKeyArg::of(val_expr, ty) else {
+                    ok = false;
+                    break;
+                };
+                key_args.push(arg);
+            }
+            if !ok {
+                continue;
+            }
+            let shape = MultiShape::IndexSelect {
+                index_id: idx.id,
+                unique: idx.unique,
+                idx_cols: idx.columns.clone(),
+                key_args,
+                desc,
+            };
+            if idx.unique {
+                return Some(shape);
+            }
+            if best_full.is_none() {
+                best_full = Some(shape);
+            }
             continue;
         }
-        let Some(desc) =
-            check_index_order_by(order_by, schema, qual, &idx.columns, explicit_aliases)
-        else {
+
+        // Leading-prefix equality + ORDER BY on the exact remaining index columns (LIMIT required).
+        if !has_limit || order_by.is_empty() {
+            continue;
+        }
+        let eq_cols = &idx.columns[..eq_pairs.len()];
+        let order_cols = &idx.columns[eq_pairs.len()..];
+        let Some((desc, reverse_ties)) = check_index_prefix_order_by(
+            order_by,
+            schema,
+            qual,
+            eq_cols,
+            order_cols,
+            idx.unique,
+            explicit_aliases,
+        ) else {
             continue;
         };
-        let mut key_args = Vec::with_capacity(idx.columns.len());
+        let mut key_args = Vec::with_capacity(eq_cols.len());
         let mut ok = true;
-        for &col_idx in &idx.columns {
+        for &col_idx in eq_cols {
             let Some(ty) = FastKeyType::of(&schema.columns[col_idx]) else {
                 ok = false;
                 break;
@@ -901,21 +1202,22 @@ fn compile_index_select(
         if !ok {
             continue;
         }
-        let shape = MultiShape::IndexSelect {
+        let shape = MultiShape::IndexOrder {
             index_id: idx.id,
-            unique: idx.unique,
-            idx_cols: idx.columns.clone(),
+            eq_cols: eq_cols.to_vec(),
+            order_cols: order_cols.to_vec(),
             key_args,
             desc,
+            reverse_ties,
         };
-        if idx.unique {
-            return Some(shape);
-        }
-        if best.is_none() {
-            best = Some(shape);
+        let replace = best_order
+            .as_ref()
+            .is_none_or(|(b_rev, b_len, _)| (reverse_ties, order_cols.len()) < (*b_rev, *b_len));
+        if replace {
+            best_order = Some((reverse_ties, order_cols.len(), shape));
         }
     }
-    best
+    best_full.or_else(|| best_order.map(|(_, _, s)| s))
 }
 
 fn encode_phys_row_key(db_prefix: &[u8], table_id: u32, val: &Value) -> Vec<u8> {
@@ -1193,8 +1495,17 @@ impl FastMultiPlan {
         };
 
         let mut needed: Vec<usize> = proj_cols.clone();
-        if let MultiShape::IndexSelect { idx_cols, .. } = &shape {
-            needed.extend_from_slice(idx_cols);
+        match &shape {
+            MultiShape::IndexSelect { idx_cols, .. } => needed.extend_from_slice(idx_cols),
+            MultiShape::IndexOrder {
+                eq_cols,
+                order_cols,
+                ..
+            } => {
+                needed.extend_from_slice(eq_cols);
+                needed.extend_from_slice(order_cols);
+            }
+            MultiShape::PkInSelect { .. } => {}
         }
         let decode_max_col = needed.iter().copied().max().map_or(0, |m| m + 1);
         let decode_mask = DecodeMask::new(needed, decode_max_col);
@@ -1276,6 +1587,26 @@ impl FastMultiPlan {
                 desc,
             } => self.run_index_select(
                 session, params, *index_id, *unique, idx_cols, key_args, *desc, limit, offset,
+                &mut emit,
+            ),
+            MultiShape::IndexOrder {
+                index_id,
+                eq_cols,
+                order_cols,
+                key_args,
+                desc,
+                reverse_ties,
+            } => self.run_index_order_select(
+                session,
+                params,
+                *index_id,
+                eq_cols,
+                order_cols,
+                key_args,
+                *desc,
+                *reverse_ties,
+                limit,
+                offset,
                 &mut emit,
             ),
             MultiShape::PkInSelect {
@@ -1470,6 +1801,284 @@ impl FastMultiPlan {
             Ok(()) => {}
             Err(Ok(store_err)) => return Err(store_err.into()),
             Err(Err(sql_err)) => return Err(sql_err),
+        }
+
+        if bailed {
+            return Ok(None);
+        }
+        session.on_own_branch(Ok(Some(emitted)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_index_order_select(
+        &self,
+        session: &mut Session,
+        params: FastParams<'_>,
+        index_id: u32,
+        eq_cols: &[usize],
+        order_cols: &[usize],
+        key_args: &[FastKeyArg],
+        desc: bool,
+        reverse_ties: bool,
+        limit: Option<u64>,
+        offset: u64,
+        emit: &mut impl FnMut(&[Value]) -> SqlResult<()>,
+    ) -> SqlResult<Option<u64>> {
+        let Some(eff_limit) = limit else {
+            return Ok(None);
+        };
+
+        let mut has_null = false;
+        let bound = if let [only] = key_args {
+            match only.eval_opt(params) {
+                None => return Ok(None),
+                Some(None) => {
+                    has_null = true;
+                    BoundValues::One([Value::Null])
+                }
+                Some(Some(val)) => BoundValues::One([val]),
+            }
+        } else {
+            let mut vals = Vec::with_capacity(key_args.len());
+            for arg in key_args {
+                match arg.eval_opt(params) {
+                    None => return Ok(None),
+                    Some(None) => has_null = true,
+                    Some(Some(val)) => vals.push(val),
+                }
+            }
+            BoundValues::Many(vals)
+        };
+
+        let ver = self.scope.catalog_ver;
+        if has_null || eff_limit == 0 {
+            if !session.fast_no_rows(ver)? {
+                return Ok(None);
+            }
+            return Ok(Some(0));
+        }
+        let bound_values = bound.as_slice();
+
+        let (snap, snap_ver) = session.store.read_branch_versioned(&session.branch)?;
+        if snap_ver != ver || !session.is_branch_current() {
+            return Ok(None);
+        }
+        if let Some(tx) = &mut session.tx {
+            tx.used = true;
+        }
+
+        let stack_start;
+        let stack_end;
+        let heap_start;
+        let heap_end;
+        let (start_slice, end_slice): (&[u8], Option<&[u8]>) = if session.db_prefix.is_empty()
+            && let [Value::Int64(v)] = bound_values
+        {
+            stack_start = encode_index_i64_stack(self.table_id, index_id, *v);
+            stack_end = next_prefix_fixed(&stack_start);
+            (
+                &stack_start[..],
+                stack_end.as_ref().map(|(buf, len)| &buf[..*len]),
+            )
+        } else {
+            let logical_prefix = encode_index_lookup_prefix(self.table_id, index_id, bound_values);
+            heap_start = if session.db_prefix.is_empty() {
+                logical_prefix
+            } else {
+                let mut p = Vec::with_capacity(session.db_prefix.len() + logical_prefix.len());
+                p.extend_from_slice(&session.db_prefix);
+                p.extend_from_slice(&logical_prefix);
+                p
+            };
+            heap_end = next_prefix(&heap_start);
+            (&heap_start[..], heap_end.as_deref())
+        };
+
+        let db_prefix = &session.db_prefix;
+        let order_offset = start_slice.len();
+        let mask = self.decode_mask.as_slice(self.decode_max_col);
+        let mut row_buf = ValueBuf::new(self.decode_max_col);
+        let mut proj_buf = match &self.proj {
+            MultiProj::Single(_) => ValueBuf::new(0),
+            MultiProj::Many {
+                cols,
+                identity_prefix: false,
+            } => ValueBuf::new(cols.len()),
+            MultiProj::Many {
+                identity_prefix: true,
+                ..
+            } => ValueBuf::new(0),
+        };
+        let mut order_check_buf = Vec::new();
+        let mut scanned = 0usize;
+        let mut skipped = 0u64;
+        let mut emitted = 0u64;
+        let mut bailed = false;
+
+        let mut process_rk = |phys_rk: &[u8], expected_order: &[u8]| -> SqlResult<bool> {
+            let found = snap
+                .get_with(phys_rk, |raw| {
+                    self.decoder.decode_into_mask(
+                        raw,
+                        mask,
+                        self.decode_max_col,
+                        row_buf.as_mut_slice(),
+                    )
+                })
+                .map_err(SqlError::from)?;
+            let Some(decoded) = found else {
+                // Deleted row / dangling index entry.
+                return Ok(false);
+            };
+            decoded?;
+
+            let row_slice = row_buf.as_slice();
+            for (&ci, expected) in eq_cols.iter().zip(bound_values) {
+                if row_slice[ci] != *expected {
+                    return Ok(false);
+                }
+            }
+            if !live_order_matches(row_slice, order_cols, expected_order, &mut order_check_buf) {
+                return Ok(false);
+            }
+
+            if skipped < offset {
+                skipped += 1;
+                return Ok(false);
+            }
+            self.emit_from_buf(row_slice, proj_buf.as_mut_slice(), emit)?;
+            emitted += 1;
+            Ok(emitted >= eff_limit)
+        };
+
+        if !reverse_ties {
+            let mut stack_rk = [0u8; 64];
+            let mut heap_rk = Vec::new();
+            let scan_res = snap.for_each_in_range(
+                (Some(start_slice), end_slice),
+                desc,
+                None,
+                |entry_key, _| -> SqlResult<bool> {
+                    session.interrupt.check()?;
+                    scanned += 1;
+                    if scanned > MAX_INDEX_SCAN_ENTRIES {
+                        bailed = true;
+                        return Ok(false);
+                    }
+                    let (order_bytes, row_key) =
+                        split_order_and_row_key(entry_key, order_offset, order_cols.len())?;
+                    let phys_rk: &[u8] = if db_prefix.is_empty() {
+                        row_key
+                    } else if db_prefix.len() + row_key.len() <= stack_rk.len() {
+                        let p = db_prefix.len();
+                        stack_rk[..p].copy_from_slice(db_prefix);
+                        stack_rk[p..p + row_key.len()].copy_from_slice(row_key);
+                        &stack_rk[..p + row_key.len()]
+                    } else {
+                        heap_rk.clear();
+                        heap_rk.extend_from_slice(db_prefix);
+                        heap_rk.extend_from_slice(row_key);
+                        &heap_rk
+                    };
+                    let done = process_rk(phys_rk, order_bytes)?;
+                    Ok(!done)
+                },
+            );
+            match scan_res {
+                Ok(()) => {}
+                Err(Ok(store_err)) => return Err(store_err.into()),
+                Err(Err(sql_err)) => return Err(sql_err),
+            }
+        } else {
+            // `DESC` scan with possible ties on `(eq_cols, order_cols)`: hold the current tie
+            // group and flush it in reverse order (= ascending `row_key` order) once the next
+            // distinct `order_bytes` arrives or the scan completes.
+            struct TieGroup {
+                order: SmallBytes,
+                first_rk: SmallBytes,
+                extra_rks: Vec<u8>,
+                extra_ends: Vec<usize>,
+            }
+            impl TieGroup {
+                fn flush(
+                    &mut self,
+                    interrupt: &Interrupt,
+                    process_rk: &mut impl FnMut(&[u8], &[u8]) -> SqlResult<bool>,
+                ) -> SqlResult<bool> {
+                    let expected = self.order.as_slice();
+                    let mut done = false;
+                    for i in (0..self.extra_ends.len()).rev() {
+                        interrupt.check()?;
+                        let start = if i == 0 { 0 } else { self.extra_ends[i - 1] };
+                        let end = self.extra_ends[i];
+                        if process_rk(&self.extra_rks[start..end], expected)? {
+                            done = true;
+                            break;
+                        }
+                    }
+                    if !done {
+                        interrupt.check()?;
+                        done = process_rk(self.first_rk.as_slice(), expected)?;
+                    }
+                    self.order.clear();
+                    self.first_rk.clear();
+                    self.extra_rks.clear();
+                    self.extra_ends.clear();
+                    Ok(done)
+                }
+            }
+
+            let mut group = TieGroup {
+                order: SmallBytes::new(),
+                first_rk: SmallBytes::new(),
+                extra_rks: Vec::new(),
+                extra_ends: Vec::new(),
+            };
+            let mut limit_reached = false;
+
+            let scan_res = snap.for_each_in_range(
+                (Some(start_slice), end_slice),
+                true,
+                None,
+                |entry_key, _| -> SqlResult<bool> {
+                    session.interrupt.check()?;
+                    scanned += 1;
+                    if scanned > MAX_INDEX_SCAN_ENTRIES {
+                        bailed = true;
+                        return Ok(false);
+                    }
+                    let (order_bytes, row_key) =
+                        split_order_and_row_key(entry_key, order_offset, order_cols.len())?;
+                    if !group.order.is_empty()
+                        && group.order.as_slice() != order_bytes
+                        && group.flush(&session.interrupt, &mut process_rk)?
+                    {
+                        limit_reached = true;
+                        return Ok(false);
+                    }
+                    if group.order.is_empty() {
+                        group.order.set(order_bytes);
+                        group.first_rk.set_prefixed(db_prefix, row_key);
+                    } else {
+                        if 1 + group.extra_ends.len() >= MAX_TIE_GROUP {
+                            bailed = true;
+                            return Ok(false);
+                        }
+                        group.extra_rks.extend_from_slice(db_prefix);
+                        group.extra_rks.extend_from_slice(row_key);
+                        group.extra_ends.push(group.extra_rks.len());
+                    }
+                    Ok(true)
+                },
+            );
+            match scan_res {
+                Ok(()) => {}
+                Err(Ok(store_err)) => return Err(store_err.into()),
+                Err(Err(sql_err)) => return Err(sql_err),
+            }
+            if !bailed && !limit_reached && !group.order.is_empty() {
+                group.flush(&session.interrupt, &mut process_rk)?;
+            }
         }
 
         if bailed {
@@ -1984,6 +2593,124 @@ mod tests {
             compile_sql(
                 &s,
                 "SELECT a.id FROM t a JOIN t b ON a.user_id = b.id WHERE a.id = $1 LIMIT 5"
+            )
+            .is_none()
+        );
+        // Leading-prefix equality + ORDER BY trailing index columns
+        s.execute_sql(
+            "CREATE TABLE feed (
+                id INT8 PRIMARY KEY,
+                user_id INT4 NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL,
+                opt_ts TIMESTAMPTZ,
+                tag TEXT NOT NULL,
+                score DOUBLE PRECISION,
+                amount NUMERIC
+             );
+             CREATE INDEX feed_u_ts ON feed (user_id, created_at);
+             CREATE INDEX feed_u_opt ON feed (user_id, opt_ts);
+             CREATE INDEX feed_u_tag_ts ON feed (user_id, tag, created_at);
+             CREATE INDEX feed_u_score ON feed (user_id, score);
+             CREATE INDEX feed_u_amount ON feed (user_id, amount);",
+        )
+        .unwrap();
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id, created_at FROM feed WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20"
+            )
+            .is_some()
+        );
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id, created_at FROM feed WHERE user_id = $1 ORDER BY created_at ASC LIMIT $2 OFFSET $3"
+            )
+            .is_some()
+        );
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id FROM feed WHERE user_id = $1 ORDER BY created_at DESC, id DESC LIMIT 10"
+            )
+            .is_some()
+        );
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id FROM feed WHERE user_id = $1 ORDER BY tag DESC, created_at DESC LIMIT 10"
+            )
+            .is_some()
+        );
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id FROM feed WHERE user_id = $1 AND tag = $2 ORDER BY created_at DESC LIMIT 10"
+            )
+            .is_some()
+        );
+        // Nullable order column: default NULLS order accepted, opposite rejected
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id FROM feed WHERE user_id = $1 ORDER BY opt_ts DESC NULLS FIRST LIMIT 10"
+            )
+            .is_some()
+        );
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id FROM feed WHERE user_id = $1 ORDER BY opt_ts ASC NULLS LAST LIMIT 10"
+            )
+            .is_some()
+        );
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id FROM feed WHERE user_id = $1 ORDER BY opt_ts DESC NULLS LAST LIMIT 10"
+            )
+            .is_none()
+        );
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id FROM feed WHERE user_id = $1 ORDER BY opt_ts ASC NULLS FIRST LIMIT 10"
+            )
+            .is_none()
+        );
+        // Missing LIMIT, mixed direction, partial suffix, float/numeric order keys rejected
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id FROM feed WHERE user_id = $1 ORDER BY created_at DESC"
+            )
+            .is_none()
+        );
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id FROM feed WHERE user_id = $1 ORDER BY tag DESC, created_at ASC LIMIT 10"
+            )
+            .is_none()
+        );
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id FROM feed WHERE user_id = $1 ORDER BY tag DESC LIMIT 10"
+            )
+            .is_none()
+        );
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id FROM feed WHERE user_id = $1 ORDER BY score DESC LIMIT 10"
+            )
+            .is_none()
+        );
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT id FROM feed WHERE user_id = $1 ORDER BY amount DESC LIMIT 10"
             )
             .is_none()
         );

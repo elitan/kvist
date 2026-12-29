@@ -4,13 +4,21 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::joined_table::same_kind;
 use super::joins::RowIndex;
+use super::known_keys::OtherRows;
 use super::select::for_each_child_mut;
 use super::triggers::{Event, Meddling, Triggers, assigned_columns, updated_columns};
 use super::writes::{Row, Step, Writes};
 use super::*;
+use crate::key_lookup::is_in_lookup_key;
 use crate::plpgsql::{TriggerEvent, TriggerTime};
 use crate::typing::resolve_assigned;
+
+/// Below this target row count, a single range scan over 1-2 leaf pages beats planning + key lookups.
+const MIN_INDEXED_MERGE_TARGET_ROWS: u64 = FEW_LOOKUPS * SCANNED_ROWS_PER_LOOKUP;
+
+type TargetRows = Vec<(Vec<u8>, Row)>;
 
 enum PreparedAction {
     Update {
@@ -379,7 +387,22 @@ impl Session {
 
         // Scan target table snapshot BEFORE any MERGE row mutations (newly inserted rows are never
         // matched by the same MERGE command, while BEFORE STATEMENT changes are visible).
-        let target_rows = self.scan_merge_target_rows(&schema, with_ctid, params)?;
+        let needs_unmatched_target = prepared
+            .iter()
+            .any(|c| c.match_kind == MergeMatchKind::NotMatchedBySource);
+        let target_rows = self.scan_merge_target_rows(
+            &schema,
+            target_qual,
+            &on_expr,
+            &target_names,
+            &source_names,
+            &source_types,
+            &source_rows,
+            needs_unmatched_target,
+            with_ctid,
+            params,
+            ctes,
+        )?;
         // Reset meddling baseline after BEFORE STATEMENT so BEFORE ROW checks only catch
         // changes made after target_rows was scanned.
         let mut meddling = Meddling::default();
@@ -423,6 +446,14 @@ impl Session {
         let has_not_matched_by_source = prepared
             .iter()
             .any(|c| c.match_kind == MergeMatchKind::NotMatchedBySource);
+        if !has_row_triggers {
+            let expected = source_rows.len().max(if has_not_matched_by_source {
+                target_rows.len()
+            } else {
+                0
+            });
+            writes.enable_hnsw_batch(self, expected)?;
+        }
 
         {
             let mut ctx = MergeExecState {
@@ -639,23 +670,58 @@ impl Session {
         Ok(prepared)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_merge_target_rows(
         &self,
         schema: &TableSchema,
+        target_qual: &str,
+        on_expr: &Expr,
+        target_names: &[(Option<String>, String)],
+        source_names: &[(Option<String>, String)],
+        source_types: &[DataType],
+        source_rows: &[Row],
+        has_not_matched_by_source: bool,
         with_ctid: bool,
         params: &[Value],
-    ) -> SqlResult<Vec<(Vec<u8>, Row)>> {
+        ctes: &CteMap,
+    ) -> SqlResult<TargetRows> {
         let rls_pred =
             self.rls_using_predicate(schema, &schema.name, super::rls::RlsCommand::Select)?;
+        if !has_not_matched_by_source && rls_pred.is_none() && source_rows.is_empty() {
+            return Ok(Vec::new());
+        }
         let before = self.overlay_before();
         let mut base = self.base_view()?;
         if let (BaseSource::Tx(tx), Some(before)) = (&mut base.source, &before) {
             tx.overlay = before;
         }
+        let has_rowid = schema.has_implicit_rowid();
+        if !has_not_matched_by_source
+            && rls_pred.is_none()
+            && !self.has_positional_ctid(schema, target_qual)
+            && let Some(mut rows) = self.scan_merge_target_by_key(
+                schema,
+                target_qual,
+                &base,
+                on_expr,
+                target_names,
+                source_names,
+                source_types,
+                source_rows,
+                params,
+                ctes,
+            )?
+        {
+            if with_ctid {
+                for (i, (rk, row)) in rows.iter_mut().enumerate() {
+                    row.push(ctid(rk, has_rowid, i));
+                }
+            }
+            return Ok(rows);
+        }
         let pref = row_prefix(schema.id);
         let end = next_prefix(&pref);
         let raw_rows = base.kv_range(Some(&pref), end.as_deref())?;
-        let has_rowid = schema.has_implicit_rowid();
         let mut out = Vec::with_capacity(raw_rows.len());
         if let Some(pred) = &rls_pred
             && !raw_rows.is_empty()
@@ -710,6 +776,70 @@ impl Session {
             }
         }
         Ok(out)
+    }
+
+    /// Fetch only target rows that can match `source_rows` via primary key or index, reusing
+    /// `plan_known_keys` + `rows_by_key` (same path as `UPDATE ... FROM`). Returns `None` to fall
+    /// back to a full target scan when no indexed equality applies or a scan is cheaper.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_merge_target_by_key(
+        &self,
+        schema: &TableSchema,
+        target_qual: &str,
+        base: &dyn KvView,
+        on_expr: &Expr,
+        target_names: &[(Option<String>, String)],
+        source_names: &[(Option<String>, String)],
+        source_types: &[DataType],
+        source_rows: &[Row],
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Option<TargetRows>> {
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(on_expr, &mut conjuncts);
+        let equal: Vec<(usize, usize)> = conjuncts
+            .iter()
+            .filter_map(|c| match c {
+                Expr::Binary {
+                    left,
+                    op: BinaryOp::Eq,
+                    right,
+                } => resolve_equi_join_cols(target_names, source_names, left, right),
+                _ => None,
+            })
+            .collect();
+        let has_indexed_eq = equal.iter().any(|&(tgt_col, src_col)| {
+            tgt_col < schema.columns.len()
+                && is_in_lookup_key(schema, tgt_col)
+                && same_kind(&source_types[src_col], &schema.columns[tgt_col].data_type)
+        });
+        if !has_indexed_eq {
+            return Ok(None);
+        }
+        if self.rough_rows(schema)? <= MIN_INDEXED_MERGE_TARGET_ROWS {
+            return Ok(None);
+        }
+        let others = OtherRows {
+            types: source_types,
+            rows: source_rows,
+            equal: &equal,
+        };
+        let Some((plan, keys)) = self.plan_known_keys(
+            (schema, target_qual),
+            None,
+            Some(on_expr),
+            Some(others),
+            None,
+            params,
+            ctes,
+        )?
+        else {
+            return Ok(None);
+        };
+        match self.rows_by_key(plan, base, (schema, target_qual), Some(&keys), params) {
+            Ok(rows) => Ok(Some(rows)),
+            Err(e) => self.if_retry_may_help(e).map(|()| None),
+        }
     }
 
     fn build_merge_target_index(
