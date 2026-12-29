@@ -517,3 +517,106 @@ fn needs_offload_propagates_unchanged_from_simple_expr() {
         .expect_err("expected NeedsOffload");
     assert!(err.is_needs_offload(), "expected NeedsOffload, got {err:?}");
 }
+
+/// Question 1: Kvist rejects user functions with built-in names (including schema-qualified
+/// `s.now()`), while non-builtin user functions always follow live `search_path`.
+#[test]
+fn builtin_name_overloads_and_search_path_shadowing() {
+    let mut s = sess(&store());
+    run(&mut s, "CREATE SCHEMA s1; CREATE SCHEMA s2;");
+    // Kvist forbids creating any user function whose name is a built-in (0A000).
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE FUNCTION lower(int) RETURNS text LANGUAGE sql AS $$ SELECT $1::text $$"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE FUNCTION round(text) RETURNS text LANGUAGE sql AS $$ SELECT $1 $$"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE FUNCTION s1.now() RETURNS text LANGUAGE sql AS $$ SELECT 'custom' $$"
+        ),
+        "0A000"
+    );
+    // Non-builtin user functions in schemas before pg_catalog always follow live search_path.
+    run(
+        &mut s,
+        "CREATE FUNCTION s1.my_fn(x int) RETURNS text LANGUAGE sql AS $$ SELECT 's1:' || $1::text $$;
+         CREATE FUNCTION s2.my_fn(x int) RETURNS text LANGUAGE sql AS $$ SELECT 's2:' || $1::text $$;
+         CREATE FUNCTION call_my_fn(x int) RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN RETURN my_fn(x); END; $$;",
+    );
+    run(&mut s, "SET search_path = s1, pg_catalog");
+    assert_eq!(q(&mut s, "SELECT public.call_my_fn(7)"), "s1:7");
+    run(&mut s, "SET search_path = s2, pg_catalog");
+    assert_eq!(q(&mut s, "SELECT public.call_my_fn(7)"), "s2:7");
+}
+
+/// Question 2: CREATE OR REPLACE FUNCTION, DROP TYPE / CREATE TYPE (composite & domain), and
+/// ALTER TABLE .. ALTER COLUMN TYPE between two calls in one session never reuse stale types.
+#[test]
+fn ddl_replace_function_and_drop_recreate_types_between_calls() {
+    let mut s = sess(&store());
+    // 1. CREATE OR REPLACE FUNCTION with same signature, different expression/type behavior.
+    run(
+        &mut s,
+        "CREATE FUNCTION f_rep(x int) RETURNS bigint LANGUAGE plpgsql AS $$
+         BEGIN RETURN x + 1; END; $$;",
+    );
+    assert_eq!(q(&mut s, "SELECT f_rep(2147483646)"), "2147483647");
+    assert_eq!(code(&mut s, "SELECT f_rep(2147483647)"), "22003");
+    run(
+        &mut s,
+        "CREATE OR REPLACE FUNCTION f_rep(x int) RETURNS bigint LANGUAGE plpgsql AS $$
+         BEGIN RETURN x::bigint + 1; END; $$;",
+    );
+    assert_eq!(q(&mut s, "SELECT f_rep(2147483647)"), "2147483648");
+
+    // 2. DROP TYPE / CREATE TYPE for a composite used as a local variable.
+    run(
+        &mut s,
+        "CREATE TYPE c_swap AS (a int4);
+         CREATE FUNCTION f_comp_swap(x bigint) RETURNS bigint LANGUAGE plpgsql AS $$
+         DECLARE r c_swap;
+         BEGIN r.a := x; RETURN r.a + 1; END; $$;",
+    );
+    assert_eq!(q(&mut s, "SELECT f_comp_swap(10)"), "11");
+    assert_eq!(code(&mut s, "SELECT f_comp_swap(2147483647)"), "22003");
+    run(&mut s, "DROP TYPE c_swap; CREATE TYPE c_swap AS (a bigint);");
+    assert_eq!(q(&mut s, "SELECT f_comp_swap(2147483647)"), "2147483648");
+
+    // 3. DROP DOMAIN / CREATE DOMAIN changing base type between calls in one session.
+    run(
+        &mut s,
+        "CREATE DOMAIN d_swap AS text;
+         CREATE FUNCTION f_dom_swap(v text) RETURNS text LANGUAGE plpgsql AS $$
+         DECLARE d d_swap := v::d_swap;
+         BEGIN RETURN (d < '2')::text || '|' || (d = '010')::text; END; $$;",
+    );
+    // As text, '10' < '2' is true and '10' = '010' is false.
+    assert_eq!(q(&mut s, "SELECT f_dom_swap('10')"), "true|false");
+    run(&mut s, "DROP DOMAIN d_swap; CREATE DOMAIN d_swap AS int4;");
+    // As int4, 10 < 2 is false and 10 = 10 is true!
+    assert_eq!(q(&mut s, "SELECT f_dom_swap('10')"), "false|true");
+
+    // 4. ALTER TABLE .. ALTER COLUMN TYPE for %ROWTYPE local variable.
+    run(
+        &mut s,
+        "CREATE TABLE t_row_swap (a int4);
+         CREATE FUNCTION f_row_swap(x bigint) RETURNS bigint LANGUAGE plpgsql AS $$
+         DECLARE r t_row_swap%ROWTYPE;
+         BEGIN r.a := x; RETURN r.a + 1; END; $$;",
+    );
+    assert_eq!(q(&mut s, "SELECT f_row_swap(10)"), "11");
+    assert_eq!(code(&mut s, "SELECT f_row_swap(2147483647)"), "22003");
+    run(&mut s, "ALTER TABLE t_row_swap ALTER COLUMN a TYPE bigint");
+    assert_eq!(q(&mut s, "SELECT f_row_swap(2147483647)"), "2147483648");
+}
