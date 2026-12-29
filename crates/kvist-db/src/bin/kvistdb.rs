@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use kvist_db::admin::{AdminServer, BranchPasswords, HaHttpServer, prepare_data_dir};
 use kvist_db::cli::mcp::McpServer;
 use kvist_db::cli::{
-    Command, HaServeOptions, ServeOptions, USAGE, parse_args, run_branch, run_import, run_verify,
+    Command, HaServeOptions, ServeOptions, USAGE, parse_args, run_branch, run_ha, run_import,
+    run_verify,
 };
 use kvist_db::handoff::{
     DataDirLock, Inherited, Socket, StopSignals, Upgrades, check_store, share,
@@ -83,6 +84,7 @@ fn main() -> ExitCode {
                 .map_err(|e| e.to_string())
         }),
         Command::Verify { data_dir, json } => run_verify(&data_dir, json, &mut std::io::stdout()),
+        Command::Ha(cmd) => run_ha(&cmd, &mut std::io::stdout()),
         // SAFETY: nothing has started a thread yet.
         Command::Serve(opts) => unsafe { Inherited::take() }
             .and_then(|inherited| {

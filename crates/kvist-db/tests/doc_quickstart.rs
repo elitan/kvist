@@ -102,7 +102,7 @@ fn kvistdb_commands(text: &str) -> Vec<String> {
     for line in text.lines() {
         for (at, name) in line.match_indices("kvistdb ") {
             let rest = &line[at + name.len()..];
-            let is_command = ["--", "branch ", "import ", "mcp", "verify"]
+            let is_command = ["--", "branch ", "ha ", "import ", "mcp", "verify"]
                 .iter()
                 .any(|s| rest.starts_with(s));
             if !is_command || line[..at].ends_with(|c: char| c.is_alphanumeric() || c == '-') {
@@ -173,6 +173,13 @@ fn help_works_for_every_command() {
     assert_eq!(help(&["mcp"]), text);
     assert_eq!(help(&["import"]), text);
     assert_eq!(help(&["verify"]), text);
+    let ha_doc = read("docs/high-availability.md");
+    for action in ["status", "step-down", "promote"] {
+        assert_eq!(help(&["ha", action]), text);
+        let command = format!("kvistdb ha {action}");
+        assert!(text.contains(&command), "{command} is not in the help");
+        assert!(ha_doc.contains(&command), "{command} is not documented");
+    }
 }
 
 #[test]

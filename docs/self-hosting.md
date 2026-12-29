@@ -94,7 +94,7 @@ Run two `kvistdb` nodes backed by a shared S3-compatible bucket (or `file://` di
 kvistdb --data-dir /var/lib/kvist-a --listen 0.0.0.0:5432 --http-listen 127.0.0.1:8080 --ha-node-id node-a --ha-cluster-id prod --ha-config-store s3://my-bucket/prod --ha-role auto --ha-repl-listen 127.0.0.1:5433 --ha-advertise-pg 10.0.0.1:5432 --ha-advertise-repl 10.0.0.1:5433 --ha-sync-mode s3-wal-fallback --ha-sync-standbys node-b
 ```
 
-With `--http-listen`, `kvistdb` serves `/healthz` (liveness), `/readyz` (`200` on primary, `503` on standby or fenced; add `?role=standby` or `?role=any` for read probes), and `GET /ha/status`. Set `KVIST_ADMIN_TOKEN` to enable authenticated `POST /ha/step-down` and `POST /ha/promote` switchover endpoints (`Authorization: Bearer <token>`; disabled when unset). Set `KVIST_HA_REPL_SECRET` on both nodes to authenticate replication traffic.
+With `--http-listen`, `kvistdb` serves `/healthz` (liveness), `/readyz` (`200` on primary, `503` on standby or fenced; add `?role=standby` or `?role=any` for read probes), and `GET /ha/status`. Set `KVIST_ADMIN_TOKEN` to enable authenticated `POST /ha/step-down` and `POST /ha/promote` switchover endpoints (`Authorization: Bearer <token>`; disabled when unset), or operate them with `kvistdb ha status`, `kvistdb ha step-down`, and `kvistdb ha promote`. Set `KVIST_HA_REPL_SECRET` on both nodes and bind `--ha-repl-listen` to a private interface in production to authenticate replication traffic. See the [High availability guide](high-availability.md) for topology, `s3-wal-fallback`, driver routing, planned switchover, and fencing recovery.
 
 ### Memory
 
@@ -365,6 +365,6 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `BACKUP_DIR` | `data/backups` | Where those backups are stored |
 | `BACKUP_S3_BUCKET` and other `BACKUP_S3_*` | `S3_*` | Store them in S3 as well |
 
-These are for the [`kvistdb` command](branching.md#manage-a-full-server), not the server: `KVIST_URL`, `KVIST_API_KEY` and `KVIST_PROJECT`. `kvistdb branch exec` sets `DATABASE_URL` and `KVIST_BRANCH` for the command it runs, and `kvistdb import` uses `KVIST_BRANCH` if you leave out `--branch`.
+These are for the [`kvistdb` command](branching.md#manage-a-full-server), not the server: `KVIST_URL`, `KVIST_API_KEY`, `KVIST_PROJECT`, and `KVIST_HA_URL` (default `--url` for `kvistdb ha`). `kvistdb branch exec` sets `DATABASE_URL` and `KVIST_BRANCH` for the command it runs, and `kvistdb import` uses `KVIST_BRANCH` if you leave out `--branch`.
 
 The web framework, [northstack](https://github.com/elitan/northstack), has more settings, such as `LOG_FORMAT` and `REQUEST_TIMEOUT_SECS`. Its `app` command is `kvist` here.

@@ -6,6 +6,7 @@ mod connect;
 mod env_file;
 mod exec;
 mod git;
+mod ha;
 mod import;
 mod local;
 pub mod mcp;
@@ -26,11 +27,13 @@ pub use args::{
     ADMIN_TOKEN_VAR, Action, Command, DEFAULT_DRAIN_TIMEOUT, DRAIN_TIMEOUT_VAR,
     HA_ADVERTISE_PG_VAR, HA_ADVERTISE_REPL_VAR, HA_CLUSTER_ID_VAR, HA_CONFIG_STORE_VAR,
     HA_NODE_ID_VAR, HA_REPL_LISTEN_VAR, HA_REPL_SECRET_VAR, HA_ROLE_VAR, HA_SYNC_MODE_VAR,
-    HA_SYNC_STANDBYS_VAR, HTTP_LISTEN_VAR, HaServeOptions, MAX_BRANCH_BYTES_VAR, ServeOptions,
-    USAGE, parse_args, parse_drain_timeout, parse_max_branch_bytes, parse_ttl,
+    HA_SYNC_STANDBYS_VAR, HA_URL_VAR, HTTP_LISTEN_VAR, HaAction, HaCommand, HaServeOptions,
+    MAX_BRANCH_BYTES_VAR, ServeOptions, USAGE, parse_args, parse_drain_timeout, parse_ha_timeout,
+    parse_max_branch_bytes, parse_ttl,
 };
 pub use exec::{ChildCommand, ExecOptions};
 pub use git::git_branch_slug;
+pub use ha::{HaClient, PromoteReply, StepDownReply, describe_status, run_ha};
 pub use import::{ImportOptions, ImportTarget};
 pub use local::Local;
 pub use remote::Remote;
