@@ -1720,6 +1720,17 @@ fn join_groups_with_filter_and_rls_as_of() {
          FROM j_orders o JOIN j_users u ON u.id = o.user_id
          GROUP BY u.acct
          ORDER BY u.acct NULLS LAST",
+        // Newly allowed bitwise aggregates (with and without FILTER)
+        "SELECT u.acct,
+                bit_and(o.cents),
+                bit_or(o.cents),
+                bit_xor(o.cents),
+                bit_and(o.cents) FILTER (WHERE o.st = 'paid'),
+                bit_or(o.cents) FILTER (WHERE u.tier = 'pro'),
+                bit_xor(o.cents) FILTER (WHERE o.ok)
+         FROM j_orders o JOIN j_users u ON u.id = o.user_id
+         GROUP BY u.acct
+         ORDER BY u.acct NULLS LAST",
     ];
     for sql in queries {
         let (grouped, res) = compare(&mut s, sql);

@@ -8544,20 +8544,6 @@ impl Session {
         if schema.is_unpopulated_matview() {
             return Ok(None);
         }
-        // Prevent time-travel queries from bypassing RLS enabled or tightened after the pinned commit.
-        if self.is_as_of_pinned() {
-            let head_snap = self.store.read_branch(&self.branch)?;
-            let head_view = DbScopedView {
-                inner: &head_snap,
-                prefix: &self.db_prefix,
-            };
-            if let Some(head_tbl) = load_table_in_schema(&head_view, &schema.schema, &schema.name)?
-                && head_tbl.row_security_enabled
-                && self.rls_enforced(&head_tbl)?
-            {
-                return Ok(None);
-            }
-        }
 
         let qual = alias.clone().unwrap_or_else(|| schema.name.clone());
         let rls_pred = self.rls_using_predicate(&schema, &qual, rls::RlsCommand::Select)?;

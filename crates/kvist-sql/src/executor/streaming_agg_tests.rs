@@ -1464,32 +1464,84 @@ fn streaming_agg_filter_correctness_and_edge_cases() {
     }
     s.execute_sql("ROLLBACK").unwrap();
 
-    // 6. Memory tracker accounting: memory returns to 0 on success AND on error in FILTER.
-    let budget = Arc::new(crate::memory::QueryMemoryBudget::new(
-        crate::interrupt::BranchTier::Protected,
-        16 * 1024 * 1024,
-        None,
-        None,
-    ));
-    {
-        let _guard = crate::memory::enter_query(Arc::clone(&budget));
-        let ok = run_snapshot(
-            &mut s,
-            "SELECT acct, count(*) FILTER (WHERE st = 'paid'), sum(amt) FILTER (WHERE ok)
-             FROM orders_f GROUP BY acct ORDER BY acct NULLS LAST",
+    // 6. Memory tracker accounting: tracks real bytes, enforces work_mem (53200), and returns to 0
+    //    on success, OOM, and FILTER runtime errors.
+    let global = Arc::new(crate::memory::GlobalMemoryBudget::new(64 * 1024 * 1024));
+    let mut ms = Session::new(s.store().clone(), "main").with_memory_budget(Arc::clone(&global));
+    let ok = run_snapshot(
+        &mut ms,
+        "SELECT id, count(*) FILTER (WHERE st = 'paid'), sum(amt) FILTER (WHERE ok)
+         FROM orders_f GROUP BY id ORDER BY id LIMIT 10",
+    );
+    assert!(ok.is_ok());
+    assert!(
+        global.stats().peak_used_bytes > 0,
+        "expected memory tracker to record bytes"
+    );
+    assert_eq!(global.used_bytes(), 0);
+    let err = run_snapshot(
+        &mut ms,
+        "SELECT acct, count(*) FILTER (WHERE 100 / amt > 0) FROM orders_f GROUP BY acct",
+    );
+    assert_eq!(err, Err("22012"));
+    assert_eq!(global.used_bytes(), 0);
+    ms.execute_sql("SET work_mem = '64kB'").unwrap();
+    let oom = run_snapshot(
+        &mut ms,
+        "SELECT id, count(*) FILTER (WHERE st = 'paid'), sum(amt) FILTER (WHERE ok)
+         FROM orders_f GROUP BY id",
+    );
+    assert_eq!(oom, Err("53200"));
+    assert_eq!(global.used_bytes(), 0);
+
+    // 6b. FILTER on jsonb, array, numeric, and timestamp columns (global + GROUP BY).
+    s.execute_sql(
+        "CREATE TABLE rich_f (
+             id INT PRIMARY KEY,
+             g INT,
+             jb JSONB,
+             arr INT[],
+             num NUMERIC,
+             ts TIMESTAMP
+         );
+         INSERT INTO rich_f SELECT
+             i,
+             i % 10,
+             CASE WHEN i % 5 = 0 THEN NULL ELSE jsonb_build_object('tier', CASE WHEN i % 2 = 0 THEN 'pro' ELSE 'free' END, 'n', i % 7) END,
+             CASE WHEN i % 6 = 0 THEN NULL ELSE ARRAY[i % 4, (i + 1) % 4] END,
+             CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 100) * 1.25::numeric END,
+             CASE WHEN i % 8 = 0 THEN NULL ELSE '2026-01-01 00:00:00'::timestamp + ((i % 30) * INTERVAL '1 day') END
+         FROM generate_series(1, 2200) i;",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT count(*) FILTER (WHERE jb->>'tier' = 'pro'),
+                sum(num) FILTER (WHERE jb->>'tier' = 'pro'),
+                avg(num) FILTER (WHERE num > 25.0),
+                min(ts) FILTER (WHERE arr @> ARRAY[1]),
+                max(ts) FILTER (WHERE ts >= '2026-01-10 00:00:00'::timestamp),
+                count(*) FILTER (WHERE arr[1] = 2)
+         FROM rich_f",
+        "SELECT g,
+                count(*) FILTER (WHERE jb->>'tier' = 'pro'),
+                sum(num) FILTER (WHERE num >= 50.0),
+                min(ts) FILTER (WHERE arr @> ARRAY[2]),
+                max(num) FILTER (WHERE ts < '2026-01-15 00:00:00'::timestamp)
+         FROM rich_f
+         GROUP BY g
+         ORDER BY g",
+    ] {
+        STREAMING_AGG_HITS.set(0);
+        let multi = run_snapshot(&mut s, sql);
+        assert!(
+            STREAMING_AGG_HITS.get() > 0,
+            "expected streaming for: {sql}"
         );
-        assert!(ok.is_ok());
+        DISABLE_STREAMING_AGG.set(true);
+        let general = run_snapshot(&mut s, sql);
+        DISABLE_STREAMING_AGG.set(false);
+        assert_eq!(multi, general, "rich_f mismatch: {sql}");
     }
-    assert_eq!(budget.used_bytes(), 0);
-    {
-        let _guard = crate::memory::enter_query(Arc::clone(&budget));
-        let err = run_snapshot(
-            &mut s,
-            "SELECT acct, count(*) FILTER (WHERE 100 / amt > 0) FROM orders_f GROUP BY acct",
-        );
-        assert_eq!(err, Err("22012"));
-    }
-    assert_eq!(budget.used_bytes(), 0);
 
     // 7. RLS + FILTER (including time-travel `kvist.as_of_commit` after RLS is enabled).
     s.execute_sql(
