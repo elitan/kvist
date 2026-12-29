@@ -203,6 +203,9 @@ mod topk;
 mod trigger_ddl;
 mod triggers;
 mod type_names;
+mod union_limit;
+#[cfg(test)]
+mod union_limit_tests;
 mod used_once;
 mod view_binding;
 mod view_deps;
@@ -8123,6 +8126,19 @@ impl Session {
             (lim_val.map(|l| l.saturating_add(off_val))).filter(|_| plan.distinct_on.is_empty());
         let body = rewritten.as_ref().unwrap_or(&query.body);
         let enum_keys = self.enum_sort_keys(query, &plan, ctes)?;
+        if let Some(lim) = lim_val
+            && matches!(&query.body, SetExpr::Union { .. })
+            && enum_keys.iter().all(Option::is_none)
+            && let Some(res) = self.try_exec_union_limit(
+                &query.body,
+                &query.order_by,
+                (lim, off_val),
+                params,
+                ctes,
+            )?
+        {
+            return Ok(res);
+        }
         let scan_order = (plan.scan_order(&query.body, &query.order_by))
             .filter(|_| enum_keys.iter().all(Option::is_none));
         let limit_hint = limit_hint.filter(|_| scan_order.is_some());
@@ -8259,6 +8275,12 @@ impl Session {
                 Ok((cols, rows))
             }
             SetExpr::Union { left, right, all } => {
+                if let Some(cap) = limit_hint
+                    && order_by.is_empty()
+                    && let Some(res) = self.try_exec_union_unordered(body, cap, params, ctes)?
+                {
+                    return Ok(res);
+                }
                 let (cols, mut rows, right) =
                     self.exec_operands("UNION", left, right, params, ctes)?;
                 rows.extend(right);
@@ -10939,14 +10961,16 @@ impl Session {
                 query,
                 alias,
                 col_aliases,
-                ..
+                lateral,
             } => {
                 let derived = Derived {
                     query,
                     qualifier: alias.as_deref(),
                     columns: col_aliases,
                 };
-                let qr = self.exec_derived(derived, where_clause, params, ctes)?;
+                let limit = limit_hint.filter(|_| !*lateral && asked.is_some());
+                let order = if limit.is_some() { order_by } else { &[] };
+                let qr = self.exec_derived(derived, where_clause, order, limit, params, ctes)?;
                 let names = qr
                     .columns
                     .iter()
@@ -11071,7 +11095,10 @@ impl Session {
                         columns: &[],
                     };
                     let condition = where_clause.filter(|_| as_of.is_none());
-                    let res = self.exec_derived(derived, condition, params, &CteMap::new());
+                    let limit = limit_hint.filter(|_| as_of.is_none() && asked.is_some());
+                    let order = if limit.is_some() { order_by } else { &[] };
+                    let res =
+                        self.exec_derived(derived, condition, order, limit, params, &CteMap::new());
                     self.set_ctid_use(outer_ctid_use);
                     drop(_outer_needs_ctid);
                     drop(_view_depth);

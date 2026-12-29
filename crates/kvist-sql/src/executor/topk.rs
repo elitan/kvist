@@ -136,19 +136,26 @@ impl<'a, T> TopK<'a, T> {
     }
 
     pub(super) fn push(&mut self, keys: Vec<Value>, item: T) {
+        let _ = self.push_evicting(keys, item);
+    }
+
+    pub(super) fn push_evicting(&mut self, keys: Vec<Value>, item: T) -> Option<T> {
         if self.cap == 0 {
-            return;
+            return Some(item);
         }
         let seq = self.next_seq;
         self.next_seq += 1;
         if self.heap.len() < self.cap {
             self.heap.push(Entry { keys, seq, item });
-            return;
+            return None;
         }
         self.ensure_heapified();
         if compare_order_keys(&keys, &self.heap[0].keys, self.order_by) == Ordering::Less {
-            self.heap[0] = Entry { keys, seq, item };
+            let old = std::mem::replace(&mut self.heap[0], Entry { keys, seq, item });
             self.sift_down(0);
+            Some(old.item)
+        } else {
+            Some(item)
         }
     }
 
