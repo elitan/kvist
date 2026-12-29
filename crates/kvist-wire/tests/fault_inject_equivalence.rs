@@ -70,6 +70,11 @@ async fn fault_injected_inline_matches_offload_only_across_fixed_seeds() {
              INSERT INTO fi_b
                SELECT g, ((g - 1) % 40) + 1, 'lbl_' || g::text
                FROM generate_series(1, 40) g;
+             CREATE TABLE fi_feed (id INT PRIMARY KEY, grp INT NOT NULL, ts INT, label TEXT NOT NULL);
+             CREATE INDEX fi_feed_grp_ts ON fi_feed (grp, ts);
+             INSERT INTO fi_feed
+               SELECT g, (g % 3) + 1, CASE WHEN g % 7 = 0 THEN NULL ELSE (g % 5) * 10 END, 'f_' || g::text
+               FROM generate_series(1, 40) g;
              CREATE VIEW fi_v AS SELECT id, grp, owner, val FROM fi_a WHERE val >= 100;
              ALTER TABLE fi_a ENABLE ROW LEVEL SECURITY;
              CREATE POLICY fi_own ON fi_a USING (owner = current_user);
@@ -91,6 +96,10 @@ async fn fault_injected_inline_matches_offload_only_across_fixed_seeds() {
             .unwrap();
         let p_multi = c
             .prepare("SELECT id, val FROM fi_a WHERE grp = $1 ORDER BY id")
+            .await
+            .unwrap();
+        let p_order = c
+            .prepare("SELECT id, ts, label FROM fi_feed WHERE grp = $1 ORDER BY ts DESC LIMIT 5")
             .await
             .unwrap();
         let p_view = c
@@ -118,6 +127,13 @@ async fn fault_injected_inline_matches_offload_only_across_fixed_seeds() {
                 let rows = c.query(&p_multi, &[&grp]).await.unwrap();
                 let vals: Vec<(i32, i32)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
                 out.push(format!("{role}:multi({grp})={vals:?}"));
+
+                let orows = c.query(&p_order, &[&grp]).await.unwrap();
+                let ovals: Vec<(i32, Option<i32>, String)> = orows
+                    .iter()
+                    .map(|r| (r.get(0), r.get(1), r.get(2)))
+                    .collect();
+                out.push(format!("{role}:order({grp})={ovals:?}"));
 
                 let vr = c.query_one(&p_view, &[&grp]).await.unwrap();
                 out.push(format!(
