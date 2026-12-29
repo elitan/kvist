@@ -349,9 +349,15 @@ fn compile(schema: &FunctionSchema) -> SqlResult<Function> {
 
 impl Session {
     pub(super) fn functions(&self) -> SqlResult<Arc<Functions>> {
-        if self.has_as_of_override() {
-            return self.without_as_of_snap(|| self.functions());
+        let prev_as_of = self.take_as_of_snap();
+        let res = self.functions_inner();
+        if let Some(snap) = prev_as_of {
+            self.restore_as_of_snap(snap);
         }
+        res
+    }
+
+    fn functions_inner(&self) -> SqlResult<Arc<Functions>> {
         // Live queries have to know that they depend on the functions.
         let version = match self.has_catalog_version() && !self.is_tracking_reads() {
             true => Some(match &self.tx {
@@ -2175,14 +2181,7 @@ impl Session {
         let (function, values) = self.bind_call_in(name, function_id, args, env, ctes)?;
         reject_set(&function)?;
         match values {
-            Some(values) => {
-                if self.has_as_of_override() {
-                    self.without_as_of_snap(|| call(Target::Shared(self), &function, values))?
-                        .into_value()
-                } else {
-                    call(Target::Shared(self), &function, values)?.into_value()
-                }
-            }
+            Some(values) => call(Target::Shared(self), &function, values)?.into_value(),
             None => Ok(Value::Null),
         }
     }
@@ -2530,14 +2529,8 @@ fn call(target: Target<'_>, function: &UserFunction, values: Vec<Value>) -> SqlR
         count_volatile_call();
     }
     // It sees what the running statement has written so far. Others see what the statement sees.
-    let before = match (&target, is_volatile) {
-        (Target::Shared(session), true) => session.statement.borrow_mut().before.take(),
-        _ => None,
-    };
-    let shared = match (&target, &before) {
-        (Target::Shared(session), Some(_)) => Some(*session),
-        _ => None,
-    };
+    // Inline `AS OF` is suspended inside user-defined functions so they read today's data.
+    let suspended = session.suspend_for_call(matches!(&target, Target::Shared(_)), is_volatile);
     // Only the trigger function itself can read its transition tables.
     let transitions = session.transitions.take();
     let mut target = target;
@@ -2551,9 +2544,7 @@ fn call(target: Target<'_>, function: &UserFunction, values: Vec<Value>) -> SqlR
         host.finish(result)
     })();
     target.session().transitions.replace(transitions);
-    if let Some(session) = shared {
-        session.statement.borrow_mut().before = before;
-    }
+    target.session().resume_after_call(suspended);
     let result = result?;
     let outputs: Vec<&FunctionArg> = function
         .schema
@@ -3342,9 +3333,6 @@ impl Session {
 
     /// Run `f` as if no statement was running, and go back to that one.
     fn apart<T>(&self, params: &Params, f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
-        if self.has_as_of_override() {
-            return self.without_as_of_snap(|| self.apart(params, f));
-        }
         let outer = self.outer_scope.take();
         let types = self.param_types.replace(params.types.clone());
         let subqueries = self.subqueries.take();
@@ -3417,7 +3405,7 @@ impl Session {
             let ctes = self.initial_ctes();
             if is_plain
                 && ctes.is_empty()
-                && !self.is_as_of_pinned()
+                && !self.is_historical_read()
                 && !self.is_tracking_reads()
                 && let Some(result) = self.try_fast_pk_select(q, &params.values)?
             {

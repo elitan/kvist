@@ -176,7 +176,7 @@ impl Session {
             !tx.aborted && tx.isolation == IsolationLevel::ReadCommitted && !tx.track_reads
         });
         plain_tx
-            && !self.is_as_of_pinned()
+            && !self.is_historical_read()
             && !self.is_tracking_reads()
             && !self.has_staged_ddl()
             && !(self.tx.is_none() && self.has_unsaved_sequences())

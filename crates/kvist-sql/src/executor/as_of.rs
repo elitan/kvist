@@ -364,7 +364,46 @@ pub(super) struct PinnedAsOf {
     pub(super) query: Query,
 }
 
+/// Statement snapshot overrides temporarily suspended during a user-defined function call.
+pub(super) struct SuspendedCallState {
+    before: Option<Arc<Overlay>>,
+    as_of_snap: Option<Arc<ReadSnapshot>>,
+}
+
 impl Session {
+    #[inline(never)]
+    pub(super) fn suspend_for_call(
+        &self,
+        is_shared: bool,
+        is_volatile: bool,
+    ) -> SuspendedCallState {
+        if !is_shared {
+            return SuspendedCallState {
+                before: None,
+                as_of_snap: None,
+            };
+        }
+        let mut st = self.statement.borrow_mut();
+        SuspendedCallState {
+            before: if is_volatile { st.before.take() } else { None },
+            as_of_snap: st.as_of_snap.take(),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn resume_after_call(&self, state: SuspendedCallState) {
+        if state.before.is_none() && state.as_of_snap.is_none() {
+            return;
+        }
+        let mut st = self.statement.borrow_mut();
+        if state.before.is_some() {
+            st.before = state.before;
+        }
+        if state.as_of_snap.is_some() {
+            st.as_of_snap = state.as_of_snap;
+        }
+    }
+
     pub(super) fn as_of_snap(&self) -> Option<Arc<ReadSnapshot>> {
         self.statement.borrow().as_of_snap.clone()
     }
@@ -420,11 +459,16 @@ impl Session {
         }
     }
 
+    #[inline(never)]
+    pub(super) fn take_as_of_snap(&self) -> Option<Arc<ReadSnapshot>> {
+        self.statement.borrow().as_of_snap.as_ref()?;
+        self.statement.borrow_mut().as_of_snap.take()
+    }
+
     #[cold]
     #[inline(never)]
-    pub(super) fn without_as_of_snap<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _guard = self.suspend_as_of_snap();
-        f()
+    pub(super) fn restore_as_of_snap(&self, snap: Arc<ReadSnapshot>) {
+        self.statement.borrow_mut().as_of_snap = Some(snap);
     }
 
     #[cold]
@@ -440,6 +484,27 @@ impl Session {
         res
     }
 
+    /// Fast-rejects ordinary root queries without cloning `transitions`, then delegates to
+    /// [`Session::resolve_uniform_as_of`].
+    #[inline(never)]
+    pub(super) fn resolve_uniform_as_of_root(
+        &self,
+        query: &Query,
+    ) -> SqlResult<Option<Box<PinnedAsOf>>> {
+        if query.locking.is_some() {
+            return Ok(None);
+        }
+        let transitions = self.transitions.borrow();
+        if transitions.is_empty()
+            && query.with.is_empty()
+            && let SetExpr::Select(sel) = &query.body
+            && let Some(TableFactor::Table { as_of: None, .. }) = sel.from.first()
+        {
+            return Ok(None);
+        }
+        self.resolve_uniform_as_of(query, &transitions, true)
+    }
+
     /// If every non-CTE table reference in `query` reads the same historical commit via inline
     /// `AS OF`, resolve that commit once and return `(snapshot, stripped_query)` so callers can
     /// pin it on `StatementState` and reuse existing fast paths.
@@ -450,6 +515,16 @@ impl Session {
         outer_ctes: &CteMap,
         include_with: bool,
     ) -> SqlResult<Option<Box<PinnedAsOf>>> {
+        if query.locking.is_some() {
+            return Ok(None);
+        }
+        if outer_ctes.is_empty()
+            && (!include_with || query.with.is_empty())
+            && let SetExpr::Select(sel) = &query.body
+            && let Some(TableFactor::Table { as_of: None, .. }) = sel.from.first()
+        {
+            return Ok(None);
+        }
         let mut collector = UniformCollector::new(outer_ctes);
         collector.visit_query(query, include_with);
         if !collector.ok || collector.specs.is_empty() {

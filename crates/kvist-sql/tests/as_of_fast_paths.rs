@@ -255,6 +255,34 @@ fn schema_changes_dropped_tables_and_future_indexes() {
         ),
         "100"
     );
+
+    // Re-create `s_tbl` with an incompatible schema and new data; AS OF before drop must still
+    // see the old table's columns, types, indexes, and rows (never mixing caches with today).
+    run(
+        &mut s,
+        "CREATE TABLE s_tbl (id INT PRIMARY KEY, num TEXT NOT NULL, keep_col INT NOT NULL);
+         INSERT INTO s_tbl VALUES (1, 'not_an_int', 99), (2, 'still_text', 99);",
+    );
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM s_tbl"), "2");
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT count(*), sum(num) FROM s_tbl AS OF '{t1}'")
+        ),
+        "500|125250"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT count(*) FROM s_tbl AS OF '{t1}' WHERE old_col = 'g2'")
+        ),
+        "100"
+    );
+    // Today's schema/cache remains unaffected after historical reads on the old table id.
+    assert_eq!(
+        rows(&mut s, "SELECT id, num FROM s_tbl ORDER BY id"),
+        "1|not_an_int\n2|still_text"
+    );
 }
 
 #[test]
@@ -404,6 +432,24 @@ fn rls_subquery_policy_and_user_function_read_today_not_historical() {
         &format!("SELECT now() > '{before}'::timestamptz FROM docs AS OF '{before}' LIMIT 1"),
     );
     assert_eq!(now_inline, "t");
+
+    // Recursive PL/pgSQL function inside an inline `AS OF` query works without blowing the stack
+    // and keeps reading today's state inside the function body.
+    run(
+        &mut s,
+        "CREATE FUNCTION fact(n INT) RETURNS INT LANGUAGE plpgsql AS $$
+         BEGIN
+             IF n <= 1 THEN RETURN 1; END IF;
+             RETURN n * fact(n - 1);
+         END $$;",
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT count(*), fact(5) FROM docs AS OF '{before}'")
+        ),
+        "2|120"
+    );
 }
 
 #[test]

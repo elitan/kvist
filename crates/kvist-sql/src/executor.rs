@@ -1195,8 +1195,8 @@ struct StatementState {
     as_of_snap: Option<Arc<ReadSnapshot>>,
     /// Wall-clock timestamp (ms) captured once per statement for relative `AS OF` durations.
     as_of_now_ms: Option<u64>,
-    /// Per-statement cache of HEAD table RLS lookups keyed by historical `table.id`.
-    head_rls_cache: HashMap<u32, Option<TableSchema>>,
+    /// Per-statement cache of HEAD table RLS lookups keyed by historical `(id, schema, name)`.
+    head_rls_cache: Option<Box<HeadRlsCache>>,
     /// Catalog version of a cached schema used before `snapshot` was taken.
     cat_ver: Option<u64>,
     /// What the statement replaced in the overlay of the open transaction, in this order.
@@ -1230,6 +1230,9 @@ type StatsCache = (u64, Vec<(u32, Option<Arc<TableStats>>)>);
 
 /// Versioned per-session HEAD `table.id -> (schema, name)` map for `with_head_rls`.
 type HeadTableIds = (u64, HashMap<u32, (String, String)>);
+
+/// Per-statement cache of HEAD table RLS lookups keyed by historical `(id, schema, name)`.
+type HeadRlsCache = HashMap<(u32, String, String), Option<TableSchema>>;
 
 /// Stands for the schemas of any pinned commit. The versions of a store start at 1.
 const NO_CATALOG_VERSION: u64 = 0;
@@ -2933,8 +2936,14 @@ impl Session {
     /// forced, or tightened after the historical snapshot.
     pub(super) fn with_head_rls(&self, tbl: Arc<TableSchema>) -> SqlResult<Arc<TableSchema>> {
         let use_cache = self.in_statement && !self.has_staged_ddl();
-        let head_tbl = if use_cache
-            && let Some(cached) = self.statement.borrow().head_rls_cache.get(&tbl.id)
+        let cache_key = use_cache.then(|| (tbl.id, tbl.schema.clone(), tbl.name.clone()));
+        let head_tbl = if let Some(key) = &cache_key
+            && let Some(cached) = self
+                .statement
+                .borrow()
+                .head_rls_cache
+                .as_deref()
+                .and_then(|m| m.get(key))
         {
             cached.clone()
         } else {
@@ -2944,11 +2953,14 @@ impl Session {
                 prefix: &self.db_prefix,
             };
             let found = self.find_head_table_for_rls(&head_view, head_ver, &tbl)?;
-            if use_cache && !kvist_store::offload_triggered() {
+            if let Some(key) = cache_key
+                && !kvist_store::offload_triggered()
+            {
                 self.statement
                     .borrow_mut()
                     .head_rls_cache
-                    .insert(tbl.id, found.clone());
+                    .get_or_insert_with(Default::default)
+                    .insert(key, found.clone());
             }
             found
         };
@@ -5569,20 +5581,20 @@ impl Session {
         let shorten = shorten.as_ref().map(|s| s as &Shorten<'_>);
         let [start, end] = [start, end].map(|k| k.map(|k| self.scope_physical_key(&k)));
         let range = (start.as_deref(), end.as_deref());
-        let parts = if let Some(snap) = self.as_of_snap() {
-            Overlay::new().fold_rows_until(&snap, range, shorten, 1, true, init, fold)?
-        } else {
-            match &self.tx {
-                Some(tx) => {
-                    tx.record_range(range.0, range.1);
-                    let before = self.overlay_before();
-                    let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                    overlay.fold_rows_until(&tx.snapshot, range, shorten, 1, true, init, fold)?
-                }
-                None => {
-                    let snap = self.statement_snapshot()?.0;
-                    Overlay::new().fold_rows_until(&snap, range, shorten, 1, true, init, fold)?
-                }
+        let as_of = self.as_of_snap();
+        let parts = match (&as_of, &self.tx) {
+            (None, Some(tx)) => {
+                tx.record_range(range.0, range.1);
+                let before = self.overlay_before();
+                let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                overlay.fold_rows_until(&tx.snapshot, range, shorten, 1, true, init, fold)?
+            }
+            _ => {
+                let snap = match as_of {
+                    Some(snap) => snap,
+                    None => self.statement_snapshot()?.0,
+                };
+                Overlay::new().fold_rows_until(&snap, range, shorten, 1, true, init, fold)?
             }
         };
         // A short scan may not hit `interrupt.tick()`'s check threshold.
@@ -5615,54 +5627,45 @@ impl Session {
         let range = (start.as_deref(), end.as_deref());
         let single_core =
             self.limits.tier == BranchTier::Standard && self.interrupt.is_protected_active();
-        let parts = if let Some(snap) = snapshot {
-            Overlay::new().fold_rows_until(
-                snap,
-                range,
-                shorten,
-                row_cost,
-                single_core,
-                init,
-                fold,
-            )?
-        } else if let Some(snap) = self.as_of_snap() {
-            Overlay::new().fold_rows_until(
-                &snap,
-                range,
-                shorten,
-                row_cost,
-                single_core,
-                init,
-                fold,
-            )?
+        let owned_snap = if snapshot.is_none() {
+            self.as_of_snap()
         } else {
-            match &self.tx {
-                Some(tx) => {
-                    tx.record_range(range.0, range.1);
-                    let before = self.overlay_before();
-                    let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                    overlay.fold_rows_until(
-                        &tx.snapshot,
-                        range,
-                        shorten,
-                        row_cost,
-                        single_core,
-                        init,
-                        fold,
-                    )?
-                }
-                None => {
-                    let snap = self.statement_snapshot()?.0;
-                    Overlay::new().fold_rows_until(
-                        &snap,
-                        range,
-                        shorten,
-                        row_cost,
-                        single_core,
-                        init,
-                        fold,
-                    )?
-                }
+            None
+        };
+        let parts = match (snapshot, &owned_snap, &self.tx) {
+            (None, None, Some(tx)) => {
+                tx.record_range(range.0, range.1);
+                let before = self.overlay_before();
+                let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                overlay.fold_rows_until(
+                    &tx.snapshot,
+                    range,
+                    shorten,
+                    row_cost,
+                    single_core,
+                    init,
+                    fold,
+                )?
+            }
+            _ => {
+                let stmt_snap;
+                let snap: &ReadSnapshot = if let Some(s) = snapshot {
+                    s
+                } else if let Some(s) = &owned_snap {
+                    s
+                } else {
+                    stmt_snap = self.statement_snapshot()?.0;
+                    &stmt_snap
+                };
+                Overlay::new().fold_rows_until(
+                    snap,
+                    range,
+                    shorten,
+                    row_cost,
+                    single_core,
+                    init,
+                    fold,
+                )?
             }
         };
         // A thread with fewer rows than `WORK_PER_CHECK / WORK_PER_ROW` did not look.
@@ -5696,47 +5699,38 @@ impl Session {
         let range = (start.as_deref(), end.as_deref());
         let single_core =
             self.limits.tier == BranchTier::Standard && self.interrupt.is_protected_active();
-        let out = if let Some(snap) = self.as_of_snap() {
-            Overlay::new().fold_rows_merged(
-                &snap,
-                range,
-                shorten,
-                row_cost,
-                single_core,
-                init,
-                fold,
-                merge,
-            )?
-        } else {
-            match &self.tx {
-                Some(tx) => {
-                    tx.record_range(range.0, range.1);
-                    let before = self.overlay_before();
-                    let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                    overlay.fold_rows_merged(
-                        &tx.snapshot,
-                        range,
-                        shorten,
-                        row_cost,
-                        single_core,
-                        init,
-                        fold,
-                        merge,
-                    )?
-                }
-                None => {
-                    let snap = self.statement_snapshot()?.0;
-                    Overlay::new().fold_rows_merged(
-                        &snap,
-                        range,
-                        shorten,
-                        row_cost,
-                        single_core,
-                        init,
-                        fold,
-                        merge,
-                    )?
-                }
+        let as_of = self.as_of_snap();
+        let out = match (&as_of, &self.tx) {
+            (None, Some(tx)) => {
+                tx.record_range(range.0, range.1);
+                let before = self.overlay_before();
+                let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                overlay.fold_rows_merged(
+                    &tx.snapshot,
+                    range,
+                    shorten,
+                    row_cost,
+                    single_core,
+                    init,
+                    fold,
+                    merge,
+                )?
+            }
+            _ => {
+                let snap = match as_of {
+                    Some(snap) => snap,
+                    None => self.statement_snapshot()?.0,
+                };
+                Overlay::new().fold_rows_merged(
+                    &snap,
+                    range,
+                    shorten,
+                    row_cost,
+                    single_core,
+                    init,
+                    fold,
+                    merge,
+                )?
             }
         };
         self.interrupt.check()?;
@@ -8486,7 +8480,7 @@ impl Session {
         }
 
         // Uniform inline `AS OF`: resolve the commit once and reuse all pinned-snapshot fast paths.
-        if let Some(pinned) = self.resolve_uniform_as_of(query, &self.initial_ctes(), true)? {
+        if let Some(pinned) = self.resolve_uniform_as_of_root(query)? {
             return self.exec_query_pinned(pinned, params, offer);
         }
 
