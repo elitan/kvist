@@ -11,11 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: main16b, sha: 16b21c4ebb14b944e25871913b47beb54653ff9b, with: "" }
-          - { name: insub, sha: d8d1db772e10cef31aae118578e52220b1fe575f, with: "" }
-          - { name: antijoin, sha: 0efe05ab318f0f0a4eb74fc726f9e99fbc7451eb, with: "" }
-          - { name: correl, sha: 21058d3269d07ca0edaa230fba49a62187b085d6, with: "" }
-          - { name: asof, sha: da8e66bba911fdbcfac49c02b2161ab8d3261d44, with: "" }
+          - { name: main71, sha: e03337be6309516f5fe54a514816c1bddff25c4f, with: "" }
+          - { name: rollup, sha: 07508efee28d2b59454458b5106dd161f42f0433, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
