@@ -266,7 +266,8 @@ fn a_cold_scan_uses_threads_without_free_cores() {
     };
     let [(cold, busy), (warm, _)] = without_free_cores(|| [scan(), scan()]);
     assert_eq!(cold, thread::available_parallelism().unwrap().get().min(8));
-    assert_eq!(busy, SCANS + 1);
+    // A helper can see a core that `if_free` takes and gives back at once.
+    assert!((SCANS + 1..=SCANS + 2).contains(&busy), "{busy}");
     assert_eq!(warm, 1);
     assert_eq!(busy_cores(), 0);
 }
