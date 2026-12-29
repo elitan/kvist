@@ -1,0 +1,37 @@
+name: Benchmark PR 487 (tie forward scan)
+on:
+  push:
+    branches: [t3/10wh-bench-feedtie]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  bench:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get builds and PostgreSQL 18
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p bin/mainfeed bin/feedtie
+          gh run download 52483811578 -R elitan/kvist -n kvistdb-linux-mainfeed -D bin/mainfeed
+          gh run download 52483811578 -R elitan/kvist -n kvistdb-linux-feedtie -D bin/feedtie
+          chmod +x bin/mainfeed/kvistdb bin/feedtie/kvistdb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl ca-certificates gnupg
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-18 postgresql-client-18
+          sudo mkdir -p /tmp/pg18 && sudo chown postgres:postgres /tmp/pg18
+          sudo -u postgres /usr/lib/postgresql/18/bin/initdb -D /tmp/pg18 -U postgres -A trust --no-locale --encoding=UTF8 >/dev/null
+          sudo -u postgres /usr/lib/postgresql/18/bin/pg_ctl -D /tmp/pg18 -l /tmp/pg18.log -o "-p 5432 -c listen_addresses=127.0.0.1 -c shared_buffers=256MB -c max_connections=200" start
+      - name: Measure
+        run: python3 scripts/run_bench.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: out/
