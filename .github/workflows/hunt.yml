@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: ginlimit, sha: 9a3d45b74cce44ba5eb69cd70f38527603a94b00, with: "" }
+          - { name: jlimit3, sha: de472946d735043fb524fdd8254d52d066f231dd, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
