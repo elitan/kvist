@@ -27,13 +27,12 @@ See `kvistdb --help` for the full flag list and [Self-hosting](self-hosting.md#c
 | Mode | Steady state | During standby outage | RPO |
 |---|---|---|---|
 | `s3-wal-fallback` (default) | Waits for standby `KACK` | Advances epoch in `ConfigStore` and waits for WAL segments to land in S3 (`degraded_s3_wal: true`) | `0` |
-| `strict` | Waits for standby `KACK` | Blocks commits until the standby reconnects | `0` |
+| `strict` | Waits for standby `KACK` | Fails commits (`57014`) after `ack_timeout` until the standby reconnects | `0` |
 | `async` | Local fsync only | Continues locally without waiting for peers | Non-zero |
 
 In `s3-wal-fallback`, if the primary crashes while degraded, the standby replays every sealed and unsealed S3 WAL segment up to `s3_wal_durable_lsn` before accepting writes at `term + 1`.
 
-> [!NOTE]
-> Per-commit durability waiting and automatic `s3-wal-fallback` transitions are currently enforced via `HaCoordinator::wait_commit_durable` in the Rust coordinator API; wiring per-commit `wait_commit_durable` directly into the `kvistdb` PG-wire commit path is follow-up work. Planned switchover (`kvistdb ha step-down`) still waits for standby/S3 catch-up to `local_lsn` before handing off the lease.
+Every PostgreSQL wire write commit (`INSERT`/`UPDATE`/`DELETE`, `COMMIT`, `COPY`, DDL, `ANALYZE`) awaits `KACK` or `s3-wal-fallback` durability asynchronously before returning `CommandComplete` to the client; read-only `SELECT` queries skip the durability barrier.
 
 ## Client routing and proxy forwarding
 

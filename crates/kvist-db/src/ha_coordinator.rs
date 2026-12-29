@@ -229,6 +229,11 @@ struct CoordinatorState {
     last_error: Option<String>,
 }
 
+struct InFlightFallback {
+    done_rx: watch::Receiver<Option<Result<u64, (io::ErrorKind, String)>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
 struct HaCoordinatorInner {
     config: HaCoordinatorConfig,
     config_store: Arc<dyn ConfigStore>,
@@ -241,6 +246,10 @@ struct HaCoordinatorInner {
     transition_lock: tokio::sync::Mutex<()>,
     /// Owns spawned replication/standby/uploader tasks.
     resources: tokio::sync::Mutex<ActiveResources>,
+    /// Coordinator-owned in-flight `s3-wal-fallback` transition so cancelling a caller's
+    /// `wait_commit_durable` future (e.g. PG cancel / `statement_timeout`) never aborts a
+    /// `ConfigStore` CAS or pre-fallback drain mid-flight.
+    fallback_transition: parking_lot::Mutex<Option<InFlightFallback>>,
     /// Tracks emergency fence tasks spawned by callbacks so `shutdown()`/`crash()` awaits them
     /// and never leaks a `DirLock`.
     emergency_fence_tasks: parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -317,6 +326,7 @@ impl HaCoordinator {
             primary_cas_lock: tokio::sync::Mutex::new(()),
             transition_lock: tokio::sync::Mutex::new(()),
             resources: tokio::sync::Mutex::new(ActiveResources::default()),
+            fallback_transition: parking_lot::Mutex::new(None),
             emergency_fence_tasks: parking_lot::Mutex::new(Vec::new()),
             role_notify: Notify::new(),
             status_tx,
@@ -400,6 +410,20 @@ impl HaCoordinator {
         self.inner.state.read().s3_watermark.clone()
     }
 
+    /// Default end-to-end commit durability timeout used when [`HaCoordinator`] is wired into
+    /// [`kvist_wire::CommitDurabilityHook`].
+    ///
+    /// - In [`HaSyncMode::Strict`], [`Self::wait_commit_durable`] caps the wait at `ack_timeout`.
+    /// - In [`HaSyncMode::S3WalFallback`], this leaves headroom beyond `ack_timeout` for the
+    ///   atomic `ConfigStore` fallback transition and durable S3 WAL segment upload.
+    pub fn commit_durability_timeout(&self) -> Duration {
+        let cfg = &self.inner.config;
+        cfg.ack_timeout
+            .saturating_mul(3)
+            .max(cfg.lease_ttl)
+            .max(Duration::from_secs(5))
+    }
+
     /// Wait until a locally committed WAL LSN on the primary is durably replicated according to
     /// the active [`HaSyncMode`]:
     /// - `Async`: returns immediately once lease validity is verified.
@@ -444,6 +468,7 @@ impl HaCoordinator {
         if let Some(task) = task {
             let _ = task.await;
         }
+        self.inner.drain_fallback_transition(false).await;
         self.inner.drain_emergency_fence_tasks().await;
         self.inner.stop_all_resources().await;
         {
@@ -481,6 +506,7 @@ impl HaCoordinator {
             task.abort();
             let _ = task.await;
         }
+        self.inner.drain_fallback_transition(true).await;
         self.inner.drain_emergency_fence_tasks().await;
         self.inner.stop_all_resources().await;
         {
@@ -510,6 +536,30 @@ impl Drop for HaCoordinator {
         if let Some(task) = self.loop_task.get_mut().take() {
             task.abort();
         }
+        if let Some(in_flight) = self.inner.fallback_transition.lock().take() {
+            in_flight.task.abort();
+        }
+    }
+}
+
+fn ha_durability_err_to_wire(err: io::Error) -> kvist_wire::CommitDurabilityError {
+    let sqlstate = match err.kind() {
+        io::ErrorKind::PermissionDenied => "25006",
+        io::ErrorKind::TimedOut => "57014",
+        _ => "58030",
+    };
+    kvist_wire::CommitDurabilityError::new(sqlstate, err.to_string())
+}
+
+impl kvist_wire::CommitDurabilityHook for HaCoordinator {
+    fn wait_commit_durable(&self, lsn: u64) -> kvist_wire::CommitDurabilityFuture<'_> {
+        let timeout = self.commit_durability_timeout();
+        Box::pin(async move {
+            self.wait_commit_durable(lsn, timeout)
+                .await
+                .map(|_| ())
+                .map_err(ha_durability_err_to_wire)
+        })
     }
 }
 
@@ -1215,17 +1265,55 @@ impl HaCoordinatorInner {
                     return s3.wait_for_lsn(term, target_lsn, timeout).await;
                 }
 
-                // Happy path: wait for synchronous standby `KACK` up to `ack_timeout`.
+                // Happy path: wait for synchronous standby `KACK` up to `ack_timeout`, but wake
+                // immediately if a concurrent writer activates `s3-wal-fallback` or the primary is
+                // fenced so concurrent connections never stall for an extra `ack_timeout`.
                 let wm = standby_wm.ok_or_else(|| denied("standby watermark unavailable"))?;
                 let first_wait = self.config.ack_timeout.min(timeout);
-                match wm.wait_for_lsn(term, target_lsn, first_wait).await {
-                    Ok(lsn) => return Ok(lsn),
-                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
-                    Err(e) => return Err(e),
+                let first_deadline = started + first_wait;
+                let mut transitioned_elsewhere = false;
+                loop {
+                    let role_changed = self.role_notify.notified();
+                    tokio::pin!(role_changed);
+                    role_changed.as_mut().enable();
+                    {
+                        let st = self.state.read();
+                        if st.role != HaRole::Primary {
+                            return Err(denied("node is not primary"));
+                        }
+                        if st.degraded_s3_wal {
+                            transitioned_elsewhere = true;
+                            break;
+                        }
+                    }
+                    let rem = first_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    tokio::select! {
+                        res = wm.wait_for_lsn(term, target_lsn, rem) => {
+                            match res {
+                                Ok(lsn) => return Ok(lsn),
+                                Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        () = &mut role_changed => continue,
+                    }
                 }
 
-                // Standby missed `ack_timeout` -> atomically transition to `s3-wal-fallback`!
-                let new_term = self.enter_s3_wal_fallback().await?;
+                // Standby missed `ack_timeout` (or another writer already triggered fallback) ->
+                // run the transition in a cancel-safe coordinator-owned task so client cancels or
+                // `statement_timeout` never abort a `ConfigStore` CAS mid-flight!
+                let new_term = if transitioned_elsewhere {
+                    let st = self.state.read();
+                    if st.role != HaRole::Primary {
+                        return Err(denied("node is not primary"));
+                    }
+                    st.term
+                } else {
+                    self.enter_s3_wal_fallback_cancel_safe().await?
+                };
                 let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
                     return Err(io::Error::new(
@@ -1240,6 +1328,72 @@ impl HaCoordinatorInner {
                     .clone()
                     .ok_or_else(|| denied("S3 WAL watermark unavailable"))?;
                 s3.wait_for_lsn(new_term, target_lsn, remaining).await
+            }
+        }
+    }
+
+    async fn drain_fallback_transition(&self, abort: bool) {
+        let in_flight = self.fallback_transition.lock().take();
+        if let Some(f) = in_flight {
+            if abort {
+                f.task.abort();
+            }
+            let _ = f.task.await;
+        }
+    }
+
+    /// Cancel-safe wrapper around [`Self::enter_s3_wal_fallback`]: executes the transition on a
+    /// coordinator-owned task so dropping a caller's `wait_commit_durable` future (e.g. PG cancel
+    /// or `statement_timeout`) never leaves `ConfigStore` at `epoch + 1` with stale local state.
+    async fn enter_s3_wal_fallback_cancel_safe(self: &Arc<Self>) -> io::Result<u64> {
+        {
+            let st = self.state.read();
+            if st.role != HaRole::Primary {
+                return Err(denied("cannot transition to s3-wal-fallback: not primary"));
+            }
+            if st.degraded_s3_wal {
+                return Ok(st.term);
+            }
+        }
+        let mut done_rx = {
+            let mut slot = self.fallback_transition.lock();
+            if let Some(in_flight) = slot.as_ref()
+                && !in_flight.task.is_finished()
+            {
+                in_flight.done_rx.clone()
+            } else {
+                // Re-check under `fallback_transition` lock in case the previous task just finished.
+                {
+                    let st = self.state.read();
+                    if st.role != HaRole::Primary {
+                        return Err(denied("cannot transition to s3-wal-fallback: not primary"));
+                    }
+                    if st.degraded_s3_wal {
+                        return Ok(st.term);
+                    }
+                }
+                let (done_tx, done_rx) = watch::channel(None);
+                let inner = Arc::clone(self);
+                let task = tokio::spawn(async move {
+                    let outcome = match inner.enter_s3_wal_fallback().await {
+                        Ok(epoch) => Ok(epoch),
+                        Err(e) => Err((e.kind(), e.to_string())),
+                    };
+                    let _ = done_tx.send(Some(outcome));
+                });
+                *slot = Some(InFlightFallback {
+                    done_rx: done_rx.clone(),
+                    task,
+                });
+                done_rx
+            }
+        };
+        loop {
+            if let Some(res) = done_rx.borrow_and_update().clone() {
+                return res.map_err(|(kind, msg)| io::Error::new(kind, msg));
+            }
+            if done_rx.changed().await.is_err() {
+                return Err(denied("s3-wal-fallback transition aborted"));
             }
         }
     }
