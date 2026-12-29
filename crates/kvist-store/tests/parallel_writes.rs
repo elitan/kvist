@@ -863,3 +863,508 @@ fn aborted_online_checkpoint_on_fence_releases_written_history_pages() {
         Some(b"value-0044".to_vec())
     );
 }
+
+/// Regression test for adversarial review Finding #1: if an `on_commit` or `on_commit_event`
+/// listener is registered *while* a `CommitBatch` is preparing off-lock (after the off-lock
+/// `notify_meta` check and before `write_state.lock()`), `stage_batch_parallel` must re-check
+/// listener flags under `write_state` and deliver the complete `CommitEvent` (including
+/// `written_keys` and `deleted_ranges`) rather than dropping or sending an empty event.
+#[test]
+fn commit_event_listener_registered_during_offlock_prep_receives_keys() {
+    for pre_register_commit_listener in [false, true] {
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(400_000));
+        let store = open_mem(data, wal, clock, StoreConfig::default());
+
+        if pre_register_commit_listener {
+            // Case B: `on_commit` already active (so `notify_meta` was built with empty keys),
+            // then `on_commit_event` registers during off-lock CoW prep!
+            store.on_commit(|_, _| {});
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let fired_once = Arc::new(AtomicBool::new(false));
+        let entered_tx = parking_lot::Mutex::new(Some(entered_tx));
+        let resume_rx = parking_lot::Mutex::new(Some(resume_rx));
+
+        // >= 128 puts trigger `btree_bulk_put_sorted` -> `alloc.check_stop()` during off-lock
+        // CoW preparation (strictly AFTER the initial off-lock `notify_meta` check and BEFORE
+        // `write_state.lock()`!).
+        let mut wb = WriteBatch::new("main").stop_if(move || {
+            if !fired_once.swap(true, Ordering::SeqCst) {
+                if let Some(tx) = entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = resume_rx.lock().take() {
+                    let _ = rx.recv();
+                }
+            }
+            false
+        });
+        for i in 0..160u32 {
+            wb.put(format!("notify/{i:04}"), vec![0x42u8; 128]);
+        }
+
+        let observed_keys: Arc<parking_lot::Mutex<Vec<Vec<u8>>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let observed_commits: Arc<parking_lot::Mutex<Vec<kvist_store::CommitId>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+        let cid = std::thread::scope(|s| {
+            let st = &store;
+            let writer = s.spawn(move || st.commit(wb).unwrap());
+
+            // Wait until writer is paused inside off-lock `apply_ops_staged`.
+            entered_rx.recv().unwrap();
+
+            // Register `on_commit_event` while writer is mid-prep and capture current baseline.
+            let baseline = store.branch_head("main").unwrap();
+            let keys_cb = Arc::clone(&observed_keys);
+            let commits_cb = Arc::clone(&observed_commits);
+            store.on_commit_event(move |ev| {
+                commits_cb.lock().push(ev.commit_id);
+                keys_cb.lock().extend(ev.written_keys.iter().cloned());
+            });
+            assert_eq!(store.branch_head("main").unwrap(), baseline);
+
+            // Let writer finish off-lock prep and stamp under `write_state`.
+            resume_tx.send(()).unwrap();
+            writer.join().unwrap()
+        });
+
+        assert!(
+            observed_commits.lock().contains(&cid),
+            "pre_commit_listener={pre_register_commit_listener}: listener missed commit {cid:?}"
+        );
+        let keys = observed_keys.lock();
+        assert_eq!(
+            keys.len(),
+            160,
+            "pre_commit_listener={pre_register_commit_listener}: expected all 160 written_keys, got {}",
+            keys.len()
+        );
+        assert!(keys.contains(&b"notify/0000".to_vec()));
+        assert!(keys.contains(&b"notify/0159".to_vec()));
+    }
+}
+
+/// Regression test for adversarial review Finding #2: registering a `WalTap` concurrently with
+/// multi-branch `Flusher::append_preencoded` commits must never drop an in-flight LSN or produce
+/// a gap in the tapped `WalFrame` stream.
+#[test]
+fn wal_tap_registered_concurrently_with_append_preencoded_has_no_lsn_gap() {
+    for round in 0..10u64 {
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(500_000 + round * 10_000));
+        let store = open_mem(
+            data,
+            wal,
+            clock,
+            StoreConfig {
+                sync_wal_on_commit: true,
+                auto_checkpoint_wal_bytes: 0,
+                ..StoreConfig::default()
+            },
+        );
+        for i in 1..4usize {
+            store.create_branch(&format!("b{i}"), "main").unwrap();
+        }
+
+        let tapped_lsns: Arc<parking_lot::Mutex<Vec<u64>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let barrier = Arc::new(Barrier::new(5));
+
+        std::thread::scope(|s| {
+            for b in 0..4usize {
+                let st = &store;
+                let bar = Arc::clone(&barrier);
+                s.spawn(move || {
+                    let branch = if b == 0 {
+                        "main".to_string()
+                    } else {
+                        format!("b{b}")
+                    };
+                    bar.wait();
+                    for i in 0..40u32 {
+                        let mut wb = WriteBatch::new(&branch);
+                        wb.put(format!("t/{b}/{i:03}"), vec![b as u8; 256]);
+                        st.commit(wb).unwrap();
+                    }
+                });
+            }
+
+            barrier.wait();
+            // Register tap right in the middle of concurrent `append_preencoded` calls!
+            let sink = Arc::clone(&tapped_lsns);
+            let tap_id = store.register_wal_tap(Arc::new(move |frames| {
+                let mut out = sink.lock();
+                for f in frames {
+                    out.push(f.lsn);
+                }
+            }));
+            // Let writers finish and flush all pending WAL records through the tap.
+            // (Join happens at scope exit; wait_durable below ensures delivery.)
+            let _ = tap_id;
+        });
+
+        store.wait_durable().unwrap();
+        let final_lsn = store.current_lsn();
+        let lsns = tapped_lsns.lock();
+        assert!(
+            !lsns.is_empty(),
+            "round {round}: expected tapped frames after concurrent register_wal_tap"
+        );
+        // Every tapped frame from the first observed LSN through `final_lsn` MUST be strictly
+        // contiguous (`lsn[i + 1] == lsn[i] + 1`) with zero gaps!
+        for w in lsns.windows(2) {
+            assert_eq!(
+                w[1],
+                w[0] + 1,
+                "round {round}: WAL tap observed LSN gap: {} -> {} (all={:?})",
+                w[0],
+                w[1],
+                *lsns
+            );
+        }
+        assert_eq!(
+            *lsns.last().unwrap(),
+            final_lsn,
+            "round {round}: WAL tap missed tail LSNs up to {final_lsn}"
+        );
+    }
+}
+
+/// Regression test for adversarial review Finding #3: panicking inside `WriteBatch::stop` after
+/// allocating CoW + overflow pages (and panicking inside a custom `StorageIo` during online
+/// `write_history()`) must cleanly unwind via `Drop` without leaking `SharedPagePool` pages or
+/// orphaning dirty `PageCache` entries.
+#[test]
+fn panic_unwind_in_write_batch_stop_and_write_history_leaks_zero_pages() {
+    let data = Arc::new(SimIo::new());
+    let wal = Arc::new(SimIo::new());
+    let clock = Arc::new(SimClock::new(600_000));
+    let cfg = StoreConfig {
+        cache_pages: Some(256),
+        sync_wal_on_commit: true,
+        auto_checkpoint_wal_bytes: 0,
+        online_checkpoint: OnlineCheckpoint::EARLY,
+        ..StoreConfig::default()
+    };
+    let store = open_mem(data.clone(), wal.clone(), clock.clone(), cfg.clone());
+
+    // Seed baseline and checkpoint so dirty_pages starts at 0.
+    for i in 0..30u32 {
+        store.put("main", format!("seed/{i:03}"), "ok").unwrap();
+    }
+    store.checkpoint().unwrap();
+    assert_eq!(store.stats().dirty_pages, 0);
+
+    // 1. Panic inside `WriteBatch::stop` on the 3rd `check_stop()` call (after overflow + leaf
+    //    pages have already been allocated from `SharedPagePool`!).
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let mut wb = WriteBatch::new("main").stop_if(move || {
+        let n = calls_cb.fetch_add(1, Ordering::SeqCst) + 1;
+        if n >= 3 {
+            panic!("simulated panic in WriteBatch::stop after page allocation");
+        }
+        false
+    });
+    // Include an overflow value + 200 inline puts so multiple leaves + overflow pages allocate
+    // before the 3rd `check_stop()` panics.
+    wb.put("panic/overflow", vec![0xEEu8; 9_000]);
+    for i in 0..200u32 {
+        wb.put(format!("panic/{i:04}"), vec![0x77u8; 160]);
+    }
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = store.commit(wb);
+    }));
+    assert!(panic_res.is_err(), "expected simulated panic to unwind");
+    assert!(
+        calls.load(Ordering::SeqCst) >= 3,
+        "stop_if did not reach panic point"
+    );
+
+    // Zero leaked pages, zero orphaned dirty cache entries, and aborted keys are invisible!
+    assert_eq!(store.audit().unwrap().leaked, []);
+    assert_eq!(
+        store.stats().dirty_pages,
+        0,
+        "unwound commit left orphaned dirty pages in PageCache"
+    );
+    assert_eq!(store.get("main", b"panic/overflow").unwrap(), None);
+    assert_eq!(store.get("main", b"panic/0000").unwrap(), None);
+
+    // Subsequent commits, checkpoint, vacuum, and reopen must all work cleanly.
+    store.put("main", "after_panic", "alive").unwrap();
+    store.checkpoint().unwrap();
+    store.vacuum().unwrap();
+    assert_eq!(store.audit().unwrap().leaked, []);
+
+    drop(store);
+    let reopened = open_mem(data, wal, clock, cfg);
+    assert_eq!(reopened.audit().unwrap().leaked, []);
+    assert_eq!(
+        reopened.get("main", b"after_panic").unwrap(),
+        Some(b"alive".to_vec())
+    );
+
+    // 2. Panic inside `StorageIo::write_at` during online `write_history()` must also unwind via
+    //    `HistoryAllocGuard` / `WrittenHistory::drop` with zero leaked pages.
+    use kvist_store::{Result as StoreResult, StorageIo};
+
+    struct PanicOnceIo {
+        inner: SimIo,
+        armed: AtomicBool,
+    }
+    impl StorageIo for PanicOnceIo {
+        fn read_at(&self, o: u64, b: &mut [u8]) -> StoreResult<usize> {
+            self.inner.read_at(o, b)
+        }
+        fn write_at(&self, o: u64, b: &[u8]) -> StoreResult<()> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                panic!("simulated panic during online write_history");
+            }
+            self.inner.write_at(o, b)
+        }
+        fn sync(&self) -> StoreResult<()> {
+            self.inner.sync()
+        }
+        fn len(&self) -> StoreResult<u64> {
+            self.inner.len()
+        }
+        fn truncate(&self, len: u64) -> StoreResult<()> {
+            self.inner.truncate(len)
+        }
+    }
+
+    let p_data = Arc::new(PanicOnceIo {
+        inner: SimIo::new(),
+        armed: AtomicBool::new(false),
+    });
+    let p_wal = Arc::new(SimIo::new());
+    let p_clock = Arc::new(SimClock::new(700_000));
+    let p_store = KvistStore::open_with_io(
+        p_data.clone(),
+        p_wal,
+        p_clock.clone(),
+        StoreConfig {
+            cache_pages: Some(256),
+            sync_wal_on_commit: true,
+            auto_checkpoint_wal_bytes: 0,
+            online_checkpoint: OnlineCheckpoint::EARLY,
+            ..StoreConfig::default()
+        },
+    )
+    .unwrap();
+    for i in 0..35u32 {
+        p_clock.advance(5);
+        p_store.put("main", format!("h/{i:03}"), "v").unwrap();
+    }
+    p_data.armed.store(true, Ordering::SeqCst);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = p_store.checkpoint();
+    }));
+    assert!(res.is_err(), "expected write_history panic to unwind");
+    assert_eq!(p_store.audit().unwrap().leaked, []);
+    p_store.checkpoint().unwrap();
+    assert_eq!(p_store.audit().unwrap().leaked, []);
+}
+
+/// Multi-seed 8-branch concurrent-writes soak: 6 seeds × 8 branches writing simultaneously
+/// (inline puts, multi-page overflow puts, deletes, delete_range) alongside concurrent
+/// `checkpoint`, `vacuum`, ephemeral branch create/delete, and `read_checkpoint`, followed by
+/// simulated power-cut crash recovery and full per-branch oracle + leak audit verification.
+#[test]
+fn multi_seed_eight_branch_concurrent_writes_vacuum_checkpoint_crash_soak() {
+    use rand::Rng;
+
+    const SEEDS: u64 = 6;
+    const BRANCHES: usize = 8;
+    const ROUNDS_PER_BRANCH: usize = 35;
+
+    for seed in 1..=SEEDS {
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1_700_000_000_000 + seed * 100_000));
+        let cfg = StoreConfig {
+            cache_pages: Some(128),
+            sync_wal_on_commit: true,
+            auto_checkpoint_wal_bytes: 32 * 1024,
+            background_checkpoints: true,
+            history_retention: Some(Duration::from_millis(20)),
+            online_checkpoint: OnlineCheckpoint::EARLY,
+            max_replay_steps: 120,
+            ..StoreConfig::default()
+        };
+        let store = open_mem(data.clone(), wal.clone(), clock.clone(), cfg.clone());
+
+        // Seed shared base keys on `main` before forking 7 sibling branches.
+        let mut base_oracle = BTreeMap::new();
+        {
+            let mut wb = WriteBatch::new("main");
+            for i in 0..40u32 {
+                let k = format!("shared/{i:03}").into_bytes();
+                let v = format!("seed-{seed}-{i}").into_bytes();
+                wb.put(k.clone(), v.clone());
+                base_oracle.insert(k, v);
+            }
+            store.commit(wb).unwrap();
+        }
+        let branch_names: Vec<String> = (0..BRANCHES)
+            .map(|i| {
+                if i == 0 {
+                    "main".to_string()
+                } else {
+                    let b = format!("soak-{seed}-b{i}");
+                    store.create_branch(&b, "main").unwrap();
+                    b
+                }
+            })
+            .collect();
+
+        let stop_maint = AtomicBool::new(false);
+        let expected_oracles: Vec<BTreeMap<Vec<u8>, Vec<u8>>> = std::thread::scope(|s| {
+            let writers: Vec<_> = branch_names
+                .iter()
+                .enumerate()
+                .map(|(bi, bname)| {
+                    let st = &store;
+                    let clk = &clock;
+                    let mut oracle = base_oracle.clone();
+                    s.spawn(move || {
+                        let mut rng = StdRng::seed_from_u64(
+                            seed.wrapping_mul(0x9E37_79B9) ^ ((bi as u64 + 1) * 0x517C_C1B7),
+                        );
+                        for r in 0..ROUNDS_PER_BRANCH {
+                            clk.advance(rng.random_range(1..6));
+                            let mut wb = WriteBatch::new(bname.as_str());
+                            let op_count = rng.random_range(2..=10);
+                            for _ in 0..op_count {
+                                let action: u8 = rng.random_range(0..100);
+                                if action < 68 {
+                                    let k = format!("b{bi}/k/{:03}", rng.random_range(0..48))
+                                        .into_bytes();
+                                    let vlen = if rng.random_bool(0.10) {
+                                        rng.random_range(4_200..6_500)
+                                    } else {
+                                        rng.random_range(8..180)
+                                    };
+                                    let mut v = vec![0u8; vlen];
+                                    rng.fill(&mut v[..]);
+                                    wb.put(k.clone(), v.clone());
+                                    oracle.insert(k, v);
+                                } else if action < 90 {
+                                    let k = format!("b{bi}/k/{:03}", rng.random_range(0..48))
+                                        .into_bytes();
+                                    wb.delete(k.clone());
+                                    oracle.remove(&k);
+                                } else {
+                                    let lo = rng.random_range(0..40);
+                                    let hi = lo + rng.random_range(1..=6);
+                                    let k_lo = format!("b{bi}/k/{lo:03}").into_bytes();
+                                    let k_hi = format!("b{bi}/k/{hi:03}").into_bytes();
+                                    wb.delete_range(k_lo.clone(), k_hi.clone());
+                                    oracle.retain(|k, _| k < &k_lo || k >= &k_hi);
+                                }
+                            }
+                            if r % 9 == 0 {
+                                // Also mutate a shared key to test CoW isolation across branches.
+                                let sk = format!("shared/{:03}", (bi * 5 + r) % 40).into_bytes();
+                                let sv = format!("s{seed}-b{bi}-r{r}").into_bytes();
+                                wb.put(sk.clone(), sv.clone());
+                                oracle.insert(sk, sv);
+                            }
+                            st.commit(wb).unwrap();
+                        }
+                        oracle
+                    })
+                })
+                .collect();
+
+            // Background maintenance: checkpoint, vacuum, read_checkpoint, ephemeral branches.
+            let maint = {
+                let st = &store;
+                let stop = &stop_maint;
+                s.spawn(move || {
+                    let mut iter = 0u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        iter += 1;
+                        match iter % 4 {
+                            0 => {
+                                st.checkpoint().unwrap();
+                            }
+                            1 => {
+                                st.vacuum().unwrap();
+                            }
+                            2 => {
+                                let _reader = st.read_checkpoint().unwrap();
+                            }
+                            _ => {
+                                let tmp = format!("ephem-{seed}-{iter}");
+                                st.create_branch(&tmp, "main").unwrap();
+                                st.put(&tmp, "tmp_k", vec![0xAB; 5_000]).unwrap();
+                                st.delete_branch(&tmp).unwrap();
+                            }
+                        }
+                    }
+                })
+            };
+
+            let oracles: Vec<_> = writers.into_iter().map(|h| h.join().unwrap()).collect();
+            stop_maint.store(true, Ordering::Relaxed);
+            maint.join().unwrap();
+            oracles
+        });
+
+        store.wait_durable().unwrap();
+        assert_eq!(
+            store.audit().unwrap().leaked,
+            [],
+            "seed={seed}: live audit leaked pages"
+        );
+        for (bname, exp) in branch_names.iter().zip(&expected_oracles) {
+            let actual: BTreeMap<Vec<u8>, Vec<u8>> = store
+                .read_branch(bname)
+                .unwrap()
+                .range(None, None)
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert_eq!(&actual, exp, "seed={seed}: live mismatch on {bname}");
+        }
+
+        // Simulate sudden power cut with torn unsynced writes and recover cleanly.
+        drop(store);
+        let mut crash_rng = StdRng::seed_from_u64(seed ^ 0xDEAD_BEEF_CAFE_0001);
+        data.simulate_crash(&mut crash_rng);
+        wal.simulate_crash(&mut crash_rng);
+
+        let recovered = open_mem(data, wal, clock, cfg);
+        assert_eq!(
+            recovered.audit().unwrap().leaked,
+            [],
+            "seed={seed}: post-crash audit leaked pages"
+        );
+        for (bname, exp) in branch_names.iter().zip(&expected_oracles) {
+            let actual: BTreeMap<Vec<u8>, Vec<u8>> = recovered
+                .read_branch(bname)
+                .unwrap()
+                .range(None, None)
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert_eq!(&actual, exp, "seed={seed}: post-crash mismatch on {bname}");
+        }
+        // Post-recovery vacuum must also succeed cleanly with 0 leaks.
+        recovered.vacuum().unwrap();
+        assert_eq!(
+            recovered.audit().unwrap().leaked,
+            [],
+            "seed={seed}: post-recovery vacuum leaked pages"
+        );
+    }
+}

@@ -311,7 +311,7 @@ impl Flusher {
     pub fn append_preencoded(&self, wal: &mut Wal, buf: &mut [u8], commit_id: u64) -> Result<u64> {
         let term = wal.current_term();
         let (lsn, at, frame) = wal.seal_preencoded_frame(buf)?;
-        let tap_frame = if self.shared.has_tap.load(Ordering::Acquire) {
+        let mut tap_frame = if self.shared.has_tap.load(Ordering::Acquire) {
             Some(WalFrame {
                 term,
                 lsn,
@@ -333,6 +333,16 @@ impl Flusher {
             st.pending_at = at;
         }
         st.pending.extend_from_slice(frame);
+        // Re-check `has_tap` under `Flusher::state` so a tap registered concurrently with off-lock
+        // pre-encoding can never miss `lsn` and observe a WAL frame gap.
+        if tap_frame.is_none() && self.shared.has_tap.load(Ordering::Acquire) {
+            tap_frame = Some(WalFrame {
+                term,
+                lsn,
+                commit_id,
+                bytes: frame.to_vec(),
+            });
+        }
         if let Some(frame) = tap_frame {
             st.pending_frames.push(frame);
         }

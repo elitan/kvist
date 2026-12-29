@@ -488,13 +488,25 @@ impl Drop for PreencodeBuf {
 }
 
 /// The old part of the commit history, written before the checkpoint that it is for.
-struct WrittenHistory {
-    /// Starts with a preliminary head.
-    start: ChainStart,
+///
+/// Automatically returns unconsumed allocated pages back to `page_pool` on drop (including panic
+/// unwinds or early aborts on `fence()`/`demote_to_standby()`).
+struct WrittenHistory<'a> {
+    /// Starts with a preliminary head; `None` once consumed by `write_meta`.
+    start: Option<ChainStart>,
     head_len: usize,
     commits: usize,
     /// Commits from this id on are not included.
     end: u64,
+    page_pool: &'a SharedPagePool,
+}
+
+impl Drop for WrittenHistory<'_> {
+    fn drop(&mut self) {
+        if let Some(start) = self.start.take() {
+            self.page_pool.release_many(start.into_allocated_pages());
+        }
+    }
 }
 
 /// Return the branch whose B+Tree pages are dirtied by `op`, or `None` for metadata-only DAG ops.
@@ -976,15 +988,17 @@ impl StoreCore {
             || self.has_commit_event_listeners.load(Ordering::Acquire)
     }
 
-    /// Build `PendingNotify` for a `CommitBatch` off `write_state` (`commit_id` and `timestamp_ms`
-    /// are filled in at stamp time).
-    fn notify_meta_batch(&self, branch: &str, ops: &[KvOp]) -> Option<PendingNotify> {
-        if !self.has_listeners() {
-            return None;
-        }
+    /// Build `PendingNotify` for a `CommitBatch` (`commit_id` and `timestamp_ms` are filled in at
+    /// stamp time). Populates `written_keys` / `deleted_ranges` iff `include_event_keys` is true.
+    fn build_notify_meta_batch(
+        &self,
+        branch: &str,
+        ops: &[KvOp],
+        include_event_keys: bool,
+    ) -> PendingNotify {
         let mut written_keys = Vec::new();
         let mut deleted_ranges = Vec::new();
-        if self.has_commit_event_listeners.load(Ordering::Acquire) {
+        if include_event_keys {
             for kv in ops {
                 match kv {
                     KvOp::Put { key, .. } | KvOp::Delete { key } => {
@@ -1000,7 +1014,7 @@ impl StoreCore {
             written_keys.dedup();
             KeyRange::merge(&mut deleted_ranges);
         }
-        Some(PendingNotify {
+        PendingNotify {
             branch: branch.to_string(),
             commit_id: CommitId(0),
             timestamp_ms: 0,
@@ -1008,7 +1022,7 @@ impl StoreCore {
             deleted_ranges,
             full_branch_invalidation: false,
             rewound: false,
-        })
+        }
     }
 
     #[inline]
@@ -1484,6 +1498,7 @@ impl StoreCore {
                 b.catalog.bump();
             }
         }
+        alloc.commit();
         if self.has_branch_quotas.load(Ordering::Acquire) {
             let mut quotas = self.quotas.lock();
             if second_parent.is_some() {
@@ -1803,6 +1818,7 @@ impl StoreCore {
                 let b = dag.branches.get_mut(target).unwrap();
                 b.head = cid;
                 b.catalog.bump();
+                alloc.commit();
                 {
                     let mut quotas = self.quotas.lock();
                     quotas.invalidate_dependents(tgt_branch_id, is_default, false);
@@ -1916,9 +1932,8 @@ impl StoreCore {
         let history = self.poison_on_err(res)?;
         let mut excl = self.lock_exclusive_write();
         if let Err(e) = self.check_not_fenced_or_readonly_handle() {
-            if let Some(h) = history {
-                self.page_pool.release_many(h.start.into_allocated_pages());
-            }
+            // Release allocated history pages while holding `excl` (`prep_gate.write()`).
+            drop(history);
             return Err(e);
         }
         let res = self.checkpoint_inner(&mut excl.ws, history);
@@ -1935,11 +1950,11 @@ impl StoreCore {
     }
 
     /// Write what a checkpoint can write without locking out writers, if it is worth it.
-    fn write_in_advance(&self) -> Result<Option<WrittenHistory>> {
+    fn write_in_advance(&self) -> Result<Option<WrittenHistory<'_>>> {
         let mut history = None;
         if self.dag.read().commit_count() >= self.config.online_checkpoint.min_commits {
             let written = self.write_history()?;
-            let any = u64::from(written.start.has_pages());
+            let any = u64::from(written.start.as_ref().is_some_and(ChainStart::has_pages));
             self.online_checkpoints.fetch_add(any, Ordering::Relaxed);
             history = Some(written);
         }
@@ -1959,7 +1974,11 @@ impl StoreCore {
         Ok(history)
     }
 
-    fn checkpoint_inner(&self, ws: &mut WriteState, history: Option<WrittenHistory>) -> Result<()> {
+    fn checkpoint_inner(
+        &self,
+        ws: &mut WriteState,
+        history: Option<WrittenHistory<'_>>,
+    ) -> Result<()> {
         crate::worker_guard::check_blocking_allowed("checkpoint")?;
         let file = self.writeback.pause()?;
         let (meta_page, meta_len, meta_pages) = self.write_meta(ws, history)?;
@@ -2018,17 +2037,40 @@ impl StoreCore {
     }
 
     /// Write all commits made so far to unused pages, while others may add new ones.
-    fn write_history(&self) -> Result<WrittenHistory> {
+    fn write_history(&self) -> Result<WrittenHistory<'_>> {
+        struct HistoryAllocGuard<'a> {
+            pool: &'a SharedPagePool,
+            pages: RefCell<Vec<PageId>>,
+            armed: Cell<bool>,
+        }
+        impl Drop for HistoryAllocGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed.get() {
+                    let pages = self.pages.get_mut();
+                    if !pages.is_empty() {
+                        self.pool.release_many(std::mem::take(pages));
+                    }
+                }
+            }
+        }
+
         // Commits never change, and only GC removes them, which waits for us.
         let end = self.dag.read().next_commit_id;
+        let guard = HistoryAllocGuard {
+            pool: &self.page_pool,
+            pages: RefCell::new(Vec::new()),
+            armed: Cell::new(true),
+        };
         let mut alloc = |n: usize| {
             let mut pages = self.page_pool.alloc_many(n);
+            guard.pages.borrow_mut().extend_from_slice(&pages);
             // Neighbours can be written together.
             pages.sort_unstable();
             pages
         };
         let tx_id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
         let first_page = self.page_pool.alloc_one();
+        guard.pages.borrow_mut().push(first_page);
         let write = |offset: u64, bytes: &[u8]| {
             let _file = self.writeback.pause()?;
             self.data_io.write_at(offset, bytes)
@@ -2054,11 +2096,14 @@ impl StoreCore {
             from = last + 1;
         }
         let start = out.pause(first_page)?;
+        // Transfer page ownership from `guard` to `WrittenHistory`'s `Drop`.
+        guard.armed.set(false);
         Ok(WrittenHistory {
-            start,
+            start: Some(start),
             head_len,
             commits,
             end: from,
+            page_pool: &self.page_pool,
         })
     }
 
@@ -2068,7 +2113,7 @@ impl StoreCore {
     fn write_meta(
         &self,
         ws: &mut WriteState,
-        history: Option<WrittenHistory>,
+        mut history: Option<WrittenHistory<'_>>,
     ) -> Result<(PageId, u64, Vec<PageId>)> {
         let tx_id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
 
@@ -2098,7 +2143,7 @@ impl StoreCore {
         // the others would be missing in the list on disk. Each one makes the list shorter.
         // The history already has the page that its last bytes go to.
         let (before, has_page) = match &history {
-            Some(h) => (h.start.pending_len(), 1),
+            Some(h) => (h.start.as_ref().unwrap().pending_len(), 1),
             None => (head.len(), 0),
         };
         let mut end_without_list = Vec::new();
@@ -2144,13 +2189,10 @@ impl StoreCore {
 
         let mut alloc = |n: usize| pages.drain(..n).collect::<Vec<_>>();
         let write = |offset: u64, bytes: &[u8]| self.data_io.write_at(offset, bytes);
-        let (first_page, mut out) = match history {
-            Some(h) => {
-                let first_page = h.start.first_page;
-                (
-                    first_page,
-                    h.start.resume(&head, &write, tx_id, &mut alloc)?,
-                )
+        let (first_page, mut out) = match history.as_mut().and_then(|h| h.start.take()) {
+            Some(start) => {
+                let first_page = start.first_page;
+                (first_page, start.resume(&head, &write, tx_id, &mut alloc)?)
             }
             None => {
                 let first_page = alloc(1)[0];
@@ -2860,9 +2902,8 @@ impl StoreCore {
         let history = self.poison_on_err(res)?;
         let mut excl = self.lock_exclusive_write();
         if let Err(e) = self.check_writable() {
-            if let Some(h) = history {
-                self.page_pool.release_many(h.start.into_allocated_pages());
-            }
+            // Release allocated history pages while holding `excl` (`prep_gate.write()`).
+            drop(history);
             return Err(e);
         }
 
@@ -4722,7 +4763,13 @@ impl KvistStore {
             let ts_offset = preencode_commit_batch_into(&branch, &message, &ops, &mut payload.0)?;
 
             // Off-lock notification metadata & schema-touch scan.
-            let notify_meta = shared.notify_meta_batch(&branch, &ops);
+            let notify_has_events = shared.has_commit_event_listeners.load(Ordering::Acquire);
+            let mut notify_meta =
+                if notify_has_events || shared.has_commit_listeners.load(Ordering::Acquire) {
+                    Some(shared.build_notify_meta_batch(&branch, &ops, notify_has_events))
+                } else {
+                    None
+                };
             let touches_schema = StoreCore::touches_schema(&ops);
 
             // Off-lock CoW B+Tree construction using thread-safe `SharedPagePool`.
@@ -4823,6 +4870,8 @@ impl KvistStore {
                 if is_main {
                     shared.main_root_page.store(root, Ordering::Release);
                 }
+                // Root is now live in `dag`; disarm `PageAlloc` unwind rollback.
+                alloc.commit();
                 cid
             };
 
@@ -4870,6 +4919,14 @@ impl KvistStore {
                 (lsn, tap)
             };
 
+            // Re-check listener registration flags under `write_state` so a subscriber registered
+            // during off-lock preparation (having observed `head`) never misses this commit or
+            // receives an empty `CommitEvent` without `written_keys` / `deleted_ranges`.
+            let now_has_events = shared.has_commit_event_listeners.load(Ordering::Acquire);
+            let now_has_any = now_has_events || shared.has_commit_listeners.load(Ordering::Acquire);
+            if now_has_any && (notify_meta.is_none() || (now_has_events && !notify_has_events)) {
+                notify_meta = Some(shared.build_notify_meta_batch(&branch, &ops, now_has_events));
+            }
             if let Some(mut pending) = notify_meta {
                 pending.commit_id = cid;
                 pending.timestamp_ms = timestamp_ms;

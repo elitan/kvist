@@ -347,6 +347,10 @@ pub struct PageAlloc<'a> {
     wrote_overflow: bool,
     /// True once any owned page in this tx has been inserted into `self.cache`.
     flushed_to_cache: bool,
+    /// When `true` (set by `new_pooled`), dropping `PageAlloc` without calling [`Self::commit`]
+    /// automatically invokes [`Self::rollback`] so panic unwinds never leak pooled pages or orphan
+    /// dirty cache entries.
+    auto_rollback_on_drop: bool,
 }
 
 impl<'a> PageAlloc<'a> {
@@ -373,6 +377,7 @@ impl<'a> PageAlloc<'a> {
             stop: None,
             wrote_overflow: false,
             flushed_to_cache: false,
+            auto_rollback_on_drop: false,
         }
     }
 
@@ -394,7 +399,15 @@ impl<'a> PageAlloc<'a> {
             stop: None,
             wrote_overflow: false,
             flushed_to_cache: false,
+            auto_rollback_on_drop: true,
         }
+    }
+
+    /// Disarm automatic rollback on drop once the transaction's new root has been published.
+    #[inline]
+    pub fn commit(&mut self) {
+        self.auto_rollback_on_drop = false;
+        self.owned_in_tx.clear();
     }
 
     pub fn alloc_page(&mut self) -> PageId {
@@ -609,6 +622,14 @@ impl<'a> PageAlloc<'a> {
             next_pid = pid;
         }
         next_pid
+    }
+}
+
+impl Drop for PageAlloc<'_> {
+    fn drop(&mut self) {
+        if self.auto_rollback_on_drop {
+            self.rollback();
+        }
     }
 }
 
