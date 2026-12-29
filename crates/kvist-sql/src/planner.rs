@@ -34,7 +34,7 @@ use crate::key_lookup::{
     is_rounded,
 };
 use crate::multimodal::{
-    GinCost, GinEstimate, VectorMetric, gin_estimate_contains, gin_estimate_tsquery,
+    GinCost, GinEstimate, VectorMetric, gin_estimate_contains_ranked, gin_estimate_tsquery_ranked,
 };
 use crate::partial_index::{has_entries_for_all, lists_all};
 use crate::range_scan::cheapest_scan;
@@ -162,6 +162,8 @@ pub enum ScanPlan {
         index_id: u32,
         needle_expr: Expr,
         est: Option<GinCost>,
+        /// Tokens ranked rarest-first at plan time; reused by execution without re-probing.
+        ranked_tokens: Vec<(u64, String)>,
     },
     GinTextScan {
         table: String,
@@ -169,6 +171,8 @@ pub enum ScanPlan {
         index_id: u32,
         query_expr: Expr,
         est: Option<GinCost>,
+        /// Per-term `(word, prefix, est)` counts captured at plan time.
+        term_estimates: Vec<(String, bool, u64)>,
     },
     GinTrigramScan {
         table: String,
@@ -1675,6 +1679,19 @@ fn collect_text_queries<'a>(
     }
 }
 
+fn has_unbound_param(expr: &Expr, num_params: usize) -> bool {
+    match expr {
+        Expr::Param(n) => *n == 0 || *n > num_params,
+        _ => {
+            let mut unbound = false;
+            for_each_child(expr, &mut |child| {
+                unbound = unbound || has_unbound_param(child, num_params);
+            });
+            unbound
+        }
+    }
+}
+
 /// Choose the lowest-cost GIN JSONB `@>` or text `@@` candidate across all applicable GIN indexes
 /// and conjuncts.
 fn plan_gin_scan(
@@ -1697,6 +1714,7 @@ fn plan_gin_scan(
             && !schema.is_text_index(idx)
             && idx.where_clause.is_none()
             && let Some(&first_col) = idx.columns.first()
+            && schema.columns[first_col].data_type == DataType::Jsonb
         {
             let idx_col = &schema.columns[first_col].name;
             for (c, needle_expr) in gin_preds {
@@ -1721,40 +1739,61 @@ fn plan_gin_scan(
         return Ok(None);
     }
 
-    let make_plan = |cand: &RawGin<'_>, est: Option<GinCost>| match cand {
-        RawGin::Jsonb(idx, needle_expr) => ScanPlan::GinJsonbScan {
+    let make_jsonb_plan =
+        |idx: &IndexSchema,
+         needle_expr: &Expr,
+         est: Option<GinCost>,
+         ranked_tokens: Vec<(u64, String)>| ScanPlan::GinJsonbScan {
             table: schema.name.clone(),
             index_name: idx.name.clone(),
             index_id: idx.id,
-            needle_expr: (*needle_expr).clone(),
+            needle_expr: needle_expr.clone(),
             est,
-        },
-        RawGin::Text(idx, query_expr) => ScanPlan::GinTextScan {
+            ranked_tokens,
+        };
+    let make_text_plan =
+        |idx: &IndexSchema,
+         query_expr: &Expr,
+         est: Option<GinCost>,
+         term_estimates: Vec<(String, bool, u64)>| ScanPlan::GinTextScan {
             table: schema.name.clone(),
             index_name: idx.name.clone(),
             index_id: idx.id,
-            query_expr: (*query_expr).clone(),
+            query_expr: query_expr.clone(),
             est,
-        },
+            term_estimates,
+        };
+    let make_unknown_plan = |cand: &RawGin<'_>| match cand {
+        RawGin::Jsonb(idx, needle_expr) => make_jsonb_plan(idx, needle_expr, None, Vec::new()),
+        RawGin::Text(idx, query_expr) => make_text_plan(idx, query_expr, None, Vec::new()),
     };
 
     let Some(planning) = planning else {
-        return Ok(Some(make_plan(&raw[0], None)));
+        return Ok(Some(make_unknown_plan(&raw[0])));
     };
 
-    let row_pref = crate::catalog::row_prefix(schema.id);
-    let row_end = kvist_store::next_prefix(&row_pref);
-    let table_rows = crate::key_lookup::rough_size(
-        planning.view,
-        Some(&row_pref),
-        row_end.as_deref(),
-        crate::key_lookup::FEW_PENDING_WRITES,
-    )?;
+    let cached_table_rows = Cell::new(None);
+    let mut table_rows_fn = || -> SqlResult<u64> {
+        if let Some(rows) = cached_table_rows.get() {
+            return Ok(rows);
+        }
+        let row_pref = crate::catalog::row_prefix(schema.id);
+        let row_end = kvist_store::next_prefix(&row_pref);
+        let rows = crate::key_lookup::rough_size(
+            planning.view,
+            Some(&row_pref),
+            row_end.as_deref(),
+            crate::key_lookup::FEW_PENDING_WRITES,
+        )?;
+        cached_table_rows.set(Some(rows));
+        Ok(rows)
+    };
 
+    let mut empty_plan: Option<ScanPlan> = None;
     let mut best_known: Option<(u64, ScanPlan)> = None;
     let mut first_unknown: Option<ScanPlan> = None;
     for cand in &raw {
-        let est = match cand {
+        let (est, ranked_tokens, term_estimates) = match cand {
             RawGin::Jsonb(idx, needle_expr) => {
                 let val =
                     match eval_expr(needle_expr, env).and_then(|v| v.cast_to(&DataType::Jsonb)) {
@@ -1762,22 +1801,30 @@ fn plan_gin_scan(
                         Err(e) if e.is_needs_offload() => return Err(e),
                         Err(_) => {
                             planning.interrupt.check()?;
+                            if !has_unbound_param(needle_expr, env.params.len()) {
+                                // An invalid constant in any conjunct must raise its error rather
+                                // than being masked by an Empty/rare sibling GIN predicate.
+                                return Ok(None);
+                            }
                             if first_unknown.is_none() {
-                                first_unknown = Some(make_plan(cand, None));
+                                first_unknown = Some(make_unknown_plan(cand));
                             }
                             continue;
                         }
                     };
                 match val {
-                    Value::Jsonb(j) => gin_estimate_contains(
-                        planning.view,
-                        schema.id,
-                        idx.id,
-                        &j,
-                        table_rows,
-                        crate::key_lookup::FEW_PENDING_WRITES,
-                    )?,
-                    _ => GinEstimate::Empty,
+                    Value::Jsonb(j) => {
+                        let (e, ranked) = gin_estimate_contains_ranked(
+                            planning.view,
+                            schema.id,
+                            idx.id,
+                            &j,
+                            &mut table_rows_fn,
+                            crate::key_lookup::FEW_PENDING_WRITES,
+                        )?;
+                        (e, ranked, Vec::new())
+                    }
+                    _ => (GinEstimate::Empty, Vec::new(), Vec::new()),
                 }
             }
             RawGin::Text(idx, query_expr) => {
@@ -1787,23 +1834,37 @@ fn plan_gin_scan(
                         Err(e) if e.is_needs_offload() => return Err(e),
                         Err(_) => {
                             planning.interrupt.check()?;
+                            if !has_unbound_param(query_expr, env.params.len()) {
+                                return Ok(None);
+                            }
                             if first_unknown.is_none() {
-                                first_unknown = Some(make_plan(cand, None));
+                                first_unknown = Some(make_unknown_plan(cand));
                             }
                             continue;
                         }
                     };
                 match val {
-                    Value::TsQuery(q) => gin_estimate_tsquery(
-                        planning.view,
-                        schema.id,
-                        idx.id,
-                        &q,
-                        table_rows,
-                        crate::key_lookup::FEW_PENDING_WRITES,
-                    )?,
-                    _ => GinEstimate::Empty,
+                    Value::TsQuery(q) => {
+                        let (e, ests) = gin_estimate_tsquery_ranked(
+                            planning.view,
+                            schema.id,
+                            idx.id,
+                            &q,
+                            &mut table_rows_fn,
+                            crate::key_lookup::FEW_PENDING_WRITES,
+                        )?;
+                        (e, Vec::new(), ests)
+                    }
+                    _ => (GinEstimate::Empty, Vec::new(), Vec::new()),
                 }
+            }
+        };
+        let build_plan = |cost: GinCost| match cand {
+            RawGin::Jsonb(idx, needle_expr) => {
+                make_jsonb_plan(idx, needle_expr, Some(cost), ranked_tokens)
+            }
+            RawGin::Text(idx, query_expr) => {
+                make_text_plan(idx, query_expr, Some(cost), term_estimates)
             }
         };
         match est {
@@ -1811,36 +1872,41 @@ fn plan_gin_scan(
                 // Report full-table cost so `cheapest_scan` replaces non-narrowing GIN predicates
                 // (`{}`, `[]`, `!term`) with `SeqScan` or selective B-Tree indexes on real tables,
                 // while tiny tables (<= FEW_LOOKUPS) keep existing plan behavior.
+                let rows = table_rows_fn()?;
                 let full = GinCost {
-                    table_rows,
-                    est_rows: table_rows,
-                    cost: table_rows,
+                    table_rows: rows,
+                    est_rows: rows,
+                    cost: rows,
                     exact_postings: false,
                 };
                 if best_known
                     .as_ref()
                     .is_none_or(|(best, _)| full.cost < *best)
                 {
-                    best_known = Some((full.cost, make_plan(cand, Some(full))));
+                    best_known = Some((full.cost, build_plan(full)));
                 }
             }
             GinEstimate::Empty => {
-                let zero = GinCost {
-                    table_rows,
-                    est_rows: 0,
-                    cost: 0,
-                    exact_postings: true,
-                };
-                return Ok(Some(make_plan(cand, Some(zero))));
+                if empty_plan.is_none() {
+                    let zero = GinCost {
+                        table_rows: cached_table_rows.get().unwrap_or(0),
+                        est_rows: 0,
+                        cost: 0,
+                        exact_postings: true,
+                    };
+                    empty_plan = Some(build_plan(zero));
+                }
             }
             GinEstimate::Indexed(c) => {
                 if best_known.as_ref().is_none_or(|(best, _)| c.cost < *best) {
-                    best_known = Some((c.cost, make_plan(cand, Some(c))));
+                    best_known = Some((c.cost, build_plan(c)));
                 }
             }
         }
     }
-    Ok(best_known.map(|(_, p)| p).or(first_unknown))
+    Ok(empty_plan
+        .or_else(|| best_known.map(|(_, p)| p))
+        .or(first_unknown))
 }
 
 /// What the expression of `idx` at `position` has to be equal to for `expr` to be true.

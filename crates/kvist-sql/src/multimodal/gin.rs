@@ -23,7 +23,7 @@ use super::{
 };
 
 /// Minimum sequential page size once a cursor advances past its initial page.
-const MIN_SEQ_PAGE: usize = 32;
+const MIN_SEQ_PAGE: usize = 128;
 /// Maximum posting entries fetched per `kv_range_limit` call.
 const MAX_POSTING_PAGE: usize = 512;
 /// Ratio above which a secondary cursor in an intersection switches to single-key probe seeks.
@@ -121,6 +121,54 @@ fn combine_and_estimates(token_counts: &[u64], table_rows: u64, exact_postings: 
     }
 }
 
+/// Estimate the selectivity and lookup-equivalent cost of `col @> needle` using `kv_rough_size`,
+/// returning tokens ranked rarest-first so execution can reuse the estimates without re-querying.
+pub fn gin_estimate_contains_ranked<V: KvView + ?Sized>(
+    view: &V,
+    table_id: u32,
+    index_id: u32,
+    needle: &serde_json::Value,
+    table_rows: &mut dyn FnMut() -> SqlResult<u64>,
+    far: usize,
+) -> SqlResult<(GinEstimate, Vec<(u64, String)>)> {
+    let mut tokens = Vec::new();
+    extract_gin_tokens(needle, "", &mut tokens);
+    tokens.sort();
+    tokens.dedup();
+    if tokens.is_empty() || json_number::is_scalar(needle) {
+        return Ok((GinEstimate::FullScan, Vec::new()));
+    }
+    if tokens.len() == 1 {
+        let tok = tokens.pop().unwrap();
+        let count = json_token_rough_size(view, table_id, index_id, &tok, far)?;
+        let rows = if count <= crate::key_lookup::FEW_LOOKUPS {
+            count
+        } else {
+            table_rows()?
+        };
+        let cost = GinCost {
+            table_rows: rows,
+            est_rows: count.min(rows),
+            cost: count,
+            exact_postings: true,
+        };
+        return Ok((GinEstimate::Indexed(cost), vec![(count, tok)]));
+    }
+    let rows = table_rows()?;
+    let mut ranked = Vec::with_capacity(tokens.len());
+    let mut counts = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        let c = json_token_rough_size(view, table_id, index_id, &tok, far)?;
+        counts.push(c);
+        ranked.push((c, tok));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok((
+        GinEstimate::Indexed(combine_and_estimates(&counts, rows, true)),
+        ranked,
+    ))
+}
+
 /// Estimate the selectivity and lookup-equivalent cost of `col @> needle` using `kv_rough_size`.
 pub fn gin_estimate_contains<V: KvView + ?Sized>(
     view: &V,
@@ -130,20 +178,8 @@ pub fn gin_estimate_contains<V: KvView + ?Sized>(
     table_rows: u64,
     far: usize,
 ) -> SqlResult<GinEstimate> {
-    let mut tokens = Vec::new();
-    extract_gin_tokens(needle, "", &mut tokens);
-    tokens.sort();
-    tokens.dedup();
-    if tokens.is_empty() || json_number::is_scalar(needle) {
-        return Ok(GinEstimate::FullScan);
-    }
-    let mut counts = Vec::with_capacity(tokens.len());
-    for tok in &tokens {
-        counts.push(json_token_rough_size(view, table_id, index_id, tok, far)?);
-    }
-    Ok(GinEstimate::Indexed(combine_and_estimates(
-        &counts, table_rows, true,
-    )))
+    let mut rows = || Ok(table_rows);
+    Ok(gin_estimate_contains_ranked(view, table_id, index_id, needle, &mut rows, far)?.0)
 }
 
 fn tsquery_term_prefix(index_prefix: &[u8], term: &tsearch::Term) -> Vec<u8> {
@@ -187,12 +223,14 @@ fn estimate_tsquery_node<V: KvView + ?Sized>(
     node: &tsearch::Node,
     table_rows: u64,
     far: usize,
+    term_estimates: &mut Vec<(String, bool, u64)>,
 ) -> SqlResult<Option<GinCost>> {
     match node {
         tsearch::Node::Term(term) => {
             let prefix = tsquery_term_prefix(index_prefix, term);
             let end = next_prefix(&prefix);
             let size = view_rough_size(view, Some(&prefix), end.as_deref(), far)?;
+            term_estimates.push((term.word.clone(), term.prefix, size));
             Ok(Some(GinCost {
                 table_rows,
                 est_rows: size.min(table_rows),
@@ -207,8 +245,14 @@ fn estimate_tsquery_node<V: KvView + ?Sized>(
             let mut child_rows = Vec::new();
             let mut child_costs = Vec::new();
             for child in children {
-                if let Some(c) = estimate_tsquery_node(view, index_prefix, child, table_rows, far)?
-                {
+                if let Some(c) = estimate_tsquery_node(
+                    view,
+                    index_prefix,
+                    child,
+                    table_rows,
+                    far,
+                    term_estimates,
+                )? {
                     child_rows.push(c.est_rows);
                     child_costs.push(c.cost);
                 }
@@ -244,7 +288,14 @@ fn estimate_tsquery_node<V: KvView + ?Sized>(
             let mut cost = 0u64;
             let mut exact = true;
             for child in nodes {
-                let Some(c) = estimate_tsquery_node(view, index_prefix, child, table_rows, far)?
+                let Some(c) = estimate_tsquery_node(
+                    view,
+                    index_prefix,
+                    child,
+                    table_rows,
+                    far,
+                    term_estimates,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -262,6 +313,50 @@ fn estimate_tsquery_node<V: KvView + ?Sized>(
     }
 }
 
+/// Estimate the selectivity and lookup-equivalent cost of `tsv @@ query` using `kv_rough_size`,
+/// returning per-term estimates so execution does not re-probe `kv_rough_size`.
+pub fn gin_estimate_tsquery_ranked<V: KvView + ?Sized>(
+    view: &V,
+    table_id: u32,
+    index_id: u32,
+    query: &TsQuery,
+    table_rows: &mut dyn FnMut() -> SqlResult<u64>,
+    far: usize,
+) -> SqlResult<(GinEstimate, Vec<(String, bool, u64)>)> {
+    let Some(root) = query.root() else {
+        return Ok((GinEstimate::Empty, Vec::new()));
+    };
+    let index_prefix = gin_index_prefix(table_id, index_id);
+    if let tsearch::Node::Term(term) = root {
+        let prefix = tsquery_term_prefix(&index_prefix, term);
+        let end = next_prefix(&prefix);
+        let size = view_rough_size(view, Some(&prefix), end.as_deref(), far)?;
+        let rows = if size <= crate::key_lookup::FEW_LOOKUPS {
+            size
+        } else {
+            table_rows()?
+        };
+        let cost = GinCost {
+            table_rows: rows,
+            est_rows: size.min(rows),
+            cost: size,
+            exact_postings: term.weights == 0,
+        };
+        return Ok((
+            GinEstimate::Indexed(cost),
+            vec![(term.word.clone(), term.prefix, size)],
+        ));
+    }
+    let rows = table_rows()?;
+    let mut term_estimates = Vec::new();
+    let est =
+        match estimate_tsquery_node(view, &index_prefix, root, rows, far, &mut term_estimates)? {
+            Some(cost) => GinEstimate::Indexed(cost),
+            None => GinEstimate::FullScan,
+        };
+    Ok((est, term_estimates))
+}
+
 /// Estimate the selectivity and lookup-equivalent cost of `tsv @@ query` using `kv_rough_size`.
 pub fn gin_estimate_tsquery<V: KvView + ?Sized>(
     view: &V,
@@ -271,16 +366,8 @@ pub fn gin_estimate_tsquery<V: KvView + ?Sized>(
     table_rows: u64,
     far: usize,
 ) -> SqlResult<GinEstimate> {
-    let Some(root) = query.root() else {
-        return Ok(GinEstimate::Empty);
-    };
-    let index_prefix = gin_index_prefix(table_id, index_id);
-    Ok(
-        match estimate_tsquery_node(view, &index_prefix, root, table_rows, far)? {
-            Some(cost) => GinEstimate::Indexed(cost),
-            None => GinEstimate::FullScan,
-        },
-    )
+    let mut rows = || Ok(table_rows);
+    Ok(gin_estimate_tsquery_ranked(view, table_id, index_id, query, &mut rows, far)?.0)
 }
 
 // ============================================================================
@@ -432,6 +519,8 @@ struct PrefixTermCursor {
     next_start: Vec<u8>,
     done: bool,
     seen: HashSet<Vec<u8>>,
+    pending: Vec<Vec<u8>>,
+    pending_pos: usize,
     mem: MemoryReservation,
     /// Populated only when `seek`/`advance` in sorted `row_key` order is required.
     sorted: Option<(Vec<Vec<u8>>, usize)>,
@@ -448,6 +537,8 @@ impl PrefixTermCursor {
             next_start,
             done: false,
             seen: HashSet::new(),
+            pending: Vec::new(),
+            pending_pos: 0,
             mem: MemoryReservation::new(),
             sorted: None,
         }
@@ -460,8 +551,8 @@ impl PrefixTermCursor {
         (!rk.is_empty()).then_some(rk)
     }
 
-    /// Stream up to `max_keys` deduplicated `row_key`s in `(word, row_key)` order without scanning
-    /// the whole prefix.
+    /// Stream at most `max_keys` deduplicated `row_key`s in `(word, row_key)` order without
+    /// scanning the whole prefix.
     fn next_batch_unsorted<V: KvView + ?Sized>(
         &mut self,
         view: &V,
@@ -470,9 +561,18 @@ impl PrefixTermCursor {
         out: &mut Vec<Vec<u8>>,
     ) -> SqlResult<bool> {
         let start_len = out.len();
+        while self.pending_pos < self.pending.len() && out.len() - start_len < max_keys {
+            out.push(std::mem::take(&mut self.pending[self.pending_pos]));
+            self.pending_pos += 1;
+        }
+        if self.pending_pos == self.pending.len() {
+            self.pending.clear();
+            self.pending_pos = 0;
+        }
         while !self.done && out.len() - start_len < max_keys {
             interrupt.check()?;
-            let want = (max_keys - (out.len() - start_len)).clamp(MIN_SEQ_PAGE, MAX_POSTING_PAGE);
+            let remaining = max_keys - (out.len() - start_len);
+            let want = remaining.clamp(MIN_SEQ_PAGE, MAX_POSTING_PAGE);
             let entries =
                 view.kv_range_limit(Some(&self.next_start), self.end.as_deref(), Some(want))?;
             self.done = entries.len() < want;
@@ -488,11 +588,15 @@ impl PrefixTermCursor {
                     let owned = rk.to_vec();
                     self.mem.try_grow_with(|| owned.len() + 32)?;
                     self.seen.insert(owned.clone());
-                    out.push(owned);
+                    if out.len() - start_len < max_keys {
+                        out.push(owned);
+                    } else {
+                        self.pending.push(owned);
+                    }
                 }
             }
         }
-        Ok(!self.done)
+        Ok(!self.done || self.pending_pos < self.pending.len())
     }
 
     fn ensure_sorted<V: KvView + ?Sized>(
@@ -845,17 +949,38 @@ fn json_token_stream(table_id: u32, index_id: u32, token: &str, seek_page: usize
     }
 }
 
+fn stream_has_prefix_term(stream: &PostingStream) -> bool {
+    match stream {
+        PostingStream::PrefixTerm(_) => true,
+        PostingStream::Union(u) => u.children.iter().any(stream_has_prefix_term),
+        PostingStream::Intersect(i) => i.children.iter().any(stream_has_prefix_term),
+        PostingStream::Empty | PostingStream::Prefix(_) => false,
+    }
+}
+
 fn build_tsquery_stream<V: KvView + ?Sized>(
     view: &V,
     index_prefix: &[u8],
     node: &tsearch::Node,
     seek_page: usize,
+    term_estimates: Option<&[(String, bool, u64)]>,
+    need_est: bool,
 ) -> SqlResult<Option<(PostingStream, u64)>> {
     match node {
         tsearch::Node::Term(term) => {
             let prefix = tsquery_term_prefix(index_prefix, term);
-            let end = next_prefix(&prefix);
-            let est = view_rough_size(view, Some(&prefix), end.as_deref(), FEW_PENDING_WRITES)?;
+            let est = if !need_est {
+                0
+            } else if let Some(cached) = term_estimates.and_then(|ests| {
+                ests.iter()
+                    .find(|(w, p, _)| *p == term.prefix && w == &term.word)
+                    .map(|(_, _, e)| *e)
+            }) {
+                cached
+            } else {
+                let end = next_prefix(&prefix);
+                view_rough_size(view, Some(&prefix), end.as_deref(), FEW_PENDING_WRITES)?
+            };
             let stream = if term.prefix {
                 PostingStream::PrefixTerm(PrefixTermCursor::new(index_prefix.len(), prefix))
             } else {
@@ -867,13 +992,19 @@ fn build_tsquery_stream<V: KvView + ?Sized>(
         tsearch::Node::And(_) | tsearch::Node::Phrase(_, _) => {
             let mut raw_children = Vec::new();
             collect_tsquery_and_children(node, &mut raw_children);
+            let child_need_est = raw_children.len() > 1;
             let mut exact_children: Vec<(PostingStream, u64)> = Vec::new();
             let mut prefix_children: Vec<(PostingStream, u64)> = Vec::new();
             for child in raw_children {
-                if let Some((stream, est)) =
-                    build_tsquery_stream(view, index_prefix, child, seek_page)?
-                {
-                    if matches!(stream, PostingStream::PrefixTerm(_)) {
+                if let Some((stream, est)) = build_tsquery_stream(
+                    view,
+                    index_prefix,
+                    child,
+                    seek_page,
+                    term_estimates,
+                    child_need_est,
+                )? {
+                    if stream_has_prefix_term(&stream) {
                         prefix_children.push((stream, est));
                     } else {
                         exact_children.push((stream, est));
@@ -885,9 +1016,10 @@ fn build_tsquery_stream<V: KvView + ?Sized>(
             }
             let min_exact = exact_children.iter().map(|(_, e)| *e).min();
             let mut children = exact_children;
-            // Prefix terms (`word:*`) require scanning all matching words to sort by `row_key`.
-            // Drop them from the index intersection whenever a smaller exact term exists; the
-            // row's `WHERE` re-check still verifies the full `tsquery`.
+            // Prefix terms (`word:*`), including those nested under `OR` such as
+            // `(pay:* | timeout) & rareword`, require scanning all matching words to sort by
+            // `row_key`. Drop any subtree containing a prefix term whenever a smaller exact
+            // conjunct exists; the row's `WHERE` re-check still verifies the full `tsquery`.
             for (stream, est) in prefix_children {
                 if min_exact.is_none_or(|me| est < me) {
                     children.push((stream, est));
@@ -915,8 +1047,14 @@ fn build_tsquery_stream<V: KvView + ?Sized>(
             let mut streams = Vec::with_capacity(nodes.len());
             let mut total = 0u64;
             for child in nodes {
-                let Some((stream, est)) =
-                    build_tsquery_stream(view, index_prefix, child, seek_page)?
+                let Some((stream, est)) = build_tsquery_stream(
+                    view,
+                    index_prefix,
+                    child,
+                    seek_page,
+                    term_estimates,
+                    need_est,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -948,6 +1086,43 @@ impl GinCursor {
         }
     }
 
+    /// Build a streaming cursor from tokens already ranked rarest-first at plan time, avoiding
+    /// repeated `kv_rough_size` probes at execution.
+    pub fn for_contains_ranked(
+        table_id: u32,
+        index_id: u32,
+        ranked: &[(u64, String)],
+        page_hint: usize,
+    ) -> Self {
+        let seek_page = page_hint.clamp(MIN_SEQ_PAGE, MAX_POSTING_PAGE);
+        if ranked.is_empty() {
+            return Self::empty();
+        }
+        if ranked.len() == 1 {
+            let stream = json_token_stream(table_id, index_id, &ranked[0].1, seek_page);
+            return Self {
+                stream,
+                started: false,
+                done: false,
+            };
+        }
+        let rarest = ranked[0].0;
+        let probe_cutoff = rarest.saturating_mul(PROBE_RATIO).max(PROBE_MIN_SIZE);
+        let mut streams = Vec::with_capacity(ranked.len());
+        for (idx, (est, tok)) in ranked.iter().enumerate() {
+            let mut stream = json_token_stream(table_id, index_id, tok, seek_page);
+            if idx > 0 && *est > probe_cutoff {
+                stream.set_probe_mode();
+            }
+            streams.push(stream);
+        }
+        Self {
+            stream: PostingStream::Intersect(IntersectStream::new(streams)),
+            started: false,
+            done: false,
+        }
+    }
+
     /// Build a streaming cursor for `col @> needle`, ordering tokens rarest-first via
     /// `kv_rough_size`. Returns `Ok(None)` when GIN cannot narrow the scan.
     pub fn for_contains<V: KvView + ?Sized>(
@@ -965,7 +1140,7 @@ impl GinCursor {
         if tokens.is_empty() || json_number::is_scalar(needle) {
             return Ok(None);
         }
-        let seek_page = page_hint.clamp(16, MAX_POSTING_PAGE);
+        let seek_page = page_hint.clamp(MIN_SEQ_PAGE, MAX_POSTING_PAGE);
         if tokens.len() == 1 {
             let stream = json_token_stream(table_id, index_id, &tokens[0], seek_page);
             return Ok(Some(Self {
@@ -980,18 +1155,40 @@ impl GinCursor {
             ranked.push((est, tok));
         }
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let rarest = ranked[0].0;
-        let probe_cutoff = rarest.saturating_mul(PROBE_RATIO).max(PROBE_MIN_SIZE);
-        let mut streams = Vec::with_capacity(ranked.len());
-        for (idx, (est, tok)) in ranked.into_iter().enumerate() {
-            let mut stream = json_token_stream(table_id, index_id, &tok, seek_page);
-            if idx > 0 && est > probe_cutoff {
-                stream.set_probe_mode();
-            }
-            streams.push(stream);
-        }
+        Ok(Some(Self::for_contains_ranked(
+            table_id, index_id, &ranked, seek_page,
+        )))
+    }
+
+    /// Build a streaming cursor for `tsv @@ query`, optionally reusing per-term `kv_rough_size`
+    /// estimates captured during planning.
+    pub fn for_tsquery_with_estimates<V: KvView + ?Sized>(
+        view: &V,
+        table_id: u32,
+        index_id: u32,
+        query: &TsQuery,
+        term_estimates: Option<&[(String, bool, u64)]>,
+        page_hint: usize,
+    ) -> SqlResult<Option<Self>> {
+        let Some(root) = query.root() else {
+            return Ok(Some(Self::empty()));
+        };
+        let index_prefix = gin_index_prefix(table_id, index_id);
+        let seek_page = page_hint.clamp(MIN_SEQ_PAGE, MAX_POSTING_PAGE);
+        let need_est = !matches!(root, tsearch::Node::Term(_));
+        let Some((stream, _)) = build_tsquery_stream(
+            view,
+            &index_prefix,
+            root,
+            seek_page,
+            term_estimates,
+            need_est,
+        )?
+        else {
+            return Ok(None);
+        };
         Ok(Some(Self {
-            stream: PostingStream::Intersect(IntersectStream::new(streams)),
+            stream,
             started: false,
             done: false,
         }))
@@ -1006,19 +1203,7 @@ impl GinCursor {
         query: &TsQuery,
         page_hint: usize,
     ) -> SqlResult<Option<Self>> {
-        let Some(root) = query.root() else {
-            return Ok(Some(Self::empty()));
-        };
-        let index_prefix = gin_index_prefix(table_id, index_id);
-        let seek_page = page_hint.clamp(16, MAX_POSTING_PAGE);
-        let Some((stream, _)) = build_tsquery_stream(view, &index_prefix, root, seek_page)? else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            stream,
-            started: false,
-            done: false,
-        }))
+        Self::for_tsquery_with_estimates(view, table_id, index_id, query, None, page_hint)
     }
 
     /// Append up to `max_keys` candidate `row_key`s to `out`.
@@ -1070,6 +1255,46 @@ impl GinCursor {
     ) -> SqlResult<Vec<Vec<u8>>> {
         let mut out = Vec::new();
         let mut mem = MemoryReservation::new();
+        // Fast path for a single exact token prefix: stream directly into `out` without a second
+        // `Vec<Vec<u8>>` copy per posting.
+        if !self.started
+            && let PostingStream::Prefix(c) = self.stream
+        {
+            let pref_len = c.pref.len();
+            let mut start = c.pref;
+            loop {
+                interrupt.check()?;
+                let entries =
+                    view.kv_range_limit(Some(&start), c.end.as_deref(), Some(MAX_POSTING_PAGE))?;
+                let is_done = entries.len() < MAX_POSTING_PAGE;
+                let next_start = if !is_done {
+                    entries.last().map(|(k, _)| {
+                        let mut s = k.clone();
+                        s.push(0x00);
+                        s
+                    })
+                } else {
+                    None
+                };
+                let mut page_bytes = 0usize;
+                out.reserve(entries.len());
+                for (k, _) in entries {
+                    interrupt.tick()?;
+                    let rk = &k[pref_len..];
+                    if !rk.is_empty() {
+                        page_bytes += rk.len() + 24;
+                        out.push(rk.to_vec());
+                    }
+                }
+                if page_bytes > 0 {
+                    mem.try_grow_with(|| page_bytes)?;
+                }
+                if is_done {
+                    return Ok(out);
+                }
+                start = next_start.expect("non-empty full page");
+            }
+        }
         loop {
             interrupt.tick()?;
             let next = if !self.started {
@@ -1089,6 +1314,19 @@ impl GinCursor {
     }
 }
 
+/// Accelerated GIN index lookup for `meta @> needle` using tokens already ranked rarest-first at
+/// plan time (zero duplicate `kv_rough_size` probes).
+pub fn gin_search_contains_ranked_with_interrupt<V: KvView + ?Sized>(
+    view: &V,
+    table_id: u32,
+    index_id: u32,
+    ranked: &[(u64, String)],
+    interrupt: &Interrupt,
+) -> SqlResult<Vec<Vec<u8>>> {
+    GinCursor::for_contains_ranked(table_id, index_id, ranked, MAX_POSTING_PAGE)
+        .collect_all(view, interrupt)
+}
+
 /// Accelerated GIN index lookup for `meta @> needle` using sorted posting-list intersection
 /// (rarest token first, no full `HashSet`).
 pub fn gin_search_contains_with_interrupt<V: KvView + ?Sized>(
@@ -1105,6 +1343,30 @@ pub fn gin_search_contains_with_interrupt<V: KvView + ?Sized>(
     cursor.collect_all(view, interrupt).map(Some)
 }
 
+/// Keys of all rows that may match a text search query, reusing per-term estimates captured at
+/// plan time.
+pub fn gin_search_tsquery_with_estimates_with_interrupt<V: KvView + ?Sized>(
+    view: &V,
+    table_id: u32,
+    index_id: u32,
+    query: &TsQuery,
+    term_estimates: Option<&[(String, bool, u64)]>,
+    interrupt: &Interrupt,
+) -> SqlResult<Option<Vec<Vec<u8>>>> {
+    let Some(cursor) = GinCursor::for_tsquery_with_estimates(
+        view,
+        table_id,
+        index_id,
+        query,
+        term_estimates,
+        MAX_POSTING_PAGE,
+    )?
+    else {
+        return Ok(None);
+    };
+    cursor.collect_all(view, interrupt).map(Some)
+}
+
 /// Keys of all rows that may match a text search query, in ascending `row_key` order, using
 /// sorted posting cursors (no full `BTreeSet` for exact terms).
 pub fn gin_search_tsquery_with_interrupt<V: KvView + ?Sized>(
@@ -1114,11 +1376,9 @@ pub fn gin_search_tsquery_with_interrupt<V: KvView + ?Sized>(
     query: &TsQuery,
     interrupt: &Interrupt,
 ) -> SqlResult<Option<Vec<Vec<u8>>>> {
-    let Some(cursor) = GinCursor::for_tsquery(view, table_id, index_id, query, MAX_POSTING_PAGE)?
-    else {
-        return Ok(None);
-    };
-    cursor.collect_all(view, interrupt).map(Some)
+    gin_search_tsquery_with_estimates_with_interrupt(
+        view, table_id, index_id, query, None, interrupt,
+    )
 }
 
 #[cfg(test)]

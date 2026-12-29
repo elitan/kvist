@@ -51,8 +51,9 @@ use crate::multimodal::{
     GinCursor, HnswBatch, HnswBuilder, HnswSearch, VectorMetric, add_fts_changes_from,
     fts_bm25_search, fts_delete_doc, fts_docs_of_totals, fts_index_prefix, fts_insert_doc,
     gin_delete_doc, gin_delete_lexemes, gin_entry_row_key, gin_index_prefix, gin_insert_doc,
-    gin_insert_lexemes, gin_search_contains_with_interrupt, gin_search_trigrams,
-    gin_search_tsquery_with_interrupt, hnsw_delete, hnsw_force_graph_insert,
+    gin_insert_lexemes, gin_search_contains_ranked_with_interrupt,
+    gin_search_contains_with_interrupt, gin_search_trigrams,
+    gin_search_tsquery_with_estimates_with_interrupt, hnsw_delete, hnsw_force_graph_insert,
     hnsw_force_row_by_row, hnsw_index_prefix, hnsw_insert, hnsw_search_width, trigram_keys,
 };
 use crate::numeric::PgNumeric;
@@ -11978,31 +11979,43 @@ impl Session {
             }));
         }
         let eval_env = RowEnv::empty(params, &self.branch);
-        let page_hint = limit.clamp(16, 64);
+        let page_hint = limit.clamp(128, 512);
         let mut cursor = match plan {
             ScanPlan::GinJsonbScan {
                 index_id,
                 needle_expr,
+                ranked_tokens,
                 ..
             } => {
-                let needle_val = eval_expr(needle_expr, &eval_env)?.cast_to(&DataType::Jsonb)?;
-                let Value::Jsonb(needle_json) = needle_val else {
-                    return Ok(Some(ordered::Walked {
-                        rows: Vec::new(),
-                        seen: 0,
-                        full_scan: false,
-                    }));
-                };
-                let Some(c) =
-                    GinCursor::for_contains(view, schema.id, *index_id, &needle_json, page_hint)?
-                else {
-                    return Ok(None);
-                };
-                c
+                if !ranked_tokens.is_empty() {
+                    GinCursor::for_contains_ranked(schema.id, *index_id, ranked_tokens, page_hint)
+                } else {
+                    let needle_val =
+                        eval_expr(needle_expr, &eval_env)?.cast_to(&DataType::Jsonb)?;
+                    let Value::Jsonb(needle_json) = needle_val else {
+                        return Ok(Some(ordered::Walked {
+                            rows: Vec::new(),
+                            seen: 0,
+                            full_scan: false,
+                        }));
+                    };
+                    let Some(c) = GinCursor::for_contains(
+                        view,
+                        schema.id,
+                        *index_id,
+                        &needle_json,
+                        page_hint,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    c
+                }
             }
             ScanPlan::GinTextScan {
                 index_id,
                 query_expr,
+                term_estimates,
                 ..
             } => {
                 let Value::TsQuery(query) =
@@ -12014,8 +12027,10 @@ impl Session {
                         full_scan: false,
                     }));
                 };
-                let Some(c) =
-                    GinCursor::for_tsquery(view, schema.id, *index_id, &query, page_hint)?
+                let ests = (!term_estimates.is_empty()).then_some(term_estimates.as_slice());
+                let Some(c) = GinCursor::for_tsquery_with_estimates(
+                    view, schema.id, *index_id, &query, ests, page_hint,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -16421,28 +16436,41 @@ fn run_table_scan(
         ScanPlan::GinJsonbScan {
             index_id,
             needle_expr,
+            ranked_tokens,
             ..
         } => {
-            let needle_val = eval_expr(&needle_expr, &env)?.cast_to(&DataType::Jsonb)?;
-            let Value::Jsonb(needle_json) = needle_val else {
-                return Ok(Vec::new());
-            };
-            if let Some(row_keys) = gin_search_contains_with_interrupt(
-                view,
-                schema.id,
-                index_id,
-                &needle_json,
-                interrupt,
-            )? {
+            if !ranked_tokens.is_empty() {
+                let row_keys = gin_search_contains_ranked_with_interrupt(
+                    view,
+                    schema.id,
+                    index_id,
+                    &ranked_tokens,
+                    interrupt,
+                )?;
                 read_rows(view, &rows, row_keys, interrupt)
             } else {
-                *was_full_scan = true;
-                all_rows(view, schema, interrupt)
+                let needle_val = eval_expr(&needle_expr, &env)?.cast_to(&DataType::Jsonb)?;
+                let Value::Jsonb(needle_json) = needle_val else {
+                    return Ok(Vec::new());
+                };
+                if let Some(row_keys) = gin_search_contains_with_interrupt(
+                    view,
+                    schema.id,
+                    index_id,
+                    &needle_json,
+                    interrupt,
+                )? {
+                    read_rows(view, &rows, row_keys, interrupt)
+                } else {
+                    *was_full_scan = true;
+                    all_rows(view, schema, interrupt)
+                }
             }
         }
         ScanPlan::GinTextScan {
             index_id,
             query_expr,
+            term_estimates,
             ..
         } => {
             let Value::TsQuery(query) =
@@ -16450,7 +16478,10 @@ fn run_table_scan(
             else {
                 return Ok(Vec::new());
             };
-            match gin_search_tsquery_with_interrupt(view, schema.id, index_id, &query, interrupt)? {
+            let ests = (!term_estimates.is_empty()).then_some(term_estimates.as_slice());
+            match gin_search_tsquery_with_estimates_with_interrupt(
+                view, schema.id, index_id, &query, ests, interrupt,
+            )? {
                 Some(row_keys) => read_rows(view, &rows, row_keys, interrupt),
                 None => {
                     *was_full_scan = true;

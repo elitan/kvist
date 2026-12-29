@@ -694,8 +694,8 @@ fn gin_cursor_read_bounds_needs_offload_and_memory() {
     assert!(has_more);
     assert_eq!(batch.len(), 20);
     assert!(
-        counting2.entries_read.get() < 200,
-        "expected streaming batch of 20 to read <200 postings, read {}",
+        counting2.entries_read.get() < 300,
+        "expected streaming batch of 20 to read <300 postings, read {}",
         counting2.entries_read.get()
     );
 
@@ -764,4 +764,168 @@ fn gin_cursor_read_bounds_needs_offload_and_memory() {
     );
     assert!(err.is_err());
     assert_eq!(global.stats().used_bytes, 0, "leaked after mid-scan error");
+}
+
+#[test]
+fn gin_review_regressions_array_type_invalid_conjunct_nested_prefix_and_batch_cap() {
+    let store = test_store();
+    let mut s = Session::new(store.clone(), "main");
+    s.execute_sql(
+        "CREATE TABLE tr (id INT PRIMARY KEY, tags TEXT[]);
+         CREATE TABLE tr_noidx (id INT PRIMARY KEY, tags TEXT[]);
+         INSERT INTO tr VALUES (1, ARRAY['x','y']), (2, ARRAY['y']), (3, ARRAY['x']), (4, NULL);
+         INSERT INTO tr_noidx VALUES (1, ARRAY['x','y']), (2, ARRAY['y']), (3, ARRAY['x']), (4, NULL);
+         CREATE INDEX idx_tr_tags ON tr USING gin (tags);",
+    )
+    .unwrap();
+
+    // 1. GIN index on TEXT[] must not be picked by GinJsonbScan (which parses '{x}' as JSONB -> 22P02).
+    for sql in [
+        "SELECT id FROM {T} WHERE tags @> '{x}' ORDER BY id LIMIT 5",
+        "SELECT id FROM {T} WHERE tags @> ARRAY['x'] ORDER BY id LIMIT 5",
+    ] {
+        let got = query_rows(&mut s, &sql.replace("{T}", "tr"));
+        let want = query_rows(&mut s, &sql.replace("{T}", "tr_noidx"));
+        assert_eq!(got, want, "TEXT[] @> parity mismatch on `{sql}`");
+    }
+    assert!(
+        !explain(
+            &mut s,
+            "SELECT id FROM tr WHERE tags @> '{x}' ORDER BY id LIMIT 5"
+        )
+        .contains("GinJsonbScan")
+    );
+
+    // 2. Two ANDed GIN predicates where one constant is invalid: the other (Empty/rare) must NOT
+    //    mask the parse error.
+    s.execute_sql(
+        "CREATE TABLE jt (id INT PRIMARY KEY, payload JSONB, tsv TSVECTOR);
+         CREATE TABLE jt_noidx (id INT PRIMARY KEY, payload JSONB, tsv TSVECTOR);
+         INSERT INTO jt VALUES (1, '{\"a\":1}', to_tsvector('english', 'hello world'));
+         INSERT INTO jt_noidx VALUES (1, '{\"a\":1}', to_tsvector('english', 'hello world'));
+         CREATE INDEX idx_jt_p ON jt USING gin (payload);
+         CREATE INDEX idx_jt_t ON jt USING gin (tsv);",
+    )
+    .unwrap();
+    for (sql, expect_err) in [
+        (
+            "SELECT id FROM {T} WHERE payload @> '{bad' AND tsv @@ to_tsquery('english', 'missing')",
+            true,
+        ),
+        (
+            "SELECT id FROM {T} WHERE payload @> '{bad' AND payload @> NULL",
+            true,
+        ),
+        (
+            "SELECT id FROM {T} WHERE payload @> NULL AND payload @> '{bad'",
+            false,
+        ),
+        (
+            "SELECT id FROM {T} WHERE tsv @@ to_tsquery('english', 'missing') AND payload @> '{bad'",
+            false,
+        ),
+    ] {
+        let res_idx = s.execute_sql(&sql.replace("{T}", "jt"));
+        let res_seq = s.execute_sql(&sql.replace("{T}", "jt_noidx"));
+        assert_eq!(
+            res_idx.is_err(),
+            expect_err,
+            "unexpected indexed outcome for `{sql}`: {res_idx:?}"
+        );
+        assert_eq!(
+            res_idx.is_err(),
+            res_seq.is_err(),
+            "indexed vs unindexed mismatch for `{sql}`: idx={res_idx:?} seq={res_seq:?}"
+        );
+    }
+
+    // 3. Nested prefix term `(pay:* | timeout) & rareword`: must drop the entire OR subtree
+    //    containing `pay:*` rather than materializing all `pay:*` postings.
+    s.execute_sql(
+        "CREATE TABLE fts_big (id INT PRIMARY KEY, tsv TSVECTOR);
+         CREATE INDEX idx_fts_big ON fts_big USING gin (tsv);",
+    )
+    .unwrap();
+    let mut vals = Vec::with_capacity(2000);
+    for i in 1..=2000 {
+        let text = if i % 400 == 0 {
+            "payment gateway rareword"
+        } else if i % 2 == 0 {
+            "payment payroll paycheck"
+        } else {
+            "timeout retry"
+        };
+        vals.push(format!("({i}, to_tsvector('english', '{text}'))"));
+    }
+    s.execute_sql(&format!("INSERT INTO fts_big VALUES {}", vals.join(",")))
+        .unwrap();
+
+    let snap = store.read_branch("main").unwrap();
+    let tbl = load_table(&snap, "fts_big").unwrap().unwrap();
+    let tsv_idx = tbl
+        .indexes
+        .iter()
+        .find(|i| i.name == "idx_fts_big")
+        .unwrap()
+        .id;
+    let counting = CountingView {
+        inner: &snap,
+        entries_read: Cell::new(0),
+    };
+    let nested_q = TsQuery::parse("(pay:* | timeout) & rareword").unwrap();
+    let keys = gin_search_tsquery(&counting, tbl.id, tsv_idx, &nested_q)
+        .unwrap()
+        .unwrap();
+    assert_eq!(keys.len(), 5);
+    assert!(
+        counting.entries_read.get() < 50,
+        "expected `(pay:* | timeout) & rareword` to skip `pay:*` postings, read {}",
+        counting.entries_read.get()
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT id FROM fts_big WHERE tsv @@ to_tsquery('english', '(pay:* | timeout) & rareword') ORDER BY id"
+        ),
+        vec![
+            vec!["400".to_string()],
+            vec!["800".to_string()],
+            vec!["1200".to_string()],
+            vec!["1600".to_string()],
+            vec!["2000".to_string()],
+        ]
+    );
+
+    // 4. `GinCursor::next_batch` on standalone prefix `pay:*` strictly returns at most `max_keys`
+    //    per batch and visits every distinct matching row without dropping leftovers.
+    let prefix_q = TsQuery::parse("pay:*").unwrap();
+    let mut cur = GinCursor::for_tsquery(&snap, tbl.id, tsv_idx, &prefix_q, 5)
+        .unwrap()
+        .unwrap();
+    let mut all_keys = Vec::new();
+    loop {
+        let mut batch = Vec::new();
+        let has_more = cur
+            .next_batch(&snap, 5, &Interrupt::default(), &mut batch)
+            .unwrap();
+        assert!(
+            batch.len() <= 5,
+            "next_batch returned {} > max_keys (5)",
+            batch.len()
+        );
+        all_keys.extend(batch);
+        if !has_more {
+            break;
+        }
+    }
+    all_keys.sort();
+    let before_dedup = all_keys.len();
+    all_keys.dedup();
+    assert_eq!(
+        before_dedup,
+        all_keys.len(),
+        "duplicate keys from prefix stream"
+    );
+    // Every even row (1000 rows) has payment/payroll/paycheck.
+    assert_eq!(all_keys.len(), 1000);
 }
