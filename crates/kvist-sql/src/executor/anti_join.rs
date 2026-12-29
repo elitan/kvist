@@ -559,7 +559,7 @@ impl Session {
     /// compact typed key set on all cores without materializing `r`'s rows, then drop matched left
     /// rows immediately.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(super) fn try_streaming_anti_join(
         &self,
         (lnames, ltypes, lrows): (&[(Option<String>, String)], &[DataType], &[Vec<Value>]),
@@ -917,7 +917,7 @@ impl Session {
     /// tables, CTEs, views, small/indexed right sides, or cross-table residual `ON` predicates).
     /// Drops matched left rows immediately instead of materializing all joined pairs.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(super) fn try_hash_anti_join(
         &self,
         (lnames, rnames): (&[(Option<String>, String)], &[(Option<String>, String)]),

@@ -7,7 +7,7 @@ use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
 
 use super::anti_join::{ANTI_JOIN_HITS, DISABLE_ANTI_JOIN};
 use super::*;
-use crate::memory::{QueryMemoryBudget, enter_query};
+use crate::memory::GlobalMemoryBudget;
 
 fn new_store() -> KvistStore {
     let io = || Arc::new(SimIo::new());
@@ -269,7 +269,8 @@ fn anti_join_cross_types_floats_enums_and_multi_key() {
 #[test]
 fn anti_join_tx_rls_as_of_memory_and_offload() {
     let store = new_store();
-    let mut s = Session::new(store.clone(), "main");
+    let global = Arc::new(GlobalMemoryBudget::new(64 * 1024 * 1024));
+    let mut s = Session::new(store.clone(), "main").with_memory_budget(Arc::clone(&global));
     s.execute_sql(
         "CREATE TABLE users (id INT PRIMARY KEY, tenant INT, pad TEXT);
          INSERT INTO users SELECT g, CASE WHEN g <= 100 THEN 1 ELSE 2 END, 'u' || g FROM generate_series(1, 250) g;
@@ -279,7 +280,7 @@ fn anti_join_tx_rls_as_of_memory_and_offload() {
              ((g - 1) % 200) + 1,
              CASE WHEN g <= 400 THEN 1 ELSE 2 END,
              CASE WHEN g <= 400 THEN 1 ELSE 0 END,
-             repeat('p', 120) || g
+             repeat('p', 200) || g
          FROM generate_series(1, 600) g;",
     )
     .unwrap();
@@ -299,45 +300,34 @@ fn anti_join_tx_rls_as_of_memory_and_offload() {
     );
     s.execute_sql("ROLLBACK").unwrap();
 
-    // Memory tracking: releases cleanly on success, on worker error, and enforces OOM.
-    let budget = Arc::new(QueryMemoryBudget::new(
-        BranchTier::default(),
-        8 * 1024 * 1024,
-        None,
-        None,
-    ));
-    {
-        let _g = enter_query(Arc::clone(&budget));
-        assert_matches_full_join(
-            &mut s,
-            "SELECT count(*) FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE o.id IS NULL",
-        );
-        // Parallel worker error (division by zero) must release every worker's reservation!
-        let div_err = s.execute_sql(
-            "SELECT count(*) FROM users u LEFT JOIN orders o ON o.user_id = u.id AND 1 / (o.id - 300) = 999 WHERE o.id IS NULL",
-        );
-        assert!(div_err.is_err(), "expected division-by-zero error");
-    }
-    assert_eq!(budget.used_bytes(), 0);
+    // Memory tracking: releases cleanly on success, on parallel worker error, and enforces work_mem OOM.
+    assert_matches_full_join(
+        &mut s,
+        "SELECT count(*) FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE o.id IS NULL",
+    );
+    assert_eq!(global.used_bytes(), 0);
 
-    // Tight budget must fail with OutOfMemory inside streaming anti-join and release all bytes.
-    let tiny = Arc::new(QueryMemoryBudget::new(
-        BranchTier::default(),
-        64 * 1024,
-        None,
-        None,
-    ));
-    {
-        let _g = enter_query(Arc::clone(&tiny));
-        let oom = s.execute_sql(
+    // Parallel worker error (division by zero) must release every worker's reservation!
+    let div_err = s.execute_sql(
+        "SELECT count(*) FROM users u LEFT JOIN orders o ON o.user_id = u.id AND 1 / (o.id - 300) = 999 WHERE o.id IS NULL",
+    );
+    assert!(div_err.is_err(), "expected division-by-zero error");
+    assert_eq!(global.used_bytes(), 0);
+
+    // Tight work_mem must fail with OutOfMemory (53200) inside streaming anti-join and release all bytes.
+    s.execute_sql("SET work_mem = '64kB'").unwrap();
+    let oom = s
+        .execute_sql(
             "SELECT count(*) FROM users u LEFT JOIN orders o ON o.pad = u.pad WHERE o.id IS NULL",
-        );
-        assert!(
-            matches!(oom, Err(SqlError::OutOfMemory(_))),
-            "expected OutOfMemory under tight budget, got {oom:?}"
-        );
-    }
-    assert_eq!(tiny.used_bytes(), 0);
+        )
+        .unwrap_err();
+    assert_eq!(
+        oom.sqlstate(),
+        "53200",
+        "expected OutOfMemory (53200) under tight work_mem, got {oom:?}"
+    );
+    s.execute_sql("RESET work_mem").unwrap();
+    assert_eq!(global.used_bytes(), 0);
 
     // NeedsOffload propagation
     let stmt = parse_sql(
