@@ -12,6 +12,7 @@ pub(super) struct Writes<'a> {
     pub schema: &'a TableSchema,
     rules: &'a RowRules,
     params: &'a [Value],
+    branch: String,
     pub message: String,
     pub batch: WriteBatch,
     pub effects: Effects,
@@ -30,6 +31,8 @@ pub(super) struct Writes<'a> {
     pub fired: Option<Vec<RowChange>>,
     /// Deferrable unique/PK checks collected during this statement.
     pub pending_unique: Vec<DeferredUniqueCheck>,
+    /// Statement-scoped HNSW graph cache for multi-row DML without row triggers.
+    hnsw: Option<HnswBatch>,
     /// Whether the target table has RLS enabled.
     rls_enabled: bool,
     /// Number of RLS checks run directly before allocating `WriteRls`.
@@ -71,6 +74,7 @@ impl<'a> Writes<'a> {
             schema,
             rules,
             params,
+            branch: branch.to_string(),
             batch: WriteBatch::new(branch).with_message(&message),
             message,
             effects: Effects::on(schema),
@@ -82,10 +86,89 @@ impl<'a> Writes<'a> {
             touched: None,
             fired: None,
             pending_unique: Vec::new(),
+            hnsw: None,
             rls_enabled: schema.row_security_enabled,
             rls_checks: 0,
             rls: None,
         }
+    }
+
+    /// Enables statement-scoped HNSW graph batching when writing multiple rows to a table with
+    /// HNSW indexes (and no row-level triggers or test oracle override).
+    pub fn enable_hnsw_batch(&mut self, session: &Session, expected_rows: usize) -> SqlResult<()> {
+        if expected_rows <= 1
+            || hnsw_force_graph_insert()
+            || !self
+                .schema
+                .indexes
+                .iter()
+                .any(|i| i.method == IndexMethod::Hnsw)
+        {
+            return Ok(());
+        }
+        let work_mem = session.enforced_work_mem_bytes()?;
+        self.hnsw = Some(HnswBatch::new(work_mem));
+        Ok(())
+    }
+
+    pub fn has_pending_hnsw(&self) -> bool {
+        self.hnsw.as_ref().is_some_and(|h| !h.is_empty())
+    }
+
+    /// Flushes any buffered HNSW graph changes directly into `self.batch` at statement end.
+    pub fn flush_hnsw(&mut self, interrupt: &Interrupt) -> SqlResult<()> {
+        if let Some(hnsw) = &mut self.hnsw {
+            hnsw.flush_to_batch(&mut self.batch, interrupt)?;
+        }
+        Ok(())
+    }
+
+    /// Drains buffered HNSW graph changes into both `ov` and `self.batch` (with in-place
+    /// deduplication), used when spilling under `work_mem` or before foreign-key cascades.
+    pub fn flush_hnsw_to_overlay(
+        &mut self,
+        ov: &mut OverlayView<'_>,
+        interrupt: &Interrupt,
+    ) -> SqlResult<()> {
+        let Some(hnsw) = &mut self.hnsw else {
+            return Ok(());
+        };
+        if hnsw.is_empty() {
+            return Ok(());
+        }
+        let step = hnsw.drain_into_step(&self.branch, interrupt)?;
+        if !step.is_empty() {
+            ov.apply_batch(&step);
+            self.batch.enable_lookup_index();
+            move_ops(step, &mut self.batch);
+        }
+        Ok(())
+    }
+
+    fn maybe_spill_hnsw(
+        &mut self,
+        ov: &mut OverlayView<'_>,
+        interrupt: &Interrupt,
+    ) -> SqlResult<()> {
+        let Some(hnsw) = &mut self.hnsw else {
+            return Ok(());
+        };
+        if hnsw.needs_spill() {
+            self.flush_hnsw_to_overlay(ov, interrupt)?;
+            #[cfg(test)]
+            record_hnsw_batch_spill();
+            return Ok(());
+        }
+        if let Err(err) = hnsw.sync_reservation() {
+            if matches!(err, SqlError::OutOfMemory(_)) && !hnsw.is_empty() {
+                self.flush_hnsw_to_overlay(ov, interrupt)?;
+                #[cfg(test)]
+                record_hnsw_batch_spill();
+                return Ok(());
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(super) fn enforce_rls_with_check(
@@ -179,9 +262,18 @@ impl<'a> Writes<'a> {
         }
         let mut step = WriteBatch::new(&session.branch);
         step.put(key.clone(), encode_row(&row));
-        insert_all_indexes(session, ov, &mut step, self.schema, &key, &row)?;
+        insert_all_indexes(
+            session,
+            ov,
+            &mut step,
+            self.schema,
+            &key,
+            &row,
+            self.hnsw.as_mut(),
+        )?;
         ov.apply_batch(&step);
         copy_ops(&step, &mut self.batch);
+        self.maybe_spill_hnsw(ov, &session.interrupt)?;
         self.affected += 1;
         if let Some(touched) = &mut self.touched {
             touched.insert(key);
@@ -221,8 +313,12 @@ impl<'a> Writes<'a> {
             &new,
             self.returned.is_some(),
         )?;
-        let (batch, effects, pending) =
-            (&mut self.batch, &mut self.effects, &mut self.pending_unique);
+        let (batch, effects, pending, hnsw) = (
+            &mut self.batch,
+            &mut self.effects,
+            &mut self.pending_unique,
+            self.hnsw.as_mut(),
+        );
         let new_key = replace_row(
             session,
             ov,
@@ -232,7 +328,9 @@ impl<'a> Writes<'a> {
             (key, old),
             &new,
             Some(pending),
+            hnsw,
         )?;
+        self.maybe_spill_hnsw(ov, &session.interrupt)?;
         self.affected += 1;
         if let Some(returned) = &mut self.returned {
             returned.push([&new, &values[schema.columns.len()..]].concat());
@@ -280,10 +378,12 @@ impl<'a> Writes<'a> {
             self.schema,
             (&key, &values),
             &mut self.effects.old_keys,
+            self.hnsw.as_mut(),
         )?;
         step.delete(key.clone());
         ov.apply_batch(&step);
         copy_ops(&step, &mut self.batch);
+        self.maybe_spill_hnsw(ov, &session.interrupt)?;
         self.affected += 1;
         if let Some(fired) = &mut self.fired {
             fired.push(RowChange {
@@ -400,12 +500,19 @@ impl Session {
         writes: &mut Writes<'_>,
     ) -> SqlResult<()> {
         let changes = std::mem::take(&mut writes.changes);
+        let referencing = self.referencing_tables();
+        if !changes.is_empty()
+            && writes.has_pending_hnsw()
+            && !referencing(writes.schema)?.is_empty()
+        {
+            writes.flush_hnsw_to_overlay(ov, &self.interrupt)?;
+        }
         let mut tables = InBatch {
             session: self,
             ov,
             batch: &mut writes.batch,
             pending_unique: &mut writes.pending_unique,
-            referencing: &self.referencing_tables(),
+            referencing: &referencing,
         };
         cascade(&mut tables, &mut writes.effects, writes.schema, changes)?;
         check_references(
@@ -465,6 +572,7 @@ impl Cascade for InBatch<'_, '_> {
                     child,
                     (&key, &old),
                     &mut effects.old_keys,
+                    None,
                 )?;
                 step.delete(key.clone());
                 self.ov.apply_batch(&step);
@@ -485,6 +593,7 @@ impl Cascade for InBatch<'_, '_> {
                 row,
                 &new,
                 Some(self.pending_unique),
+                None,
             )?;
             let new = Some(new);
             changes.push((key, ParentChange { old, new }));

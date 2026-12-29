@@ -1408,7 +1408,9 @@ impl Session {
                                 return Err(sess.duplicate_key(&table, idx, row)?);
                             }
                             let mut step = WriteBatch::new(&sess.branch);
-                            insert_single_index_entry(sess, &ov, &mut step, &table, idx, rk, row)?;
+                            insert_single_index_entry(
+                                sess, &ov, &mut step, &table, idx, rk, row, None,
+                            )?;
                             if idx.method == IndexMethod::Hnsw {
                                 ov.apply_batch(&step);
                             }
@@ -3346,7 +3348,7 @@ impl Session {
                     return Err(self.duplicate_key(schema, &idx, row)?);
                 }
                 let mut step = WriteBatch::new(&self.branch);
-                insert_single_index_entry(self, &ov, &mut step, schema, &idx, rk, row)?;
+                insert_single_index_entry(self, &ov, &mut step, schema, &idx, rk, row, None)?;
                 if idx.method == IndexMethod::Hnsw {
                     ov.apply_batch(&step);
                 }
@@ -3444,7 +3446,7 @@ impl Session {
                     .map_err(SqlError::of_new_index)?;
                 let mut step = WriteBatch::new(&self.branch);
                 step.put(rk.clone(), encode_row(&row));
-                insert_all_indexes(self, &ov, &mut step, schema, &rk, &row)?;
+                insert_all_indexes(self, &ov, &mut step, schema, &rk, &row, None)?;
                 ov.apply_batch(&step);
                 copy_ops(&step, wb);
                 out.push((rk, row));

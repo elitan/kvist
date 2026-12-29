@@ -67,6 +67,7 @@ mod tests {
         "FOUND",
         "GROUPED",
         "HASHED",
+        "HNSW_BATCH_SPILLS",
         "INTERPRETED",
         "IS_OFF",
         "JOIN_SEARCHES",

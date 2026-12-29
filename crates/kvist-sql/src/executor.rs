@@ -39,12 +39,15 @@ use crate::memory::{
     self, GlobalMemoryBudget, MemoryReservation, QueryMemoryBudget, estimate_group_key_bytes,
     estimate_row_bytes, estimate_value_bytes,
 };
+#[cfg(test)]
+use crate::multimodal::record_hnsw_batch_spill;
 use crate::multimodal::{
-    HnswBuilder, HnswSearch, VectorMetric, add_fts_changes_from, fts_bm25_search, fts_delete_doc,
-    fts_docs_of_totals, fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes,
-    gin_entry_row_key, gin_index_prefix, gin_insert_doc, gin_insert_lexemes, gin_search_contains,
-    gin_search_trigrams, gin_search_tsquery, hnsw_delete, hnsw_force_row_by_row, hnsw_index_prefix,
-    hnsw_insert, hnsw_search_width, trigram_keys,
+    HnswBatch, HnswBuilder, HnswSearch, VectorMetric, add_fts_changes_from, fts_bm25_search,
+    fts_delete_doc, fts_docs_of_totals, fts_index_prefix, fts_insert_doc, gin_delete_doc,
+    gin_delete_lexemes, gin_entry_row_key, gin_index_prefix, gin_insert_doc, gin_insert_lexemes,
+    gin_search_contains, gin_search_trigrams, gin_search_tsquery, hnsw_delete,
+    hnsw_force_graph_insert, hnsw_force_row_by_row, hnsw_index_prefix, hnsw_insert,
+    hnsw_search_width, trigram_keys,
 };
 use crate::numeric::PgNumeric;
 use crate::old_keys::{
@@ -5919,6 +5922,16 @@ impl Session {
         writes.touched = update.is_some().then(HashSet::new);
         let upsert = (ins.on_conflict.is_some()).then_some(Upsert { arbiter, update });
         let upsert = upsert.as_ref();
+        let upsert_reads = upsert.and_then(|u| u.update.as_ref()).is_some_and(|u| {
+            u.assignments
+                .iter()
+                .map(|(_, e)| e)
+                .chain(&u.condition)
+                .any(|e| functions::has_user_call(e) || has_real_subquery(e))
+        });
+        if !upsert_reads && !triggers.as_ref().is_some_and(|t| t.fires_by_row(&events)) {
+            writes.enable_hnsw_batch(self, input_rows.len())?;
+        }
 
         if let Some(triggers) = &triggers {
             self.insert_firing(&mut writes, triggers, &events, upsert, input_rows, ctes)?;
@@ -6741,6 +6754,9 @@ impl Session {
         let branch = self.branch.clone();
         let mut writes = Writes::new((&schema, &rules), params, &branch, "UPDATE");
         writes.returned = (!upd.returning.is_empty()).then(Vec::new);
+        if !triggers.as_ref().is_some_and(|t| t.fires_by_row(&events)) {
+            writes.enable_hnsw_batch(self, rows.len())?;
+        }
         if let Some(triggers) = &triggers {
             let rows = (rows.into_iter().zip(new_rows))
                 .map(|((key, values), new)| (key, values, Some(new)))
@@ -6836,6 +6852,9 @@ impl Session {
         let mut writes = Writes::new((&schema, &rules), params, &branch, "DELETE FROM");
         writes.returned = (!del.returning.is_empty()).then(Vec::new);
         let rows = std::mem::take(&mut targets.rows);
+        if !triggers.as_ref().is_some_and(|t| t.fires_by_row(&events)) {
+            writes.enable_hnsw_batch(self, rows.len())?;
+        }
         // Delete all matching rows first, then follow foreign keys: rows of this table may
         // reference each other.
         if let Some(triggers) = &triggers {
@@ -16688,6 +16707,7 @@ fn replace_row(
     (old_rk, old_row): (&[u8], &[Value]),
     new_row: &[Value],
     pending: Option<&mut Vec<DeferredUniqueCheck>>,
+    mut hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<Vec<u8>> {
     let new_rk = primary_key_of(schema, new_row).unwrap_or_else(|| old_rk.to_vec());
     let skip_indexes: Vec<bool> = if new_rk == old_rk && !schema.indexes.is_empty() {
@@ -16710,6 +16730,7 @@ fn replace_row(
             (old_rk, old_row),
             &mut effects.old_keys,
             &skip_indexes,
+            hnsw.as_deref_mut(),
         )?;
         step.delete(old_rk);
         ov.apply_batch(&step);
@@ -16726,6 +16747,7 @@ fn replace_row(
         &new_rk,
         new_row,
         &skip_indexes,
+        hnsw,
     )?;
     ov.apply_batch(&step);
     copy_ops(&step, total_wb);
@@ -16806,10 +16828,12 @@ fn insert_all_indexes(
     schema: &TableSchema,
     row_key: &[u8],
     row: &[Value],
+    hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<()> {
-    insert_indexes_except(session, view, wb, schema, row_key, row, &[])
+    insert_indexes_except(session, view, wb, schema, row_key, row, &[], hnsw)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_indexes_except(
     session: &Session,
     view: &dyn KvView,
@@ -16818,16 +16842,27 @@ fn insert_indexes_except(
     row_key: &[u8],
     row: &[Value],
     skip: &[bool],
+    mut hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<()> {
     for (i, idx) in schema.indexes.iter().enumerate() {
         if skip.get(i).copied().unwrap_or(false) {
             continue;
         }
-        insert_single_index_entry(session, view, wb, schema, idx, row_key, row)?;
+        insert_single_index_entry(
+            session,
+            view,
+            wb,
+            schema,
+            idx,
+            row_key,
+            row,
+            hnsw.as_deref_mut(),
+        )?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_single_index_entry(
     session: &Session,
     view: &dyn KvView,
@@ -16836,6 +16871,7 @@ fn insert_single_index_entry(
     idx: &IndexSchema,
     row_key: &[u8],
     row: &[Value],
+    hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<()> {
     if !index_matches_where(session, schema, idx, row)? {
         return Ok(());
@@ -16877,15 +16913,26 @@ fn insert_single_index_entry(
             if let Some(&cidx) = idx.columns.first()
                 && let Value::Vector(vec) = &row[cidx]
             {
-                hnsw_insert(
-                    view,
-                    wb,
-                    (table_id, idx.id),
-                    idx.metric,
-                    row_key,
-                    vec,
-                    &session.interrupt,
-                )?;
+                if let Some(hnsw) = hnsw {
+                    hnsw.insert(
+                        view,
+                        (table_id, idx.id),
+                        idx.metric,
+                        row_key,
+                        vec,
+                        &session.interrupt,
+                    )?;
+                } else {
+                    hnsw_insert(
+                        view,
+                        wb,
+                        (table_id, idx.id),
+                        idx.metric,
+                        row_key,
+                        vec,
+                        &session.interrupt,
+                    )?;
+                }
             }
         }
         IndexMethod::Gist => {}
@@ -16930,6 +16977,7 @@ fn is_fatal_delete_error(session: &Session, e: &SqlError) -> bool {
 /// Remove every entry of `row_key` from `idx` by scanning it, for when a user function changed
 /// (`CREATE OR REPLACE`) or broke (`DROP FUNCTION` of a callee) after the row was indexed.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn delete_row_from_index(
     session: &Session,
     view: &dyn KvView,
@@ -16937,6 +16985,7 @@ fn delete_row_from_index(
     schema: &TableSchema,
     idx: &IndexSchema,
     row_key: &[u8],
+    hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<()> {
     match idx.method {
         IndexMethod::BTree => {
@@ -16958,7 +17007,11 @@ fn delete_row_from_index(
             }
         }
         IndexMethod::Hnsw => {
-            hnsw_delete(view, wb, schema.id, idx.id, row_key, &session.interrupt)?;
+            if let Some(hnsw) = hnsw {
+                hnsw.delete(view, schema.id, idx.id, row_key, &session.interrupt)?;
+            } else {
+                hnsw_delete(view, wb, schema.id, idx.id, row_key, &session.interrupt)?;
+            }
         }
         IndexMethod::Bm25 | IndexMethod::Gist => {}
     }
@@ -17003,10 +17056,21 @@ fn delete_all_indexes(
     schema: &TableSchema,
     (row_key, old_row): (&[u8], &[Value]),
     odd: &mut OddKeys,
+    hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<()> {
-    delete_indexes_except(session, view, wb, schema, (row_key, old_row), odd, &[])
+    delete_indexes_except(
+        session,
+        view,
+        wb,
+        schema,
+        (row_key, old_row),
+        odd,
+        &[],
+        hnsw,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn delete_indexes_except(
     session: &Session,
     view: &dyn KvView,
@@ -17015,6 +17079,7 @@ fn delete_indexes_except(
     (row_key, old_row): (&[u8], &[Value]),
     odd: &mut OddKeys,
     skip: &[bool],
+    mut hnsw: Option<&mut HnswBatch>,
 ) -> SqlResult<()> {
     let is_number = |c: &usize| schema.columns[*c].data_type == DataType::Numeric;
     // Most tables have no such keys, and then there is no need to read the row again.
@@ -17034,12 +17099,28 @@ fn delete_indexes_except(
                     .as_ref()
                     .is_some_and(functions::has_user_call)
                 {
-                    delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                    delete_row_from_index(
+                        session,
+                        view,
+                        wb,
+                        schema,
+                        idx,
+                        row_key,
+                        hnsw.as_deref_mut(),
+                    )?;
                 }
                 continue;
             }
             Err(e) if has_udf && !is_fatal_delete_error(session, &e) => {
-                delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                delete_row_from_index(
+                    session,
+                    view,
+                    wb,
+                    schema,
+                    idx,
+                    row_key,
+                    hnsw.as_deref_mut(),
+                )?;
                 continue;
             }
             Err(e) => return Err(e),
@@ -17054,18 +17135,42 @@ fn delete_indexes_except(
                         has_old_numbers = odd.has_other_type(view, &ik, values)?;
                     }
                     if has_udf && view.kv_get(&ik)?.is_none() {
-                        delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                        delete_row_from_index(
+                            session,
+                            view,
+                            wb,
+                            schema,
+                            idx,
+                            row_key,
+                            hnsw.as_deref_mut(),
+                        )?;
                     } else {
                         wb.delete(ik);
                     }
                 }
                 Err(e) if has_udf && !is_fatal_delete_error(session, &e) => {
-                    delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                    delete_row_from_index(
+                        session,
+                        view,
+                        wb,
+                        schema,
+                        idx,
+                        row_key,
+                        hnsw.as_deref_mut(),
+                    )?;
                 }
                 Err(e) => return Err(e),
             },
             IndexMethod::Gin if has_udf => {
-                delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                delete_row_from_index(
+                    session,
+                    view,
+                    wb,
+                    schema,
+                    idx,
+                    row_key,
+                    hnsw.as_deref_mut(),
+                )?;
             }
             IndexMethod::Gin => {
                 for key in row_trigram_keys(session, schema, idx, row_key, old_row)? {
@@ -17094,7 +17199,11 @@ fn delete_indexes_except(
                 }
             }
             IndexMethod::Hnsw => {
-                hnsw_delete(view, wb, schema.id, idx.id, row_key, &session.interrupt)?;
+                if let Some(hnsw) = hnsw.as_deref_mut() {
+                    hnsw.delete(view, schema.id, idx.id, row_key, &session.interrupt)?;
+                } else {
+                    hnsw_delete(view, wb, schema.id, idx.id, row_key, &session.interrupt)?;
+                }
             }
             IndexMethod::Gist => {}
         }
@@ -17116,6 +17225,23 @@ pub(crate) fn copy_ops(src: &WriteBatch, dst: &mut WriteBatch) {
             }
             KvOp::DeleteRange { start, end } => {
                 dst.delete_range(start.clone(), end.clone());
+            }
+        }
+    }
+}
+
+pub(crate) fn move_ops(src: WriteBatch, dst: &mut WriteBatch) {
+    dst.reserve(src.len());
+    for op in src.into_ops() {
+        match op {
+            KvOp::Put { key, value } => {
+                dst.put(key, value);
+            }
+            KvOp::Delete { key } => {
+                dst.delete(key);
+            }
+            KvOp::DeleteRange { start, end } => {
+                dst.delete_range(start, end);
             }
         }
     }

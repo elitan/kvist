@@ -22,6 +22,7 @@ use super::{BatchOverlayView, VectorMetric, vector_distance};
 use crate::catalog::{KvView, PREFIX_VEC};
 use crate::error::{SqlError, SqlResult};
 use crate::interrupt::Interrupt;
+use crate::memory::MemoryReservation;
 use crate::types::MAX_VECTOR_DIM;
 
 /// Links a new vector gets on each layer.
@@ -63,6 +64,19 @@ impl NodeLinks {
         match self {
             Self::Raw { layer_count, bytes } => raw_layer_len(bytes, *layer_count, layer),
             Self::Decoded(layers) => layers.get(layer).map_or(0, Vec::len),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Raw { bytes, .. } => bytes.capacity(),
+            Self::Decoded(layers) => {
+                layers.capacity() * std::mem::size_of::<Vec<NodeId>>()
+                    + layers
+                        .iter()
+                        .map(|l| l.capacity() * std::mem::size_of::<NodeId>())
+                        .sum::<usize>()
+            }
         }
     }
 }
@@ -206,6 +220,12 @@ struct Node {
     vector: Vec<f32>,
     /// Links on each layer this vector is part of.
     links: NodeLinks,
+}
+
+impl Node {
+    fn heap_bytes(&self) -> usize {
+        self.vector.capacity() * std::mem::size_of::<f32>() + self.links.heap_bytes()
+    }
 }
 
 /// A vector the graph knows about, loaded from the store when first needed.
@@ -361,10 +381,11 @@ fn level_of(row_key: &[u8]) -> usize {
     ((-u.clamp(1e-9, 1.0 - 1e-9).ln() * ml).floor() as usize).min(MAX_LEVEL)
 }
 
-/// The part of an index's graph that was looked at so far, with changes not yet written.
-struct Graph<'a, V: KvView + ?Sized> {
-    view: &'a V,
-    interrupt: &'a Interrupt,
+/// Owned in-memory portion of an index's graph, reusable across multiple operations in one
+/// statement while tracking its actual heap footprint.
+struct GraphState {
+    table_id: u32,
+    index_id: u32,
     prefix: Vec<u8>,
     key_buf: Vec<u8>,
     link_scratch: Vec<u8>,
@@ -375,14 +396,32 @@ struct Graph<'a, V: KvView + ?Sized> {
     changed: BTreeSet<NodeId>,
     visited: Vec<u32>,
     visit_gen: u32,
+    dirty_meta: bool,
+    /// Heap bytes of `Rc<[u8]>` keys held in `slots` (including Rc strong/weak header).
+    slot_keys_bytes: usize,
+    /// Heap bytes of `Node` vectors and link buffers currently held in `slots`.
+    nodes_bytes: usize,
 }
 
-fn id_of_parts(ids: &mut FastMap<Rc<[u8]>, NodeId>, slots: &mut Vec<Slot>, key: &[u8]) -> NodeId {
+/// The part of an index's graph that was looked at so far, with changes not yet written.
+struct Graph<'a, 's, V: KvView + ?Sized> {
+    view: &'a V,
+    interrupt: &'a Interrupt,
+    s: &'s mut GraphState,
+}
+
+fn id_of_parts(
+    ids: &mut FastMap<Rc<[u8]>, NodeId>,
+    slots: &mut Vec<Slot>,
+    slot_keys_bytes: &mut usize,
+    key: &[u8],
+) -> NodeId {
     if let Some(&id) = ids.get(key) {
         return id;
     }
     let key: Rc<[u8]> = key.into();
     let id = slots.len();
+    *slot_keys_bytes = slot_keys_bytes.saturating_add(key.len() + 2 * std::mem::size_of::<usize>());
     ids.insert(key.clone(), id);
     slots.push(Slot {
         key,
@@ -394,12 +433,13 @@ fn id_of_parts(ids: &mut FastMap<Rc<[u8]>, NodeId>, slots: &mut Vec<Slot>, key: 
 fn decode_node_parts(
     ids: &mut FastMap<Rc<[u8]>, NodeId>,
     slots: &mut Vec<Slot>,
+    slot_keys_bytes: &mut usize,
     raw: &[u8],
 ) -> SqlResult<Node> {
     let mut links: Vec<Vec<NodeId>> = Vec::new();
     let (vector, layers) = decode_entry(raw, |layer, key| {
         links.resize_with(links.len().max(layer + 1), Vec::new);
-        let id = id_of_parts(ids, slots, key);
+        let id = id_of_parts(ids, slots, slot_keys_bytes, key);
         links[layer].push(id);
     })?;
     links.resize_with(layers, Vec::new);
@@ -421,35 +461,22 @@ fn decode_node_raw(raw: &[u8]) -> SqlResult<Node> {
     })
 }
 
-impl<'a, V: KvView + ?Sized> Graph<'a, V> {
-    fn open(
-        view: &'a V,
-        table_id: u32,
-        index_id: u32,
-        interrupt: &'a Interrupt,
-    ) -> SqlResult<Option<Self>> {
+impl GraphState {
+    fn open<V: KvView + ?Sized>(view: &V, table_id: u32, index_id: u32) -> SqlResult<Option<Self>> {
         let Some(meta) = view.kv_get(&meta_key(table_id, index_id))? else {
             return Ok(None);
         };
         let meta = Meta::decode(&meta)?;
-        Ok(Some(Self::with_meta(
-            view, table_id, index_id, meta, interrupt,
-        )))
+        Ok(Some(Self::with_meta(table_id, index_id, meta)))
     }
 
-    fn with_meta(
-        view: &'a V,
-        table_id: u32,
-        index_id: u32,
-        meta: Meta,
-        interrupt: &'a Interrupt,
-    ) -> Self {
+    fn with_meta(table_id: u32, index_id: u32, meta: Meta) -> Self {
         let prefix = nodes_prefix(table_id, index_id);
         let mut key_buf = Vec::with_capacity(prefix.len() + 32);
         key_buf.extend_from_slice(&prefix);
         Self {
-            view,
-            interrupt,
+            table_id,
+            index_id,
             prefix,
             key_buf,
             link_scratch: Vec::new(),
@@ -460,26 +487,132 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
             changed: BTreeSet::new(),
             visited: Vec::new(),
             visit_gen: 0,
+            dirty_meta: false,
+            slot_keys_bytes: 0,
+            nodes_bytes: 0,
         }
+    }
+
+    fn id_of(&mut self, key: &[u8]) -> NodeId {
+        id_of_parts(
+            &mut self.ids,
+            &mut self.slots,
+            &mut self.slot_keys_bytes,
+            key,
+        )
+    }
+
+    fn node_key(&self, key: &[u8]) -> Vec<u8> {
+        [&self.prefix, key].concat()
+    }
+
+    fn set_slot_node(&mut self, id: NodeId, new_state: SlotState) {
+        if let SlotState::Loaded(old) = &self.slots[id].node {
+            self.nodes_bytes = self.nodes_bytes.saturating_sub(old.heap_bytes());
+        }
+        if let SlotState::Loaded(new) = &new_state {
+            self.nodes_bytes = self.nodes_bytes.saturating_add(new.heap_bytes());
+        }
+        self.slots[id].node = new_state;
+    }
+
+    /// Real heap + inline footprint of this graph state (no fixed per-node guess).
+    fn estimated_bytes(&self) -> usize {
+        let slots_bytes = self.slots.capacity() * std::mem::size_of::<Slot>();
+        let ids_bytes = self.ids.capacity() * (std::mem::size_of::<(Rc<[u8]>, NodeId)>() + 1);
+        let visited_bytes = self.visited.capacity() * std::mem::size_of::<u32>();
+        let changed_bytes = self.changed.len() * (std::mem::size_of::<NodeId>() + 16);
+        let scratch_bytes = self.prefix.capacity()
+            + self.key_buf.capacity()
+            + self.link_scratch.capacity()
+            + self.meta.entry_point.as_ref().map_or(0, Vec::capacity);
+        std::mem::size_of::<Self>()
+            + slots_bytes
+            + self.slot_keys_bytes
+            + self.nodes_bytes
+            + ids_bytes
+            + visited_bytes
+            + changed_bytes
+            + scratch_bytes
+    }
+
+    fn into_changes(self) -> GraphChanges {
+        self.changed
+            .iter()
+            .map(|&id| {
+                let value = match &self.slots[id].node {
+                    SlotState::Loaded(node) => Some(self.encode_node(node)),
+                    _ => None,
+                };
+                (self.node_key(&self.slots[id].key), value)
+            })
+            .collect()
+    }
+
+    fn encode_node(&self, node: &Node) -> Vec<u8> {
+        match &node.links {
+            NodeLinks::Raw { layer_count, bytes } => {
+                let mut out = Vec::with_capacity(2 + node.vector.len() * 4 + 1 + bytes.len());
+                out.extend_from_slice(&(node.vector.len() as u16).to_le_bytes());
+                for v in &node.vector {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.push(*layer_count as u8);
+                out.extend_from_slice(bytes);
+                out
+            }
+            NodeLinks::Decoded(layers) => {
+                let links_len: usize = layers
+                    .iter()
+                    .map(|links| {
+                        2 + links
+                            .iter()
+                            .map(|&id| 2 + self.slots[id].key.len())
+                            .sum::<usize>()
+                    })
+                    .sum();
+                let mut out = Vec::with_capacity(2 + node.vector.len() * 4 + 1 + links_len);
+                out.extend_from_slice(&(node.vector.len() as u16).to_le_bytes());
+                for v in &node.vector {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.push(layers.len() as u8);
+                for links in layers {
+                    out.extend_from_slice(&(links.len() as u16).to_le_bytes());
+                    for &id in links {
+                        let key = &self.slots[id].key;
+                        out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                        out.extend_from_slice(key);
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+impl<'a, 's, V: KvView + ?Sized> Graph<'a, 's, V> {
+    fn attach(view: &'a V, interrupt: &'a Interrupt, s: &'s mut GraphState) -> Self {
+        Self { view, interrupt, s }
     }
 
     fn next_visit_gen(&mut self) -> u32 {
-        self.visit_gen = self.visit_gen.wrapping_add(1);
-        if self.visit_gen == 0 {
-            self.visited.fill(0);
-            self.visit_gen = 1;
+        self.s.visit_gen = self.s.visit_gen.wrapping_add(1);
+        if self.s.visit_gen == 0 {
+            self.s.visited.fill(0);
+            self.s.visit_gen = 1;
         }
-        if self.visited.len() < self.slots.len() {
-            self.visited.resize(self.slots.len(), 0);
+        if self.s.visited.len() < self.s.slots.len() {
+            self.s.visited.resize(self.s.slots.len(), 0);
         }
-        self.visit_gen
+        self.s.visit_gen
     }
 
     fn mark_visited(&mut self, id: NodeId, visit_gen: u32) -> bool {
-        if id >= self.visited.len() {
-            self.visited.resize(id + 1, 0);
+        if id >= self.s.visited.len() {
+            self.s.visited.resize(id + 1, 0);
         }
-        let slot = &mut self.visited[id];
+        let slot = &mut self.s.visited[id];
         if *slot == visit_gen {
             return false;
         }
@@ -488,62 +621,103 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     }
 
     fn id_of(&mut self, key: &[u8]) -> NodeId {
-        id_of_parts(&mut self.ids, &mut self.slots, key)
-    }
-
-    fn node_key(&self, key: &[u8]) -> Vec<u8> {
-        [&self.prefix, key].concat()
+        self.s.id_of(key)
     }
 
     fn decode_node(&mut self, raw: &[u8]) -> SqlResult<Node> {
         #[cfg(test)]
         if FORCE_GRAPH_HNSW_INSERT.get() {
-            return decode_node_parts(&mut self.ids, &mut self.slots, raw);
+            return decode_node_parts(
+                &mut self.s.ids,
+                &mut self.s.slots,
+                &mut self.s.slot_keys_bytes,
+                raw,
+            );
         }
         decode_node_raw(raw)
     }
 
     /// Reads a vector if needed. `false` means that it is not in the index.
     fn load(&mut self, id: NodeId) -> SqlResult<bool> {
-        if matches!(self.slots[id].node, SlotState::NotLoaded) {
-            self.key_buf.truncate(self.prefix.len());
-            self.key_buf.extend_from_slice(&self.slots[id].key);
+        if matches!(self.s.slots[id].node, SlotState::NotLoaded) {
+            self.s.key_buf.truncate(self.s.prefix.len());
+            self.s.key_buf.extend_from_slice(&self.s.slots[id].key);
             let mut decoded: Option<Node> = None;
             #[cfg(test)]
             let eager_decode = FORCE_GRAPH_HNSW_INSERT.get();
             #[cfg(not(test))]
             let eager_decode = false;
-            let ids = &mut self.ids;
-            let slots = &mut self.slots;
-            let found = self.view.kv_get_with(&self.key_buf, &mut |raw| {
+            let ids = &mut self.s.ids;
+            let slots = &mut self.s.slots;
+            let slot_keys_bytes = &mut self.s.slot_keys_bytes;
+            let found = self.view.kv_get_with(&self.s.key_buf, &mut |raw| {
                 decoded = Some(if eager_decode {
-                    decode_node_parts(ids, slots, raw)?
+                    decode_node_parts(ids, slots, slot_keys_bytes, raw)?
                 } else {
                     decode_node_raw(raw)?
                 });
                 Ok(())
             })?;
-            self.slots[id].node = match found {
+            let state = match found {
                 false => SlotState::Missing,
                 true => SlotState::Loaded(decoded.unwrap()),
             };
+            self.s.set_slot_node(id, state);
         }
-        Ok(matches!(self.slots[id].node, SlotState::Loaded(_)))
+        Ok(matches!(self.s.slots[id].node, SlotState::Loaded(_)))
+    }
+
+    /// Upgrades a loaded `Raw` node's links to `Decoded` once when traversed repeatedly during
+    /// search, avoiding re-parsing var-length link bytes and re-hashing neighbor keys on hot hubs.
+    fn ensure_decoded(&mut self, id: NodeId) {
+        let is_raw = matches!(
+            &self.s.slots[id].node,
+            SlotState::Loaded(Node {
+                links: NodeLinks::Raw { .. },
+                ..
+            })
+        );
+        if !is_raw {
+            return;
+        }
+        let (layer_count, raw_bytes) = match &mut self.s.slots[id].node {
+            SlotState::Loaded(node) => match &mut node.links {
+                NodeLinks::Raw { layer_count, bytes } => {
+                    let lc = *layer_count;
+                    self.s.nodes_bytes = self.s.nodes_bytes.saturating_sub(bytes.capacity());
+                    (lc, std::mem::take(bytes))
+                }
+                NodeLinks::Decoded(_) => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        let mut layers = Vec::with_capacity(layer_count);
+        let mut off = 0usize;
+        for _ in 0..layer_count {
+            let count = usize::from(u16::from_le_bytes([raw_bytes[off], raw_bytes[off + 1]]));
+            off += 2;
+            let mut list = Vec::with_capacity(count);
+            for _ in 0..count {
+                let len = usize::from(u16::from_le_bytes([raw_bytes[off], raw_bytes[off + 1]]));
+                off += 2;
+                let oid = self.s.id_of(&raw_bytes[off..off + len]);
+                list.push(oid);
+                off += len;
+            }
+            layers.push(list);
+        }
+        let new_links = NodeLinks::Decoded(layers);
+        self.s.nodes_bytes = self.s.nodes_bytes.saturating_add(new_links.heap_bytes());
+        if let SlotState::Loaded(node) = &mut self.s.slots[id].node {
+            node.links = new_links;
+        }
     }
 
     /// A vector that [`Self::load`] found.
     fn node(&self, id: NodeId) -> &Node {
-        match &self.slots[id].node {
+        match &self.s.slots[id].node {
             SlotState::Loaded(node) => node,
             _ => unreachable!("HNSW node used before it was loaded"),
-        }
-    }
-
-    fn change(&mut self, id: NodeId) -> &mut Node {
-        self.changed.insert(id);
-        match &mut self.slots[id].node {
-            SlotState::Loaded(node) => node,
-            _ => unreachable!("HNSW node changed before it was loaded"),
         }
     }
 
@@ -553,7 +727,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
 
     /// Returns the neighbor `NodeId`s of `id` on `layer`, interning keys only for this layer.
     fn layer_link_ids(&mut self, id: NodeId, layer: usize) -> Vec<NodeId> {
-        let links = match &self.slots[id].node {
+        let links = match &self.s.slots[id].node {
             SlotState::Loaded(node) => &node.links,
             _ => unreachable!("HNSW node used before it was loaded"),
         };
@@ -563,23 +737,29 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
                 let Some((start, end)) = raw_layer_span(bytes, *layer_count, layer) else {
                     return Vec::new();
                 };
-                self.link_scratch.clear();
-                self.link_scratch.extend_from_slice(&bytes[start..end]);
+                self.s.link_scratch.clear();
+                self.s.link_scratch.extend_from_slice(&bytes[start..end]);
                 let count = usize::from(u16::from_le_bytes([
-                    self.link_scratch[0],
-                    self.link_scratch[1],
+                    self.s.link_scratch[0],
+                    self.s.link_scratch[1],
                 ]));
                 let mut out = Vec::with_capacity(count);
                 let mut off = 2;
-                let ids = &mut self.ids;
-                let slots = &mut self.slots;
+                let ids = &mut self.s.ids;
+                let slots = &mut self.s.slots;
+                let slot_keys_bytes = &mut self.s.slot_keys_bytes;
                 for _ in 0..count {
                     let len = usize::from(u16::from_le_bytes([
-                        self.link_scratch[off],
-                        self.link_scratch[off + 1],
+                        self.s.link_scratch[off],
+                        self.s.link_scratch[off + 1],
                     ]));
                     off += 2;
-                    let oid = id_of_parts(ids, slots, &self.link_scratch[off..off + len]);
+                    let oid = id_of_parts(
+                        ids,
+                        slots,
+                        slot_keys_bytes,
+                        &self.s.link_scratch[off..off + len],
+                    );
                     out.push(oid);
                     off += len;
                 }
@@ -621,7 +801,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
                             let mut m =
                                 FastMap::with_capacity_and_hasher(nodes.len(), Default::default());
                             for (idx, &id) in nodes.iter().enumerate() {
-                                m.insert(&*self.slots[id].key, idx);
+                                m.insert(&*self.s.slots[id].key, idx);
                             }
                             m
                         });
@@ -662,54 +842,74 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         match &self.node(a).links {
             NodeLinks::Decoded(layers) => layers.get(layer).is_some_and(|l| l.contains(&b)),
             NodeLinks::Raw { layer_count, bytes } => {
-                raw_has_link(bytes, *layer_count, layer, &self.slots[b].key)
+                raw_has_link(bytes, *layer_count, layer, &self.s.slots[b].key)
             }
         }
     }
 
     fn link(&mut self, a: NodeId, b: NodeId, layer: usize) {
         for (from, to) in [(a, b), (b, a)] {
-            let to_key = self.slots[to].key.clone();
-            let added = match &mut self.slots[from].node {
-                SlotState::Loaded(node) => match &mut node.links {
-                    NodeLinks::Decoded(layers) => {
-                        if layers[layer].contains(&to) {
-                            false
-                        } else {
-                            layers[layer].push(to);
-                            true
+            let to_key = self.s.slots[to].key.clone();
+            let (added, before, after) = match &mut self.s.slots[from].node {
+                SlotState::Loaded(node) => {
+                    let before = node.links.heap_bytes();
+                    let added = match &mut node.links {
+                        NodeLinks::Decoded(layers) => {
+                            if layers[layer].contains(&to) {
+                                false
+                            } else {
+                                layers[layer].push(to);
+                                true
+                            }
                         }
-                    }
-                    NodeLinks::Raw { layer_count, bytes } => {
-                        raw_push_link_if_absent(bytes, *layer_count, layer, &to_key)
-                    }
-                },
+                        NodeLinks::Raw { layer_count, bytes } => {
+                            raw_push_link_if_absent(bytes, *layer_count, layer, &to_key)
+                        }
+                    };
+                    let after = node.links.heap_bytes();
+                    (added, before, after)
+                }
                 _ => unreachable!("HNSW node changed before it was loaded"),
             };
+            self.s.nodes_bytes = self
+                .s
+                .nodes_bytes
+                .saturating_sub(before)
+                .saturating_add(after);
             if added {
-                self.changed.insert(from);
+                self.s.changed.insert(from);
             }
         }
     }
 
     fn unlink(&mut self, a: NodeId, b: NodeId, layer: usize) {
         for (from, to) in [(a, b), (b, a)] {
-            let to_key = self.slots[to].key.clone();
-            let removed = match &mut self.slots[from].node {
-                SlotState::Loaded(node) => match &mut node.links {
-                    NodeLinks::Decoded(layers) => {
-                        let before = layers[layer].len();
-                        layers[layer].retain(|&other| other != to);
-                        layers[layer].len() != before
-                    }
-                    NodeLinks::Raw { layer_count, bytes } => {
-                        raw_remove_link(bytes, *layer_count, layer, &to_key)
-                    }
-                },
+            let to_key = self.s.slots[to].key.clone();
+            let (removed, before, after) = match &mut self.s.slots[from].node {
+                SlotState::Loaded(node) => {
+                    let before = node.links.heap_bytes();
+                    let removed = match &mut node.links {
+                        NodeLinks::Decoded(layers) => {
+                            let before_len = layers[layer].len();
+                            layers[layer].retain(|&other| other != to);
+                            layers[layer].len() != before_len
+                        }
+                        NodeLinks::Raw { layer_count, bytes } => {
+                            raw_remove_link(bytes, *layer_count, layer, &to_key)
+                        }
+                    };
+                    let after = node.links.heap_bytes();
+                    (removed, before, after)
+                }
                 _ => unreachable!("HNSW node changed before it was loaded"),
             };
+            self.s.nodes_bytes = self
+                .s
+                .nodes_bytes
+                .saturating_sub(before)
+                .saturating_add(after);
             if removed {
-                self.changed.insert(from);
+                self.s.changed.insert(from);
             }
         }
     }
@@ -718,56 +918,74 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         let keys: Option<Vec<Rc<[u8]>>> = match &self.node(id).links {
             NodeLinks::Raw { .. } => Some(
                 live.iter()
-                    .map(|&oid| self.slots[oid].key.clone())
+                    .map(|&oid| self.s.slots[oid].key.clone())
                     .collect(),
             ),
             NodeLinks::Decoded(_) => None,
         };
-        match &mut self.change(id).links {
-            NodeLinks::Decoded(layers) => layers[layer] = live,
-            NodeLinks::Raw { layer_count, bytes } => {
-                raw_replace_layer(bytes, *layer_count, layer, keys.as_deref().unwrap());
+        self.s.changed.insert(id);
+        let (before, after) = match &mut self.s.slots[id].node {
+            SlotState::Loaded(node) => {
+                let before = node.links.heap_bytes();
+                match &mut node.links {
+                    NodeLinks::Decoded(layers) => layers[layer] = live,
+                    NodeLinks::Raw { layer_count, bytes } => {
+                        raw_replace_layer(bytes, *layer_count, layer, keys.as_deref().unwrap());
+                    }
+                }
+                (before, node.links.heap_bytes())
             }
-        }
+            _ => unreachable!("HNSW node changed before it was loaded"),
+        };
+        self.s.nodes_bytes = self
+            .s
+            .nodes_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
     }
 
     fn distance(&self, a: NodeId, b: NodeId) -> SqlResult<f64> {
-        vector_distance(&self.node(a).vector, &self.node(b).vector, self.metric)
+        vector_distance(&self.node(a).vector, &self.node(b).vector, self.s.metric)
     }
 
     fn candidate(&self, query: &[f32], id: NodeId) -> SqlResult<Candidate> {
         Ok(Candidate {
-            distance: vector_distance(query, &self.node(id).vector, self.metric)?,
-            key: self.slots[id].key.clone(),
+            distance: vector_distance(query, &self.node(id).vector, self.s.metric)?,
+            key: self.s.slots[id].key.clone(),
             id,
         })
     }
 
-    /// Every vector of the index, whether or not the graph reaches it.
+    /// Every vector of the index, whether or not the graph reaches it (including nodes added
+    /// in-memory during the current batch and excluding nodes removed in-memory).
     fn load_all(&mut self) -> SqlResult<Vec<NodeId>> {
-        let mut all = Vec::new();
-        for (key, raw) in self.view.kv_scan_prefix(&self.prefix)? {
+        for (key, raw) in self.view.kv_scan_prefix(&self.s.prefix)? {
             self.interrupt.tick()?;
-            let id = self.id_of(&key[self.prefix.len()..]);
-            if matches!(self.slots[id].node, SlotState::NotLoaded) {
-                self.slots[id].node = SlotState::Loaded(self.decode_node(&raw)?);
-            }
-            if self.load(id)? {
-                all.push(id);
+            let id = self.id_of(&key[self.s.prefix.len()..]);
+            if matches!(self.s.slots[id].node, SlotState::NotLoaded) {
+                let node = self.decode_node(&raw)?;
+                self.s.set_slot_node(id, SlotState::Loaded(node));
             }
         }
+        let all = self
+            .s
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(id, slot)| matches!(slot.node, SlotState::Loaded(_)).then_some(id))
+            .collect();
         Ok(all)
     }
 
     /// The entry point. If the header names none that exists, the graph is damaged, and the header
     /// is corrected from the vectors themselves.
     fn entry_point(&mut self) -> SqlResult<Option<NodeId>> {
-        if let Some(key) = self.meta.entry_point.clone() {
+        if let Some(key) = self.s.meta.entry_point.clone() {
             let id = self.id_of(&key);
             if self.load(id)? {
                 return Ok(Some(id));
             }
-        } else if self.meta.node_count == 0 {
+        } else if self.s.meta.node_count == 0 {
             return Ok(None);
         }
         self.elect_entry_point()
@@ -776,37 +994,54 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     /// Picks the vector on the highest layer as entry point and counts the vectors.
     fn elect_entry_point(&mut self) -> SqlResult<Option<NodeId>> {
         let all = self.load_all()?;
-        self.meta.node_count = all.len();
+        self.s.meta.node_count = all.len();
         let best = all.into_iter().max_by_key(|&id| {
             (
                 self.node(id).links.layer_count(),
-                Reverse(self.slots[id].key.clone()),
+                Reverse(self.s.slots[id].key.clone()),
             )
         });
         self.set_entry_point(best);
+        self.s.dirty_meta = true;
         Ok(best)
     }
 
     fn set_entry_point(&mut self, id: Option<NodeId>) {
-        self.meta.entry_point = id.map(|id| self.slots[id].key.to_vec());
-        self.meta.max_layer =
+        self.s.meta.entry_point = id.map(|id| self.s.slots[id].key.to_vec());
+        self.s.meta.max_layer =
             id.map_or(0, |id| self.node(id).links.layer_count().saturating_sub(1));
+        self.s.dirty_meta = true;
     }
 
     /// Walks to the vector nearest to `query` on one layer, as far as links lead closer.
     fn descend(&mut self, query: &[f32], from: NodeId, layer: usize) -> SqlResult<NodeId> {
-        let mut best = self.candidate(query, from)?;
+        let mut best_id = from;
+        let mut best_dist = vector_distance(query, &self.node(from).vector, self.s.metric)?;
         loop {
             self.interrupt.tick()?;
-            let mut next = best.clone();
-            for id in self.live_links(best.id, layer)? {
+            self.ensure_decoded(best_id);
+            let mut next_id = best_id;
+            let mut next_dist = best_dist;
+            for id in self.live_links(best_id, layer)? {
                 self.interrupt.tick()?;
-                next = next.min(self.candidate(query, id)?);
+                let d = vector_distance(query, &self.node(id).vector, self.s.metric)?;
+                if cmp_dist_key(
+                    d,
+                    &self.s.slots[id].key,
+                    next_dist,
+                    &self.s.slots[next_id].key,
+                )
+                .is_lt()
+                {
+                    next_id = id;
+                    next_dist = d;
+                }
             }
-            if next.id == best.id {
-                return Ok(best.id);
+            if next_id == best_id {
+                return Ok(best_id);
             }
-            best = next;
+            best_id = next_id;
+            best_dist = next_dist;
         }
     }
 
@@ -834,24 +1069,33 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
             if found.len() >= ef && found.peek().is_some_and(|worst| current > *worst) {
                 break;
             }
+            self.ensure_decoded(current.id);
             neighbors.clear();
-            match &self.node(current.id).links {
-                NodeLinks::Decoded(layers) => {
-                    if let Some(l) = layers.get(layer) {
-                        neighbors.extend_from_slice(l);
-                    }
-                }
-                NodeLinks::Raw { .. } => {
-                    neighbors.extend(self.layer_link_ids(current.id, layer));
-                }
+            if let SlotState::Loaded(Node {
+                links: NodeLinks::Decoded(layers),
+                ..
+            }) = &self.s.slots[current.id].node
+                && let Some(l) = layers.get(layer)
+            {
+                neighbors.extend_from_slice(l);
             }
             for &id in &neighbors {
                 self.interrupt.tick()?;
                 if !self.mark_visited(id, visit_gen) || !self.load(id)? {
                     continue;
                 }
-                let candidate = self.candidate(query, id)?;
-                if found.len() < ef || found.peek().is_some_and(|worst| candidate < *worst) {
+                let distance = vector_distance(query, &self.node(id).vector, self.s.metric)?;
+                let keep = found.len() < ef
+                    || found.peek().is_some_and(|worst| {
+                        cmp_dist_key(distance, &self.s.slots[id].key, worst.distance, &worst.key)
+                            .is_lt()
+                    });
+                if keep {
+                    let candidate = Candidate {
+                        distance,
+                        key: self.s.slots[id].key.clone(),
+                        id,
+                    };
                     open.push(Reverse(candidate.clone()));
                     found.push(candidate);
                     if found.len() > ef {
@@ -925,7 +1169,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
             self.set_layer_links(id, layer, live);
         }
         links.sort_by(|a, b| {
-            let keys = || self.slots[b.1].key.cmp(&self.slots[a.1].key);
+            let keys = || self.s.slots[b.1].key.cmp(&self.s.slots[a.1].key);
             b.0.total_cmp(&a.0).then_with(keys)
         });
         // First links with a detour that is shorter at every step, then any with a detour.
@@ -992,17 +1236,21 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         }
         let entry_point = self.entry_point()?;
         let level = level_of(row_key);
-        self.slots[id].node = SlotState::Loaded(Node {
-            vector: vector.to_vec(),
-            links: NodeLinks::Decoded(vec![Vec::new(); level + 1]),
-        });
-        self.changed.insert(id);
-        self.meta.node_count += 1;
+        self.s.set_slot_node(
+            id,
+            SlotState::Loaded(Node {
+                vector: vector.to_vec(),
+                links: NodeLinks::Decoded(vec![Vec::new(); level + 1]),
+            }),
+        );
+        self.s.changed.insert(id);
+        self.s.meta.node_count += 1;
+        self.s.dirty_meta = true;
         let Some(mut nearest) = entry_point else {
             self.set_entry_point(Some(id));
             return Ok(());
         };
-        let top = self.meta.max_layer;
+        let top = self.s.meta.max_layer;
         for layer in (level + 1..=top).rev() {
             self.interrupt.tick()?;
             nearest = self.descend(vector, nearest, layer)?;
@@ -1029,7 +1277,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
 
     /// Takes a loaded vector out of the graph.
     fn remove(&mut self, id: NodeId) -> SqlResult<()> {
-        let was_entry_point = self.meta.entry_point.as_deref() == Some(&*self.slots[id].key);
+        let was_entry_point = self.s.meta.entry_point.as_deref() == Some(&*self.s.slots[id].key);
         let mut heir = None;
         for layer in (0..self.node(id).links.layer_count()).rev() {
             let peers = self.live_links(id, layer)?;
@@ -1040,11 +1288,12 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
             // Layers are connected, so the first one with a link has the highest vectors left.
             heir = heir.or_else(|| peers.first().copied());
         }
-        self.slots[id].node = SlotState::Missing;
-        self.changed.insert(id);
-        self.meta.node_count = self.meta.node_count.saturating_sub(1);
+        self.s.set_slot_node(id, SlotState::Missing);
+        self.s.changed.insert(id);
+        self.s.meta.node_count = self.s.meta.node_count.saturating_sub(1);
+        self.s.dirty_meta = true;
         match heir {
-            Some(heir) if self.meta.node_count > 0 => {
+            Some(heir) if self.s.meta.node_count > 0 => {
                 if was_entry_point {
                     self.set_entry_point(Some(heir));
                 }
@@ -1109,61 +1358,6 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         }
         Ok(())
     }
-
-    /// The changed entries, ready to be written.
-    fn into_changes(self) -> GraphChanges {
-        self.changed
-            .iter()
-            .map(|&id| {
-                let value = match &self.slots[id].node {
-                    SlotState::Loaded(node) => Some(self.encode_node(node)),
-                    _ => None,
-                };
-                (self.node_key(&self.slots[id].key), value)
-            })
-            .collect()
-    }
-
-    fn encode_node(&self, node: &Node) -> Vec<u8> {
-        match &node.links {
-            NodeLinks::Raw { layer_count, bytes } => {
-                let mut out = Vec::with_capacity(2 + node.vector.len() * 4 + 1 + bytes.len());
-                out.extend_from_slice(&(node.vector.len() as u16).to_le_bytes());
-                for v in &node.vector {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                out.push(*layer_count as u8);
-                out.extend_from_slice(bytes);
-                out
-            }
-            NodeLinks::Decoded(layers) => {
-                let links_len: usize = layers
-                    .iter()
-                    .map(|links| {
-                        2 + links
-                            .iter()
-                            .map(|&id| 2 + self.slots[id].key.len())
-                            .sum::<usize>()
-                    })
-                    .sum();
-                let mut out = Vec::with_capacity(2 + node.vector.len() * 4 + 1 + links_len);
-                out.extend_from_slice(&(node.vector.len() as u16).to_le_bytes());
-                for v in &node.vector {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                out.push(layers.len() as u8);
-                for links in layers {
-                    out.extend_from_slice(&(links.len() as u16).to_le_bytes());
-                    for &id in links {
-                        let key = &self.slots[id].key;
-                        out.extend_from_slice(&(key.len() as u16).to_le_bytes());
-                        out.extend_from_slice(key);
-                    }
-                }
-                out
-            }
-        }
-    }
 }
 
 /// Empty view for building a fresh HNSW index in memory without store lookups.
@@ -1216,9 +1410,8 @@ pub(crate) fn hnsw_force_row_by_row() -> bool {
 
 /// Builds a fresh HNSW index in memory and writes each node once at the end.
 pub struct HnswBuilder<'a> {
-    table_id: u32,
-    index_id: u32,
-    graph: Graph<'a, EmptyView>,
+    state: GraphState,
+    interrupt: &'a Interrupt,
 }
 
 impl<'a> HnswBuilder<'a> {
@@ -1232,16 +1425,15 @@ impl<'a> HnswBuilder<'a> {
             ..Meta::default()
         };
         Self {
-            table_id,
-            index_id,
-            graph: Graph::with_meta(&EMPTY_VIEW, table_id, index_id, meta, interrupt),
+            state: GraphState::with_meta(table_id, index_id, meta),
+            interrupt,
         }
     }
 
     /// Adds a vector to the in-memory graph.
     pub fn insert(&mut self, row_key: &[u8], vector: &[f32]) -> SqlResult<()> {
         kvist_store::check_blocking_allowed("hnsw_build")?;
-        self.graph.interrupt.check()?;
+        self.interrupt.check()?;
         // Nodes hold the number of dimensions in 16 bits.
         if vector.len() > MAX_VECTOR_DIM {
             return Err(SqlError::Pg {
@@ -1249,22 +1441,23 @@ impl<'a> HnswBuilder<'a> {
                 message: format!("vector cannot have more than {MAX_VECTOR_DIM} dimensions"),
             });
         }
-        self.graph.insert(row_key, vector)
+        Graph::attach(&EMPTY_VIEW, self.interrupt, &mut self.state).insert(row_key, vector)
     }
 
     /// Serializes the finished graph into `batch`, writing the header and each node once.
     /// Does nothing if no vectors were inserted.
     pub fn finish(mut self, batch: &mut WriteBatch) -> SqlResult<()> {
         kvist_store::check_blocking_allowed("hnsw_build")?;
-        self.graph.interrupt.check()?;
-        if self.graph.meta.node_count == 0 {
+        self.interrupt.check()?;
+        if self.state.meta.node_count == 0 {
             return Ok(());
         }
-        self.graph.visited = Vec::new();
-        self.graph.ids = FastMap::default();
-        let meta = self.graph.meta.encode();
-        batch.put(meta_key(self.table_id, self.index_id), meta);
-        let changed = std::mem::take(&mut self.graph.changed);
+        self.state.visited = Vec::new();
+        self.state.ids = FastMap::default();
+        self.state.link_scratch = Vec::new();
+        let meta = self.state.meta.encode();
+        batch.put(meta_key(self.state.table_id, self.state.index_id), meta);
+        let changed = std::mem::take(&mut self.state.changed);
         for id in changed {
             #[cfg(test)]
             ON_HNSW_FINISH_NODE.with(|hook| {
@@ -1272,14 +1465,14 @@ impl<'a> HnswBuilder<'a> {
                     f();
                 }
             });
-            self.graph.interrupt.tick()?;
-            let key = self.graph.node_key(&self.graph.slots[id].key);
-            let value = match &self.graph.slots[id].node {
-                SlotState::Loaded(node) => Some(self.graph.encode_node(node)),
+            self.interrupt.tick()?;
+            let key = self.state.node_key(&self.state.slots[id].key);
+            let value = match &self.state.slots[id].node {
+                SlotState::Loaded(node) => Some(self.state.encode_node(node)),
                 _ => None,
             };
             // Release vector and link buffers as each node moves into `batch`.
-            if let SlotState::Loaded(node) = &mut self.graph.slots[id].node {
+            if let SlotState::Loaded(node) = &mut self.state.slots[id].node {
                 node.vector = Vec::new();
                 node.links = NodeLinks::Decoded(Vec::new());
             }
@@ -1288,13 +1481,224 @@ impl<'a> HnswBuilder<'a> {
                 None => batch.delete(key),
             };
         }
-        self.graph.interrupt.check()?;
+        self.interrupt.check()?;
         Ok(())
+    }
+}
+
+/// Default cap on in-memory HNSW graph state per statement before spilling to the statement overlay.
+const DEFAULT_HNSW_BATCH_SPILL_BYTES: usize = 128 * 1024 * 1024;
+const MIN_HNSW_BATCH_SPILL_BYTES: usize = 16 * 1024;
+
+#[cfg(test)]
+thread_local!(static HNSW_BATCH_SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+#[cfg(test)]
+pub(crate) fn record_hnsw_batch_spill() {
+    HNSW_BATCH_SPILLS.set(HNSW_BATCH_SPILLS.get() + 1);
+}
+
+#[cfg(test)]
+pub(crate) fn hnsw_batch_spills() -> usize {
+    HNSW_BATCH_SPILLS.get()
+}
+
+#[cfg(test)]
+pub(crate) fn reset_hnsw_batch_spills() {
+    HNSW_BATCH_SPILLS.set(0);
+}
+
+/// Statement-scoped HNSW graph cache: keeps touched nodes in memory across rows of one DML
+/// statement, writing each modified node once on flush (or on spill when `spill_limit_bytes` is
+/// exceeded).
+pub struct HnswBatch {
+    graphs: FastMap<(u32, u32), GraphState>,
+    spill_limit_bytes: usize,
+    reservation: MemoryReservation,
+}
+
+impl HnswBatch {
+    pub fn new(enforced_work_mem_bytes: u64) -> Self {
+        let spill_limit_bytes = if enforced_work_mem_bytes > 0 {
+            usize::try_from(enforced_work_mem_bytes / 2)
+                .unwrap_or(DEFAULT_HNSW_BATCH_SPILL_BYTES)
+                .clamp(MIN_HNSW_BATCH_SPILL_BYTES, DEFAULT_HNSW_BATCH_SPILL_BYTES)
+        } else {
+            DEFAULT_HNSW_BATCH_SPILL_BYTES
+        };
+        Self {
+            graphs: FastMap::default(),
+            spill_limit_bytes,
+            reservation: MemoryReservation::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.graphs.is_empty()
+    }
+
+    /// Real heap + inline footprint of all cached graph states.
+    pub fn total_bytes(&self) -> usize {
+        self.graphs.values().map(GraphState::estimated_bytes).sum()
+    }
+
+    pub fn needs_spill(&self) -> bool {
+        !self.graphs.is_empty() && self.total_bytes() >= self.spill_limit_bytes
+    }
+
+    /// Keeps the active query/global memory reservation aligned with [`Self::total_bytes`].
+    pub fn sync_reservation(&mut self) -> SqlResult<()> {
+        let target = self.total_bytes();
+        let reserved = self.reservation.bytes();
+        if target > reserved {
+            self.reservation.try_grow(target - reserved)?;
+        } else if reserved > target {
+            self.reservation.shrink(reserved - target);
+        }
+        Ok(())
+    }
+
+    /// Adds a vector to `(table_id, index_id)` in memory (or replaces an existing entry for
+    /// `row_key`).
+    pub fn insert<V: KvView + ?Sized>(
+        &mut self,
+        view: &V,
+        (table_id, index_id): (u32, u32),
+        metric: VectorMetric,
+        row_key: &[u8],
+        vector: &[f32],
+        interrupt: &Interrupt,
+    ) -> SqlResult<()> {
+        interrupt.check()?;
+        if vector.len() > MAX_VECTOR_DIM {
+            return Err(SqlError::Pg {
+                code: "54000",
+                message: format!("vector cannot have more than {MAX_VECTOR_DIM} dimensions"),
+            });
+        }
+        let state = match self.graphs.entry((table_id, index_id)) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let opened = GraphState::open(view, table_id, index_id)?.unwrap_or_else(|| {
+                    let meta = Meta {
+                        metric,
+                        ..Meta::default()
+                    };
+                    GraphState::with_meta(table_id, index_id, meta)
+                });
+                e.insert(opened)
+            }
+        };
+        Graph::attach(view, interrupt, state).insert(row_key, vector)
+    }
+
+    /// Removes `row_key` from `(table_id, index_id)` in memory if present.
+    pub fn delete<V: KvView + ?Sized>(
+        &mut self,
+        view: &V,
+        table_id: u32,
+        index_id: u32,
+        row_key: &[u8],
+        interrupt: &Interrupt,
+    ) -> SqlResult<()> {
+        interrupt.check()?;
+        let state = match self.graphs.entry((table_id, index_id)) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let Some(opened) = GraphState::open(view, table_id, index_id)? else {
+                    return Ok(());
+                };
+                e.insert(opened)
+            }
+        };
+        let mut graph = Graph::attach(view, interrupt, state);
+        let id = graph.id_of(row_key);
+        if !graph.load(id)? {
+            return Ok(());
+        }
+        graph.remove(id)
+    }
+
+    /// Encodes every modified node and header into `batch`, releasing in-memory buffers as it goes.
+    pub fn flush_to_batch(
+        &mut self,
+        batch: &mut WriteBatch,
+        interrupt: &Interrupt,
+    ) -> SqlResult<()> {
+        if self.graphs.is_empty() {
+            return Ok(());
+        }
+        interrupt.check()?;
+        let graphs = std::mem::take(&mut self.graphs);
+        self.reservation.clear();
+        let mut ordered: Vec<((u32, u32), GraphState)> = graphs.into_iter().collect();
+        ordered.sort_by_key(|(key, _)| *key);
+        for (_, mut state) in ordered {
+            interrupt.check()?;
+            if !state.dirty_meta && state.changed.is_empty() {
+                continue;
+            }
+            state.visited = Vec::new();
+            state.ids = FastMap::default();
+            state.link_scratch = Vec::new();
+            let changed = std::mem::take(&mut state.changed);
+            batch.reserve(changed.len() + 1);
+            for id in changed {
+                interrupt.tick()?;
+                let key = state.node_key(&state.slots[id].key);
+                let value = match &state.slots[id].node {
+                    SlotState::Loaded(node) => Some(state.encode_node(node)),
+                    _ => None,
+                };
+                if let SlotState::Loaded(node) = &mut state.slots[id].node {
+                    node.vector = Vec::new();
+                    node.links = NodeLinks::Decoded(Vec::new());
+                }
+                match value {
+                    Some(value) => batch.put(key, value),
+                    None => batch.delete(key),
+                };
+            }
+            if state.meta.node_count > 0 {
+                batch.put(
+                    meta_key(state.table_id, state.index_id),
+                    state.meta.encode(),
+                );
+            } else if state.dirty_meta {
+                batch.delete(meta_key(state.table_id, state.index_id));
+            }
+        }
+        interrupt.check()?;
+        Ok(())
+    }
+
+    /// Drains all buffered HNSW changes into a fresh `WriteBatch` for mid-statement overlay spills.
+    pub fn drain_into_step(
+        &mut self,
+        branch: &str,
+        interrupt: &Interrupt,
+    ) -> SqlResult<WriteBatch> {
+        let mut step = WriteBatch::new(branch);
+        self.flush_to_batch(&mut step, interrupt)?;
+        Ok(step)
     }
 }
 
 #[cfg(test)]
 thread_local!(static FORCE_GRAPH_HNSW_INSERT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Test-only switch to force the non-batched graph oracle path for HNSW writes.
+#[inline]
+pub(crate) fn hnsw_force_graph_insert() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_GRAPH_HNSW_INSERT.get()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
 
 /// Adds a vector to an index built for `metric`, or replaces the one the row had.
 pub fn hnsw_insert<V: KvView + ?Sized>(
@@ -1350,16 +1754,16 @@ fn hnsw_insert_graph<V: KvView + ?Sized>(
     vector: &[f32],
     interrupt: &Interrupt,
 ) -> SqlResult<(GraphChanges, Vec<u8>)> {
-    let mut graph = Graph::open(view, table_id, index_id, interrupt)?.unwrap_or_else(|| {
+    let mut state = GraphState::open(view, table_id, index_id)?.unwrap_or_else(|| {
         let meta = Meta {
             metric,
             ..Meta::default()
         };
-        Graph::with_meta(view, table_id, index_id, meta, interrupt)
+        GraphState::with_meta(table_id, index_id, meta)
     });
-    graph.insert(row_key, vector)?;
-    let meta = graph.meta.encode();
-    Ok((graph.into_changes(), meta))
+    Graph::attach(view, interrupt, &mut state).insert(row_key, vector)?;
+    let meta = state.meta.encode();
+    Ok((state.into_changes(), meta))
 }
 
 struct InsertCandidate {
@@ -1688,14 +2092,18 @@ fn hnsw_insert_fast<V: KvView + ?Sized>(
     }
 
     // Mutate only the new node, its <= M chosen neighbors per layer, and any neighbor that shrinks.
-    let mut graph = Graph::with_meta(view, table_id, index_id, meta, interrupt);
+    let mut state = GraphState::with_meta(table_id, index_id, meta);
+    let mut graph = Graph::attach(view, interrupt, &mut state);
     let id = graph.id_of(row_key);
-    graph.slots[id].node = SlotState::Loaded(Node {
-        vector: vector.to_vec(),
-        links: NodeLinks::Decoded(vec![Vec::new(); level + 1]),
-    });
-    graph.changed.insert(id);
-    graph.meta.node_count += 1;
+    graph.s.set_slot_node(
+        id,
+        SlotState::Loaded(Node {
+            vector: vector.to_vec(),
+            links: NodeLinks::Decoded(vec![Vec::new(); level + 1]),
+        }),
+    );
+    graph.s.changed.insert(id);
+    graph.s.meta.node_count += 1;
 
     for (layer, links) in chosen_per_layer {
         let mut other_ids = Vec::with_capacity(links.len());
@@ -1716,8 +2124,8 @@ fn hnsw_insert_fast<V: KvView + ?Sized>(
     if level > top {
         graph.set_entry_point(Some(id));
     }
-    let encoded_meta = graph.meta.encode();
-    Ok(Some((graph.into_changes(), encoded_meta)))
+    let encoded_meta = state.meta.encode();
+    Ok(Some((state.into_changes(), encoded_meta)))
 }
 
 /// Removes the vector of a row, if it has one.
@@ -1733,16 +2141,17 @@ pub fn hnsw_delete<V: KvView + ?Sized>(
     batch.enable_lookup_index();
     let (changes, meta) = {
         let view = BatchOverlayView { base: view, batch };
-        let Some(mut graph) = Graph::open(&view, table_id, index_id, interrupt)? else {
+        let Some(mut state) = GraphState::open(&view, table_id, index_id)? else {
             return Ok(());
         };
+        let mut graph = Graph::attach(&view, interrupt, &mut state);
         let id = graph.id_of(row_key);
         if !graph.load(id)? {
             return Ok(());
         }
         graph.remove(id)?;
-        let meta = (graph.meta.node_count > 0).then(|| graph.meta.encode());
-        (graph.into_changes(), meta)
+        let meta = (state.meta.node_count > 0).then(|| state.meta.encode());
+        (state.into_changes(), meta)
     };
     write_changes(batch, changes);
     match meta {
@@ -1991,21 +2400,21 @@ impl<'a, V: KvView + ?Sized> HnswSearch<'a, V> {
 
     #[cfg(test)]
     fn nearest_via_graph(&mut self, ef: usize) -> SqlResult<Nearest> {
-        let Some(mut graph) = Graph::open(self.view, self.table_id, self.index_id, self.interrupt)?
-        else {
+        let Some(mut state) = GraphState::open(self.view, self.table_id, self.index_id)? else {
             return Ok(Vec::new());
         };
-        let count = graph.meta.node_count;
+        let mut graph = Graph::attach(self.view, self.interrupt, &mut state);
+        let count = graph.s.meta.node_count;
         if ef < count
-            && graph.metric == self.metric
+            && graph.s.metric == self.metric
             && let Some(mut from) = graph.entry_point()?
         {
-            for layer in (1..=graph.meta.max_layer).rev() {
+            for layer in (1..=graph.s.meta.max_layer).rev() {
                 graph.interrupt.tick()?;
                 from = graph.descend(self.query, from, layer)?;
             }
             let found = graph.search_layer(self.query, &[from], ef, 0)?;
-            if found.len() >= ef.min(graph.meta.node_count) {
+            if found.len() >= ef.min(graph.s.meta.node_count) {
                 return Ok(found
                     .into_iter()
                     .map(|c| (c.key.to_vec(), c.distance))

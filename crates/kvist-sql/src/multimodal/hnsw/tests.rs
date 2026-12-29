@@ -1999,3 +1999,800 @@ fn raw_links_multi_layer_and_dangling_shrink_match_decoded_oracle() {
         assert_eq!(s_fast.entries, s_oracle.entries, "delete step {i}");
     }
 }
+
+/// Extracts every `PREFIX_VEC` key/value pair from `snapshot` for byte-exact comparison.
+fn all_vec_bytes(snapshot: &ReadSnapshot) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    snapshot
+        .kv_scan_prefix(&[PREFIX_VEC])
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
+fn fmt_vec(v: &[f32]) -> String {
+    let mut s = String::from("[");
+    for (i, x) in v.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!("{x:.4}"));
+    }
+    s.push(']');
+    s
+}
+
+#[test]
+fn hnsw_batch_sql_byte_exact_parity_all_dml_and_two_indexes() {
+    let run_workload = |use_oracle: bool| -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let store = fresh_store();
+        let mut s = Session::new(store.clone(), "main");
+        let exec = |s: &mut Session, sql: &str| {
+            if use_oracle {
+                with_graph_insert(|| s.execute_sql(sql).unwrap());
+            } else {
+                s.execute_sql(sql).unwrap();
+            }
+        };
+        exec(
+            &mut s,
+            "CREATE TABLE items (id INT PRIMARY KEY, grp INT, emb1 VECTOR(4), emb2 VECTOR(4));
+             CREATE INDEX idx_emb1 ON items USING hnsw (emb1 vector_l2_ops);
+             CREATE INDEX idx_emb2 ON items USING hnsw (emb2 vector_cosine_ops);
+             CREATE TABLE staging (id INT PRIMARY KEY, grp INT, emb1 VECTOR(4), emb2 VECTOR(4));",
+        );
+
+        let mut rng = Random(2026);
+        // 1. Multi-row INSERT with NULLs, duplicate vectors, and equal-distance ties.
+        let mut vals = Vec::new();
+        for id in 1..=60 {
+            let e1 = if id % 9 == 0 {
+                "NULL".to_string()
+            } else if id % 11 == 0 {
+                "'[0.5,0.5,0.5,0.5]'".to_string()
+            } else if id == 13 || id == 14 {
+                // Symmetric equal-distance tie around [0,0,0,0].
+                let sign = if id == 13 { 1.0 } else { -1.0 };
+                format!("'[{sign},0,0,0]'")
+            } else {
+                format!("'{}'", fmt_vec(&rng.vector(4)))
+            };
+            let e2 = if id % 7 == 0 {
+                "NULL".to_string()
+            } else if id % 10 == 0 {
+                "'[1,0,0,0]'".to_string()
+            } else {
+                format!("'{}'", fmt_vec(&rng.vector(4)))
+            };
+            vals.push(format!("({id}, {}, {e1}, {e2})", id % 5));
+        }
+        exec(
+            &mut s,
+            &format!("INSERT INTO items VALUES {}", vals.join(", ")),
+        );
+
+        // 2. INSERT .. SELECT (25 rows).
+        let mut stg_vals = Vec::new();
+        for id in 61..=85 {
+            let e1 = format!("'{}'", fmt_vec(&rng.vector(4)));
+            let e2 = if id % 5 == 0 {
+                "NULL".to_string()
+            } else {
+                format!("'{}'", fmt_vec(&rng.vector(4)))
+            };
+            stg_vals.push(format!("({id}, {}, {e1}, {e2})", id % 5));
+        }
+        exec(
+            &mut s,
+            &format!("INSERT INTO staging VALUES {}", stg_vals.join(", ")),
+        );
+        exec(&mut s, "INSERT INTO items SELECT * FROM staging");
+
+        // 3. COPY FROM STDIN (20 rows, including NULLs).
+        let mut copy_data = String::new();
+        for id in 86..=105 {
+            let e1 = if id % 6 == 0 {
+                "\\N".to_string()
+            } else {
+                fmt_vec(&rng.vector(4))
+            };
+            let e2 = fmt_vec(&rng.vector(4));
+            copy_data.push_str(&format!("{id}\t{}\t{e1}\t{e2}\n", id % 5));
+        }
+        if use_oracle {
+            with_graph_insert(|| {
+                s.exec_copy_from_text("items", None, '\t', &copy_data)
+                    .unwrap();
+            });
+        } else {
+            s.exec_copy_from_text("items", None, '\t', &copy_data)
+                .unwrap();
+        }
+
+        // 4. Multi-row UPDATE: change emb1, set some to NULL, NULL -> vector, leave emb2 untouched.
+        exec(
+            &mut s,
+            "UPDATE items
+             SET emb1 = CASE
+                 WHEN id % 4 = 0 THEN NULL
+                 WHEN emb1 IS NULL THEN '[0.25,0.25,0.25,0.25]'::vector
+                 ELSE '[0.1,0.2,0.3,0.4]'::vector
+             END
+             WHERE id BETWEEN 1 AND 30",
+        );
+        // Update PK + emb2 for several rows.
+        exec(
+            &mut s,
+            "UPDATE items SET id = id + 1000, emb2 = '[0.3,0.4,0.5,0.6]'::vector
+             WHERE id BETWEEN 31 AND 40",
+        );
+
+        // 5. INSERT ... ON CONFLICT DO UPDATE (mix of new rows and existing rows).
+        let mut upsert_vals = Vec::new();
+        for id in [5, 10, 15, 200, 201, 202] {
+            let v1 = fmt_vec(&rng.vector(4));
+            let v2 = fmt_vec(&rng.vector(4));
+            upsert_vals.push(format!("({id}, 9, '{v1}', '{v2}')"));
+        }
+        exec(
+            &mut s,
+            &format!(
+                "INSERT INTO items VALUES {}
+                 ON CONFLICT (id) DO UPDATE SET emb1 = EXCLUDED.emb1, emb2 = EXCLUDED.emb2",
+                upsert_vals.join(", ")
+            ),
+        );
+
+        // 6. MERGE (matched update, matched delete, not-matched insert).
+        exec(
+            &mut s,
+            "MERGE INTO items AS t
+             USING (VALUES
+                 (45, '[0.9,0.1,0.1,0.1]'::vector, '[0.1,0.9,0.1,0.1]'::vector, 'upd'),
+                 (46, '[0.8,0.2,0.1,0.1]'::vector, '[0.2,0.8,0.1,0.1]'::vector, 'del'),
+                 (47, '[0.7,0.3,0.1,0.1]'::vector, '[0.3,0.7,0.1,0.1]'::vector, 'del'),
+                 (301, '[0.6,0.4,0.1,0.1]'::vector, '[0.4,0.6,0.1,0.1]'::vector, 'ins'),
+                 (302, '[0.5,0.5,0.1,0.1]'::vector, '[0.5,0.5,0.1,0.1]'::vector, 'ins')
+             ) AS src(id, e1, e2, op)
+             ON t.id = src.id
+             WHEN MATCHED AND src.op = 'del' THEN DELETE
+             WHEN MATCHED THEN UPDATE SET emb1 = src.e1, emb2 = src.e2
+             WHEN NOT MATCHED THEN INSERT (id, grp, emb1, emb2) VALUES (src.id, 1, src.e1, src.e2)",
+        );
+
+        // 7. Multi-row DELETE (including NULL-vector rows and entry point).
+        exec(&mut s, "DELETE FROM items WHERE id BETWEEN 50 AND 90");
+
+        let snap = store.read_branch("main").unwrap();
+        let schema = load_table(&snap, "items").unwrap().unwrap();
+        for idx in &schema.indexes {
+            check_graph(&snap, (schema.id, idx.id));
+        }
+        let mid_bytes = all_vec_bytes(&snap);
+
+        // 8. Delete ALL remaining rows (meta removed), then multi-row re-insert.
+        exec(&mut s, "DELETE FROM items");
+        let empty_snap = store.read_branch("main").unwrap();
+        assert!(all_vec_bytes(&empty_snap).is_empty());
+
+        exec(
+            &mut s,
+            "INSERT INTO items VALUES
+             (1, 0, '[1,0,0,0]', '[0,1,0,0]'),
+             (2, 0, '[0,1,0,0]', '[0,0,1,0]'),
+             (3, 0, '[0,0,1,0]', '[1,0,0,0]')",
+        );
+
+        let final_snap = store.read_branch("main").unwrap();
+        let mut combined = mid_bytes;
+        for (k, v) in all_vec_bytes(&final_snap) {
+            let mut fk = vec![0xFF];
+            fk.extend_from_slice(&k);
+            combined.insert(fk, v);
+        }
+        combined
+    };
+
+    let batched = run_workload(false);
+    let oracle = run_workload(true);
+    assert_eq!(batched, oracle);
+}
+
+#[test]
+fn hnsw_batch_spill_at_tiny_work_mem_matches_oracle_bytes() {
+    let run_with_spill = |use_oracle: bool| -> (BTreeMap<Vec<u8>, Vec<u8>>, usize) {
+        let store = fresh_store();
+        let mut s = Session::new(store.clone(), "main");
+        let exec = |s: &mut Session, sql: &str| {
+            if use_oracle {
+                with_graph_insert(|| s.execute_sql(sql).unwrap());
+            } else {
+                s.execute_sql(sql).unwrap();
+            }
+        };
+        exec(
+            &mut s,
+            "CREATE TABLE sp (id INT PRIMARY KEY, emb VECTOR(64));
+             CREATE INDEX sp_idx ON sp USING hnsw (emb vector_l2_ops);
+             SET work_mem = '256kB';",
+        );
+        reset_hnsw_batch_spills();
+
+        let mut rng = Random(4242);
+        let mut vals = Vec::with_capacity(200);
+        for id in 1..=200 {
+            vals.push(format!("({id}, '{}')", fmt_vec(&rng.vector(64))));
+        }
+        exec(
+            &mut s,
+            &format!("INSERT INTO sp VALUES {}", vals.join(", ")),
+        );
+
+        let new_vec = fmt_vec(&rng.vector(64));
+        exec(
+            &mut s,
+            &format!("UPDATE sp SET emb = '{new_vec}' WHERE id BETWEEN 1 AND 80"),
+        );
+        exec(&mut s, "DELETE FROM sp WHERE id BETWEEN 81 AND 130");
+
+        let spills = hnsw_batch_spills();
+        let snap = store.read_branch("main").unwrap();
+        let schema = load_table(&snap, "sp").unwrap().unwrap();
+        let keys = check_graph(&snap, (schema.id, schema.indexes[0].id));
+        assert_eq!(keys.len(), 150);
+        (all_vec_bytes(&snap), spills)
+    };
+
+    let (batched_bytes, spills) = run_with_spill(false);
+    let (oracle_bytes, oracle_spills) = run_with_spill(true);
+    assert!(
+        spills > 0,
+        "expected at least one HnswBatch spill at 256kB work_mem"
+    );
+    assert_eq!(oracle_spills, 0);
+    assert_eq!(batched_bytes, oracle_bytes);
+}
+
+#[test]
+fn hnsw_batch_rollback_to_savepoint_and_same_tx_search() {
+    let store = fresh_store();
+    let mut s = Session::new(store.clone(), "main");
+    s.execute_sql(
+        "CREATE TABLE sv (id INT PRIMARY KEY, emb VECTOR(4));
+         CREATE INDEX sv_idx ON sv USING hnsw (emb vector_l2_ops);",
+    )
+    .unwrap();
+
+    let top_ids = |s: &mut Session, q: &str, k: usize| -> Vec<i64> {
+        s.execute_sql(&format!(
+            "SELECT id FROM sv ORDER BY emb <-> '{q}'::vector LIMIT {k}"
+        ))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].as_i64().unwrap().unwrap())
+        .collect()
+    };
+
+    // Initial 30 rows far from origin.
+    let init: Vec<String> = (1..=30)
+        .map(|i| format!("({i}, '[{},0,0,0]')", i as f32 * 10.0))
+        .collect();
+    s.execute_sql(&format!("INSERT INTO sv VALUES {}", init.join(", ")))
+        .unwrap();
+
+    s.execute_sql("BEGIN").unwrap();
+    // Multi-row INSERT in open tx.
+    let batch1: Vec<String> = (101..=120)
+        .map(|i| format!("({i}, '[{},0,0,0]')", (i - 100) as f32))
+        .collect();
+    s.execute_sql(&format!("INSERT INTO sv VALUES {}", batch1.join(", ")))
+        .unwrap();
+    assert_eq!(top_ids(&mut s, "[0,0,0,0]", 3), vec![101, 102, 103]);
+
+    s.execute_sql("SAVEPOINT sp1").unwrap();
+    // Multi-row INSERT closer to origin + multi-row UPDATE + multi-row DELETE inside savepoint.
+    s.execute_sql(
+        "INSERT INTO sv VALUES (201, '[0.1,0,0,0]'), (202, '[0.2,0,0,0]'), (203, '[0.3,0,0,0]')",
+    )
+    .unwrap();
+    assert_eq!(top_ids(&mut s, "[0,0,0,0]", 3), vec![201, 202, 203]);
+
+    s.execute_sql("UPDATE sv SET emb = '[500,0,0,0]' WHERE id IN (201, 101)")
+        .unwrap();
+    s.execute_sql("DELETE FROM sv WHERE id IN (202, 102)")
+        .unwrap();
+    assert_eq!(top_ids(&mut s, "[0,0,0,0]", 2), vec![203, 103]);
+
+    s.execute_sql("ROLLBACK TO SAVEPOINT sp1").unwrap();
+    assert_eq!(top_ids(&mut s, "[0,0,0,0]", 3), vec![101, 102, 103]);
+
+    // Multi-row delete before COMMIT.
+    s.execute_sql("DELETE FROM sv WHERE id IN (101, 102)")
+        .unwrap();
+    assert_eq!(top_ids(&mut s, "[0,0,0,0]", 2), vec![103, 104]);
+    s.execute_sql("COMMIT").unwrap();
+
+    assert_eq!(top_ids(&mut s, "[0,0,0,0]", 2), vec![103, 104]);
+    let snap = store.read_branch("main").unwrap();
+    let schema = load_table(&snap, "sv").unwrap().unwrap();
+    assert_eq!(
+        check_graph(&snap, (schema.id, schema.indexes[0].id)).len(),
+        48
+    );
+}
+
+#[test]
+fn hnsw_batch_error_at_row_500_of_1000_rolls_back_atomically() {
+    for tiny_work_mem in [false, true] {
+        let store = fresh_store();
+        let mut s = Session::new(store.clone(), "main");
+        s.execute_sql(
+            "CREATE TABLE errt (id INT PRIMARY KEY, val INT CHECK (val >= 0), emb VECTOR(32));
+             CREATE INDEX errt_idx ON errt USING hnsw (emb vector_l2_ops);
+             CREATE TABLE src_check (id INT PRIMARY KEY, val INT, emb VECTOR(32));
+             CREATE TABLE src_pk (id INT PRIMARY KEY, val INT, emb VECTOR(32));",
+        )
+        .unwrap();
+        let mut rng = Random(9001);
+        let seed: Vec<String> = (1..=30)
+            .map(|i| format!("({i}, {i}, '{}')", fmt_vec(&rng.vector(32))))
+            .collect();
+        s.execute_sql(&format!("INSERT INTO errt VALUES {}", seed.join(", ")))
+            .unwrap();
+
+        // Populate 1,000-row staging tables (row 500 has CHECK failure / duplicate PK).
+        for chunk in (1..=1000usize).step_by(200) {
+            let mut chk_vals = Vec::with_capacity(200);
+            let mut pk_vals = Vec::with_capacity(200);
+            for i in chunk..(chunk + 200) {
+                let v = fmt_vec(&rng.vector(32));
+                let chk_val = if i == 500 { -1 } else { i as i32 };
+                chk_vals.push(format!("({}, {chk_val}, '{v}')", 100 + i));
+                let pk_target = if i == 500 { 200 } else { 100 + i };
+                pk_vals.push(format!("({i}, {pk_target}, '{v}')"));
+            }
+            s.execute_sql(&format!(
+                "INSERT INTO src_check VALUES {}",
+                chk_vals.join(", ")
+            ))
+            .unwrap();
+            s.execute_sql(&format!("INSERT INTO src_pk VALUES {}", pk_vals.join(", ")))
+                .unwrap();
+        }
+        if tiny_work_mem {
+            // 512kB fits the 1,000-row SELECT buffer while forcing HnswBatch to spill before row 500.
+            s.execute_sql("SET work_mem = '512kB'").unwrap();
+        }
+        let before_bytes = all_vec_bytes(&store.read_branch("main").unwrap());
+
+        // Case A: CHECK failure at row 500 of 1,000.
+        reset_hnsw_batch_spills();
+        let err = s
+            .execute_sql("INSERT INTO errt SELECT id, val, emb FROM src_check ORDER BY id")
+            .expect_err("expected CHECK violation at row 500");
+        assert_eq!(err.sqlstate(), "23514", "unexpected error: {err}");
+        if tiny_work_mem {
+            assert!(
+                hnsw_batch_spills() > 0,
+                "expected spill before row 500 under 512kB work_mem"
+            );
+        }
+        let after_check = all_vec_bytes(&store.read_branch("main").unwrap());
+        assert_eq!(after_check, before_bytes);
+
+        // Case B: PK duplicate at row 500 of 1,000 (collides with row 100 of same statement).
+        let err = s
+            .execute_sql("INSERT INTO errt SELECT val, id, emb FROM src_pk ORDER BY id")
+            .expect_err("expected PK violation at row 500");
+        assert_eq!(err.sqlstate(), "23505", "unexpected error: {err}");
+        let after_pk = all_vec_bytes(&store.read_branch("main").unwrap());
+        assert_eq!(after_pk, before_bytes);
+
+        let snap = store.read_branch("main").unwrap();
+        let schema = load_table(&snap, "errt").unwrap().unwrap();
+        assert_eq!(
+            check_graph(&snap, (schema.id, schema.indexes[0].id)).len(),
+            30
+        );
+    }
+}
+
+#[test]
+fn hnsw_batch_on_conflict_do_update_same_statement_duplicate_returns_21000() {
+    let store = fresh_store();
+    let mut s = Session::new(store.clone(), "main");
+    s.execute_sql(
+        "CREATE TABLE up (id INT PRIMARY KEY, emb VECTOR(4));
+         CREATE INDEX up_idx ON up USING hnsw (emb vector_l2_ops);
+         INSERT INTO up VALUES (1, '[1,0,0,0]'), (2, '[2,0,0,0]'), (3, '[3,0,0,0]');",
+    )
+    .unwrap();
+    let before_bytes = all_vec_bytes(&store.read_branch("main").unwrap());
+
+    // Row 5 inserts id=50; row 12 conflicts with id=50 from the same statement -> 21000.
+    let mut vals = Vec::new();
+    for i in 1..=15 {
+        let id = if i == 12 { 50 } else { 45 + i };
+        vals.push(format!("({id}, '[{i},0,0,0]')"));
+    }
+    let err = s
+        .execute_sql(&format!(
+            "INSERT INTO up VALUES {} ON CONFLICT (id) DO UPDATE SET emb = EXCLUDED.emb",
+            vals.join(", ")
+        ))
+        .expect_err("expected 21000 on duplicate key in same ON CONFLICT DO UPDATE");
+    assert_eq!(err.sqlstate(), "21000");
+
+    let snap = store.read_branch("main").unwrap();
+    assert_eq!(all_vec_bytes(&snap), before_bytes);
+    let schema = load_table(&snap, "up").unwrap().unwrap();
+    assert_eq!(
+        check_graph(&snap, (schema.id, schema.indexes[0].id)).len(),
+        3
+    );
+}
+
+#[test]
+fn hnsw_batch_triggers_see_live_vector_search_mid_statement() {
+    let store = fresh_store();
+    let mut s = Session::new(store.clone(), "main");
+    s.execute_sql(
+        "CREATE TABLE trig_t (id INT PRIMARY KEY, emb VECTOR(4));
+         CREATE INDEX trig_t_idx ON trig_t USING hnsw (emb vector_l2_ops);
+         CREATE TABLE trig_log (inserted_id INT, seen_nearest INT);
+         CREATE FUNCTION log_nearest() RETURNS TRIGGER AS $$
+         DECLARE
+             nearest_id INT;
+         BEGIN
+             SELECT id INTO nearest_id FROM trig_t ORDER BY emb <-> NEW.emb LIMIT 1;
+             INSERT INTO trig_log VALUES (NEW.id, nearest_id);
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql;
+         CREATE TRIGGER trg_after_row AFTER INSERT ON trig_t
+         FOR EACH ROW EXECUTE FUNCTION log_nearest();",
+    )
+    .unwrap();
+
+    // Multi-row INSERT: each AFTER INSERT row trigger must immediately find the just-inserted row
+    // (distance 0) via HNSW vector search, and a BEFORE trigger must see preceding rows.
+    s.execute_sql(
+        "INSERT INTO trig_t VALUES
+         (1, '[10,0,0,0]'),
+         (2, '[20,0,0,0]'),
+         (3, '[30,0,0,0]'),
+         (4, '[40,0,0,0]'),
+         (5, '[50,0,0,0]')",
+    )
+    .unwrap();
+
+    let rows = s
+        .execute_sql("SELECT inserted_id, seen_nearest FROM trig_log ORDER BY inserted_id")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows;
+    let pairs: Vec<(i64, i64)> = rows
+        .into_iter()
+        .map(|r| {
+            (
+                r[0].as_i64().unwrap().unwrap(),
+                r[1].as_i64().unwrap().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(pairs, vec![(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]);
+
+    // Now test a BEFORE INSERT row trigger seeing preceding rows inserted earlier in the same
+    // multi-row statement.
+    s.execute_sql(
+        "DROP TRIGGER trg_after_row ON trig_t;
+         DELETE FROM trig_log;
+         CREATE TRIGGER trg_before_row BEFORE INSERT ON trig_t
+         FOR EACH ROW EXECUTE FUNCTION log_nearest();
+         INSERT INTO trig_t VALUES
+         (10, '[10.1,0,0,0]'),
+         (11, '[10.11,0,0,0]'),
+         (12, '[10.111,0,0,0]')",
+    )
+    .unwrap();
+    let before_rows = s
+        .execute_sql("SELECT inserted_id, seen_nearest FROM trig_log ORDER BY inserted_id")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows;
+    let before_pairs: Vec<(i64, i64)> = before_rows
+        .into_iter()
+        .map(|r| {
+            (
+                r[0].as_i64().unwrap().unwrap(),
+                r[1].as_i64().unwrap().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(before_pairs, vec![(10, 1), (11, 10), (12, 11)]);
+
+    // Statement-level trigger (uses HnswBatch, flushed before AFTER STATEMENT runs).
+    s.execute_sql(
+        "DROP TRIGGER trg_before_row ON trig_t;
+         DELETE FROM trig_log;
+         CREATE FUNCTION log_stmt_nearest() RETURNS TRIGGER AS $$
+         DECLARE
+             nearest_id INT;
+         BEGIN
+             SELECT id INTO nearest_id FROM trig_t ORDER BY emb <-> '[0,0,0,0]'::vector LIMIT 1;
+             INSERT INTO trig_log VALUES (0, nearest_id);
+             RETURN NULL;
+         END;
+         $$ LANGUAGE plpgsql;
+         CREATE TRIGGER trg_after_stmt AFTER INSERT ON trig_t
+         FOR EACH STATEMENT EXECUTE FUNCTION log_stmt_nearest();
+         INSERT INTO trig_t VALUES (99, '[0.01,0,0,0]'), (98, '[0.5,0,0,0]')",
+    )
+    .unwrap();
+    let stmt_seen = s
+        .execute_sql("SELECT seen_nearest FROM trig_log")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap()
+        .unwrap();
+    assert_eq!(stmt_seen, 99);
+}
+
+#[test]
+fn hnsw_batch_cancel_honors_interrupt_without_leaking_state() {
+    let (fixture, mut rng) = Fixture::with_vectors(VectorMetric::L2, 60, 4);
+    let interrupt = Interrupt::default();
+    interrupt.start(0, 0, 0, 0);
+    let mut batch_hnsw = HnswBatch::new(0);
+    for i in 0..10u64 {
+        batch_hnsw
+            .insert(
+                &fixture.store,
+                INDEX,
+                VectorMetric::L2,
+                &(500 + i).to_be_bytes(),
+                &rng.vector(4),
+                &interrupt,
+            )
+            .unwrap();
+    }
+    interrupt.cancel();
+    let err = batch_hnsw
+        .insert(
+            &fixture.store,
+            INDEX,
+            VectorMetric::L2,
+            &600u64.to_be_bytes(),
+            &rng.vector(4),
+            &interrupt,
+        )
+        .expect_err("expected cancel on insert");
+    assert_eq!(err.sqlstate(), "57014");
+
+    let mut wb = WriteBatch::new("main");
+    let flush_err = batch_hnsw
+        .flush_to_batch(&mut wb, &interrupt)
+        .expect_err("expected cancel on flush");
+    assert_eq!(flush_err.sqlstate(), "57014");
+    assert!(wb.is_empty());
+    interrupt.finish();
+
+    // SQL-level mid-statement cancel during a large multi-row INSERT..SELECT leaves store untouched.
+    let store = fresh_store();
+    let mut s = Session::new(store.clone(), "main");
+    s.execute_sql(
+        "CREATE TABLE csql (id INT PRIMARY KEY, emb VECTOR(64));
+         CREATE INDEX csql_idx ON csql USING hnsw (emb vector_l2_ops);
+         CREATE TABLE csql_src (id INT PRIMARY KEY, emb VECTOR(64));",
+    )
+    .unwrap();
+    let mut r = Random(888);
+    let seed: Vec<String> = (1..=30)
+        .map(|i| format!("({i}, '{}')", fmt_vec(&r.vector(64))))
+        .collect();
+    s.execute_sql(&format!("INSERT INTO csql VALUES {}", seed.join(", ")))
+        .unwrap();
+    for chunk in (100..2100usize).step_by(200) {
+        let vals: Vec<String> = (chunk..chunk + 200)
+            .map(|i| format!("({i}, '{}')", fmt_vec(&r.vector(64))))
+            .collect();
+        s.execute_sql(&format!("INSERT INTO csql_src VALUES {}", vals.join(", ")))
+            .unwrap();
+    }
+    let before = all_vec_bytes(&store.read_branch("main").unwrap());
+
+    s.execute_sql("SET statement_timeout = '5ms'").unwrap();
+    let sql_err = s
+        .execute_sql("INSERT INTO csql SELECT * FROM csql_src")
+        .expect_err("expected statement_timeout cancel during multi-row HNSW insert");
+    assert_eq!(sql_err.sqlstate(), "57014", "unexpected error: {sql_err}");
+    let after = all_vec_bytes(&store.read_branch("main").unwrap());
+    assert_eq!(after, before);
+    let snap = store.read_branch("main").unwrap();
+    let schema = load_table(&snap, "csql").unwrap().unwrap();
+    assert_eq!(
+        check_graph(&snap, (schema.id, schema.indexes[0].id)).len(),
+        30
+    );
+}
+
+#[test]
+fn hnsw_batch_two_sessions_concurrent_multi_row_writes() {
+    let store = fresh_store();
+    let mut setup = Session::new(store.clone(), "main");
+    setup
+        .execute_sql(
+            "CREATE TABLE ctb (id INT PRIMARY KEY, emb VECTOR(4));
+             CREATE INDEX ctb_idx ON ctb USING hnsw (emb vector_l2_ops);",
+        )
+        .unwrap();
+    let mut rng = Random(31337);
+    let seed: Vec<String> = (1..=40)
+        .map(|i| format!("({i}, '{}')", fmt_vec(&rng.vector(4))))
+        .collect();
+    setup
+        .execute_sql(&format!("INSERT INTO ctb VALUES {}", seed.join(", ")))
+        .unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for worker in 0..2usize {
+        let st = store.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let mut s = Session::new(st, "main");
+            let mut r = Random(5000 + worker as u64);
+            b.wait();
+            for round in 0..6usize {
+                let base_id = 1000 + worker * 1000 + round * 20;
+                let vals: Vec<String> = (0..10)
+                    .map(|j| format!("({}, '{}')", base_id + j, fmt_vec(&r.vector(4))))
+                    .collect();
+                let ins_sql = format!("INSERT INTO ctb VALUES {}", vals.join(", "));
+                let upd_vec = fmt_vec(&r.vector(4));
+                let upd_sql = format!(
+                    "UPDATE ctb SET emb = '{upd_vec}' WHERE id BETWEEN {} AND {}",
+                    base_id,
+                    base_id + 4
+                );
+                let del_sql = format!(
+                    "DELETE FROM ctb WHERE id BETWEEN {} AND {}",
+                    base_id + 8,
+                    base_id + 9
+                );
+                let use_tx = round % 2 == 0;
+                loop {
+                    let res: SqlResult<()> = (|| {
+                        if use_tx {
+                            s.execute_sql("BEGIN")?;
+                        }
+                        s.execute_sql(&ins_sql)?;
+                        s.execute_sql(&upd_sql)?;
+                        s.execute_sql(&del_sql)?;
+                        if use_tx {
+                            s.execute_sql("COMMIT")?;
+                        }
+                        Ok(())
+                    })();
+                    match res {
+                        Ok(()) => break,
+                        Err(e) if e.sqlstate() == "40001" => {
+                            if use_tx {
+                                let _ = s.execute_sql("ROLLBACK");
+                            }
+                            continue;
+                        }
+                        Err(e) => panic!("unexpected error on worker {worker} round {round}: {e}"),
+                    }
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // 40 seed + 2 workers * 6 rounds * (10 inserted - 2 deleted) = 136 rows.
+    let count = setup
+        .execute_sql("SELECT COUNT(*) FROM ctb")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 136);
+
+    let snap = store.read_branch("main").unwrap();
+    let schema = load_table(&snap, "ctb").unwrap().unwrap();
+    let keys = check_graph(&snap, (schema.id, schema.indexes[0].id));
+    assert_eq!(keys.len(), 136);
+}
+
+#[test]
+fn hnsw_batch_memory_estimate_tracks_real_size() {
+    let interrupt = Interrupt::default();
+    let measure = |dim: usize| -> usize {
+        let mut rng = Random(700 + dim as u64);
+        let mut batch = HnswBatch::new(0);
+        for i in 0..40u64 {
+            batch
+                .insert(
+                    &EMPTY_VIEW,
+                    INDEX,
+                    VectorMetric::L2,
+                    &i.to_be_bytes(),
+                    &rng.vector(dim),
+                    &interrupt,
+                )
+                .unwrap();
+        }
+        let bytes = batch.total_bytes();
+        let mut wb = WriteBatch::new("main");
+        batch.flush_to_batch(&mut wb, &interrupt).unwrap();
+        assert_eq!(batch.total_bytes(), 0);
+        assert!(batch.is_empty());
+        bytes
+    };
+
+    let small = measure(4);
+    let large = measure(256);
+    // 40 nodes * (256 - 4) * 4 bytes = 40,320 extra bytes of vectors alone (allowing small link
+    // capacity variance between the two random graphs).
+    assert!(
+        large >= small + 35_000,
+        "expected real vector size scaling: small={small}, large={large}"
+    );
+}
+
+#[test]
+fn hnsw_batch_self_referencing_fk_cascade_matches_oracle() {
+    let run = |use_oracle: bool| -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let store = fresh_store();
+        let mut s = Session::new(store.clone(), "main");
+        let exec = |s: &mut Session, sql: &str| {
+            if use_oracle {
+                with_graph_insert(|| s.execute_sql(sql).unwrap());
+            } else {
+                s.execute_sql(sql).unwrap();
+            }
+        };
+        exec(
+            &mut s,
+            "CREATE TABLE tree (
+                 id INT PRIMARY KEY,
+                 parent_id INT REFERENCES tree(id) ON DELETE CASCADE,
+                 emb VECTOR(4)
+             );
+             CREATE INDEX tree_idx ON tree USING hnsw (emb vector_l2_ops);",
+        );
+        exec(
+            &mut s,
+            "INSERT INTO tree VALUES
+             (1, NULL, '[1,0,0,0]'),
+             (2, NULL, '[2,0,0,0]'),
+             (3, 1, '[1.1,0,0,0]'),
+             (4, 1, '[1.2,0,0,0]'),
+             (5, 2, '[2.1,0,0,0]'),
+             (6, 3, '[1.11,0,0,0]'),
+             (7, NULL, '[7,0,0,0]')",
+        );
+        exec(&mut s, "DELETE FROM tree WHERE id IN (1, 2)");
+        let snap = store.read_branch("main").unwrap();
+        let schema = load_table(&snap, "tree").unwrap().unwrap();
+        assert_eq!(
+            check_graph(&snap, (schema.id, schema.indexes[0].id)).len(),
+            1
+        );
+        all_vec_bytes(&snap)
+    };
+    assert_eq!(run(false), run(true));
+}
