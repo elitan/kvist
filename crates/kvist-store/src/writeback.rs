@@ -1002,7 +1002,7 @@ mod tests {
             2 * N,
             2 * N,
             50,
-            Duration::from_millis(60),
+            Duration::from_millis(800),
         );
         // Hold `file` so writeback cannot flush anything.
         let _paused = writeback.pause().unwrap();
@@ -1017,8 +1017,8 @@ mod tests {
                 tx.send(()).unwrap();
             });
             // Initially blocked while Protected window is hot.
-            assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
-            // Unblocks automatically once Protected has been idle past the 60ms window.
+            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+            // Unblocks automatically once Protected has been idle past the 800ms window.
             rx.recv_timeout(SOON)
                 .expect("Standard should unblock once Protected activity window expires");
         });
