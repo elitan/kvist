@@ -1634,7 +1634,7 @@ impl Percentile {
                 let b = if high == low {
                     a
                 } else {
-                    *right.iter().min_by(|x, y| cmp(*x, *y)).unwrap()
+                    *right.iter().min_by(|x, y| cmp(x, y)).unwrap()
                 };
                 (a, b)
             };

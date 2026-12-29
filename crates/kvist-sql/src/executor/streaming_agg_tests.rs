@@ -2154,7 +2154,7 @@ fn streaming_rollup_percentile_and_distinct_string_agg() {
         )
         .unwrap()
         .1,
-        vec![vec!["15"]]
+        vec![vec!["15.0"]]
     );
     s.execute_sql("COMMIT;").unwrap();
 
