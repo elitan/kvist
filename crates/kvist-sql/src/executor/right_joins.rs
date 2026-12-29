@@ -417,9 +417,11 @@ fn rewrite_join_chain(
             });
             continue;
         }
-        // Flatten `(B LEFT JOIN A ON p_ab [LEFT JOIN ...]) RIGHT JOIN C ON p_bc` into
-        // `C LEFT JOIN B ON p_bc LEFT JOIN A ON p_ab ...` when `p_bc` only uses `{B, C}` and
-        // `cur_joins[0].on` is strict on `B` (e.g. `orders RIGHT JOIN users RIGHT JOIN accounts`).
+        // Flatten `(B LEFT JOIN A ON p_ab) RIGHT JOIN C ON p_bc` into
+        // `C LEFT JOIN B ON p_bc LEFT JOIN A ON p_ab` when `p_bc` only uses `{B, C}` and
+        // `p_ab` only uses `{B, A}` and is strict on `B` (e.g. `orders RIGHT JOIN users RIGHT JOIN
+        // accounts`). Requiring `expr_only_uses_pair(p_ab, B, A)` ensures `p_ab` cannot contain a
+        // bare column name or outer-query alias that `C` would shadow or make ambiguous.
         let can_flatten = !join.has_using()
             && join
                 .on
@@ -428,10 +430,10 @@ fn rewrite_join_chain(
             && cur_joins.len() == 1
             && cur_joins[0].join_type == JoinType::Left
             && !cur_joins[0].has_using()
-            && cur_joins[0]
-                .on
-                .as_ref()
-                .is_some_and(|p_ab| expr_is_strict_on(p_ab, &cur_from));
+            && cur_joins[0].on.as_ref().is_some_and(|p_ab| {
+                expr_only_uses_pair(p_ab, &cur_from, &cur_joins[0].right)
+                    && expr_is_strict_on(p_ab, &cur_from)
+            });
         if can_flatten {
             let inner_left = cur_joins.pop().unwrap();
             let old_b = std::mem::replace(&mut cur_from, join.right);

@@ -274,6 +274,44 @@ fn right_join_whole_rows_chains_and_lateral() {
         &[],
         false,
     );
+
+    // Flattening guard: bare column name in p_ab that also exists on C must NOT be flattened into
+    // C's scope (would cause "ambiguous column" or wrong match).
+    s.execute_sql(
+        "CREATE TABLE f_orders (id INT PRIMARY KEY, customer_id INT);
+         CREATE TABLE f_items (id INT PRIMARY KEY, order_id INT, tag INT);
+         CREATE TABLE f_customers (id INT PRIMARY KEY, order_id INT, tag INT);
+         INSERT INTO f_orders VALUES (1, 10), (2, 20);
+         INSERT INTO f_items VALUES (100, 1, 7), (101, 2, 8);
+         INSERT INTO f_customers VALUES (10, 999, 7), (20, 1, 9), (30, 2, 7);",
+    )
+    .unwrap();
+    assert_matches_as_written(
+        &mut s,
+        "SELECT c.id, o.id, i.id
+         FROM f_orders o
+         LEFT JOIN f_items i ON o.id = order_id
+         RIGHT JOIN f_customers c ON c.id = o.customer_id
+         ORDER BY c.id, o.id, i.id",
+        &[],
+        true,
+    );
+
+    // Flattening guard: qualified alias in p_ab referencing an outer correlated table whose alias
+    // matches C must NOT be captured by inner C after flattening.
+    assert_matches_as_written(
+        &mut s,
+        "SELECT c.id, (
+            SELECT count(*)
+            FROM f_orders o
+            LEFT JOIN f_items i ON o.id = i.order_id AND i.tag = c.tag
+            RIGHT JOIN f_customers c ON c.id = o.customer_id
+         ) AS cnt
+         FROM f_customers c
+         ORDER BY c.id",
+        &[],
+        true,
+    );
 }
 
 /// Traps: enums, RLS + `kvist.as_of_commit`, same-transaction rows, `NeedsOffload`, memory tracking.
