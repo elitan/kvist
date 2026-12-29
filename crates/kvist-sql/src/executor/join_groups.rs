@@ -1438,7 +1438,6 @@ impl Session {
         // This is before all other work, which a join of a few rows would notice.
         if self.needs_ctid.get()
             || self.is_tracking_reads()
-            || self.is_as_of_pinned()
             || !self.outer().is_empty()
             || !may_stream_join(&sel.from, &sel.joins)
             || !sel.is_plain_group_by()

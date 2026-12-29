@@ -1812,33 +1812,36 @@ fn streaming_window_over_group_by_correctness_and_edge_cases() {
     assert_eq!(tx_st, tx_gen);
     s.execute_sql("ROLLBACK").unwrap();
 
-    // 5. Memory tracker returns to 0 on success and on error in window evaluation.
-    let budget = Arc::new(crate::memory::QueryMemoryBudget::new(
-        crate::interrupt::BranchTier::Protected,
-        16 * 1024 * 1024,
-        None,
-        None,
-    ));
-    {
-        let _guard = crate::memory::enter_query(Arc::clone(&budget));
-        let ok = run_snapshot(
-            &mut s,
-            "SELECT acct, sum(amt), rank() OVER (ORDER BY sum(amt) DESC)
-             FROM orders_w GROUP BY acct",
-        );
-        assert!(ok.is_ok());
-    }
-    assert_eq!(budget.used_bytes(), 0);
-    {
-        let _guard = crate::memory::enter_query(Arc::clone(&budget));
-        let err = run_snapshot(
-            &mut s,
-            "SELECT acct, 1 / (acct - acct), rank() OVER (ORDER BY sum(amt) DESC)
-             FROM orders_w WHERE acct IS NOT NULL GROUP BY acct",
-        );
-        assert_eq!(err, Err("22012"));
-    }
-    assert_eq!(budget.used_bytes(), 0);
+    // 5. Memory tracker: tracks real bytes, enforces work_mem = '64kB' (53200), and returns to 0
+    //    on success, OOM, and window runtime errors.
+    let global = Arc::new(crate::memory::GlobalMemoryBudget::new(64 * 1024 * 1024));
+    let mut ms = Session::new(s.store().clone(), "main").with_memory_budget(Arc::clone(&global));
+    let ok = run_snapshot(
+        &mut ms,
+        "SELECT id, sum(amt), rank() OVER (ORDER BY sum(amt) DESC)
+         FROM orders_w GROUP BY id LIMIT 10",
+    );
+    assert!(ok.is_ok());
+    assert!(
+        global.stats().peak_used_bytes > 0,
+        "expected memory tracker to record bytes"
+    );
+    assert_eq!(global.used_bytes(), 0);
+    let err = run_snapshot(
+        &mut ms,
+        "SELECT acct, 1 / (acct - acct), rank() OVER (ORDER BY sum(amt) DESC)
+         FROM orders_w WHERE acct IS NOT NULL GROUP BY acct",
+    );
+    assert_eq!(err, Err("22012"));
+    assert_eq!(global.used_bytes(), 0);
+    ms.execute_sql("SET work_mem = '64kB'").unwrap();
+    let oom = run_snapshot(
+        &mut ms,
+        "SELECT id, sum(amt), rank() OVER (ORDER BY sum(amt) DESC)
+         FROM orders_w GROUP BY id",
+    );
+    assert_eq!(oom, Err("53200"));
+    assert_eq!(global.used_bytes(), 0);
 
     // 6. RLS + time-travel `kvist.as_of_commit` after RLS is enabled.
     s.execute_sql(

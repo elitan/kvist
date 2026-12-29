@@ -304,23 +304,10 @@ impl Session {
             return Ok(None);
         }
         let table = self.resolve_table_cached(schema, name)?;
-        if let Some(t) = &table {
-            if self.rls_enforced(t)? {
-                return Ok(None);
-            }
-            if self.is_as_of_pinned() {
-                let head_snap = self.store.read_branch(&self.branch)?;
-                let head_view = DbScopedView {
-                    inner: &head_snap,
-                    prefix: &self.db_prefix,
-                };
-                if let Some(head_tbl) = load_table_in_schema(&head_view, &t.schema, &t.name)?
-                    && head_tbl.row_security_enabled
-                    && self.rls_enforced(&head_tbl)?
-                {
-                    return Ok(None);
-                }
-            }
+        if let Some(t) = &table
+            && self.rls_enforced(t)?
+        {
+            return Ok(None);
         }
         let table = table.filter(|t| !t.is_unpopulated_matview());
         Ok(table.map(|t| (alias.as_deref().unwrap_or(name), t)))

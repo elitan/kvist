@@ -1859,6 +1859,18 @@ fn join_groups_window_over_group_by_and_rls_as_of() {
     assert!(!grouped);
     assert!(err.is_err());
 
+    // Tight work_mem = '64kB' on joined GROUP BY + window must return 53200 with 0 leaked bytes.
+    let global = Arc::new(crate::memory::GlobalMemoryBudget::new(64 * 1024 * 1024));
+    let mut ms = Session::new(s.store().clone(), "main").with_memory_budget(Arc::clone(&global));
+    ms.execute_sql("SET work_mem = '64kB'").unwrap();
+    let oom = ms.execute_sql(
+        "SELECT o.id, sum(o.cents), rank() OVER (ORDER BY sum(o.cents) DESC)
+         FROM jw_orders o JOIN jw_users u ON u.id = o.user_id
+         GROUP BY o.id",
+    );
+    assert_eq!(oom.unwrap_err().sqlstate(), "53200");
+    assert_eq!(global.used_bytes(), 0);
+
     // Time-travel `kvist.as_of_commit` must NOT bypass RLS enabled after the pinned commit.
     let before_rls = s
         .execute_sql("SELECT kvist_current_commit()")
