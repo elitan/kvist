@@ -15,6 +15,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use kvist_store::WriteBatch;
 
@@ -22,7 +23,7 @@ use super::{BatchOverlayView, VectorMetric, vector_distance};
 use crate::catalog::{KvView, PREFIX_VEC};
 use crate::error::{SqlError, SqlResult};
 use crate::interrupt::Interrupt;
-use crate::memory::MemoryReservation;
+use crate::memory::QueryMemoryBudget;
 use crate::types::MAX_VECTOR_DIM;
 
 /// Links a new vector gets on each layer.
@@ -1489,6 +1490,9 @@ impl<'a> HnswBuilder<'a> {
 /// Default cap on in-memory HNSW graph state per statement before spilling to the statement overlay.
 const DEFAULT_HNSW_BATCH_SPILL_BYTES: usize = 128 * 1024 * 1024;
 const MIN_HNSW_BATCH_SPILL_BYTES: usize = 16 * 1024;
+/// After this many consecutive spills that each held at most one row, disable `HnswBatch` for the
+/// remainder of the statement so high-dim / tight-budget workloads fall back to `hnsw_insert_fast`.
+const MAX_CONSECUTIVE_SINGLE_ROW_SPILLS: u8 = 2;
 
 #[cfg(test)]
 thread_local!(static HNSW_BATCH_SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
@@ -1509,12 +1513,25 @@ pub(crate) fn reset_hnsw_batch_spills() {
 }
 
 /// Statement-scoped HNSW graph cache: keeps touched nodes in memory across rows of one DML
-/// statement, writing each modified node once on flush (or on spill when `spill_limit_bytes` is
-/// exceeded).
+/// statement, writing each modified node once on flush (or on spill when `spill_limit_bytes` or
+/// global/query memory headroom is exceeded).
 pub struct HnswBatch {
     graphs: FastMap<(u32, u32), GraphState>,
+    /// Indexes bypassed for this statement because even one `EF_CONSTRUCTION` working set cannot
+    /// fit in `spill_limit_bytes` (so `hnsw_insert_fast` avoids thrashing on tiny `work_mem`).
+    bypassed: FastSet<(u32, u32)>,
     spill_limit_bytes: usize,
-    reservation: MemoryReservation,
+    budget: Option<Arc<QueryMemoryBudget>>,
+    reserved_bytes: usize,
+    row_touched: bool,
+    rows_since_spill: usize,
+    consecutive_single_row_spills: u8,
+}
+
+impl Drop for HnswBatch {
+    fn drop(&mut self) {
+        self.release_reservation();
+    }
 }
 
 impl HnswBatch {
@@ -1526,15 +1543,44 @@ impl HnswBatch {
         } else {
             DEFAULT_HNSW_BATCH_SPILL_BYTES
         };
+        let budget = crate::memory::is_tracking_active()
+            .then(crate::memory::current_query)
+            .flatten();
         Self {
             graphs: FastMap::default(),
+            bypassed: FastSet::default(),
             spill_limit_bytes,
-            reservation: MemoryReservation::new(),
+            budget,
+            reserved_bytes: 0,
+            row_touched: false,
+            rows_since_spill: 0,
+            consecutive_single_row_spills: 0,
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.graphs.is_empty()
+    }
+
+    pub fn is_bypassed(&self, index: (u32, u32)) -> bool {
+        self.bypassed.contains(&index)
+    }
+
+    /// Returns `true` if `index` should use `HnswBatch` for an insert of `dim` floats.
+    /// When the index is not yet cached and even `EF_CONSTRUCTION` vectors exceed
+    /// `spill_limit_bytes`, marks `index` bypassed so every row uses `hnsw_insert_fast` directly.
+    pub fn accepts_insert(&mut self, index: (u32, u32), dim: usize) -> bool {
+        if self.bypassed.contains(&index) {
+            return false;
+        }
+        if !self.graphs.contains_key(&index) {
+            let min_working_set = dim.saturating_mul(std::mem::size_of::<f32>() * EF_CONSTRUCTION);
+            if min_working_set > self.spill_limit_bytes {
+                self.bypassed.insert(index);
+                return false;
+            }
+        }
+        true
     }
 
     /// Real heap + inline footprint of all cached graph states.
@@ -1546,16 +1592,57 @@ impl HnswBatch {
         !self.graphs.is_empty() && self.total_bytes() >= self.spill_limit_bytes
     }
 
-    /// Keeps the active query/global memory reservation aligned with [`Self::total_bytes`].
-    pub fn sync_reservation(&mut self) -> SqlResult<()> {
-        let target = self.total_bytes();
-        let reserved = self.reservation.bytes();
-        if target > reserved {
-            self.reservation.try_grow(target - reserved)?;
-        } else if reserved > target {
-            self.reservation.shrink(reserved - target);
+    /// Marks the end of a table row and returns `true` if any HNSW index was touched by that row.
+    pub fn note_row(&mut self) -> bool {
+        if !std::mem::replace(&mut self.row_touched, false) {
+            return false;
         }
-        Ok(())
+        self.rows_since_spill += 1;
+        true
+    }
+
+    /// Records a completed spill and returns `true` if repeated single-row spills indicate that
+    /// the remaining rows of this statement should fall back to `hnsw_insert_fast` / `hnsw_delete`.
+    pub fn record_spill_and_check_fallback(&mut self) -> bool {
+        if self.rows_since_spill <= 1 {
+            self.consecutive_single_row_spills =
+                self.consecutive_single_row_spills.saturating_add(1);
+        } else {
+            self.consecutive_single_row_spills = 0;
+        }
+        self.rows_since_spill = 0;
+        self.consecutive_single_row_spills >= MAX_CONSECUTIVE_SINGLE_ROW_SPILLS
+    }
+
+    /// Speculatively aligns the query/global memory reservation with [`Self::total_bytes`] without
+    /// shedding other queries or incrementing OOM counters. Returns `false` when memory is tight
+    /// and the caller should spill instead.
+    pub fn try_sync_reservation(&mut self) -> bool {
+        let Some(ref budget) = self.budget else {
+            return true;
+        };
+        let target = self.total_bytes();
+        if target > self.reserved_bytes {
+            let add = target - self.reserved_bytes;
+            if !budget.try_reserve_direct_no_oom(add as u64) {
+                return false;
+            }
+            self.reserved_bytes = target;
+        } else if self.reserved_bytes > target {
+            let freed = self.reserved_bytes - target;
+            budget.release_direct(freed as u64);
+            self.reserved_bytes = target;
+        }
+        true
+    }
+
+    fn release_reservation(&mut self) {
+        let freed = std::mem::take(&mut self.reserved_bytes);
+        if freed > 0
+            && let Some(ref budget) = self.budget
+        {
+            budget.release_direct(freed as u64);
+        }
     }
 
     /// Adds a vector to `(table_id, index_id)` in memory (or replaces an existing entry for
@@ -1589,7 +1676,9 @@ impl HnswBatch {
                 e.insert(opened)
             }
         };
-        Graph::attach(view, interrupt, state).insert(row_key, vector)
+        Graph::attach(view, interrupt, state).insert(row_key, vector)?;
+        self.row_touched = true;
+        Ok(())
     }
 
     /// Removes `row_key` from `(table_id, index_id)` in memory if present.
@@ -1616,7 +1705,9 @@ impl HnswBatch {
         if !graph.load(id)? {
             return Ok(());
         }
-        graph.remove(id)
+        graph.remove(id)?;
+        self.row_touched = true;
+        Ok(())
     }
 
     /// Encodes every modified node and header into `batch`, releasing in-memory buffers as it goes.
@@ -1626,11 +1717,12 @@ impl HnswBatch {
         interrupt: &Interrupt,
     ) -> SqlResult<()> {
         if self.graphs.is_empty() {
+            self.release_reservation();
             return Ok(());
         }
         interrupt.check()?;
         let graphs = std::mem::take(&mut self.graphs);
-        self.reservation.clear();
+        self.release_reservation();
         let mut ordered: Vec<((u32, u32), GraphState)> = graphs.into_iter().collect();
         ordered.sort_by_key(|(key, _)| *key);
         for (_, mut state) in ordered {

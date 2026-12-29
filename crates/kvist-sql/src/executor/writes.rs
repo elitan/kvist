@@ -32,7 +32,7 @@ pub(super) struct Writes<'a> {
     /// Deferrable unique/PK checks collected during this statement.
     pub pending_unique: Vec<DeferredUniqueCheck>,
     /// Statement-scoped HNSW graph cache for multi-row DML without row triggers.
-    hnsw: Option<HnswBatch>,
+    hnsw: Option<Box<HnswBatch>>,
     /// Whether the target table has RLS enabled.
     rls_enabled: bool,
     /// Number of RLS checks run directly before allocating `WriteRls`.
@@ -107,7 +107,7 @@ impl<'a> Writes<'a> {
             return Ok(());
         }
         let work_mem = session.enforced_work_mem_bytes()?;
-        self.hnsw = Some(HnswBatch::new(work_mem));
+        self.hnsw = Some(Box::new(HnswBatch::new(work_mem)));
         Ok(())
     }
 
@@ -150,23 +150,24 @@ impl<'a> Writes<'a> {
         ov: &mut OverlayView<'_>,
         interrupt: &Interrupt,
     ) -> SqlResult<()> {
-        let Some(hnsw) = &mut self.hnsw else {
+        let Some(hnsw) = self.hnsw.as_deref_mut() else {
             return Ok(());
         };
-        if hnsw.needs_spill() {
+        if !hnsw.note_row() {
+            return Ok(());
+        }
+        let should_spill = hnsw.needs_spill() || !hnsw.try_sync_reservation();
+        if should_spill {
             self.flush_hnsw_to_overlay(ov, interrupt)?;
             #[cfg(test)]
             record_hnsw_batch_spill();
-            return Ok(());
-        }
-        if let Err(err) = hnsw.sync_reservation() {
-            if matches!(err, SqlError::OutOfMemory(_)) && !hnsw.is_empty() {
-                self.flush_hnsw_to_overlay(ov, interrupt)?;
-                #[cfg(test)]
-                record_hnsw_batch_spill();
-                return Ok(());
+            if self
+                .hnsw
+                .as_deref_mut()
+                .is_some_and(HnswBatch::record_spill_and_check_fallback)
+            {
+                self.hnsw = None;
             }
-            return Err(err);
         }
         Ok(())
     }
@@ -269,7 +270,7 @@ impl<'a> Writes<'a> {
             self.schema,
             &key,
             &row,
-            self.hnsw.as_mut(),
+            self.hnsw.as_deref_mut(),
         )?;
         ov.apply_batch(&step);
         copy_ops(&step, &mut self.batch);
@@ -317,7 +318,7 @@ impl<'a> Writes<'a> {
             &mut self.batch,
             &mut self.effects,
             &mut self.pending_unique,
-            self.hnsw.as_mut(),
+            self.hnsw.as_deref_mut(),
         );
         let new_key = replace_row(
             session,
@@ -378,7 +379,7 @@ impl<'a> Writes<'a> {
             self.schema,
             (&key, &values),
             &mut self.effects.old_keys,
-            self.hnsw.as_mut(),
+            self.hnsw.as_deref_mut(),
         )?;
         step.delete(key.clone());
         ov.apply_batch(&step);

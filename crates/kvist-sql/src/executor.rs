@@ -16913,7 +16913,9 @@ fn insert_single_index_entry(
             if let Some(&cidx) = idx.columns.first()
                 && let Value::Vector(vec) = &row[cidx]
             {
-                if let Some(hnsw) = hnsw {
+                if let Some(hnsw) = hnsw
+                    && hnsw.accepts_insert((table_id, idx.id), vec.len())
+                {
                     hnsw.insert(
                         view,
                         (table_id, idx.id),
@@ -17007,7 +17009,9 @@ fn delete_row_from_index(
             }
         }
         IndexMethod::Hnsw => {
-            if let Some(hnsw) = hnsw {
+            if let Some(hnsw) = hnsw
+                && !hnsw.is_bypassed((schema.id, idx.id))
+            {
                 hnsw.delete(view, schema.id, idx.id, row_key, &session.interrupt)?;
             } else {
                 hnsw_delete(view, wb, schema.id, idx.id, row_key, &session.interrupt)?;
@@ -17199,7 +17203,9 @@ fn delete_indexes_except(
                 }
             }
             IndexMethod::Hnsw => {
-                if let Some(hnsw) = hnsw.as_deref_mut() {
+                if let Some(hnsw) = hnsw.as_deref_mut()
+                    && !hnsw.is_bypassed((schema.id, idx.id))
+                {
                     hnsw.delete(view, schema.id, idx.id, row_key, &session.interrupt)?;
                 } else {
                     hnsw_delete(view, wb, schema.id, idx.id, row_key, &session.interrupt)?;

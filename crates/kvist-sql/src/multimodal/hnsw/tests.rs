@@ -2796,3 +2796,665 @@ fn hnsw_batch_self_referencing_fk_cascade_matches_oracle() {
     };
     assert_eq!(run(false), run(true));
 }
+
+#[test]
+fn hnsw_batch_tight_global_budget_spills_without_shedding_standard_or_oom_counters() {
+    use crate::interrupt::BranchTier;
+    use crate::memory::{GlobalMemoryBudget, QueryMemoryBudget};
+
+    let run_case = |use_oracle: bool| -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let store = fresh_store();
+        let mut setup = Session::new(store.clone(), "main");
+        setup
+            .execute_sql(
+                "CREATE TABLE gbt (id INT PRIMARY KEY, emb VECTOR(16));
+                 CREATE INDEX gbt_idx ON gbt USING hnsw (emb vector_l2_ops);
+                 CREATE TABLE gbt_src (id INT PRIMARY KEY, emb VECTOR(16));
+                 CREATE TABLE std_tbl (id INT PRIMARY KEY, label TEXT);",
+            )
+            .unwrap();
+        let mut rng = Random(12345);
+        for chunk in (1..=1000usize).step_by(200) {
+            let vals: Vec<String> = (chunk..chunk + 200)
+                .map(|i| format!("({i}, '{}')", fmt_vec(&rng.vector(16))))
+                .collect();
+            setup
+                .execute_sql(&format!("INSERT INTO gbt_src VALUES {}", vals.join(", ")))
+                .unwrap();
+        }
+        setup
+            .execute_sql("INSERT INTO std_tbl VALUES (1, 'ok'), (2, 'alive')")
+            .unwrap();
+
+        // 1 MiB global budget: a running Standard query holds 400 KiB (within Standard's cap) and
+        // another Protected query holds 320 KiB, leaving ~304 KiB headroom — enough for SELECT's
+        // 1,000-row input (~180 KiB) while forcing HnswBatch to spill via `try_reserve_direct_no_oom`
+        // without shedding the running Standard query or bumping OOM counters.
+        let global = Arc::new(GlobalMemoryBudget::new(1024 * 1024));
+        let std_active = QueryMemoryBudget::new(
+            BranchTier::Standard,
+            1024 * 1024,
+            Some(Arc::clone(&global)),
+            None,
+        );
+        let prot_other = QueryMemoryBudget::new(
+            BranchTier::Protected,
+            1024 * 1024,
+            Some(Arc::clone(&global)),
+            None,
+        );
+        let held_by_std = 400 * 1024u64;
+        let held_by_prot = 320 * 1024u64;
+        assert!(std_active.try_reserve_direct_no_oom(held_by_std));
+        assert!(prot_other.try_reserve_direct_no_oom(held_by_prot));
+
+        let mut prot = Session::new(store.clone(), "main").with_memory_budget(Arc::clone(&global));
+        let mut std_sess = Session::new(store.clone(), "main")
+            .with_limits(crate::interrupt::SessionLimits {
+                tier: BranchTier::Standard,
+                ..crate::interrupt::SessionLimits::unlimited()
+            })
+            .with_memory_budget(Arc::clone(&global));
+
+        reset_hnsw_batch_spills();
+        if use_oracle {
+            with_graph_insert(|| {
+                prot.execute_sql("INSERT INTO gbt SELECT id, emb FROM gbt_src")
+                    .unwrap();
+            });
+        } else {
+            prot.execute_sql("INSERT INTO gbt SELECT id, emb FROM gbt_src")
+                .unwrap();
+            assert!(
+                hnsw_batch_spills() > 0,
+                "expected HnswBatch spill under tight GlobalMemoryBudget"
+            );
+        }
+
+        // The Standard query must not have been shed, and Standard session must still run cleanly.
+        assert!(!std_active.is_shed(), "Standard query must not be shed");
+        let std_rows = std_sess
+            .execute_sql("SELECT COUNT(*) FROM std_tbl")
+            .unwrap()
+            .pop()
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap()
+            .unwrap();
+        assert_eq!(std_rows, 2);
+
+        let stats = global.stats();
+        assert_eq!(stats.oom_rejected_protected_total, 0);
+        assert_eq!(stats.oom_rejected_standard_total, 0);
+        assert_eq!(stats.standard_shed_total, 0);
+        assert_eq!(
+            stats.used_bytes,
+            held_by_std + held_by_prot,
+            "HnswBatch must release all reserved bytes after flush"
+        );
+        std_active.release_direct(held_by_std);
+        prot_other.release_direct(held_by_prot);
+        assert_eq!(global.stats().used_bytes, 0);
+
+        let snap = store.read_branch("main").unwrap();
+        let schema = load_table(&snap, "gbt").unwrap().unwrap();
+        assert_eq!(
+            check_graph(&snap, (schema.id, schema.indexes[0].id)).len(),
+            1000
+        );
+        all_vec_bytes(&snap)
+    };
+
+    assert_eq!(run_case(false), run_case(true));
+}
+
+#[test]
+fn hnsw_batch_high_dim_tiny_work_mem_falls_back_and_matches_oracle() {
+    use crate::interrupt::BranchTier;
+    use crate::memory::{GlobalMemoryBudget, QueryMemoryBudget};
+
+    // (a) 1,536-dim vectors with `work_mem = '256kB'`: upfront bypass skips HnswBatch (zero
+    // single-row spill thrashing) while preserving byte-exact parity with oracle.
+    let run_1536 = |use_oracle: bool| -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let store = fresh_store();
+        let mut s = Session::new(store.clone(), "main");
+        let exec = |s: &mut Session, sql: &str| {
+            if use_oracle {
+                with_graph_insert(|| s.execute_sql(sql).unwrap());
+            } else {
+                s.execute_sql(sql).unwrap();
+            }
+        };
+        exec(
+            &mut s,
+            "CREATE TABLE hi (id INT PRIMARY KEY, emb VECTOR(1536));
+             CREATE INDEX hi_idx ON hi USING hnsw (emb vector_l2_ops);",
+        );
+        let mut rng = Random(1536);
+        let seed: Vec<String> = (1..=12)
+            .map(|i| format!("({i}, '{}'::vector)", fmt_vec(&rng.vector(1536))))
+            .collect();
+        exec(
+            &mut s,
+            &format!("INSERT INTO hi VALUES {}", seed.join(", ")),
+        );
+
+        exec(&mut s, "SET work_mem = '256kB'");
+        reset_hnsw_batch_spills();
+        let two: Vec<String> = (101..=102)
+            .map(|i| format!("({i}, '{}'::vector)", fmt_vec(&rng.vector(1536))))
+            .collect();
+        exec(&mut s, &format!("INSERT INTO hi VALUES {}", two.join(", ")));
+        if !use_oracle {
+            assert_eq!(
+                hnsw_batch_spills(),
+                0,
+                "1536-dim at 256kB must bypass HnswBatch upfront"
+            );
+        }
+        let ten: Vec<String> = (201..=210)
+            .map(|i| format!("({i}, '{}'::vector)", fmt_vec(&rng.vector(1536))))
+            .collect();
+        exec(&mut s, &format!("INSERT INTO hi VALUES {}", ten.join(", ")));
+        if !use_oracle {
+            assert_eq!(hnsw_batch_spills(), 0);
+        }
+        let snap = store.read_branch("main").unwrap();
+        let schema = load_table(&snap, "hi").unwrap().unwrap();
+        assert_eq!(
+            check_graph(&snap, (schema.id, schema.indexes[0].id)).len(),
+            24
+        );
+        all_vec_bytes(&snap)
+    };
+    assert_eq!(run_1536(false), run_1536(true));
+
+    // (b) Runtime single-row spill fallback: tight GlobalMemoryBudget forces single-row spills on
+    // rows 1 and 2, then disables HnswBatch for the rest of the 20-row INSERT (so spills == 2).
+    let run_thrash = |use_oracle: bool| -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let store = fresh_store();
+        let mut setup = Session::new(store.clone(), "main");
+        setup
+            .execute_sql(
+                "CREATE TABLE thr (id INT PRIMARY KEY, emb VECTOR(32));
+                 CREATE INDEX thr_idx ON thr USING hnsw (emb vector_l2_ops);",
+            )
+            .unwrap();
+        let mut rng = Random(3232);
+        let seed: Vec<String> = (1..=80)
+            .map(|i| format!("({i}, '{}'::vector)", fmt_vec(&rng.vector(32))))
+            .collect();
+        setup
+            .execute_sql(&format!("INSERT INTO thr VALUES {}", seed.join(", ")))
+            .unwrap();
+
+        let global = Arc::new(GlobalMemoryBudget::new(256 * 1024));
+        let std_active = QueryMemoryBudget::new(
+            BranchTier::Standard,
+            256 * 1024,
+            Some(Arc::clone(&global)),
+            None,
+        );
+        let prot_other = QueryMemoryBudget::new(
+            BranchTier::Protected,
+            256 * 1024,
+            Some(Arc::clone(&global)),
+            None,
+        );
+        // Leave only 16 KiB headroom: fits the 20-row VALUES list (~5 KiB) while failing
+        // `try_sync_reservation()` on every single HnswBatch row.
+        let held_std = 96 * 1024u64;
+        let held_prot = 144 * 1024u64;
+        assert!(std_active.try_reserve_direct_no_oom(held_std));
+        assert!(prot_other.try_reserve_direct_no_oom(held_prot));
+
+        let mut s = Session::new(store.clone(), "main").with_memory_budget(Arc::clone(&global));
+        let batch_vals: Vec<String> = (101..=120)
+            .map(|i| format!("({i}, '{}'::vector)", fmt_vec(&rng.vector(32))))
+            .collect();
+        let sql = format!("INSERT INTO thr VALUES {}", batch_vals.join(", "));
+        reset_hnsw_batch_spills();
+        if use_oracle {
+            with_graph_insert(|| s.execute_sql(&sql).unwrap());
+        } else {
+            s.execute_sql(&sql).unwrap();
+            assert_eq!(
+                hnsw_batch_spills(),
+                usize::from(MAX_CONSECUTIVE_SINGLE_ROW_SPILLS),
+                "expected fallback after {MAX_CONSECUTIVE_SINGLE_ROW_SPILLS} consecutive 1-row spills"
+            );
+        }
+        assert!(!std_active.is_shed());
+        let stats = global.stats();
+        assert_eq!(stats.oom_rejected_protected_total, 0);
+        assert_eq!(stats.standard_shed_total, 0);
+        std_active.release_direct(held_std);
+        prot_other.release_direct(held_prot);
+        assert_eq!(global.stats().used_bytes, 0);
+
+        let snap = store.read_branch("main").unwrap();
+        let schema = load_table(&snap, "thr").unwrap().unwrap();
+        assert_eq!(
+            check_graph(&snap, (schema.id, schema.indexes[0].id)).len(),
+            100
+        );
+        all_vec_bytes(&snap)
+    };
+    assert_eq!(run_thrash(false), run_thrash(true));
+}
+
+/// Runs `steps` seeded random DML statements (1-50 rows each, covering INSERT, INSERT..SELECT,
+/// COPY, UPDATE, DELETE, ON CONFLICT DO UPDATE, MERGE, random mid-statement errors, savepoints
+/// with rollback, tiny/default work_mem, NULL/duplicate/tie vectors, and 1 + 2 HNSW indexes) on
+/// both the batched path and the non-batched oracle, comparing every `PREFIX_VEC` byte after every
+/// top-level statement.
+fn run_random_hnsw_parity(seed: u64, steps: usize) {
+    let store_b = fresh_store();
+    let store_o = fresh_store();
+    let mut sb = Session::new(store_b.clone(), "main");
+    let mut so = Session::new(store_o.clone(), "main");
+
+    let ddl = "CREATE TABLE rt1 (id INT PRIMARY KEY, val INT CHECK (val >= 0), emb VECTOR(4));
+               CREATE INDEX rt1_idx ON rt1 USING hnsw (emb vector_l2_ops);
+               CREATE TABLE rt2 (id INT PRIMARY KEY, val INT CHECK (val >= 0), e1 VECTOR(4), e2 VECTOR(4));
+               CREATE INDEX rt2_i1 ON rt2 USING hnsw (e1 vector_l2_ops);
+               CREATE INDEX rt2_i2 ON rt2 USING hnsw (e2 vector_cosine_ops);
+               CREATE TABLE stg1 (id INT PRIMARY KEY, val INT, emb VECTOR(4));
+               CREATE TABLE stg2 (id INT PRIMARY KEY, val INT, e1 VECTOR(4), e2 VECTOR(4));";
+    sb.execute_sql(ddl).unwrap();
+    with_graph_insert(|| so.execute_sql(ddl).unwrap());
+
+    let mut rng = Random(seed);
+    let mut next_id: i64 = 1;
+    let mut in_tx = false;
+    let mut has_sp = false;
+    let dup_vecs = [
+        "'[0.5,0.5,0.5,0.5]'::vector",
+        "'[1,0,0,0]'::vector",
+        "'[-1,0,0,0]'::vector",
+    ];
+    let rand_vec_sql = |rng: &mut Random| -> String {
+        match rng.below(10) {
+            0 => "NULL".to_string(),
+            1 => dup_vecs[rng.below(dup_vecs.len())].to_string(),
+            _ => format!("'{}'::vector", fmt_vec(&rng.vector(4))),
+        }
+    };
+    let rand_vec_copy = |rng: &mut Random| -> String {
+        match rng.below(8) {
+            0 => "\\N".to_string(),
+            1 => "[0.5,0.5,0.5,0.5]".to_string(),
+            _ => fmt_vec(&rng.vector(4)),
+        }
+    };
+
+    let exec_both = |sb: &mut Session, so: &mut Session, sql: &str, step: usize| {
+        let rb = sb.execute_sql(sql);
+        let ro = with_graph_insert(|| so.execute_sql(sql));
+        match (&rb, &ro) {
+            (Ok(_), Ok(_)) => {}
+            (Err(eb), Err(eo)) => {
+                assert_eq!(
+                    eb.sqlstate(),
+                    eo.sqlstate(),
+                    "seed={seed} step={step}: sqlstate mismatch: batched={eb} oracle={eo}"
+                );
+            }
+            _ => panic!("seed={seed} step={step}: outcome mismatch: batched={rb:?} oracle={ro:?}"),
+        }
+    };
+
+    for step in 0..steps {
+        // Occasionally toggle work_mem between tiny spill threshold and default.
+        if step % 17 == 0 {
+            let wm_sql = match rng.below(3) {
+                0 => "SET work_mem = '256kB'",
+                1 => "SET work_mem = '512kB'",
+                _ => "RESET work_mem",
+            };
+            exec_both(&mut sb, &mut so, wm_sql, step);
+        }
+
+        // Occasionally manage transactions and savepoints.
+        if !in_tx && rng.below(12) == 0 {
+            exec_both(&mut sb, &mut so, "BEGIN", step);
+            in_tx = true;
+            has_sp = false;
+            continue;
+        }
+        if in_tx && !has_sp && rng.below(3) == 0 {
+            exec_both(&mut sb, &mut so, "SAVEPOINT sp1", step);
+            has_sp = true;
+            continue;
+        }
+        if in_tx && rng.below(4) == 0 {
+            if has_sp && rng.below(2) == 0 {
+                exec_both(&mut sb, &mut so, "ROLLBACK TO SAVEPOINT sp1", step);
+                has_sp = false;
+            } else if rng.below(3) == 0 {
+                exec_both(&mut sb, &mut so, "ROLLBACK", step);
+                in_tx = false;
+                has_sp = false;
+            } else {
+                exec_both(&mut sb, &mut so, "COMMIT", step);
+                in_tx = false;
+                has_sp = false;
+            }
+            if !in_tx {
+                assert_eq!(
+                    all_vec_bytes(&store_b.read_branch("main").unwrap()),
+                    all_vec_bytes(&store_o.read_branch("main").unwrap()),
+                    "seed={seed} step={step} (post-tx)"
+                );
+            }
+            continue;
+        }
+
+        let use_two = rng.below(2) == 1;
+        let nrows = if rng.below(6) == 0 {
+            20 + rng.below(31)
+        } else {
+            1 + rng.below(10)
+        };
+        let inject_err = rng.below(9) == 0;
+        let err_at = if inject_err {
+            rng.below(nrows)
+        } else {
+            usize::MAX
+        };
+
+        match rng.below(7) {
+            // 0: Multi-row INSERT (with optional CHECK or PK error in a random row).
+            0 => {
+                let start_id = next_id;
+                let mut vals = Vec::with_capacity(nrows);
+                for i in 0..nrows {
+                    let mut id = next_id;
+                    next_id += 1;
+                    let mut val = (i as i64) + 1;
+                    if i == err_at {
+                        if rng.below(2) == 0 {
+                            val = -1; // CHECK violation
+                        } else if i > 0 {
+                            id = start_id; // PK collision within same statement
+                        } else {
+                            val = -1;
+                        }
+                    }
+                    if use_two {
+                        vals.push(format!(
+                            "({id}, {val}, {}, {})",
+                            rand_vec_sql(&mut rng),
+                            rand_vec_sql(&mut rng)
+                        ));
+                    } else {
+                        vals.push(format!("({id}, {val}, {})", rand_vec_sql(&mut rng)));
+                    }
+                }
+                let tbl = if use_two { "rt2" } else { "rt1" };
+                let sql = format!("INSERT INTO {tbl} VALUES {}", vals.join(", "));
+                exec_both(&mut sb, &mut so, &sql, step);
+            }
+            // 1: INSERT .. SELECT via staging table.
+            1 => {
+                let n = 1 + rng.below(10);
+                let stg = if use_two { "stg2" } else { "stg1" };
+                let tbl = if use_two { "rt2" } else { "rt1" };
+                exec_both(&mut sb, &mut so, &format!("DELETE FROM {stg}"), step);
+                let mut vals = Vec::with_capacity(n);
+                for i in 0..n {
+                    let id = next_id;
+                    next_id += 1;
+                    let val = if inject_err && i == err_at % n {
+                        -1
+                    } else {
+                        i as i64
+                    };
+                    if use_two {
+                        vals.push(format!(
+                            "({id}, {val}, {}, {})",
+                            rand_vec_sql(&mut rng),
+                            rand_vec_sql(&mut rng)
+                        ));
+                    } else {
+                        vals.push(format!("({id}, {val}, {})", rand_vec_sql(&mut rng)));
+                    }
+                }
+                exec_both(
+                    &mut sb,
+                    &mut so,
+                    &format!("INSERT INTO {stg} VALUES {}", vals.join(", ")),
+                    step,
+                );
+                exec_both(
+                    &mut sb,
+                    &mut so,
+                    &format!("INSERT INTO {tbl} SELECT * FROM {stg} ORDER BY id"),
+                    step,
+                );
+            }
+            // 2: COPY FROM STDIN (not allowed to fail mid-tx differently; test clean + NULLs).
+            2 => {
+                let n = 1 + rng.below(10);
+                let tbl = if use_two { "rt2" } else { "rt1" };
+                let mut data = String::new();
+                for i in 0..n {
+                    let id = next_id;
+                    next_id += 1;
+                    if use_two {
+                        data.push_str(&format!(
+                            "{id}\t{i}\t{}\t{}\n",
+                            rand_vec_copy(&mut rng),
+                            rand_vec_copy(&mut rng)
+                        ));
+                    } else {
+                        data.push_str(&format!("{id}\t{i}\t{}\n", rand_vec_copy(&mut rng)));
+                    }
+                }
+                let rb = sb.exec_copy_from_text(tbl, None, '\t', &data);
+                let ro = with_graph_insert(|| so.exec_copy_from_text(tbl, None, '\t', &data));
+                assert_eq!(rb.is_ok(), ro.is_ok(), "seed={seed} step={step} copy");
+            }
+            // 3: Multi-row UPDATE (vector, NULL, non-vector, or CHECK error).
+            3 => {
+                let span = (next_id.max(2) - 1) as usize;
+                let lo = 1 + rng.below(span) as i64;
+                let hi = lo + (1 + rng.below(35)) as i64;
+                let sql = if use_two {
+                    match rng.below(4) {
+                        0 => format!(
+                            "UPDATE rt2 SET e1 = {} WHERE id BETWEEN {lo} AND {hi}",
+                            rand_vec_sql(&mut rng)
+                        ),
+                        1 => format!(
+                            "UPDATE rt2 SET e1 = {}, e2 = {} WHERE id BETWEEN {lo} AND {hi}",
+                            rand_vec_sql(&mut rng),
+                            rand_vec_sql(&mut rng)
+                        ),
+                        2 => format!("UPDATE rt2 SET val = val + 1 WHERE id BETWEEN {lo} AND {hi}"),
+                        _ => format!(
+                            "UPDATE rt2 SET val = CASE WHEN id = {lo} THEN -1 ELSE val + 1 END, e1 = {} WHERE id BETWEEN {lo} AND {hi}",
+                            rand_vec_sql(&mut rng)
+                        ),
+                    }
+                } else {
+                    match rng.below(4) {
+                        0 => format!(
+                            "UPDATE rt1 SET emb = {} WHERE id BETWEEN {lo} AND {hi}",
+                            rand_vec_sql(&mut rng)
+                        ),
+                        1 => format!("UPDATE rt1 SET emb = NULL WHERE id BETWEEN {lo} AND {hi}"),
+                        2 => format!("UPDATE rt1 SET val = val + 1 WHERE id BETWEEN {lo} AND {hi}"),
+                        _ => format!(
+                            "UPDATE rt1 SET val = CASE WHEN id = {lo} THEN -1 ELSE val + 1 END, emb = {} WHERE id BETWEEN {lo} AND {hi}",
+                            rand_vec_sql(&mut rng)
+                        ),
+                    }
+                };
+                exec_both(&mut sb, &mut so, &sql, step);
+            }
+            // 4: Multi-row DELETE.
+            4 => {
+                let span = (next_id.max(2) - 1) as usize;
+                let lo = 1 + rng.below(span) as i64;
+                let hi = lo + (1 + rng.below(45)) as i64;
+                let tbl = if use_two { "rt2" } else { "rt1" };
+                exec_both(
+                    &mut sb,
+                    &mut so,
+                    &format!("DELETE FROM {tbl} WHERE id BETWEEN {lo} AND {hi}"),
+                    step,
+                );
+            }
+            // 5: ON CONFLICT DO UPDATE (including occasional same-statement duplicate -> 21000).
+            5 => {
+                let n = 2 + rng.below(10);
+                let mut used_ids: Vec<i64> = Vec::with_capacity(n);
+                let mut vals = Vec::with_capacity(n);
+                let span = (next_id.max(2) - 1) as usize;
+                for i in 0..n {
+                    let id = if inject_err && i == n - 1 && !used_ids.is_empty() {
+                        used_ids[0] // same-statement duplicate -> 21000
+                    } else if rng.below(2) == 0 && span > 0 {
+                        let cand = 1 + rng.below(span) as i64;
+                        if used_ids.contains(&cand) {
+                            let fresh = next_id;
+                            next_id += 1;
+                            fresh
+                        } else {
+                            cand
+                        }
+                    } else {
+                        let fresh = next_id;
+                        next_id += 1;
+                        fresh
+                    };
+                    used_ids.push(id);
+                    if use_two {
+                        vals.push(format!(
+                            "({id}, {i}, {}, {})",
+                            rand_vec_sql(&mut rng),
+                            rand_vec_sql(&mut rng)
+                        ));
+                    } else {
+                        vals.push(format!("({id}, {i}, {})", rand_vec_sql(&mut rng)));
+                    }
+                }
+                let sql = if use_two {
+                    format!(
+                        "INSERT INTO rt2 VALUES {} ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, e1 = EXCLUDED.e1, e2 = EXCLUDED.e2",
+                        vals.join(", ")
+                    )
+                } else {
+                    format!(
+                        "INSERT INTO rt1 VALUES {} ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, emb = EXCLUDED.emb",
+                        vals.join(", ")
+                    )
+                };
+                exec_both(&mut sb, &mut so, &sql, step);
+            }
+            // 6: MERGE (updates, deletes, inserts).
+            _ => {
+                let n = 2 + rng.below(10);
+                let mut used_ids: Vec<i64> = Vec::with_capacity(n);
+                let mut src = Vec::with_capacity(n);
+                let span = (next_id.max(2) - 1) as usize;
+                for i in 0..n {
+                    let id = if rng.below(2) == 0 && span > 0 {
+                        let cand = 1 + rng.below(span) as i64;
+                        if used_ids.contains(&cand) {
+                            let fresh = next_id;
+                            next_id += 1;
+                            fresh
+                        } else {
+                            cand
+                        }
+                    } else {
+                        let fresh = next_id;
+                        next_id += 1;
+                        fresh
+                    };
+                    used_ids.push(id);
+                    let op = match rng.below(3) {
+                        0 => "del",
+                        _ => "upd",
+                    };
+                    if use_two {
+                        src.push(format!(
+                            "({id}, {i}, {}, {}, '{op}')",
+                            rand_vec_sql(&mut rng),
+                            rand_vec_sql(&mut rng)
+                        ));
+                    } else {
+                        src.push(format!("({id}, {i}, {}, '{op}')", rand_vec_sql(&mut rng)));
+                    }
+                }
+                let sql = if use_two {
+                    format!(
+                        "MERGE INTO rt2 AS t USING (VALUES {}) AS s(id, val, e1, e2, op) ON t.id = s.id \
+                         WHEN MATCHED AND s.op = 'del' THEN DELETE \
+                         WHEN MATCHED THEN UPDATE SET val = s.val, e1 = s.e1, e2 = s.e2 \
+                         WHEN NOT MATCHED THEN INSERT (id, val, e1, e2) VALUES (s.id, s.val, s.e1, s.e2)",
+                        src.join(", ")
+                    )
+                } else {
+                    format!(
+                        "MERGE INTO rt1 AS t USING (VALUES {}) AS s(id, val, emb, op) ON t.id = s.id \
+                         WHEN MATCHED AND s.op = 'del' THEN DELETE \
+                         WHEN MATCHED THEN UPDATE SET val = s.val, emb = s.emb \
+                         WHEN NOT MATCHED THEN INSERT (id, val, emb) VALUES (s.id, s.val, s.emb)",
+                        src.join(", ")
+                    )
+                };
+                exec_both(&mut sb, &mut so, &sql, step);
+            }
+        }
+
+        if in_tx {
+            // If an error aborted the transaction, roll back both cleanly so next steps continue.
+            if sb.execute_sql("SELECT 1").is_err() {
+                exec_both(&mut sb, &mut so, "ROLLBACK", step);
+                in_tx = false;
+                has_sp = false;
+            }
+        }
+
+        if !in_tx {
+            let vb = all_vec_bytes(&store_b.read_branch("main").unwrap());
+            let vo = all_vec_bytes(&store_o.read_branch("main").unwrap());
+            assert_eq!(
+                vb, vo,
+                "PREFIX_VEC byte mismatch at seed={seed} step={step}"
+            );
+        }
+    }
+
+    if in_tx {
+        exec_both(&mut sb, &mut so, "COMMIT", steps);
+    }
+    let snap_b = store_b.read_branch("main").unwrap();
+    let snap_o = store_o.read_branch("main").unwrap();
+    assert_eq!(all_vec_bytes(&snap_b), all_vec_bytes(&snap_o));
+    for tbl in ["rt1", "rt2"] {
+        let schema = load_table(&snap_b, tbl).unwrap().unwrap();
+        for idx in &schema.indexes {
+            check_graph(&snap_b, (schema.id, idx.id));
+        }
+    }
+}
+
+#[test]
+fn hnsw_batch_seeded_random_dml_matches_oracle_bytes() {
+    for seed in [101u64, 2026, 99991] {
+        run_random_hnsw_parity(seed, 100);
+    }
+}
+
+#[test]
+#[ignore]
+fn hnsw_batch_seeded_random_dml_5000_stress() {
+    for seed in 1u64..=50 {
+        run_random_hnsw_parity(10_000 + seed * 37, 110);
+    }
+}
