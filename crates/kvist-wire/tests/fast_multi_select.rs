@@ -1853,11 +1853,11 @@ async fn index_prefix_order_by_large_tie_groups_forward_scan() {
              INSERT INTO day_feed
                SELECT 50000 + i, 5000, DATE '2025-05-01' - i::int, 'old5k_' || i FROM generate_series(1, 5) i;
 
-             -- user 602: two consecutive 60-row tie groups (60 + 60 = 120) + 10 older rows
+             -- user 602: two consecutive 70-row tie groups (exceeds MAX_TIE_GROUP=64 twice) + 10 older rows
              INSERT INTO day_feed
-               SELECT 60000 + i, 602, DATE '2025-06-02', 'g1_' || i FROM generate_series(1, 60) i;
+               SELECT 60000 + i, 602, DATE '2025-06-02', 'g1_' || i FROM generate_series(1, 70) i;
              INSERT INTO day_feed
-               SELECT 61000 + i, 602, DATE '2025-06-01', 'g2_' || i FROM generate_series(1, 60) i;
+               SELECT 61000 + i, 602, DATE '2025-06-01', 'g2_' || i FROM generate_series(1, 70) i;
              INSERT INTO day_feed
                SELECT 62000 + i, 602, DATE '2025-05-01', 'g3_' || i FROM generate_series(1, 10) i;
 

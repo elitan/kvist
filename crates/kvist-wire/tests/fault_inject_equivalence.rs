@@ -77,7 +77,7 @@ async fn fault_injected_inline_matches_offload_only_across_fixed_seeds() {
                FROM generate_series(1, 40) g;
              INSERT INTO fi_feed
                SELECT 1000 + g, 9, 50, 'tie_' || g::text
-               FROM generate_series(1, 60) g;
+               FROM generate_series(1, 80) g;
              CREATE VIEW fi_v AS SELECT id, grp, owner, val FROM fi_a WHERE val >= 100;
              ALTER TABLE fi_a ENABLE ROW LEVEL SECURITY;
              CREATE POLICY fi_own ON fi_a USING (owner = current_user);

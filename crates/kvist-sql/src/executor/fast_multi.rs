@@ -33,7 +33,7 @@ const MAX_FAST_ROWS: usize = 128;
 const MAX_INDEX_SCAN_ENTRIES: usize = 256;
 /// Maximum entries buffered in a single `DESC` tie group before switching to a bounded forward
 /// scan of that tie group's exact key prefix.
-const MAX_TIE_GROUP: usize = 32;
+const MAX_TIE_GROUP: usize = 64;
 /// Maximum syntactic items accepted in `IN (...)` or `ARRAY[...]` lists.
 const MAX_IN_LIST_ITEMS: usize = 256;
 /// Inline stack buffer width for decoded/projected `Value` slices.
