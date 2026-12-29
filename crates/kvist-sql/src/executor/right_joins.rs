@@ -19,9 +19,15 @@ use std::collections::HashSet;
 use super::derived::Purity;
 use super::describe::Describer;
 use super::levels::for_each_column;
-use super::select::{column_of, is_merged_qualifier, natural_common_columns, star_columns};
+use super::select::{
+    check_unambiguous, column_of, is_merged_qualifier, natural_common_columns, star_columns,
+};
 use super::*;
 use crate::parser::may_be_named;
+
+/// Minimum left-table row estimate required before swapping an unfiltered 2-table `A RIGHT JOIN B`
+/// (ensuring `B LEFT JOIN A` can actually skip rows via key lookup / key filtering).
+const MIN_UNFILTERED_SWAP_LEFT_ROWS: u64 = 64;
 
 #[cfg(test)]
 thread_local! {
@@ -29,7 +35,7 @@ thread_local! {
     pub(crate) static RIGHT_JOIN_NORMALIZED: Cell<usize> = const { Cell::new(0) };
 }
 
-fn has_right_join(from: &[TableFactor], joins: &[Join]) -> bool {
+pub(super) fn has_right_join(from: &[TableFactor], joins: &[Join]) -> bool {
     from.iter().any(factor_has_right_join)
         || joins
             .iter()
@@ -135,9 +141,13 @@ fn wrap_as_joins(from: TableFactor, joins: Vec<Join>) -> TableFactor {
     }
 }
 
-/// True when `expr` contains no bare column references and every qualified column reference names
-/// either `left_tf` or `right_tf` (so `expr` does not depend on any other table in a join chain).
+/// True when `expr` contains no subqueries and no bare column references, and every qualified
+/// column reference names either `left_tf` or `right_tf` (so `expr` does not depend on any other
+/// table in a join chain or on an outer alias that a subquery could capture).
 fn expr_only_uses_pair(expr: &Expr, left_tf: &TableFactor, right_tf: &TableFactor) -> bool {
+    if contains_subquery(expr) {
+        return false;
+    }
     let mut ok = true;
     for_each_column(expr, &mut |table, _| {
         let Some(t) = table else {
@@ -192,6 +202,84 @@ fn is_col_of(expr: &Expr, target: &TableFactor) -> bool {
 }
 
 impl Session {
+    /// For an unfiltered 2-table `A RIGHT JOIN B` (no `WHERE`, no outer correlated scope), check
+    /// whether swapping to `B LEFT JOIN A` can actually reduce work on `A` (i.e. `A` is both
+    /// non-tiny and at least twice as large as `B`, enabling key lookups or `key_filters`).
+    /// Returns `true` for non-plain factors (subqueries/views) or when `A` is clearly larger.
+    fn unfiltered_right_join_worth_swapping(
+        &self,
+        left_tf: &TableFactor,
+        right_tf: &TableFactor,
+        ctes: &CteMap,
+    ) -> bool {
+        let (
+            TableFactor::Table {
+                schema: ls,
+                name: ln,
+                as_of: None,
+                ..
+            },
+            TableFactor::Table {
+                schema: rs,
+                name: rn,
+                as_of: None,
+                ..
+            },
+        ) = (left_tf, right_tf)
+        else {
+            return true;
+        };
+        if (ls.is_none() && ctes.contains_key(&ln.to_ascii_lowercase()))
+            || (rs.is_none() && ctes.contains_key(&rn.to_ascii_lowercase()))
+            || is_system_name(ls.as_deref(), ln)
+            || is_system_name(rs.as_deref(), rn)
+        {
+            return true;
+        }
+        let left_tbl = match self.resolve_table_cached(ls.as_deref(), ln) {
+            Ok(Some(t)) => t,
+            Ok(None) => return true,
+            Err(e) => {
+                if e.is_needs_offload() {
+                    kvist_store::mark_offload_triggered();
+                }
+                return false;
+            }
+        };
+        let right_tbl = match self.resolve_table_cached(rs.as_deref(), rn) {
+            Ok(Some(t)) => t,
+            Ok(None) => return true,
+            Err(e) => {
+                if e.is_needs_offload() {
+                    kvist_store::mark_offload_triggered();
+                }
+                return false;
+            }
+        };
+        if left_tbl.is_unpopulated_matview() || right_tbl.is_unpopulated_matview() {
+            return false;
+        }
+        let left_rows = match self.rough_rows(&left_tbl) {
+            Ok(r) => r,
+            Err(e) => {
+                if e.is_needs_offload() {
+                    kvist_store::mark_offload_triggered();
+                }
+                return false;
+            }
+        };
+        let right_rows = match self.rough_rows(&right_tbl) {
+            Ok(r) => r,
+            Err(e) => {
+                if e.is_needs_offload() {
+                    kvist_store::mark_offload_triggered();
+                }
+                return false;
+            }
+        };
+        left_rows > MIN_UNFILTERED_SWAP_LEFT_ROWS && left_rows >= right_rows.saturating_mul(2)
+    }
+
     /// Rewrite any `RIGHT JOIN` in `sel` (including parenthesized join groups) into `LEFT JOIN`,
     /// returning `Some(rewritten)` if at least one `RIGHT JOIN` was normalized.
     ///
@@ -213,6 +301,16 @@ impl Session {
         {
             return None;
         }
+        if sel.where_clause.is_none()
+            && self.outer().is_empty()
+            && sel.joins.len() == 1
+            && sel.joins[0].join_type == JoinType::Right
+            && sel.from[0].as_joins().is_none()
+            && sel.joins[0].right.as_joins().is_none()
+            && !self.unfiltered_right_join_worth_swapping(&sel.from[0], &sel.joins[0].right, ctes)
+        {
+            return None;
+        }
         let qualifiers = distinct_qualifiers(&sel.from, &sel.joins)?;
         if !matches!(Purity::new(self).select(sel), Ok(true)) {
             return None;
@@ -223,6 +321,12 @@ impl Session {
             .iter()
             .any(|i| matches!(i, SelectItem::Wildcard));
         let has_using = has_using_or_natural(&sel.from, &sel.joins);
+
+        let mut shared_describer = has_using.then(|| {
+            let mut d = Describer::new(self, Some(ctes));
+            d.check_types = true;
+            d
+        });
 
         // Expand `SELECT *` before swapping tables so column order stays identical.
         let mut new_sel = sel.clone();
@@ -243,7 +347,7 @@ impl Session {
                 }
                 new_sel.projection = proj;
             } else {
-                let describer = Describer::new(self, Some(ctes));
+                let describer = shared_describer.as_ref()?;
                 let orig_rel = describer.from(&sel.from, &sel.joins, None);
                 if kvist_store::offload_triggered()
                     || describer.is_unsure()
@@ -261,7 +365,9 @@ impl Session {
                     } else {
                         return None;
                     };
-                    if column_of(&expr, &orig_rel.0) != Some(i) {
+                    if column_of(&expr, &orig_rel.0) != Some(i)
+                        || check_unambiguous(&expr, &orig_rel.0).is_err()
+                    {
                         return None;
                     }
                     expanded.push(SelectItem::Expr { expr, alias: None });
@@ -279,9 +385,8 @@ impl Session {
         }
 
         // Materialize `NATURAL` -> `USING` (preserving original left-side column order) and verify
-        // `USING` column types match on swapped `RIGHT JOIN`s so merged column types stay exact.
-        if has_using {
-            let describer = Describer::new(self, Some(ctes));
+        // `USING` column names are unique on each side and types match on swapped `RIGHT JOIN`s.
+        if let Some(describer) = shared_describer.take() {
             prepare_using_and_natural(&describer, &mut new_sel.from, &mut new_sel.joins)?;
             if kvist_store::offload_triggered() || describer.is_unsure() || describer.has_problem()
             {
@@ -318,9 +423,7 @@ fn prepare_using_and_natural(
     }
     for i in 0..joins.len() {
         prepare_factor_using(describer, &mut joins[i].right)?;
-        if !joins[i].natural
-            && !(joins[i].join_type == JoinType::Right && !joins[i].using.is_empty())
-        {
+        if !joins[i].natural && joins[i].using.is_empty() {
             continue;
         }
         let left_rel = describer.from(from, &joins[..i], None);
@@ -339,8 +442,14 @@ fn prepare_using_and_natural(
                 joins[i].on = None;
             }
         }
-        if joins[i].join_type == JoinType::Right && !joins[i].using.is_empty() {
-            for col in &joins[i].using {
+        for col in &joins[i].using {
+            let ident = Expr::Identifier(col.clone());
+            if check_unambiguous(&ident, &left_rel.0).is_err()
+                || check_unambiguous(&ident, &right_rel.0).is_err()
+            {
+                return None;
+            }
+            if joins[i].join_type == JoinType::Right {
                 let l_idx = left_rel
                     .0
                     .iter()
@@ -349,7 +458,9 @@ fn prepare_using_and_natural(
                     .0
                     .iter()
                     .position(|(_, n)| n.eq_ignore_ascii_case(col))?;
-                if left_rel.1.get(l_idx) != right_rel.1.get(r_idx) {
+                let lt = left_rel.1.get(l_idx)?;
+                let rt = right_rel.1.get(r_idx)?;
+                if lt != rt {
                     return None;
                 }
             }

@@ -140,12 +140,21 @@ impl Session {
         sel: &SelectStmt,
         ctes: &CteMap,
     ) -> Option<Box<SelectStmt>> {
+        if self.as_written.get()
+            || (sel.joins.is_empty() && sel.from.iter().all(|f| f.as_joins().is_none()))
+        {
+            return None;
+        }
         let is_outer = |t| matches!(t, JoinType::Left | JoinType::Right | JoinType::Full);
         // Those in a group after a comma count as well.
         let opened = self.open_groups(sel, ctes);
         let sel = &*opened;
-        if !sel.joins.iter().any(|j| is_outer(j.join_type)) || self.as_written.get() {
-            return self.normalize_right_joins(sel, ctes);
+        if !sel.joins.iter().any(|j| is_outer(j.join_type)) {
+            return if super::right_joins::has_right_join(&sel.from, &sel.joins) {
+                self.normalize_right_joins(sel, ctes)
+            } else {
+                None
+            };
         }
         // Commas are joins as well, so there is only one table in `from`. In a trigger, the names of
         // tables can stand for others, and with `AS OF` they may have had other columns.

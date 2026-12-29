@@ -155,7 +155,7 @@ pub(super) struct Describer<'a> {
     /// Flags accumulated across the walk (including nested scopes and expanded views).
     flags: Rc<Cell<VisitFlags>>,
     /// Look for operators that do not fit their operands, too. Needs the types of all parameters.
-    check_types: bool,
+    pub(super) check_types: bool,
     /// Report a catalog column that does not exist, too.
     pub(super) check_catalog: bool,
     /// Only while an error is explained, see `Session::explain_column`.

@@ -18,6 +18,23 @@ fn session() -> Session {
     Session::new(store, "main")
 }
 
+fn run_both(
+    s: &mut Session,
+    sql: &str,
+    params: &[Value],
+) -> (SqlResult<QueryResult>, SqlResult<QueryResult>, usize) {
+    let stmt = parse_one(sql).unwrap_or_else(|e| panic!("parse failed for `{sql}`: {e}"));
+    RIGHT_JOIN_NORMALIZED.set(0);
+    s.as_written.set(false);
+    let fast = s.execute_stmt(&stmt, params);
+    let hits = RIGHT_JOIN_NORMALIZED.get();
+
+    s.as_written.set(true);
+    let orig = s.execute_stmt(&stmt, params);
+    s.as_written.set(false);
+    (fast, orig, hits)
+}
+
 fn assert_matches_as_written(
     s: &mut Session,
     sql: &str,
@@ -194,17 +211,26 @@ fn right_join_using_and_natural() {
 
     for sql in [
         // USING (id): merged `id` comes from tr (so id=4, 5 are NOT NULL even though tl.id IS NULL!)
-        "SELECT * FROM tl RIGHT JOIN tr USING (id) ORDER BY id",
-        "SELECT id, tl.id AS lid, tr.id AS rid, lval, rval FROM tl RIGHT JOIN tr USING (id) ORDER BY id",
+        "SELECT * FROM tl RIGHT JOIN tr USING (id) WHERE id > 0 ORDER BY id",
+        "SELECT id, tl.id AS lid, tr.id AS rid, lval, rval FROM tl RIGHT JOIN tr USING (id) WHERE id > 0 ORDER BY id",
         "SELECT id, tl.id AS lid, tr.id AS rid, lval, rval FROM tl RIGHT JOIN tr USING (id) WHERE id = 4",
         "SELECT id, tl.id AS lid, tr.id AS rid, lval, rval FROM tl RIGHT JOIN tr USING (id) WHERE tr.id = 4",
         // NATURAL RIGHT JOIN: common columns (id, k) in tl's order (id first, k second — NOT tr's k, id!)
-        "SELECT * FROM tl NATURAL RIGHT JOIN tr ORDER BY id, k",
-        "SELECT id, k, tl.id AS lid, tr.id AS rid, lval, rval FROM tl NATURAL RIGHT JOIN tr ORDER BY id, k",
+        "SELECT * FROM tl NATURAL RIGHT JOIN tr WHERE id > 0 ORDER BY id, k",
+        "SELECT id, k, tl.id AS lid, tr.id AS rid, lval, rval FROM tl NATURAL RIGHT JOIN tr WHERE id > 0 ORDER BY id, k",
         // NATURAL RIGHT JOIN with zero common columns when left table is empty
-        "SELECT * FROM t_empty NATURAL RIGHT JOIN t_other ORDER BY b",
+        "SELECT * FROM t_empty NATURAL RIGHT JOIN t_other WHERE b > 0 ORDER BY b",
     ] {
         assert_matches_as_written(&mut s, sql, &[], true);
+    }
+
+    // Unfiltered tiny USING / NATURAL RIGHT JOINs also match as_written (gain guard skips swap).
+    for sql in [
+        "SELECT * FROM tl RIGHT JOIN tr USING (id) ORDER BY id",
+        "SELECT * FROM tl NATURAL RIGHT JOIN tr ORDER BY id, k",
+        "SELECT * FROM t_empty NATURAL RIGHT JOIN t_other ORDER BY b",
+    ] {
+        assert_matches_as_written(&mut s, sql, &[], false);
     }
 
     // Different types in USING (INT4 vs INT8): must still match as_written exactly (safe fallback).
@@ -408,4 +434,393 @@ fn right_join_traps_enum_rls_tx_offload_and_memory() {
             .expect_err("expected NeedsOffload");
         assert!(err.is_needs_offload(), "got {err}");
     }
+}
+
+/// Regression tests for review findings 1-4 and SERIALIZABLE isolation:
+/// subqueries in ON with outer alias shadowing, ambiguous `*` + USING, unfiltered small-left/huge-right
+/// gain guard & join-free fast exit, and duplicate USING columns on one side.
+#[test]
+fn right_join_review_findings_regressions() {
+    let io = || Arc::new(SimIo::new());
+    let store = KvistStore::open_with_io(io(), io(), Arc::new(SystemClock), StoreConfig::default())
+        .unwrap();
+    let mut s = Session::new(store.clone(), "main");
+    s.execute_sql(
+        "SET statement_timeout = '10s';
+         CREATE TABLE tr_a (id INT, v INT);
+         CREATE TABLE tr_b (id INT, v INT);
+         CREATE TABLE tr_c (id INT, v INT);
+         INSERT INTO tr_a VALUES (1, 10);
+         INSERT INTO tr_b VALUES (1, 20), (2, 20);
+         INSERT INTO tr_c VALUES (1, 30), (2, 30);
+
+         CREATE TABLE u_a (id INT, k INT, x INT);
+         CREATE TABLE u_b (id INT, k INT, y INT);
+         CREATE TABLE u_c (id INT, k INT, z INT);
+         INSERT INTO u_a VALUES (1, 100, 10), (2, 200, 11);
+         INSERT INTO u_b VALUES (1, 999, 20), (3, 100, 21);
+         INSERT INTO u_c VALUES (1, 100, 30), (3, 999, 31);
+
+         CREATE TABLE small_t (id INT PRIMARY KEY, k INT, v INT);
+         CREATE TABLE big_t (id INT PRIMARY KEY, k INT, v INT);
+         INSERT INTO small_t SELECT i, i, i * 10 FROM generate_series(1, 50) i;
+         INSERT INTO big_t SELECT i, (i % 50) + 1, i * 10 FROM generate_series(1, 250) i;",
+    )
+    .unwrap();
+
+    // Finding 1: subquery in ON referencing A while an outer query shares alias A must NOT flatten.
+    for (sql, expected) in [
+        (
+            "SELECT tr_a.id, (
+                 SELECT count(tr_b.id)
+                 FROM tr_a
+                 RIGHT JOIN tr_b ON tr_a.id = tr_b.id
+                 RIGHT JOIN tr_c ON tr_b.id = tr_c.id AND EXISTS (SELECT 1 WHERE tr_a.id IS NOT NULL)
+                 WHERE tr_c.v > o.v
+             ) AS cnt
+             FROM (VALUES (999)) AS tr_a(id) CROSS JOIN (VALUES (0)) AS o(v)",
+            vec![vec![Value::Int64(999), Value::Int64(1)]],
+        ),
+        (
+            "SELECT tr_a.id, (
+                 SELECT count(tr_b.id)
+                 FROM tr_a
+                 RIGHT JOIN tr_b ON tr_a.id = tr_b.id
+                 RIGHT JOIN tr_c ON tr_b.id = tr_c.id AND (SELECT tr_a.id) IS NOT NULL
+                 WHERE tr_c.v > o.v
+             ) AS cnt
+             FROM (VALUES (999)) AS tr_a(id) CROSS JOIN (VALUES (0)) AS o(v)",
+            vec![vec![Value::Int64(999), Value::Int64(1)]],
+        ),
+        (
+            "SELECT tr_a.id, (
+                 SELECT count(tr_b.id)
+                 FROM tr_a
+                 RIGHT JOIN tr_b ON tr_a.id = tr_b.id
+                 RIGHT JOIN tr_c ON tr_b.id = tr_c.id AND tr_c.id IN (SELECT tr_a.id)
+                 WHERE tr_c.v > o.v
+             ) AS cnt
+             FROM (VALUES (2)) AS tr_a(id) CROSS JOIN (VALUES (0)) AS o(v)",
+            vec![vec![Value::Int64(2), Value::Int64(1)]],
+        ),
+    ] {
+        let res = assert_matches_as_written(&mut s, sql, &[], true);
+        assert_eq!(res.rows, expected, "wrong rows for `{sql}`");
+    }
+
+    // Finding 2: `*` with USING when a 3rd table shares the merged column name must bail out
+    // cleanly (no 42702 retry, EXPLAIN stays `(Right)`).
+    let (fast, orig, hits) = run_both(
+        &mut s,
+        "SELECT * FROM u_a RIGHT JOIN u_b USING (id) LEFT JOIN u_c ON u_b.y = u_c.z ORDER BY u_b.id, u_c.id",
+        &[],
+    );
+    assert_eq!(hits, 0, "ambiguous * + USING must bail out without rewrite");
+    assert_eq!(fast.unwrap().rows, orig.unwrap().rows);
+    let plan = s
+        .execute_sql(
+            "EXPLAIN SELECT * FROM u_a RIGHT JOIN u_b USING (id) LEFT JOIN u_c ON u_b.y = u_c.z",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+    let plan_txt: String = plan
+        .rows
+        .iter()
+        .map(|r| r[0].to_pg_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan_txt.contains("(Right)"),
+        "EXPLAIN must stay (Right) when * + USING bails out, got:\n{plan_txt}"
+    );
+
+    // Finding 3: unfiltered small RIGHT JOIN big skips rewrite (no gain); unfiltered big RIGHT JOIN
+    // small and filtered RIGHT JOIN rewrite.
+    let (f, o, hits_small_big) = run_both(
+        &mut s,
+        "SELECT small_t.id, big_t.v FROM small_t RIGHT JOIN big_t ON small_t.id = big_t.k + 1000 ORDER BY big_t.id LIMIT 10",
+        &[],
+    );
+    assert_eq!(
+        hits_small_big, 0,
+        "unfiltered small RIGHT JOIN big should not swap"
+    );
+    assert_eq!(f.unwrap().rows, o.unwrap().rows);
+
+    assert_matches_as_written(
+        &mut s,
+        "SELECT big_t.id, small_t.v FROM big_t RIGHT JOIN small_t ON big_t.k = small_t.id ORDER BY small_t.id, big_t.id LIMIT 10",
+        &[],
+        true,
+    );
+    assert_matches_as_written(
+        &mut s,
+        "SELECT small_t.id, big_t.v FROM small_t RIGHT JOIN big_t ON small_t.id = big_t.k WHERE big_t.id = 10 ORDER BY small_t.id",
+        &[],
+        true,
+    );
+
+    // Finding 4: duplicate USING column on one side after a RIGHT JOIN must bail out.
+    let (f, o, hits_dup_using) = run_both(
+        &mut s,
+        "SELECT u_a.x, u_b.y, u_c.z FROM u_a RIGHT JOIN u_b ON u_a.id = u_b.id JOIN u_c USING (k) ORDER BY u_a.x, u_b.y, u_c.z",
+        &[],
+    );
+    assert_eq!(
+        hits_dup_using, 0,
+        "duplicate USING column on one side must bail out"
+    );
+    assert_eq!(f.unwrap().rows, o.unwrap().rows);
+
+    // SERIALIZABLE isolation: SSI conflict still fires on a normalized RIGHT JOIN.
+    let mut s1 = Session::new(store.clone(), "main");
+    let mut s2 = Session::new(store, "main");
+    s1.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        .unwrap();
+    let r = s1
+        .execute_sql(
+            "SELECT big_t.id, small_t.id FROM big_t RIGHT JOIN small_t ON big_t.k = small_t.id WHERE small_t.id = 10",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(!r.rows.is_empty());
+    s1.execute_sql("INSERT INTO small_t VALUES (999, 999, 999)")
+        .unwrap();
+
+    s2.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        .unwrap();
+    s2.execute_sql("SELECT id FROM small_t WHERE id = 999")
+        .unwrap();
+    s2.execute_sql("INSERT INTO big_t VALUES (999, 10, 999)")
+        .unwrap();
+    s2.execute_sql("COMMIT").unwrap();
+
+    let err = s1
+        .execute_sql("COMMIT")
+        .expect_err("SERIALIZABLE conflict on normalized RIGHT JOIN must fail");
+    assert_eq!(err.sqlstate(), "40001", "got {err}");
+}
+
+/// Deterministic randomized differential check (fast vs as_written, plus describe vs execute)
+/// covering multi-join chains, USING/NATURAL, `*`, whole-row refs, outer alias shadowing, and
+/// subqueries in ON clauses.
+#[test]
+fn right_join_random_differential() {
+    use std::collections::BTreeMap;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 as usize
+        }
+        fn below(&mut self, n: usize) -> usize {
+            self.next() % n
+        }
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.below(items.len())]
+        }
+    }
+
+    fn bag(qr: &QueryResult) -> BTreeMap<Vec<Option<String>>, usize> {
+        let mut out = BTreeMap::new();
+        for r in &qr.rows {
+            let key: Vec<Option<String>> = r
+                .iter()
+                .map(|v| match v {
+                    Value::Null => None,
+                    other => Some(other.to_pg_text()),
+                })
+                .collect();
+            *out.entry(key).or_default() += 1;
+        }
+        out
+    }
+
+    let mut s = session();
+    s.execute_sql(
+        "SET statement_timeout = '10s';
+         CREATE TABLE r_t0 (id INT, k INT, v INT, s TEXT);
+         CREATE TABLE r_t1 (k INT, id INT, v INT, s TEXT);
+         CREATE TABLE r_t2 (id INT, k INT, v INT, s TEXT);
+         CREATE TABLE r_t3 (id BIGINT, k INT, v INT, s VARCHAR(16));
+         CREATE TABLE r_sub (id INT, k INT);
+         CREATE INDEX idx_rt0_id ON r_t0 (id);
+         CREATE INDEX idx_rt1_k ON r_t1 (k);
+         INSERT INTO r_t0 VALUES (1, 1, 10, 'a'), (2, 2, NULL, 'b'), (NULL, 1, 30, 'c'), (4, 3, 20, NULL);
+         INSERT INTO r_t1 VALUES (1, 1, 10, 'a'), (2, 3, 20, 'b'), (NULL, 2, 30, 'c'), (4, 4, NULL, 'a');
+         INSERT INTO r_t2 VALUES (1, 2, 10, 'a'), (2, 1, 20, 'b'), (3, 3, 30, 'c');
+         INSERT INTO r_t3 VALUES (1, 1, 10, 'a'), (2, 2, 20, 'b'), (5, NULL, 30, 'c');
+         INSERT INTO r_sub VALUES (1, 1), (2, 2), (NULL, 1), (3, NULL);",
+    )
+    .unwrap();
+
+    let mut rng = Rng(0x4810_FACE_1048_1001);
+    let tables_pool = ["r_t0", "r_t1", "r_t2", "r_t3"];
+    let cols_pool = ["id", "k", "v"];
+
+    let pred = |rng: &mut Rng, scope: &[usize], aliases: &[String]| -> String {
+        let t1 = *rng.pick(scope);
+        let t2 = *rng.pick(scope);
+        let c1 = format!("{}.{}", aliases[t1], rng.pick(&cols_pool));
+        let c2 = format!("{}.{}", aliases[t2], rng.pick(&cols_pool));
+        let v = *rng.pick(&["1", "2", "3", "10", "NULL"]);
+        match rng.below(11) {
+            0..=2 => format!("{c1} = {c2}"),
+            3..=4 => format!("{c1} = {v}"),
+            5 => format!("{c1} IS NULL"),
+            6 => format!("{c1} IS NOT NULL"),
+            7 => format!("EXISTS (SELECT 1 WHERE {c1} IS NOT NULL)"),
+            8 => format!("EXISTS (SELECT 1 FROM r_sub s WHERE s.id = {c1})"),
+            9 => format!("{c1} IN (SELECT s.id FROM r_sub s WHERE s.k = {c2})"),
+            _ => format!("({c1} + 1) = {c2}"),
+        }
+    };
+
+    let mut hits_total = 0usize;
+    for q_idx in 0..240 {
+        let n = 2 + rng.below(3); // 2..=4 tables
+        let aliases: Vec<String> = (0..n).map(|i| format!("t{i}")).collect();
+        let mut items: Vec<(String, Vec<usize>)> = (0..n)
+            .map(|i| {
+                (
+                    format!("{} {}", rng.pick(&tables_pool), aliases[i]),
+                    vec![i],
+                )
+            })
+            .collect();
+        let mut used_using = false;
+
+        while items.len() > 1 {
+            let pos = if items.len() > 2 && rng.below(3) == 0 {
+                rng.below(items.len() - 1)
+            } else {
+                0
+            };
+            let (l_sql, l_idxs) = items.remove(pos);
+            let (r_sql, r_idxs) = items.remove(pos);
+            let jtype = *rng.pick(&["RIGHT", "RIGHT", "RIGHT", "LEFT", "FULL", "INNER"]);
+            let l_wrap = if l_idxs.len() > 1 && (pos > 0 || rng.below(3) == 0) {
+                format!("({l_sql})")
+            } else {
+                l_sql
+            };
+            let r_wrap = if r_idxs.len() > 1 {
+                format!("({r_sql})")
+            } else {
+                r_sql
+            };
+            let mut both = l_idxs.clone();
+            both.extend_from_slice(&r_idxs);
+
+            let mode = rng.below(8);
+            let joined = if l_idxs.len() == 1 && r_idxs.len() == 1 && mode == 0 {
+                used_using = true;
+                let ucol = *rng.pick(&["id", "k", "id, k"]);
+                format!("{l_wrap} {jtype} JOIN {r_wrap} USING ({ucol})")
+            } else if l_idxs.len() == 1 && r_idxs.len() == 1 && mode == 1 {
+                used_using = true;
+                format!("{l_wrap} NATURAL {jtype} JOIN {r_wrap}")
+            } else {
+                let lt = *rng.pick(&l_idxs);
+                let rt = *rng.pick(&r_idxs);
+                let on = match rng.below(4) {
+                    0..=1 => format!(
+                        "{}.{} = {}.{}",
+                        aliases[lt],
+                        rng.pick(&cols_pool),
+                        aliases[rt],
+                        rng.pick(&cols_pool)
+                    ),
+                    2 => format!(
+                        "{}.id = {}.id AND {}",
+                        aliases[lt],
+                        aliases[rt],
+                        pred(&mut rng, &both, &aliases)
+                    ),
+                    _ => pred(&mut rng, &both, &aliases),
+                };
+                format!("{l_wrap} {jtype} JOIN {r_wrap} ON {on}")
+            };
+            items.insert(pos, (joined, both));
+        }
+        let from_sql = items.pop().unwrap().0;
+        let all: Vec<usize> = (0..n).collect();
+        let where_sql = if rng.below(4) == 0 {
+            String::new()
+        } else {
+            format!(" WHERE {}", pred(&mut rng, &all, &aliases))
+        };
+
+        let sql = match rng.below(6) {
+            0..=1 => format!("SELECT * FROM {from_sql}{where_sql}"),
+            2 if !used_using => format!(
+                "SELECT t0.id, t1.id, to_jsonb(t0), to_jsonb(t1), t0 IS NULL, t1 IS NULL FROM {from_sql}{where_sql}"
+            ),
+            3 => {
+                // Correlated outer query reusing alias `t0` + outer column `_o.v`
+                let cond = if where_sql.is_empty() {
+                    " WHERE _o.v = 0".to_string()
+                } else {
+                    format!("{where_sql} AND _o.v = 0")
+                };
+                format!(
+                    "SELECT t0.id, (SELECT count(*) FROM {from_sql}{cond}) AS cnt FROM r_sub t0 CROSS JOIN (VALUES (0)) AS _o(v)"
+                )
+            }
+            4 => format!(
+                "SELECT t0.k, count(*), count(t1.v) FROM {from_sql}{where_sql} GROUP BY t0.k"
+            ),
+            _ => {
+                let cols: Vec<String> = aliases
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| format!("{a}.id AS id{i}, {a}.k AS k{i}"))
+                    .collect();
+                format!("SELECT {} FROM {from_sql}{where_sql}", cols.join(", "))
+            }
+        };
+
+        let (fast, orig, hits) = run_both(&mut s, &sql, &[]);
+        hits_total += hits;
+        match (&fast, &orig) {
+            (Ok(f), Ok(o)) => {
+                assert_eq!(
+                    f.columns
+                        .iter()
+                        .map(|c| (&c.name, &c.data_type))
+                        .collect::<Vec<_>>(),
+                    o.columns
+                        .iter()
+                        .map(|c| (&c.name, &c.data_type))
+                        .collect::<Vec<_>>(),
+                    "q={q_idx} cols mismatch for `{sql}`"
+                );
+                assert_eq!(bag(f), bag(o), "q={q_idx} rows mismatch for `{sql}`");
+                if hits > 0 {
+                    let stmt = parse_one(&sql).unwrap();
+                    let desc = s.describe(&stmt, &[]);
+                    let mut exec_cols = f.columns.clone();
+                    s.name_types(&stmt, &[], &mut exec_cols);
+                    assert_eq!(
+                        desc.iter()
+                            .map(|c| (&c.name, &c.data_type, c.own_oid))
+                            .collect::<Vec<_>>(),
+                        exec_cols
+                            .iter()
+                            .map(|c| (&c.name, &c.data_type, c.own_oid))
+                            .collect::<Vec<_>>(),
+                        "q={q_idx} describe != execute for `{sql}`"
+                    );
+                }
+            }
+            (Err(_), Err(_)) => {}
+            _ => panic!("q={q_idx} fast/orig mismatch for `{sql}`:\nfast={fast:?}\norig={orig:?}"),
+        }
+    }
+    assert!(hits_total > 0, "expected randomized differential hits");
 }

@@ -1525,7 +1525,7 @@ mod tests {
                 ("l LEFT JOIN r USING (t, k)", &few),
                 ("l, r WHERE r.k = l.k", &few),
                 ("l a, l b, r WHERE a.id = b.id AND r.k = b.k", &few),
-                ("l RIGHT JOIN r ON r.k = l.k", &few),
+                ("l RIGHT JOIN r ON r.k = l.k", &all),
                 ("l FULL JOIN r ON r.k = l.k", &all),
             ] {
                 KEPT_ROWS.set(0);
