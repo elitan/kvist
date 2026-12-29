@@ -11,8 +11,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: mainauto, sha: 8218ccb1872a41ac2110d54d925127b284268dfc, with: "" }
-          - { name: mainnoauto, sha: dea531c37980c02b499719dceaabb9eeef2f9d62, with: "" }
+          - { name: jlimit4, sha: cfabe8273f2485c5a5ce6fe84699e77c235f7f79, with: "" }
+          - { name: aggf2, sha: 17436b79c31682fc4734bb5a2878767cdc792da4, with: "" }
+          - { name: unionl2, sha: 7e0b1ffd9d1789e723342891209a9fcc169a21ec, with: "" }
+          - { name: likep2, sha: e9f469274a1e37cb70ec1b4f3b91df86e5625e3e, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
