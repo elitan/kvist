@@ -148,6 +148,24 @@ impl RowRules {
         self.enums.is_empty() && self.domains.is_empty() && self.generated.is_empty()
     }
 
+    /// Whether any enum, domain, or generated-column rule concerns column `c` (`old_name`).
+    pub(super) fn affects_column(&self, schema: &TableSchema, c: usize, old_name: &str) -> bool {
+        let has_table_col = schema.col_index(&schema.name).is_some();
+        self.enums.iter().any(|(col, _)| *col == c)
+            || self.domains.iter().any(|(col, _, _, _)| *col == c)
+            || self.generated.iter().any(|(col, expr)| {
+                *col == c
+                    || super::ddl::expr_uses_column_or_row(
+                        expr,
+                        &schema.schema,
+                        &schema.name,
+                        has_table_col,
+                        old_name,
+                    )
+                    || functions::has_user_call(expr)
+            })
+    }
+
     pub(super) fn has_domain_default(&self, c: usize) -> bool {
         self.domains
             .iter()
