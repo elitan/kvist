@@ -428,7 +428,7 @@ fn null_records_case_conflict_recursion_security_and_timeout() {
     assert_eq!(q(&mut s, "SELECT check_case_types(false)"), "B");
     assert_eq!(q(&mut s, "SELECT conflict_use_var(100)"), "110");
     assert_eq!(q(&mut s, "SELECT conflict_use_col(100)"), "15");
-    assert_eq!(q(&mut s, "SELECT fib(7)"), "13");
+    assert_eq!(q(&mut s, "SELECT fib(10)"), "55");
     assert_eq!(q(&mut s, "SELECT sec_def(41)"), "42:postgres");
 
     // Tight loop must honor statement_timeout cleanly.

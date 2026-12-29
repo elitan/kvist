@@ -15,6 +15,7 @@ use crate::ast::{BinaryOp, Expr, Query};
 use crate::builtins::{is_builtin, is_volatile_builtin};
 use crate::composite::RowType;
 use crate::executor::{is_agg_name, is_builtin_srf, is_session_function};
+use crate::parser::VARIADIC_ARG;
 use crate::types::{DataType, Value};
 use crate::typing::{TypeEnv, UserFunctions, needs_resolve, resolve};
 
@@ -138,17 +139,17 @@ pub(super) fn is_simple_expr(expr: &Expr) -> bool {
 
 fn is_simple_builtin(name: &str) -> bool {
     if name.starts_with("__kvist_") {
-        return matches!(
-            name,
-            "__kvist_row"
-                | "__kvist_compare_rows"
-                | "__kvist_slice"
-                | "__kvist_distinct_from"
-                | "__kvist_not_distinct_from"
-                | "__kvist_like_escape"
-                | "__kvist_similar_to"
-                | "__kvist_variadic_arg"
-        );
+        return name == VARIADIC_ARG
+            || matches!(
+                name,
+                "__kvist_row"
+                    | "__kvist_compare_rows"
+                    | "__kvist_slice"
+                    | "__kvist_distinct_from"
+                    | "__kvist_not_distinct_from"
+                    | "__kvist_like_escape"
+                    | "__kvist_similar_to"
+            );
     }
     if !is_builtin(name)
         || is_volatile_builtin(name)

@@ -813,6 +813,7 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     /// `s := s || suffix` for a plain `text` variable, mutating the string in place to avoid
     /// O(N^2) copies. Returns `false`, with nothing done, for everything else.
+    #[cfg_attr(debug_assertions, inline(never))]
     fn append_text(&mut self, place: &'a Place, sql: &'a Sql) -> SqlResult<bool> {
         let variable = place.variable;
         if place.field.is_some()
@@ -877,6 +878,16 @@ impl<'a, 'h> Frame<'a, 'h> {
         }
     }
 
+    #[inline(never)]
+    fn eval_row_plan(&mut self, bound: &Bound, fields: &[Expr]) -> SqlResult<Datum> {
+        let eval = |host: &mut dyn PlPgSqlHost, params: &Params| {
+            fields.iter().map(|f| host.eval(f, params)).collect()
+        };
+        let values: Vec<Value> = self.with_params(bound, eval)?;
+        let columns = unnamed_columns(&values);
+        Ok(Datum::Record(Record::new(columns, Some(values))))
+    }
+
     fn eval(&mut self, sql: &'a Sql) -> SqlResult<Datum> {
         let bound = self.binding(sql)?;
         let value = match &bound.plan {
@@ -885,14 +896,7 @@ impl<'a, 'h> Frame<'a, 'h> {
                 return Ok(self.slots[*variable].value.clone());
             }
             Plan::Variable(reference) => self.read_reference(reference, None)?,
-            Plan::Row(fields) => {
-                let eval = |host: &mut dyn PlPgSqlHost, params: &Params| {
-                    fields.iter().map(|f| host.eval(f, params)).collect()
-                };
-                let values: Vec<Value> = self.with_params(&bound, eval)?;
-                let columns = unnamed_columns(&values);
-                return Ok(Datum::Record(Record::new(columns, Some(values))));
-            }
+            Plan::Row(fields) => return self.eval_row_plan(&bound, fields),
             Plan::Expr(expr) => {
                 if let Some(simple) = &bound.simple
                     && let Some(val) = self.eval_simple(simple, expr, &bound.params)?
@@ -919,6 +923,7 @@ impl<'a, 'h> Frame<'a, 'h> {
     }
 
     /// The value of an expression, and its type if that is known.
+    #[inline(never)]
     fn eval_typed(&mut self, sql: &'a Sql) -> SqlResult<(Datum, Option<DataType>)> {
         let bound = self.binding(sql)?;
         let value = match &bound.plan {
@@ -932,14 +937,7 @@ impl<'a, 'h> Frame<'a, 'h> {
                 let value = params.values.pop().unwrap_or(Value::Null);
                 return Ok((Datum::Value(value), params.types.pop().flatten()));
             }
-            Plan::Row(fields) => {
-                let eval = |host: &mut dyn PlPgSqlHost, params: &Params| {
-                    fields.iter().map(|f| host.eval(f, params)).collect()
-                };
-                let values: Vec<Value> = self.with_params(&bound, eval)?;
-                let columns = unnamed_columns(&values);
-                return Ok((Datum::Record(Record::new(columns, Some(values))), None));
-            }
+            Plan::Row(fields) => return Ok((self.eval_row_plan(&bound, fields)?, None)),
             Plan::Expr(expr) => {
                 if let Some(simple) = &bound.simple
                     && let Some(val) = self.eval_simple(simple, expr, &bound.params)?
@@ -967,6 +965,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         Ok((Datum::Value(value), ty))
     }
 
+    #[inline(never)]
     fn eval_statement(&mut self, bound: &Bound, stmt: &Statement) -> SqlResult<Value> {
         let execute =
             |host: &mut dyn PlPgSqlHost, params: &Params| host.execute(stmt, params, Some(2));
@@ -989,6 +988,7 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     /// Evaluate a simple `Plan::Expr` directly without `Host::eval` or snapshot refresh.
     /// Returns `Ok(None)` when the expression cannot be prepared (falls back to `Host::eval`).
+    #[cfg_attr(debug_assertions, inline(never))]
     fn eval_simple(
         &mut self,
         cache: &SimpleCache,
@@ -1120,6 +1120,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         }
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
     fn run_prepared(
         &mut self,
         prepared: &PreparedExpr,
@@ -1253,6 +1254,7 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     /// Evaluate a resolved simple `Expr` using the reusable `eval_values` buffer without copying
     /// whole scalar/array/jsonb/text variables.
+    #[inline(never)]
     fn eval_simple_expr(
         &mut self,
         expr: &Expr,
@@ -1465,7 +1467,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             result?;
         }
         let flow = match &block.exceptions {
-            None => self.statements(&block.body)?,
+            None => self.statements(&block.body, true)?,
             Some(exceptions) => self.guarded(&block.body, exceptions)?,
         };
         Ok(match flow {
@@ -1493,7 +1495,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             .map(|(k, c)| (k.clone(), c.open_id))
             .collect();
         self.host.begin_subtransaction()?;
-        let result = self.statements(body).and_then(|flow| {
+        let result = self.statements(body, true).and_then(|flow| {
             self.host.commit_subtransaction()?;
             Ok(flow)
         });
@@ -1523,7 +1525,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             message,
             fields,
         });
-        let result = self.statements(&handler.body);
+        let result = self.statements(&handler.body, true);
         self.caught.pop();
         result
     }
@@ -1546,13 +1548,12 @@ impl<'a, 'h> Frame<'a, 'h> {
         Ok(())
     }
 
-    fn statements(&mut self, stmts: &'a [Stmt]) -> SqlResult<Flow<'a>> {
-        let budget = self.budget;
-        let _level = budget.nest()?;
-        self.statements_in_level(stmts)
-    }
-
-    fn statements_in_level(&mut self, stmts: &'a [Stmt]) -> SqlResult<Flow<'a>> {
+    fn statements(&mut self, stmts: &'a [Stmt], nest: bool) -> SqlResult<Flow<'a>> {
+        let _level = if nest {
+            Some(self.budget.nest()?)
+        } else {
+            None
+        };
         for stmt in stmts {
             let result = self.step().and_then(|()| self.statement(&stmt.kind));
             if result.is_err() && self.fault.is_none() {
@@ -1575,35 +1576,18 @@ impl<'a, 'h> Frame<'a, 'h> {
             } => {
                 for (condition, body) in branches {
                     if self.is_true(condition)? {
-                        return self.statements(body);
+                        return self.statements(body, true);
                     }
                 }
-                return self.statements(otherwise);
+                return self.statements(otherwise, true);
             }
             StmtKind::Case {
                 operand,
                 branches,
                 otherwise,
             } => return self.case(operand.as_ref(), branches, otherwise.as_ref()),
-            StmtKind::Loop(repeat) => {
-                let _level = self.budget.nest()?;
-                loop {
-                    if let ControlFlow::Break(flow) = self.iterate_in_level(repeat)? {
-                        return Ok(flow);
-                    }
-                }
-            }
-            StmtKind::While { condition, repeat } => {
-                let mut _level = None;
-                while self.is_true(condition)? {
-                    if _level.is_none() {
-                        _level = Some(self.budget.nest()?);
-                    }
-                    if let ControlFlow::Break(flow) = self.iterate_in_level(repeat)? {
-                        return Ok(flow);
-                    }
-                }
-            }
+            StmtKind::Loop(repeat) => return self.exec_loop(repeat),
+            StmtKind::While { condition, repeat } => return self.exec_while(condition, repeat),
             StmtKind::ForRange(range) => return self.for_range(range),
             StmtKind::ForQuery {
                 target,
@@ -1762,11 +1746,11 @@ impl<'a, 'h> Frame<'a, 'h> {
         }
         for (condition, body) in branches {
             if self.is_true(condition)? {
-                return self.statements(body);
+                return self.statements(body, true);
             }
         }
         match otherwise {
-            Some(body) => self.statements(body),
+            Some(body) => self.statements(body, true),
             None => Err(SqlError::Pg {
                 code: "20000",
                 message: "case not found".into(),
@@ -1778,7 +1762,7 @@ impl<'a, 'h> Frame<'a, 'h> {
     /// Run the body of a loop once inside an already-acquired nesting level.
     fn iterate_in_level(&mut self, repeat: &'a Loop) -> SqlResult<ControlFlow<Flow<'a>>> {
         self.step()?;
-        let flow = self.statements_in_level(&repeat.body)?;
+        let flow = self.statements(&repeat.body, false)?;
         let is_this = |label: &str| repeat.label.as_deref() == Some(label);
         Ok(match flow {
             Flow::Next | Flow::Continue(None) => ControlFlow::Continue(()),
@@ -1787,6 +1771,28 @@ impl<'a, 'h> Frame<'a, 'h> {
             Flow::Exit(Some(label)) if is_this(label) => ControlFlow::Break(Flow::Next),
             flow => ControlFlow::Break(flow),
         })
+    }
+
+    fn exec_loop(&mut self, repeat: &'a Loop) -> SqlResult<Flow<'a>> {
+        let _level = self.budget.nest()?;
+        loop {
+            if let ControlFlow::Break(flow) = self.iterate_in_level(repeat)? {
+                return Ok(flow);
+            }
+        }
+    }
+
+    fn exec_while(&mut self, condition: &'a Sql, repeat: &'a Loop) -> SqlResult<Flow<'a>> {
+        let mut _level = None;
+        while self.is_true(condition)? {
+            if _level.is_none() {
+                _level = Some(self.budget.nest()?);
+            }
+            if let ControlFlow::Break(flow) = self.iterate_in_level(repeat)? {
+                return Ok(flow);
+            }
+        }
+        Ok(Flow::Next)
     }
 
     fn for_range(&mut self, range: &'a ForRange) -> SqlResult<Flow<'a>> {

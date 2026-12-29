@@ -13216,6 +13216,32 @@ impl Session {
         }
     }
 
+    #[inline(never)]
+    fn eval_cast_full(
+        &self,
+        v: Value,
+        data_type: &DataType,
+        numeric_precision: Option<u16>,
+        numeric_scale: Option<u16>,
+        type_name: Option<&str>,
+    ) -> SqlResult<Value> {
+        if let Some(name) = type_name
+            && let Some(domain) = self.find_domain_in_search_path(name)?
+        {
+            let is_array = matches!(data_type, DataType::Array(_))
+                && !matches!(domain.base_type, DataType::Array(_));
+            return self.check_domain_value(v, &domain, is_array);
+        }
+        let v = crate::eval::eval_cast(v, data_type, numeric_precision, numeric_scale)?;
+        if let Some(name) = type_name {
+            let is_array = matches!(data_type, DataType::Array(_));
+            if let Some(enum_ty) = self.type_named(name, is_array)? {
+                enum_ty.check(&v)?;
+            }
+        }
+        Ok(v)
+    }
+
     fn eval_expr_full(&self, expr: &Expr, env: &RowEnv<'_>, ctes: &CteMap) -> SqlResult<Value> {
         match expr {
             Expr::Subquery(sq) => {
@@ -13888,21 +13914,13 @@ impl Session {
                 ..
             } if type_name.is_some() || contains_subquery(expr) => {
                 let v = self.eval_expr_full(expr, env, ctes)?;
-                if let Some(name) = type_name
-                    && let Some(domain) = self.find_domain_in_search_path(name)?
-                {
-                    let is_array = matches!(data_type, DataType::Array(_))
-                        && !matches!(domain.base_type, DataType::Array(_));
-                    return self.check_domain_value(v, &domain, is_array);
-                }
-                let v = crate::eval::eval_cast(v, data_type, *numeric_precision, *numeric_scale)?;
-                if let Some(name) = type_name {
-                    let is_array = matches!(data_type, DataType::Array(_));
-                    if let Some(enum_ty) = self.type_named(name, is_array)? {
-                        enum_ty.check(&v)?;
-                    }
-                }
-                Ok(v)
+                self.eval_cast_full(
+                    v,
+                    data_type,
+                    *numeric_precision,
+                    *numeric_scale,
+                    type_name.as_deref(),
+                )
             }
             Expr::InList {
                 expr,
