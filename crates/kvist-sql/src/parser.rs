@@ -1158,6 +1158,105 @@ impl Parser {
             || MORE.iter().any(|kw| self.is_kw_at(after, kw))
     }
 
+    /// Whether `(` starts a parenthesized query rather than an `EXPLAIN (options)` list.
+    fn starts_parenthesized_query(&self) -> bool {
+        matches!(self.peek(), Token::LParen)
+            && (matches!(self.peek_at(1), Token::LParen)
+                || self.is_kw_at(1, "SELECT")
+                || self.is_kw_at(1, "VALUES")
+                || self.is_kw_at(1, "WITH")
+                || self.is_kw_at(1, "TABLE"))
+    }
+
+    /// Structured `EXPLAIN (option [, ...])` list. Returns whether `ANALYZE` is enabled.
+    fn parse_explain_options(&mut self) -> SqlResult<bool> {
+        let mut analyze = false;
+        loop {
+            let opt = match self.next() {
+                Token::Ident(name) => name,
+                other => {
+                    return Err(SqlError::syntax(format!(
+                        "expected EXPLAIN option name, found {other:?}"
+                    )));
+                }
+            };
+            let has_value = !matches!(self.peek(), Token::Comma | Token::RParen | Token::Eof);
+            match opt.to_ascii_lowercase().as_str() {
+                "analyze" | "analyse" => {
+                    analyze = if has_value {
+                        self.parse_explain_bool_opt(&opt)?
+                    } else {
+                        true
+                    };
+                }
+                "verbose" | "costs" | "settings" | "generic_plan" | "buffers" | "wal"
+                | "timing" | "summary" | "memory" => {
+                    if has_value {
+                        let _ = self.parse_explain_bool_opt(&opt)?;
+                    }
+                }
+                "serialize" => {
+                    if has_value {
+                        match self.next() {
+                            Token::Ident(s) | Token::StringLit(s)
+                                if s.eq_ignore_ascii_case("none")
+                                    || s.eq_ignore_ascii_case("text")
+                                    || s.eq_ignore_ascii_case("binary") => {}
+                            other => {
+                                return Err(SqlError::syntax(format!(
+                                    "invalid EXPLAIN option SERIALIZE value: {other:?}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                "format" => match self.next() {
+                    Token::Ident(s) | Token::StringLit(s)
+                        if s.eq_ignore_ascii_case("text")
+                            || s.eq_ignore_ascii_case("xml")
+                            || s.eq_ignore_ascii_case("json")
+                            || s.eq_ignore_ascii_case("yaml") => {}
+                    other => {
+                        return Err(SqlError::syntax(format!(
+                            "invalid EXPLAIN option FORMAT value: {other:?}"
+                        )));
+                    }
+                },
+                _ => {
+                    return Err(SqlError::syntax(format!(
+                        "unrecognized EXPLAIN option \"{opt}\""
+                    )));
+                }
+            }
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(analyze)
+    }
+
+    /// Boolean value following an `EXPLAIN (...)` flag such as `ANALYZE`.
+    fn parse_explain_bool_opt(&mut self, opt: &str) -> SqlResult<bool> {
+        match self.next() {
+            Token::Ident(s) | Token::StringLit(s)
+                if s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") || s == "0" =>
+            {
+                Ok(false)
+            }
+            Token::Ident(s) | Token::StringLit(s)
+                if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") || s == "1" =>
+            {
+                Ok(true)
+            }
+            Token::IntLit(0) => Ok(false),
+            Token::IntLit(1) => Ok(true),
+            other => Err(SqlError::syntax(format!(
+                "{opt} requires a Boolean value, found {other:?}"
+            ))),
+        }
+    }
+
     fn is_kw(&self, kw: &str) -> bool {
         matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case(kw))
     }
@@ -1787,18 +1886,15 @@ impl Parser {
             return Ok(Statement::Show { name });
         }
         if self.eat_kw("EXPLAIN") {
-            let mut analyze = false;
-            if self.eat(&Token::LParen) {
-                while !self.eat(&Token::RParen) && !self.at_eof() {
-                    if self.eat_kw("ANALYZE") {
-                        analyze = true;
-                    } else {
-                        self.next();
-                    }
-                }
-            } else if self.eat_kw("ANALYZE") {
-                analyze = true;
-            }
+            let analyze =
+                if matches!(self.peek(), Token::LParen) && !self.starts_parenthesized_query() {
+                    self.next();
+                    self.parse_explain_options()?
+                } else {
+                    let analyze = self.eat_kw("ANALYZE") || self.eat_kw("ANALYSE");
+                    let _ = self.eat_kw("VERBOSE");
+                    analyze
+                };
             let inner = self.parse_statement()?;
             return Ok(Statement::Explain {
                 analyze,

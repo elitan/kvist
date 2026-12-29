@@ -32,6 +32,7 @@ use tokio::io::DuplexStream;
 use tokio::sync::watch;
 
 use crate::admin::BranchPasswords;
+use crate::auto_analyze::{AutoAnalyzeConfig, AutoAnalyzer};
 use crate::history::BranchHistory;
 use crate::observability::BranchTelemetryMap;
 
@@ -141,6 +142,8 @@ pub struct KvistDbManager {
     password_versions: DashMap<String, watch::Sender<u64>>,
     /// One shared notification hub per project store (attached once — zero listener pile-up per branch!).
     notify_hubs: DashMap<String, NotifyHub>,
+    /// One background lazy auto-`ANALYZE` worker per open project store.
+    auto_analyzers: DashMap<String, AutoAnalyzer>,
     /// `branch_id` -> its PG wire server
     running: DashMap<String, RunningBranch>,
     /// What was already read of the history of each project's branches.
@@ -156,6 +159,8 @@ pub struct KvistDbManager {
     auth_enabled: bool,
     /// Optional default per-branch CoW delta byte cap applied to opened/created stores.
     max_branch_bytes: Option<u64>,
+    /// Configuration for per-store background lazy auto-`ANALYZE` workers.
+    auto_analyze_config: AutoAnalyzeConfig,
     /// Server-enforced timeout ceilings applied to non-protected (`BranchTier::Standard`) branches.
     standard_branch_limits: SessionLimits,
     /// Shared process-wide query memory budget across all branches/projects.
@@ -179,6 +184,7 @@ impl KvistDbManager {
             passwords: DashMap::new(),
             password_versions: DashMap::new(),
             notify_hubs: DashMap::new(),
+            auto_analyzers: DashMap::new(),
             running: DashMap::new(),
             histories: DashMap::new(),
             last_vacuum: DashMap::new(),
@@ -186,6 +192,7 @@ impl KvistDbManager {
             commit_hook: None,
             auth_enabled: true,
             max_branch_bytes: None,
+            auto_analyze_config: AutoAnalyzeConfig::from_env(),
             standard_branch_limits: SessionLimits::for_tier(BranchTier::Standard),
             memory_budget: Arc::new(GlobalMemoryBudget::unlimited()),
             admission: Arc::new(QueryAdmission::new(AdmissionConfig::default())),
@@ -216,6 +223,12 @@ impl KvistDbManager {
     /// Active default per-branch CoW delta byte cap (`None` = unlimited).
     pub fn max_branch_bytes(&self) -> Option<u64> {
         self.max_branch_bytes
+    }
+
+    /// Configure background lazy auto-`ANALYZE` for project stores opened by this manager.
+    pub fn with_auto_analyze_config(mut self, config: AutoAnalyzeConfig) -> Self {
+        self.auto_analyze_config = config;
+        self
     }
 
     /// Server-enforced session timeout limits applied to `BranchTier::Standard` (non-protected)
@@ -357,6 +370,12 @@ impl KvistDbManager {
             .insert(project_id.to_string(), NotifyHub::for_store(&store));
         let history = BranchHistory::new(store.clone());
         (self.histories).insert(project_id.to_string(), Arc::new(history));
+        if self.auto_analyze_config.enabled {
+            let analyzer = AutoAnalyzer::try_spawn(store.clone(), self.auto_analyze_config.clone());
+            if analyzer.is_enabled() {
+                self.auto_analyzers.insert(project_id.to_string(), analyzer);
+            }
+        }
         slot.insert(store.clone());
         Ok(store)
     }
@@ -853,6 +872,9 @@ impl KvistDbManager {
         }
         self.telemetry.remove_project(project_id);
         self.stores.remove(project_id);
+        if let Some((_, analyzer)) = self.auto_analyzers.remove(project_id) {
+            analyzer.stop().await;
+        }
         self.passwords.remove(project_id);
         self.notify_hubs.remove(project_id);
         self.histories.remove(project_id);
@@ -1417,6 +1439,16 @@ impl KvistDbManager {
         for k in keys {
             if let Some((_, l)) = self.running.remove(&k) {
                 let _ = l.shutdown_tx.send(true);
+            }
+        }
+        let analyzer_keys: Vec<String> = self
+            .auto_analyzers
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for k in analyzer_keys {
+            if let Some((_, analyzer)) = self.auto_analyzers.remove(&k) {
+                analyzer.stop().await;
             }
         }
         self.checkpoint_all();

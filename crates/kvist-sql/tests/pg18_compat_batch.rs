@@ -540,3 +540,288 @@ fn ctid_is_the_same_for_every_plan() {
     );
     assert_eq!(q(&mut s, "SELECT count(*), sum(id) FROM u"), "499|125243");
 }
+
+#[test]
+fn pg_proc_lists_implemented_builtins_without_collisions() {
+    let mut s = sess(&store());
+
+    // JSONB built-ins are discoverable in pg_proc (~30 rows matching PG 18).
+    let jsonb_count: i64 = q(
+        &mut s,
+        "SELECT count(*) FROM pg_proc WHERE proname LIKE 'jsonb_%'",
+    )
+    .parse()
+    .unwrap();
+    assert!(
+        jsonb_count >= 25,
+        "expected >= 25 jsonb_* entries in pg_proc, got {jsonb_count}"
+    );
+
+    // Representative built-ins across categories have accurate metadata.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT proname, pronamespace, prokind, proretset, prorettype::regtype, provolatile
+             FROM pg_proc
+             WHERE proname IN (
+                 'jsonb_typeof', 'jsonb_array_elements', 'jsonb_agg',
+                 'json_build_object', 'row_number', 'array_agg', 'unnest', 'uuidv7'
+             )
+             ORDER BY proname, pronargs"
+        ),
+        "array_agg|11|a|f|anyarray|i;\
+         json_build_object|11|f|f|json|s;\
+         json_build_object|11|f|f|json|s;\
+         jsonb_agg|11|a|f|jsonb|i;\
+         jsonb_array_elements|11|f|t|jsonb|i;\
+         jsonb_typeof|11|f|f|text|i;\
+         row_number|11|w|f|bigint|i;\
+         unnest|11|f|t|anyelement|i;\
+         uuidv7|11|f|f|uuid|v"
+    );
+
+    // All aggregates and value-access window functions have proisstrict = false,
+    // and ordered-set aggregates include their WITHIN GROUP argument in proargtypes.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_proc WHERE prokind = 'a' AND proisstrict"
+        ),
+        "0"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_proc
+             WHERE proname IN ('lag', 'lead', 'first_value', 'last_value', 'nth_value')
+               AND proisstrict"
+        ),
+        "0"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT proname, pronargs, prorettype::regtype FROM pg_proc
+             WHERE proname IN ('mode', 'percentile_disc')
+             ORDER BY proname, proargtypes"
+        ),
+        "mode|1|anyelement;percentile_disc|2|anyelement;percentile_disc|2|anyarray"
+    );
+
+    // Polymorphic pseudo-types exist in pg_type with valid I/O functions and work in
+    // regtype and case-insensitive/aliased regprocedure lookups.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT typname, typinput, typoutput FROM pg_type
+             WHERE typname IN ('any', 'anyarray', 'anyelement', 'anynonarray')
+             ORDER BY typname"
+        ),
+        "any|any_in|any_out;\
+         anyarray|anyarray_in|anyarray_out;\
+         anyelement|anyelement_in|anyelement_out;\
+         anynonarray|anynonarray_in|anynonarray_out"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT 'any'::regtype::oid::int8, 'anyarray'::regtype::oid::int8,
+                    'anyelement'::regtype::oid::int8, 'anynonarray'::regtype::oid::int8,
+                    'TO_JSONB(anyelement)'::regprocedure::text,
+                    'lag(anyelement, int)'::regprocedure::text,
+                    'array_position(anyarray, anyelement, int)'::regprocedure::text,
+                    'array_agg(ANYNONARRAY)'::regprocedure::text,
+                    'anyelement_out(ANYELEMENT)'::regprocedure::text,
+                    'JSONB_BUILD_OBJECT(\"any\")'::regprocedure::text"
+        ),
+        "2276|2277|2283|2776|to_jsonb(anyelement)|lag(anyelement,integer)|array_position(anyarray,anyelement,integer)|array_agg(anynonarray)|anyelement_out(anyelement)|jsonb_build_object(\"any\")"
+    );
+
+    // Every pg_proc built-in return type resolves in pg_type, and every OID is unique
+    // and non-colliding with user-defined functions.
+    run(
+        &mut s,
+        "CREATE FUNCTION custom_fn(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1'",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) = count(DISTINCT oid),
+                    (SELECT count(*) FROM pg_proc p LEFT JOIN pg_type t ON t.oid = p.prorettype WHERE t.oid IS NULL)
+             FROM pg_proc"
+        ),
+        "t|0"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_proc WHERE pronamespace = 2200"
+        ),
+        "1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) > 0 FROM pg_proc WHERE prokind = 'a'"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) > 0 FROM pg_proc WHERE prokind = 'w'"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(&mut s, "SELECT count(*) > 0 FROM pg_proc WHERE proretset"),
+        "t"
+    );
+}
+
+#[test]
+fn explain_supports_parenthesized_queries_and_all_option_forms() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE items (id INT PRIMARY KEY, v INT);
+         INSERT INTO items VALUES (1, 10), (2, 20);",
+    );
+
+    // Parenthesized FROM-less SELECT matches plain EXPLAIN SELECT 1.
+    assert_eq!(
+        q(&mut s, "EXPLAIN (SELECT 1)"),
+        q(&mut s, "EXPLAIN SELECT 1")
+    );
+    assert_eq!(
+        q(&mut s, "EXPLAIN ((SELECT 1))"),
+        q(&mut s, "EXPLAIN SELECT 1")
+    );
+
+    // Parenthesized queries & set operations directly after EXPLAIN.
+    for (sql, expected_fragment) in [
+        ("EXPLAIN (SELECT * FROM items)", "items"),
+        ("EXPLAIN ((SELECT * FROM items))", "items"),
+        (
+            "EXPLAIN (SELECT 1) UNION ALL (SELECT 2)",
+            "Union (all=true)",
+        ),
+        ("EXPLAIN (SELECT 1) UNION (SELECT 2)", "Union (all=false)"),
+        (
+            "EXPLAIN (SELECT 1) INTERSECT (SELECT 1)",
+            "Intersect (all=false)",
+        ),
+        ("EXPLAIN (SELECT 1) EXCEPT (SELECT 2)", "Except (all=false)"),
+        ("EXPLAIN (SELECT 1) ORDER BY 1 LIMIT 1", "Limit"),
+        (
+            "EXPLAIN (VALUES (1)) UNION ALL (VALUES (2))",
+            "Union (all=true)",
+        ),
+        (
+            "EXPLAIN (WITH c AS (SELECT id FROM items) SELECT id FROM c) UNION ALL (SELECT 3)",
+            "Union (all=true)",
+        ),
+        (
+            "EXPLAIN ((SELECT id FROM items WHERE id = 1) UNION ALL (SELECT id FROM items WHERE id = 2)) ORDER BY 1 LIMIT 2",
+            "Union (all=true)",
+        ),
+        (
+            "EXPLAIN ANALYZE (SELECT 1) UNION ALL (SELECT 2)",
+            "Execution Time:",
+        ),
+        (
+            "EXPLAIN ANALYSE (SELECT 1) UNION ALL (SELECT 2)",
+            "Execution Time:",
+        ),
+        (
+            "EXPLAIN VERBOSE (SELECT 1) UNION ALL (SELECT 2)",
+            "Union (all=true)",
+        ),
+        (
+            "EXPLAIN ANALYZE VERBOSE (SELECT 1) UNION ALL (SELECT 2)",
+            "Execution Time:",
+        ),
+        (
+            "EXPLAIN (ANALYZE) (SELECT 1) UNION ALL (SELECT 2)",
+            "Execution Time:",
+        ),
+        (
+            "EXPLAIN (ANALYSE) (SELECT 1) UNION ALL (SELECT 2)",
+            "Execution Time:",
+        ),
+        (
+            "EXPLAIN (ANALYZE FALSE) (SELECT 1) UNION ALL (SELECT 2)",
+            "Union (all=true)",
+        ),
+        (
+            "EXPLAIN (ANALYZE OFF) (SELECT 1) UNION ALL (SELECT 2)",
+            "Union (all=true)",
+        ),
+        (
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) (SELECT 1) UNION ALL (SELECT 2)",
+            "Execution Time:",
+        ),
+        (
+            "EXPLAIN (ANALYZE TRUE, VERBOSE, COSTS OFF, SETTINGS, GENERIC_PLAN, BUFFERS, SERIALIZE TEXT, WAL, TIMING OFF, SUMMARY, MEMORY, FORMAT JSON) SELECT * FROM items",
+            "Execution Time:",
+        ),
+    ] {
+        let plan = q(&mut s, sql);
+        assert!(
+            plan.contains(expected_fragment),
+            "EXPLAIN plan for `{sql}` missing `{expected_fragment}`: {plan}"
+        );
+    }
+
+    // Verify analyze flag is honored accurately across option orders and boolean spellings.
+    for sql in [
+        "EXPLAIN (ANALYZE) (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN (COSTS OFF, ANALYZE) (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN (ANALYZE 1) (SELECT 1) UNION ALL (SELECT 2)",
+    ] {
+        let plan = q(&mut s, sql);
+        assert!(
+            plan.contains("Execution Time:"),
+            "expected Execution Time for `{sql}`: {plan}"
+        );
+    }
+    for sql in [
+        "EXPLAIN (ANALYZE FALSE) (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN (FORMAT JSON, ANALYZE OFF) (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN (ANALYZE 0) (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN (SELECT 1) UNION ALL (SELECT 2)",
+    ] {
+        let plan = q(&mut s, sql);
+        assert!(
+            !plan.contains("Execution Time:"),
+            "expected no Execution Time for `{sql}`: {plan}"
+        );
+    }
+
+    // Malformed EXPLAIN option lists must be rejected with syntax error 42601
+    // and must NEVER execute inner DML (e.g. `EXPLAIN (FORMAT ANALYZE) DELETE ...`).
+    for bad in [
+        "EXPLAIN (ANALYZE SELECT 1",
+        "EXPLAIN () SELECT 1",
+        "EXPLAIN (/* empty */) SELECT 1",
+        "EXPLAIN (FORMAT (1) SELECT 1",
+        "EXPLAIN (FORMAT ANALYZE) SELECT 1",
+        "EXPLAIN (FORMAT ANALYZE) DELETE FROM items",
+        "EXPLAIN (ANALYZE bogus) SELECT 1",
+        "EXPLAIN (ANALYZE 2) SELECT 1",
+        "EXPLAIN (ANALYZE VERBOSE) SELECT 1",
+        "EXPLAIN (BOGUS) SELECT 1",
+        "EXPLAIN (ANALYZE,) SELECT 1",
+    ] {
+        assert_eq!(code(&mut s, bad), "42601", "expected 42601 for `{bad}`");
+    }
+    assert_eq!(
+        q(&mut s, "SELECT count(*) FROM items"),
+        "2",
+        "malformed EXPLAIN (FORMAT ANALYZE) DELETE must not have modified items"
+    );
+
+    // `EXPLAIN (TABLE items)` is disambiguated from EXPLAIN (options) rather than swallowed as options.
+    let err = parse_one("EXPLAIN (TABLE items)").unwrap_err();
+    assert_eq!(err.sqlstate(), "42601");
+}

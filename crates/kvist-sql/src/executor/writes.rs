@@ -3,7 +3,7 @@
 use super::columns::RowRules;
 use super::triggers::RowChange;
 use super::*;
-use crate::foreign_keys::{Cascade, ChildRow, cascade};
+use crate::foreign_keys::{Cascade, ChildKeyMatcher, ChildMatch, ChildRow, FirstHit, cascade};
 
 pub(super) type Row = Vec<Value>;
 
@@ -524,6 +524,234 @@ impl Session {
             &self.interrupt,
         )
     }
+
+    /// Stream rows of `child` through `matcher`, seeing both open-transaction writes (`tx.overlay`)
+    /// and current-statement writes (`pending`), stopping early on `only_one`, skipping unwanted
+    /// overflow columns via `columns`, and fanning out across cores for large tables.
+    pub(super) fn scan_child_rows(
+        &self,
+        pending: Option<&Overlay>,
+        child: &TableSchema,
+        columns: Option<&Columns<'_>>,
+        only_one: bool,
+        matcher: &ChildKeyMatcher<'_>,
+    ) -> SqlResult<Vec<ChildMatch>> {
+        const FIRST_HIT_PROBE_ROWS: usize = 64;
+
+        let start = row_prefix(child.id);
+        let end = next_prefix(&start);
+        let [phys_start, phys_end] =
+            [Some(start.clone()), end.clone()].map(|k| k.map(|k| self.scope_physical_key(&k)));
+        let shorten = columns.map(|c| |row: &mut ValueReader<'_>| c.shorten(row));
+        let shorten = shorten.as_ref().map(|s| s as &Shorten<'_>);
+        let plen = self.db_prefix.len();
+        let single_core =
+            self.limits.tier == BranchTier::Standard && self.interrupt.is_protected_active();
+        let pending_touches =
+            pending.is_some_and(|p| p.has_changes_in(Some(&start), end.as_deref()));
+
+        let stmt_snap;
+        let (snap, tx_overlay): (&ReadSnapshot, Option<&Overlay>) = match &self.tx {
+            Some(tx) => {
+                tx.record_range(phys_start.as_deref(), phys_end.as_deref());
+                (&tx.snapshot, Some(&tx.overlay))
+            }
+            None => {
+                stmt_snap = self.statement_snapshot()?.0;
+                (&stmt_snap, None)
+            }
+        };
+
+        let child_match_bytes = |m: &ChildMatch| {
+            std::mem::size_of::<ChildMatch>()
+                + m.key.capacity()
+                + m.enc.capacity()
+                + m.row
+                    .as_ref()
+                    .map_or(0, |r| crate::memory::estimate_row_bytes(r))
+        };
+        let empty = Overlay::new();
+        // Fast path: only one overlay layer on top of `snap` (no statement writes to `child`, or
+        // autocommit on the default database where `pending` is the sole overlay).
+        let single_overlay = if !pending_touches {
+            Some(tx_overlay.unwrap_or(&empty))
+        } else if tx_overlay.is_none() && plen == 0 {
+            pending
+        } else {
+            None
+        };
+
+        if let Some(ov) = single_overlay {
+            if only_one {
+                // Probe the first 64 rows sequentially so early hits avoid parallel setup overhead.
+                let mut scratch = matcher.scratch();
+                let mut hit: Option<ChildMatch> = None;
+                let mut seen = 0usize;
+                let mut last_key = Vec::new();
+                let mut hit_limit = false;
+                ov.for_each_in_range(
+                    snap,
+                    (phys_start.as_deref(), phys_end.as_deref()),
+                    shorten,
+                    |phys_k, raw| {
+                        self.interrupt.tick()?;
+                        let rk = &phys_k[plen..];
+                        if let Some(m) = matcher.check(rk, raw, &mut scratch)? {
+                            hit = Some(m);
+                            return Ok(false);
+                        }
+                        seen += 1;
+                        if seen >= FIRST_HIT_PROBE_ROWS {
+                            last_key.clear();
+                            last_key.extend_from_slice(phys_k);
+                            hit_limit = true;
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    },
+                )?;
+                self.interrupt.check()?;
+                if let Some(m) = hit {
+                    return Ok(vec![m]);
+                }
+                if !hit_limit {
+                    return Ok(Vec::new());
+                }
+                // Resume strictly after `last_key` (its exact lexicographic successor).
+                last_key.push(0);
+                if phys_end
+                    .as_deref()
+                    .is_some_and(|e| last_key.as_slice() >= e)
+                {
+                    return Ok(Vec::new());
+                }
+                let first_hit = FirstHit::new();
+                let interrupt = &*self.interrupt;
+                ov.fold_rows_until(
+                    snap,
+                    (Some(&last_key), phys_end.as_deref()),
+                    shorten,
+                    3,
+                    single_core,
+                    || matcher.scratch(),
+                    |scratch, phys_k, raw| {
+                        interrupt.tick()?;
+                        let rk = &phys_k[plen..];
+                        if first_hit.has_earlier(rk) {
+                            return Ok(false);
+                        }
+                        if let Some(m) = matcher.check(rk, raw, scratch)? {
+                            first_hit.record(m);
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    },
+                )?;
+                self.interrupt.check()?;
+                return Ok(first_hit.into_vec());
+            }
+
+            let interrupt = &*self.interrupt;
+            let parts = ov.fold_rows_until(
+                snap,
+                (phys_start.as_deref(), phys_end.as_deref()),
+                shorten,
+                3,
+                single_core,
+                || {
+                    (
+                        matcher.scratch(),
+                        Vec::new(),
+                        crate::memory::MemoryReservation::new(),
+                    )
+                },
+                |(scratch, acc, mem), phys_k, raw| {
+                    interrupt.tick()?;
+                    let rk = &phys_k[plen..];
+                    if let Some(m) = matcher.check(rk, raw, scratch)? {
+                        mem.try_grow_with(|| child_match_bytes(&m))?;
+                        acc.push(m);
+                    }
+                    Ok(true)
+                },
+            )?;
+            self.interrupt.check()?;
+            let total: usize = parts.iter().map(|(_, acc, _)| acc.len()).sum();
+            let mut out = Vec::with_capacity(total);
+            for (_, acc, _mem) in parts {
+                out.extend(acc);
+            }
+            return Ok(out);
+        }
+
+        // Two-layer overlay (self-reference or diamond cascade with open tx or non-default DB):
+        // stream `(snap + tx_overlay)` merged in key order with `pending`.
+        let pending = pending.unwrap();
+        let base_ov = tx_overlay.unwrap_or(&empty);
+        let mut pending_iter = pending
+            .pending_range(Some(&start), end.as_deref())
+            .peekable();
+        let mut scratch = matcher.scratch();
+        let mut out = Vec::new();
+        let mut mem = crate::memory::MemoryReservation::new();
+        let mut stopped = false;
+        base_ov.for_each_in_range(
+            snap,
+            (phys_start.as_deref(), phys_end.as_deref()),
+            shorten,
+            |phys_k, base_raw| {
+                self.interrupt.tick()?;
+                let rk = &phys_k[plen..];
+                while let Some((pk, v)) = pending_iter.next_if(|(pk, _)| pk.as_slice() < rk) {
+                    if let Some(v) = v
+                        && let Some(m) = matcher.check(pk, v, &mut scratch)?
+                    {
+                        mem.try_grow_with(|| child_match_bytes(&m))?;
+                        out.push(m);
+                        if only_one {
+                            stopped = true;
+                            return Ok(false);
+                        }
+                    }
+                }
+                let raw = match pending_iter.next_if(|(pk, _)| pk.as_slice() == rk) {
+                    Some((_, Some(v))) => v.as_slice(),
+                    Some((_, None)) => return Ok(true),
+                    None => {
+                        if pending.is_range_deleted(rk) {
+                            return Ok(true);
+                        }
+                        base_raw
+                    }
+                };
+                if let Some(m) = matcher.check(rk, raw, &mut scratch)? {
+                    mem.try_grow_with(|| child_match_bytes(&m))?;
+                    out.push(m);
+                    if only_one {
+                        stopped = true;
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+        if !stopped {
+            for (pk, v) in pending_iter {
+                self.interrupt.tick()?;
+                if let Some(v) = v
+                    && let Some(m) = matcher.check(pk, v, &mut scratch)?
+                {
+                    mem.try_grow_with(|| child_match_bytes(&m))?;
+                    out.push(m);
+                    if only_one {
+                        break;
+                    }
+                }
+            }
+        }
+        self.interrupt.check()?;
+        Ok(out)
+    }
 }
 
 /// Changes child tables in the batch of a statement.
@@ -543,6 +771,17 @@ impl Cascade for InBatch<'_, '_> {
 
     fn read(&self, f: &mut dyn FnMut(&dyn KvView) -> SqlResult<()>) -> SqlResult<()> {
         f(&*self.ov)
+    }
+
+    fn scan_child_rows(
+        &self,
+        child: &TableSchema,
+        columns: Option<&Columns<'_>>,
+        only_one: bool,
+        matcher: &ChildKeyMatcher<'_>,
+    ) -> SqlResult<Vec<ChildMatch>> {
+        self.session
+            .scan_child_rows(Some(&self.ov.pending), child, columns, only_one, matcher)
     }
 
     fn children(&self, parent: &TableSchema) -> SqlResult<Vec<Arc<TableSchema>>> {

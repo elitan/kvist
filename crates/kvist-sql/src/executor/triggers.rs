@@ -12,7 +12,7 @@ use super::functions::{modified_by_function, table_changed_by_function};
 use super::levels::for_each_column;
 use super::writes::{Row, Step, Upsert, Writes};
 use super::*;
-use crate::foreign_keys::{Cascade, ChildRow, cascade};
+use crate::foreign_keys::{Cascade, ChildKeyMatcher, ChildMatch, ChildRow, cascade};
 use crate::parser::select_all;
 use crate::pg_catalog::{table_oid, view_oid};
 use crate::plpgsql::{TriggerCall, TriggerEvent, TriggerLevel, TriggerTime};
@@ -947,6 +947,17 @@ impl Cascade for OneByOne<'_> {
 
     fn read(&self, f: &mut dyn FnMut(&dyn KvView) -> SqlResult<()>) -> SqlResult<()> {
         f(&self.session.base_view()?)
+    }
+
+    fn scan_child_rows(
+        &self,
+        child: &TableSchema,
+        columns: Option<&Columns<'_>>,
+        only_one: bool,
+        matcher: &ChildKeyMatcher<'_>,
+    ) -> SqlResult<Vec<ChildMatch>> {
+        self.session
+            .scan_child_rows(None, child, columns, only_one, matcher)
     }
 
     fn children(&self, parent: &TableSchema) -> SqlResult<Vec<Arc<TableSchema>>> {
