@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: mainfeed, sha: ff9eb436684cfbbe2e9fbaff1cbdfd57f01516fd, with: "" }
-          - { name: feedtie, sha: 943c58d1dc0664560c1aa7d45a8fec5cc4e335b2, with: "" }
+          - { name: mainpl, sha: 64e3d0ff1bc021f63284c2f79268ff64cb3223b6, with: "" }
+          - { name: plpg, sha: 16c489114ef6f3a3ba464cf8d7d3c3819f328088, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
