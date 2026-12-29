@@ -1633,3 +1633,137 @@ fn tx_delete_99pct_fallback_no_oom_metrics_and_promoted_merge_reservation() {
     assert_eq!(tight_merge.used_bytes(), 0);
     assert_eq!(tight_global.stats().oom_rejected_protected_total, 0);
 }
+
+#[test]
+fn join_groups_with_filter_and_rls_as_of() {
+    let mut s = Session::new(store(), "main");
+    s.execute_sql(
+        "SET statement_timeout = '30s';
+         CREATE TYPE j_status AS ENUM ('draft', 'paid', 'archived');
+         CREATE TABLE j_users (
+             id INT PRIMARY KEY,
+             acct INT,
+             tier TEXT
+         );
+         INSERT INTO j_users SELECT
+             i,
+             CASE WHEN i % 25 = 0 THEN NULL ELSE i % 15 END,
+             CASE i % 3 WHEN 0 THEN 'free' WHEN 1 THEN 'pro' ELSE NULL END
+         FROM generate_series(1, 300) i;
+         CREATE TABLE j_orders (
+             id INT PRIMARY KEY,
+             user_id INT,
+             st j_status,
+             cents INT,
+             ok BOOL
+         );
+         INSERT INTO j_orders SELECT
+             i,
+             CASE WHEN i % 40 = 0 THEN 99999 ELSE 1 + (i % 300) END,
+             CASE i % 4
+                 WHEN 0 THEN 'draft'::j_status
+                 WHEN 1 THEN 'paid'::j_status
+                 WHEN 2 THEN 'archived'::j_status
+                 ELSE NULL
+             END,
+             CASE WHEN i % 17 = 0 THEN NULL WHEN i % 19 = 0 THEN 0 ELSE (i % 50) - 10 END,
+             CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 2 = 0) END
+         FROM generate_series(1, 3000) i;",
+    )
+    .unwrap();
+
+    // Streaming join groups MUST run for INNER and LEFT joins with FILTER (global, GROUP BY, enum, HAVING, ORDER BY).
+    let queries = [
+        // Global join aggregation with multiple filters on both tables
+        "SELECT count(*) FILTER (WHERE o.st = 'paid'),
+                count(*) FILTER (WHERE o.st = 'draft'),
+                sum(o.cents) FILTER (WHERE u.tier = 'pro' AND o.st = 'paid'),
+                avg(o.cents) FILTER (WHERE o.ok),
+                min(o.cents) FILTER (WHERE u.tier = 'free'),
+                max(o.cents) FILTER (WHERE o.st < 'archived'),
+                bool_and(o.ok) FILTER (WHERE u.tier = 'pro')
+         FROM j_orders o JOIN j_users u ON u.id = o.user_id",
+        // GROUP BY joined column + multiple FILTERs + HAVING + ORDER BY filtered agg
+        "SELECT u.acct,
+                count(*) FILTER (WHERE o.st = 'paid') AS c_paid,
+                count(*) FILTER (WHERE o.st = 'archived') AS c_arch,
+                sum(o.cents) FILTER (WHERE o.st = 'paid') AS s_paid,
+                sum(o.cents) FILTER (WHERE u.tier = 'pro') AS s_pro,
+                bool_or(o.ok) FILTER (WHERE o.st = 'paid') AS bo
+         FROM j_orders o JOIN j_users u ON u.id = o.user_id
+         GROUP BY u.acct
+         HAVING count(*) FILTER (WHERE o.st = 'paid') > 10
+         ORDER BY count(*) FILTER (WHERE o.st = 'draft') DESC, u.acct NULLS LAST",
+        // Enum ordering in FILTER + min/max over enum
+        "SELECT u.acct,
+                count(*) FILTER (WHERE o.st < 'paid'),
+                min(o.st) FILTER (WHERE o.st > 'draft'),
+                max(o.st) FILTER (WHERE o.st < 'archived')
+         FROM j_orders o JOIN j_users u ON u.id = o.user_id
+         GROUP BY u.acct
+         ORDER BY u.acct NULLS LAST",
+        // LEFT JOIN with FILTER inspecting NULL right-side column
+        "SELECT o.st,
+                count(*) FILTER (WHERE u.id IS NULL),
+                count(*) FILTER (WHERE u.tier = 'pro'),
+                sum(o.cents) FILTER (WHERE u.id IS NOT NULL)
+         FROM j_orders o LEFT JOIN j_users u ON u.id = o.user_id
+         GROUP BY o.st
+         ORDER BY o.st NULLS LAST",
+        // Division by zero guarded by FILTER must NOT error
+        "SELECT u.acct, sum(100 / o.cents) FILTER (WHERE o.cents <> 0)
+         FROM j_orders o JOIN j_users u ON u.id = o.user_id
+         GROUP BY u.acct
+         ORDER BY u.acct NULLS LAST",
+        // All rows filtered out inside existing groups
+        "SELECT u.acct, count(*) FILTER (WHERE false), sum(o.cents) FILTER (WHERE NULL::boolean)
+         FROM j_orders o JOIN j_users u ON u.id = o.user_id
+         GROUP BY u.acct
+         ORDER BY u.acct NULLS LAST",
+    ];
+    for sql in queries {
+        let (grouped, res) = compare(&mut s, sql);
+        assert!(grouped, "expected try_join_groups to run for: {sql}");
+        assert!(res.is_ok(), "unexpected error for {sql}: {res:?}");
+    }
+
+    // Division by zero inside FILTER on WHERE-passing rows must still raise 22012.
+    let (_, err) = compare(
+        &mut s,
+        "SELECT u.acct, count(*) FILTER (WHERE 100 / o.cents > 0)
+         FROM j_orders o JOIN j_users u ON u.id = o.user_id
+         GROUP BY u.acct",
+    );
+    assert_eq!(err.unwrap_err(), "22012");
+
+    // Time-travel `kvist.as_of_commit` must NOT bypass RLS enabled after the pinned commit.
+    let before_rls = s
+        .execute_sql("SELECT kvist_current_commit()")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows[0][0]
+        .to_pg_text();
+    s.execute_sql(
+        "ALTER TABLE j_users ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_pro ON j_users FOR SELECT TO alice USING (tier = 'pro');",
+    )
+    .unwrap();
+    s.execute_sql(&format!(
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL kvist.as_of_commit = '{before_rls}';"
+    ))
+    .unwrap();
+    GROUPED.set(0);
+    let rows = s
+        .execute_sql(
+            "SELECT count(*) FILTER (WHERE u.tier = 'free')
+             FROM j_orders o JOIN j_users u ON u.id = o.user_id",
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows;
+    assert_eq!(GROUPED.get(), 0, "as_of_commit must leave join_groups path");
+    assert_eq!(rows, vec![vec![Value::Int64(0)]]);
+    s.execute_sql("COMMIT;").unwrap();
+}

@@ -86,6 +86,7 @@ mod tests {
         "ROWS",
         "SCAN_ALL_ON_DDL",
         "SCAN_BUDGET",
+        "STREAMING_AGG_HITS",
         "TRIES",
         "VALUES_MADE",
         "VIEW_LOADS",

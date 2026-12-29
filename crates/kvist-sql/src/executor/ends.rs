@@ -29,9 +29,20 @@ fn wanted_end<'e>(
     table: &TableSchema,
     alias: Option<&str>,
 ) -> Option<(&'e Expr, usize, bool)> {
-    let Expr::Function { name, args, .. } = aggregate else {
+    let Expr::Function {
+        name,
+        args,
+        filter: None,
+        over: None,
+        order_by,
+        ..
+    } = aggregate
+    else {
         return None;
     };
+    if !order_by.is_empty() {
+        return None;
+    }
     let last = match name.to_ascii_lowercase().as_str() {
         "min" => false,
         "max" => true,

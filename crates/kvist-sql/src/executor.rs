@@ -8489,16 +8489,9 @@ impl Session {
                 if takes_pairs(a, &RowEnv::empty(params, &self.branch)) {
                     return false;
                 }
-                if let Expr::Function {
-                    name,
-                    filter,
-                    order_by,
-                    ..
-                } = a
-                {
+                if let Expr::Function { name, order_by, .. } = a {
                     let l = name.to_ascii_lowercase();
-                    if filter.is_some()
-                        || !order_by.is_empty()
+                    if !order_by.is_empty()
                         || matches!(
                             l.as_str(),
                             "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg"
@@ -8550,6 +8543,20 @@ impl Session {
         };
         if schema.is_unpopulated_matview() {
             return Ok(None);
+        }
+        // Prevent time-travel queries from bypassing RLS enabled or tightened after the pinned commit.
+        if self.is_as_of_pinned() {
+            let head_snap = self.store.read_branch(&self.branch)?;
+            let head_view = DbScopedView {
+                inner: &head_snap,
+                prefix: &self.db_prefix,
+            };
+            if let Some(head_tbl) = load_table_in_schema(&head_view, &schema.schema, &schema.name)?
+                && head_tbl.row_security_enabled
+                && self.rls_enforced(&head_tbl)?
+            {
+                return Ok(None);
+            }
         }
 
         let qual = alias.clone().unwrap_or_else(|| schema.name.clone());
@@ -8808,8 +8815,9 @@ impl Session {
             group_c.push(c);
         }
         let mut agg_args_c: Vec<Option<stream::Check>> = Vec::with_capacity(agg_exprs.len());
+        let mut agg_filters_c: Vec<Option<stream::Check>> = Vec::with_capacity(agg_exprs.len());
         for ae in &agg_exprs {
-            if let Expr::Function { args, .. } = ae {
+            if let Expr::Function { args, filter, .. } = ae {
                 if matches!(args.first(), Some(Expr::Wildcard) | None) {
                     agg_args_c.push(None);
                 } else {
@@ -8817,6 +8825,15 @@ impl Session {
                         return Ok(None);
                     };
                     agg_args_c.push(Some(c));
+                }
+                match filter {
+                    None => agg_filters_c.push(None),
+                    Some(f) => {
+                        let Some(c) = join_groups::row_expr(f, &col_bindings, params) else {
+                            return Ok(None);
+                        };
+                        agg_filters_c.push(Some(c));
+                    }
                 }
             } else {
                 return Ok(None);
@@ -8865,6 +8882,9 @@ impl Session {
         for ac in agg_args_c.iter().flatten() {
             stream::mark_columns(&ac.1, &col_bindings, &mut mask);
         }
+        for fc in agg_filters_c.iter().flatten() {
+            stream::mark_columns(&fc.1, &col_bindings, &mut mask);
+        }
         for &c in &kept {
             mask[c] = true;
         }
@@ -8883,6 +8903,7 @@ impl Session {
             where_c,
             group_c,
             agg_args_c,
+            agg_filters_c,
             kept,
             mask,
             is_plain_distinct,
@@ -9006,6 +9027,10 @@ impl Session {
                     || agg
                         .agg_args_c
                         .iter()
+                        .any(|c| c.as_ref().is_some_and(|c| c.0.is_none()))
+                    || agg
+                        .agg_filters_c
+                        .iter()
                         .any(|c| c.as_ref().is_some_and(|c| c.0.is_none()));
                 if !has_interpreted {
                     self.fold_key_range(keys.clone(), Some(&columns), init, |acc, raw| {
@@ -9109,6 +9134,10 @@ impl Session {
                     || agg
                         .agg_args_c
                         .iter()
+                        .any(|c| c.as_ref().is_some_and(|c| c.0.is_none()))
+                    || agg
+                        .agg_filters_c
+                        .iter()
                         .any(|c| c.as_ref().is_some_and(|c| c.0.is_none()));
                 if !has_interpreted {
                     self.fold_keyed_range_merged(
@@ -9190,6 +9219,7 @@ impl Session {
             where_c,
             group_c,
             agg_args_c,
+            agg_filters_c,
             is_plain_distinct,
             ..
         } = agg;
@@ -9263,6 +9293,8 @@ impl Session {
                     states
                 }
                 (None, Some(source)) => {
+                    let has_agg_filter = agg_filters_c.iter().any(Option::is_some);
+                    let agg_filters_ref = agg_filters_c;
                     let partials = match self.fold_agg_source(
                         (agg, source),
                         params,
@@ -9272,17 +9304,46 @@ impl Session {
                             if !where_holds(scratch)? {
                                 return Ok(());
                             }
-                            for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
-                                match ac {
-                                    None => st.update(&Value::Int64(1))?,
-                                    Some(arg) => {
-                                        if let Some(n) =
-                                            arg.0.as_ref().and_then(|ce| ce.eval_i64(scratch))
-                                        {
-                                            st.update(&Value::Int64(n))?;
-                                        } else {
-                                            let v = join_groups::value_of(arg, scratch, &row_env)?;
-                                            st.update(&v)?;
+                            if !has_agg_filter {
+                                for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
+                                    match ac {
+                                        None => st.update(&Value::Int64(1))?,
+                                        Some(arg) => {
+                                            if let Some(n) =
+                                                arg.0.as_ref().and_then(|ce| ce.eval_i64(scratch))
+                                            {
+                                                st.update(&Value::Int64(n))?;
+                                            } else {
+                                                let v =
+                                                    join_groups::value_of(arg, scratch, &row_env)?;
+                                                st.update(&v)?;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                for ((st, ac), fc) in states
+                                    .iter_mut()
+                                    .zip(agg_args_ref.iter())
+                                    .zip(agg_filters_ref.iter())
+                                {
+                                    if let Some(f) = fc
+                                        && !stream::holds(f.0.as_ref(), &f.1, scratch, &row_env)?
+                                    {
+                                        continue;
+                                    }
+                                    match ac {
+                                        None => st.update(&Value::Int64(1))?,
+                                        Some(arg) => {
+                                            if let Some(n) =
+                                                arg.0.as_ref().and_then(|ce| ce.eval_i64(scratch))
+                                            {
+                                                st.update(&Value::Int64(n))?;
+                                            } else {
+                                                let v =
+                                                    join_groups::value_of(arg, scratch, &row_env)?;
+                                                st.update(&v)?;
+                                            }
                                         }
                                     }
                                 }
@@ -9335,6 +9396,9 @@ impl Session {
             if let Some(h) = &sel.having {
                 let rewritten_h = rewrite_aggregates(h, agg_exprs);
                 if self.eval_expr_full(&rewritten_h, &env, ctes)?.as_bool()? != Some(true) {
+                    #[cfg(test)]
+                    streaming_agg_tests::STREAMING_AGG_HITS
+                        .set(streaming_agg_tests::STREAMING_AGG_HITS.get() + 1);
                     let mut rows = Vec::new();
                     return Ok(Some((settle_types(cols, &mut rows), rows)));
                 }
@@ -9346,6 +9410,9 @@ impl Session {
                     proj_row.push(self.eval_expr_full(&rewritten, &env, ctes)?);
                 }
             }
+            #[cfg(test)]
+            streaming_agg_tests::STREAMING_AGG_HITS
+                .set(streaming_agg_tests::STREAMING_AGG_HITS.get() + 1);
             let mut rows = vec![proj_row];
             let final_cols = settle_types(cols, &mut rows);
             return Ok(Some((final_cols, apply_distinct(sel, rows)?)));
@@ -9360,8 +9427,15 @@ impl Session {
         let aggregates: Vec<join_groups::Aggregate> = agg_exprs
             .iter()
             .zip(agg_args_c.iter())
-            .map(|(ae, ac)| {
-                join_groups::streaming_aggregate_of(ae, ac.clone(), col_types, &empty_env)
+            .zip(agg_filters_c.iter())
+            .map(|((ae, ac), fc)| {
+                join_groups::streaming_aggregate_of(
+                    ae,
+                    ac.clone(),
+                    fc.clone(),
+                    col_types,
+                    &empty_env,
+                )
             })
             .collect();
         let kind = join_groups::KeyKind::of(group_c, col_types);
@@ -9772,6 +9846,9 @@ impl Session {
         } else {
             out_rows
         };
+        #[cfg(test)]
+        streaming_agg_tests::STREAMING_AGG_HITS
+            .set(streaming_agg_tests::STREAMING_AGG_HITS.get() + 1);
         Ok(Some((final_cols, out_rows)))
     }
 
@@ -15077,6 +15154,7 @@ struct StreamingAgg<'a> {
     where_c: StreamingWhere,
     group_c: Vec<stream::Check>,
     agg_args_c: Vec<Option<stream::Check>>,
+    agg_filters_c: Vec<Option<stream::Check>>,
     /// Columns of each group's first row needed by the select list or HAVING.
     kept: Vec<usize>,
     /// The columns to read.
@@ -17747,8 +17825,12 @@ fn contains_subquery(expr: &Expr) -> bool {
         Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => true,
         Expr::AnyAll { expr, right, .. } => contains_subquery(expr) || contains_subquery(right),
         Expr::Subscript { expr, index } => contains_subquery(expr) || contains_subquery(index),
-        Expr::Function { name, args, .. } => {
-            is_session_function(name) || args.iter().any(contains_subquery)
+        Expr::Function {
+            name, args, filter, ..
+        } => {
+            is_session_function(name)
+                || args.iter().any(contains_subquery)
+                || filter.as_deref().is_some_and(contains_subquery)
         }
         Expr::Binary { left, right, .. } => contains_subquery(left) || contains_subquery(right),
         Expr::Cast {
@@ -17819,7 +17901,9 @@ pub fn contains_volatile(expr: &Expr) -> bool {
         Expr::InList { expr, list, .. } => contains_volatile(expr) || any(list),
         Expr::AnyAll { expr, right, .. } => contains_volatile(expr) || contains_volatile(right),
         Expr::ArrayLiteral(items) => any(items),
-        Expr::Function { args, .. } => is_volatile_call(expr) || any(args),
+        Expr::Function { args, filter, .. } => {
+            is_volatile_call(expr) || any(args) || filter.as_deref().is_some_and(contains_volatile)
+        }
         // Rare in conditions, so not worth telling apart.
         _ => true,
     }
