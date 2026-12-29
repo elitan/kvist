@@ -12,7 +12,8 @@ jobs:
       matrix:
         include:
           - { name: mainfee, sha: fee503d0eacc8a687a117cf09523ff63a3f29a1f, with: "" }
-          - { name: merge1, sha: 892db41b1ebae2be95503ab0a29801943d27767e, with: "" }
+          - { name: altertype, sha: 8427f332faf85c05a3e9ea400ed1f124e47168f7, with: "" }
+          - { name: fkscan, sha: f183a30bca6e1718b136e3f1354691bfab2058da, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
