@@ -117,6 +117,21 @@ where
     }
 }
 
+async fn wait_standby_ready(standby: &HaCoordinator, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if standby.status().role == HaRole::Standby && standby.store().is_some() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for standby store to come online; status={:?}",
+            standby.status()
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
 struct RunningPgServer {
     port: u16,
     stop_tx: watch::Sender<bool>,
@@ -389,6 +404,7 @@ async fn pgwire_s3_wal_fallback_preserves_every_acknowledged_row_after_double_cr
     )
     .await
     .unwrap();
+    wait_standby_ready(&standby, Duration::from_secs(5)).await;
 
     let pg_a = RunningPgServer::start(Arc::clone(&primary), primary.clone()).await;
     let client_a = pg_connect(pg_a.port).await;
@@ -547,6 +563,7 @@ async fn pgwire_strict_sync_mode_fails_promptly_when_standby_is_dead() {
     )
     .await
     .unwrap();
+    wait_standby_ready(&standby, Duration::from_secs(5)).await;
 
     let pg_a = RunningPgServer::start(Arc::clone(&primary), primary.clone()).await;
     let client = pg_connect(pg_a.port).await;
@@ -736,11 +753,13 @@ async fn pgwire_timeout_mid_s3_fallback_transition_never_fences_healthy_primary(
     use kvist_db::{CasOutcome, ClusterState, VersionedClusterState};
     use std::io;
     use std::sync::atomic::AtomicBool;
+    use std::sync::{Condvar, Mutex};
 
     struct SlowFallbackCasStore {
         inner: Arc<dyn ConfigStore>,
         delay_next_fallback_cas: Arc<AtomicBool>,
         fallback_cas_entered: Arc<tokio::sync::Notify>,
+        release_cas: Arc<(Mutex<bool>, Condvar)>,
     }
 
     impl ConfigStore for SlowFallbackCasStore {
@@ -757,7 +776,19 @@ async fn pgwire_timeout_mid_s3_fallback_transition_never_fences_healthy_primary(
                 && self.delay_next_fallback_cas.swap(false, Ordering::AcqRel)
             {
                 self.fallback_cas_entered.notify_waiters();
-                std::thread::sleep(Duration::from_millis(250));
+                let (lock, cv) = &*self.release_cas;
+                let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !*released {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (guard, _) = cv
+                        .wait_timeout(released, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    released = guard;
+                }
             }
             self.inner.cas_state(expected_version, next)
         }
@@ -772,12 +803,14 @@ async fn pgwire_timeout_mid_s3_fallback_transition_never_fences_healthy_primary(
         Arc::clone(&obj),
         "pgwire-cancel-safe",
     ));
-    let delay_flag = Arc::new(AtomicBool::new(true));
+    let delay_flag = Arc::new(AtomicBool::new(false));
     let cas_entered = Arc::new(tokio::sync::Notify::new());
+    let release_cas = Arc::new((Mutex::new(false), Condvar::new()));
     let cfg_store: Arc<dyn ConfigStore> = Arc::new(SlowFallbackCasStore {
         inner: base_cfg,
         delay_next_fallback_cas: Arc::clone(&delay_flag),
         fallback_cas_entered: Arc::clone(&cas_entered),
+        release_cas: Arc::clone(&release_cas),
     });
 
     let primary = Arc::new(
@@ -789,7 +822,7 @@ async fn pgwire_timeout_mid_s3_fallback_transition_never_fences_healthy_primary(
                 HaInitialRole::Primary,
                 vec!["node-b".into()],
                 HaSyncMode::S3WalFallback,
-                Duration::from_millis(250),
+                Duration::from_millis(500),
             ),
             Arc::clone(&cfg_store),
             Some(Arc::clone(&obj)),
@@ -805,13 +838,14 @@ async fn pgwire_timeout_mid_s3_fallback_transition_never_fences_healthy_primary(
             HaInitialRole::Standby,
             vec!["node-a".into()],
             HaSyncMode::S3WalFallback,
-            Duration::from_millis(250),
+            Duration::from_millis(500),
         ),
         Arc::clone(&cfg_store),
         Some(Arc::clone(&obj)),
     )
     .await
     .unwrap();
+    wait_standby_ready(&standby, Duration::from_secs(5)).await;
 
     let pg_a = RunningPgServer::start(Arc::clone(&primary), primary.clone()).await;
     let client_cancel = pg_connect(pg_a.port).await;
@@ -825,9 +859,14 @@ async fn pgwire_timeout_mid_s3_fallback_transition_never_fences_healthy_primary(
         .execute("INSERT INTO cs_t VALUES ($1, $2)", &[&1i32, &10i32])
         .await
         .unwrap();
+    assert!(
+        !primary.status().degraded_s3_wal,
+        "primary must stay in sync-standby mode during healthy setup"
+    );
 
-    // Crash standby, then issue a PG-wire INSERT whose statement_timeout fires RIGHT WHILE
-    // `transition_to_s3_wal_fallback` CAS is sleeping for 250ms!
+    // Arm the CAS gate only after healthy setup, then crash standby so the next PG-wire INSERT
+    // deterministically blocks inside `transition_to_s3_wal_fallback` until we cancel it.
+    delay_flag.store(true, Ordering::Release);
     standby.crash().await;
 
     let entered_wait = cas_entered.notified();
@@ -839,13 +878,18 @@ async fn pgwire_timeout_mid_s3_fallback_transition_never_fences_healthy_primary(
         let write_fut = client_cancel.execute("INSERT INTO cs_t VALUES ($1, $2)", &[&2i32, &20i32]);
         tokio::pin!(write_fut);
         tokio::select! {
-            res = &mut write_fut => panic!("write finished before CAS delay: {res:?}"),
+            res = &mut write_fut => panic!("write finished before CAS gate: {res:?}"),
             () = &mut entered_wait => {
-                // Cancel right in the middle of the ConfigStore CAS!
+                // Cancel right in the middle of the blocked ConfigStore CAS!
                 cancel_token.cancel_query(NoTls).await.unwrap();
-                tokio::time::timeout(Duration::from_secs(3), &mut write_fut)
+                let res = tokio::time::timeout(Duration::from_secs(3), &mut write_fut)
                     .await
-                    .expect("CancelRequest must unblock PG-wire client immediately")
+                    .expect("CancelRequest must unblock PG-wire client immediately");
+                // Release the coordinator-owned CAS only after the client cancel has returned.
+                let (lock, cv) = &*release_cas;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cv.notify_all();
+                res
             }
         }
     };
