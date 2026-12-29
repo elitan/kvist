@@ -2601,3 +2601,370 @@ fn rls_cbo_never_uses_non_leakproof_user_filter_before_policy() {
         ""
     );
 }
+
+#[test]
+fn rls_time_travel_enforces_current_policies_across_all_query_shapes() {
+    use kvist_sql::{Value, parse_one};
+
+    let setup_base = || {
+        let st = store();
+        let mut s = sess(&st);
+        run(
+            &mut s,
+            "CREATE TABLE u (id INT PRIMARY KEY, label TEXT);
+             INSERT INTO u SELECT i, 'u' || i FROM generate_series(1, 50) i;
+             CREATE TABLE t (
+                 id INT PRIMARY KEY,
+                 uid INT NOT NULL,
+                 grp INT NOT NULL,
+                 val INT NOT NULL,
+                 owner TEXT NOT NULL
+             );
+             CREATE INDEX idx_t_grp ON t (grp);
+             CREATE INDEX idx_t_grp_val ON t (grp, val);
+             CREATE INDEX idx_t_uid ON t (uid);
+             CREATE INDEX idx_t_owner ON t (owner);
+             INSERT INTO t
+             SELECT i, ((i - 1) % 50) + 1, i % 10, i,
+                    CASE WHEN i % 2 = 0 THEN 'alice' ELSE 'bob' END
+             FROM generate_series(1, 2500) i;
+             CREATE VIEW v_t AS SELECT id, grp, val, owner FROM t;",
+        );
+        (st, s)
+    };
+
+    let shapes: &[(&str, &str)] = &[
+        ("count_star", "SELECT count(*) FROM t"),
+        ("sum_val", "SELECT sum(val) FROM t"),
+        ("idx_count_hidden", "SELECT count(*) FROM t WHERE grp = 1"),
+        ("idx_count_visible", "SELECT count(*) FROM t WHERE grp = 2"),
+        (
+            "plain_select",
+            "SELECT id, owner FROM t WHERE id <= 6 ORDER BY id",
+        ),
+        ("select_by_id", "SELECT id, owner FROM t WHERE id = 1"),
+        (
+            "distinct_on",
+            "SELECT DISTINCT ON (grp) grp, id, owner FROM t ORDER BY grp, id",
+        ),
+        (
+            "window_count_limit",
+            "SELECT id, count(*) OVER () FROM t ORDER BY id LIMIT 4",
+        ),
+        (
+            "window_rn_limit",
+            "SELECT id, row_number() OVER (ORDER BY id) FROM t ORDER BY id LIMIT 4",
+        ),
+        (
+            "window_topn",
+            "SELECT id, grp, val, owner FROM (SELECT id, grp, val, owner, row_number() OVER (PARTITION BY grp ORDER BY val DESC) rn FROM t) s WHERE rn = 1 ORDER BY grp LIMIT 4",
+        ),
+        (
+            "exists_u_in_t",
+            "SELECT count(*) FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.uid = u.id)",
+        ),
+        (
+            "exists_t_in_u",
+            "SELECT id, owner FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.uid) ORDER BY id LIMIT 4",
+        ),
+        (
+            "in_u_in_t",
+            "SELECT count(*) FROM u WHERE u.id IN (SELECT t.uid FROM t)",
+        ),
+        (
+            "in_u_rows_in_t",
+            "SELECT u.id FROM u WHERE u.id IN (SELECT t.uid FROM t) ORDER BY u.id LIMIT 4",
+        ),
+        (
+            "in_t_in_u",
+            "SELECT count(*) FROM t WHERE t.uid IN (SELECT u.id FROM u WHERE u.id <= 10)",
+        ),
+        (
+            "join_limit_t_u",
+            "SELECT t.id, t.owner, u.label FROM t JOIN u ON u.id = t.uid ORDER BY t.id LIMIT 4",
+        ),
+        (
+            "join_limit_u_t",
+            "SELECT u.id, t.id, t.owner FROM u JOIN t ON t.uid = u.id ORDER BY u.id, t.id LIMIT 4",
+        ),
+        (
+            "stream_join_t_u",
+            "SELECT count(*) FROM (SELECT t.id, u.label FROM t JOIN u ON u.id = t.uid) j",
+        ),
+        (
+            "derived_count",
+            "SELECT count(*) FROM (SELECT id, val FROM t) d",
+        ),
+        (
+            "derived_by_id",
+            "SELECT id, owner FROM (SELECT id, owner FROM t) d WHERE id = 1",
+        ),
+        (
+            "cte_count",
+            "WITH c AS (SELECT id, owner FROM t) SELECT count(*) FROM c",
+        ),
+        ("min_max_pk", "SELECT min(id), max(id) FROM t"),
+        ("min_max_idx", "SELECT min(grp), max(grp) FROM t"),
+        (
+            "group_by_single",
+            "SELECT grp, count(*), sum(val) FROM t GROUP BY grp ORDER BY grp",
+        ),
+        (
+            "group_by_join",
+            "SELECT u.id, count(*) FROM t JOIN u ON u.id = t.uid WHERE u.id <= 4 GROUP BY u.id ORDER BY u.id",
+        ),
+    ];
+
+    let stream_join_sql = "SELECT t.id, u.label FROM t JOIN u ON u.id = t.uid ORDER BY t.id";
+    let count_parts = |s: &mut Session, sql: &str| -> usize {
+        let stmt = parse_one(sql).unwrap();
+        if !s.can_stream(&stmt) {
+            return s.execute_stmt(&stmt, &[]).unwrap().rows.len();
+        }
+        let (first, rest) = s
+            .execute_in_parts(&stmt, &[], Vec::new(), |_| Ok(()))
+            .unwrap();
+        let mut total = first.rows.len();
+        if let Some((mut stream, _wait)) = rest {
+            loop {
+                let chunk = s.next_rows(&mut stream).unwrap();
+                if chunk.is_empty() {
+                    break;
+                }
+                total += chunk.len();
+            }
+        }
+        total
+    };
+
+    // Baseline under today's policy (`owner = 'alice'`).
+    let (_st0, mut s0) = setup_base();
+    run(
+        &mut s0,
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_alice ON t FOR SELECT TO alice USING (owner = 'alice');
+         SET ROLE alice;",
+    );
+    let expected: Vec<(&str, String)> = shapes
+        .iter()
+        .map(|&(name, sql)| (name, rows(&mut s0, sql)))
+        .collect();
+    let expected_stream_rows = count_parts(&mut s0, stream_join_sql);
+    assert_eq!(expected_stream_rows, 1250);
+
+    let check_all = |label: &str, mut s: Session, cid: &str, ts: &str, role_sql: &str| {
+        // 1. Pinned commit (`SET LOCAL kvist.as_of_commit = C1`).
+        run(
+            &mut s,
+            &format!("BEGIN; {role_sql} SET LOCAL kvist.as_of_commit = {cid};"),
+        );
+        for (&(name, sql), &(_, ref want)) in shapes.iter().zip(&expected) {
+            let got = rows(&mut s, sql);
+            assert_eq!(got, *want, "{label} [pin] {name}: {sql}");
+        }
+        assert_eq!(
+            rows(&mut s, "SELECT count(*) FROM v_t"),
+            "1250",
+            "{label} [pin] view"
+        );
+        let prep = parse_one("SELECT id, owner FROM t WHERE id = $1").unwrap();
+        assert_eq!(
+            s.execute_stmt(&prep, &[Value::Int64(1)])
+                .unwrap()
+                .rows
+                .len(),
+            0,
+            "{label} [pin] prepared_by_id hidden"
+        );
+        assert_eq!(
+            s.execute_stmt(&prep, &[Value::Int64(2)])
+                .unwrap()
+                .rows
+                .len(),
+            1,
+            "{label} [pin] prepared_by_id visible"
+        );
+        assert_eq!(
+            count_parts(&mut s, stream_join_sql),
+            expected_stream_rows,
+            "{label} [pin] stream_join execute_in_parts"
+        );
+        run(&mut s, "COMMIT;");
+
+        // 2. Inline `AS OF '<ts>'`.
+        run(&mut s, &format!("BEGIN; {role_sql}"));
+        for (&(name, sql), &(_, ref want)) in shapes.iter().zip(&expected) {
+            let sql_as_of = sql
+                .replace("FROM t", &format!("FROM t AS OF '{ts}'"))
+                .replace("JOIN t ", &format!("JOIN t AS OF '{ts}' "));
+            let got = rows(&mut s, &sql_as_of);
+            assert_eq!(got, *want, "{label} [as_of] {name}: {sql_as_of}");
+        }
+        run(&mut s, "COMMIT;");
+    };
+
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+
+    // S1: RLS enabled after C1 (non-superuser, non-owner `alice`).
+    {
+        let (_st, mut s) = setup_base();
+        let cid = rows(&mut s, "SELECT kvist_current_commit()");
+        pause();
+        let ts = rows(&mut s, "SELECT now()");
+        pause();
+        run(
+            &mut s,
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p_alice ON t FOR SELECT TO alice USING (owner = 'alice');",
+        );
+        // Non-superuser `row_security = off` must raise 42501 on pinned fast paths too.
+        run(
+            &mut s,
+            &format!(
+                "BEGIN; SET LOCAL ROLE alice; SET LOCAL row_security = off; SET LOCAL kvist.as_of_commit = {cid};"
+            ),
+        );
+        assert_eq!(code(&mut s, "SELECT count(*) FROM t"), "42501");
+        run(&mut s, "ROLLBACK;");
+        check_all("rls_enabled_later", s, &cid, &ts, "SET LOCAL ROLE alice;");
+    }
+
+    // S2: Policy tightened after C1.
+    {
+        let (_st, mut s) = setup_base();
+        run(
+            &mut s,
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p_wide ON t FOR SELECT TO alice USING (owner IN ('alice', 'bob'));",
+        );
+        let cid = rows(&mut s, "SELECT kvist_current_commit()");
+        pause();
+        let ts = rows(&mut s, "SELECT now()");
+        pause();
+        run(
+            &mut s,
+            "DROP POLICY p_wide ON t;
+             CREATE POLICY p_alice ON t FOR SELECT TO alice USING (owner = 'alice');",
+        );
+        check_all(
+            "policy_tightened_later",
+            s,
+            &cid,
+            &ts,
+            "SET LOCAL ROLE alice;",
+        );
+    }
+
+    // S3: FORCE RLS enabled after C1 (owner / superuser).
+    {
+        let (_st, mut s) = setup_base();
+        run(
+            &mut s,
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p_all ON t FOR SELECT USING (owner = 'alice');",
+        );
+        let cid = rows(&mut s, "SELECT kvist_current_commit()");
+        pause();
+        let ts = rows(&mut s, "SELECT now()");
+        pause();
+        run(&mut s, "ALTER TABLE t FORCE ROW LEVEL SECURITY;");
+        check_all("force_rls_later_owner", s, &cid, &ts, "");
+    }
+
+    // S4: Table renamed after C1 before enabling RLS.
+    {
+        let (_st, mut s) = setup_base();
+        let cid = rows(&mut s, "SELECT kvist_current_commit()");
+        pause();
+        let ts = rows(&mut s, "SELECT now()");
+        pause();
+        run(
+            &mut s,
+            "ALTER TABLE t RENAME TO t_renamed;
+             ALTER TABLE t_renamed ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p_alice ON t_renamed FOR SELECT TO alice USING (owner = 'alice');",
+        );
+        check_all("table_renamed", s, &cid, &ts, "SET LOCAL ROLE alice;");
+    }
+
+    // S5: Table dropped and recreated with the same name after C1.
+    {
+        let (_st, mut s) = setup_base();
+        let cid = rows(&mut s, "SELECT kvist_current_commit()");
+        pause();
+        let ts = rows(&mut s, "SELECT now()");
+        pause();
+        run(
+            &mut s,
+            "DROP VIEW v_t;
+             DROP TABLE t;
+             CREATE TABLE t (id INT PRIMARY KEY, uid INT NOT NULL, grp INT NOT NULL, val INT NOT NULL, owner TEXT NOT NULL);
+             ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p_alice ON t FOR SELECT TO alice USING (owner = 'alice');",
+        );
+        check_all(
+            "dropped_and_recreated",
+            s,
+            &cid,
+            &ts,
+            "SET LOCAL ROLE alice;",
+        );
+    }
+
+    // S6: Table renamed with RLS enabled, and a new unguarded table created under the old name.
+    {
+        let (_st, mut s) = setup_base();
+        let cid = rows(&mut s, "SELECT kvist_current_commit()");
+        pause();
+        let ts = rows(&mut s, "SELECT now()");
+        pause();
+        run(
+            &mut s,
+            "ALTER TABLE t RENAME TO t_real;
+             ALTER TABLE t_real ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p_alice ON t_real FOR SELECT TO alice USING (owner = 'alice');
+             CREATE TABLE t (id INT PRIMARY KEY, uid INT, grp INT, val INT, owner TEXT);",
+        );
+        check_all(
+            "renamed_and_name_reused",
+            s,
+            &cid,
+            &ts,
+            "SET LOCAL ROLE alice;",
+        );
+    }
+
+    // S7: Default-deny (RLS enabled after C1 with zero policies) & uncommitted staged RLS.
+    {
+        let (_st, mut s) = setup_base();
+        let cid = rows(&mut s, "SELECT kvist_current_commit()");
+        pause();
+        let ts = rows(&mut s, "SELECT now()");
+        pause();
+        run(
+            &mut s,
+            "BEGIN;
+             ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+             SET LOCAL ROLE alice;",
+        );
+        assert_eq!(
+            rows(&mut s, &format!("SELECT count(*) FROM t AS OF '{ts}'")),
+            "0"
+        );
+        run(&mut s, "COMMIT;");
+        run(
+            &mut s,
+            &format!("BEGIN; SET LOCAL ROLE alice; SET LOCAL kvist.as_of_commit = {cid};"),
+        );
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), "0");
+        assert_eq!(rows(&mut s, "SELECT min(id), max(id) FROM t"), "~|~");
+        assert_eq!(
+            rows(
+                &mut s,
+                "SELECT DISTINCT ON (grp) grp, id FROM t ORDER BY grp, id"
+            ),
+            ""
+        );
+        run(&mut s, "COMMIT;");
+    }
+}

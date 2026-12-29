@@ -2766,6 +2766,94 @@ impl Session {
         Ok(found)
     }
 
+    /// Look up `tbl` on current branch HEAD (plus uncommitted DDL in the active transaction)
+    /// to enforce today's RLS flags and policies during time-travel reads.
+    ///
+    /// Matches by `(schema, name)` first; if missing or the table id changed (renamed, moved
+    /// schema, or dropped and recreated), searches by `tbl.id` first so `RENAME`/`SET SCHEMA`
+    /// cannot bypass RLS, falling back to the same-name match if dropped and recreated.
+    fn find_head_table_for_rls(
+        &self,
+        head_view: &dyn KvView,
+        tbl: &TableSchema,
+    ) -> SqlResult<Option<TableSchema>> {
+        let name_key =
+            self.scope_physical_key(&table_catalog_key_in_schema(&tbl.schema, &tbl.name));
+        let by_name = match self.tx.as_ref().map(|tx| tx.overlay.lookup(&name_key)) {
+            Some(OverlayLookup::Put(raw)) => Some(crate::catalog::read_table(raw)?),
+            Some(OverlayLookup::Deleted) => None,
+            Some(OverlayLookup::Unchanged) | None => {
+                load_table_in_schema(head_view, &tbl.schema, &tbl.name)?
+            }
+        };
+        if by_name.as_ref().is_some_and(|h| h.id == tbl.id) {
+            return Ok(by_name);
+        }
+        if let Some(tx) = &self.tx
+            && !tx.overlay.is_empty()
+        {
+            let start = self.scope_physical_key(PREFIX_CAT_TABLE);
+            let end = next_prefix(&start);
+            for (_, raw) in tx.overlay.pending_puts_in(&start, end.as_deref()) {
+                let head = crate::catalog::read_table(raw)?;
+                if head.id == tbl.id {
+                    return Ok(Some(head));
+                }
+            }
+        }
+        for head in list_tables(head_view)? {
+            if head.id == tbl.id {
+                let key =
+                    self.scope_physical_key(&table_catalog_key_in_schema(&head.schema, &head.name));
+                let deleted = self
+                    .tx
+                    .as_ref()
+                    .is_some_and(|tx| matches!(tx.overlay.lookup(&key), OverlayLookup::Deleted));
+                if !deleted {
+                    return Ok(Some(head));
+                }
+            }
+        }
+        Ok(by_name)
+    }
+
+    /// Apply current branch HEAD's RLS flags and policies to a historical table schema so
+    /// time-travel reads (`kvist.as_of_commit` or inline `AS OF`) cannot bypass RLS enabled,
+    /// forced, or tightened after the historical snapshot.
+    pub(super) fn with_head_rls(&self, tbl: Arc<TableSchema>) -> SqlResult<Arc<TableSchema>> {
+        let head_snap = self.store.read_branch(&self.branch)?;
+        let head_view = DbScopedView {
+            inner: &head_snap,
+            prefix: &self.db_prefix,
+        };
+        if let Some(mut head_tbl) = self.find_head_table_for_rls(&head_view, &tbl)?
+            && head_tbl.row_security_enabled
+        {
+            if !head_tbl.name.eq_ignore_ascii_case(&tbl.name)
+                || !head_tbl.schema.eq_ignore_ascii_case(&tbl.schema)
+            {
+                let mut policies = std::mem::take(&mut head_tbl.policies);
+                for p in &mut policies {
+                    if let Some(u) = &p.using_expr {
+                        p.using_expr =
+                            Some(rls::qualify_policy_expr(self, u, &head_tbl, &tbl.name));
+                    }
+                    if let Some(wc) = &p.with_check_expr {
+                        p.with_check_expr =
+                            Some(rls::qualify_policy_expr(self, wc, &head_tbl, &tbl.name));
+                    }
+                }
+                head_tbl.policies = policies;
+            }
+            let mut merged = (*tbl).clone();
+            merged.row_security_enabled = head_tbl.row_security_enabled;
+            merged.row_security_forced = head_tbl.row_security_forced;
+            merged.policies = head_tbl.policies;
+            return Ok(Arc::new(merged));
+        }
+        Ok(tbl)
+    }
+
     /// Does a catalog version describe the schemas that the session sees? If not, they must not be
     /// cached: they are historical, or this transaction has changed them.
     fn has_catalog_version(&self) -> bool {
@@ -2787,7 +2875,11 @@ impl Session {
             Ok(resolve_table_in_search_path(v, schema, name, &path)?.map(Arc::new))
         };
         if !self.has_catalog_version() {
-            return self.with_view(load);
+            let found = self.with_view(load)?;
+            return match found {
+                Some(tbl) if self.is_as_of_pinned() => Ok(Some(self.with_head_rls(tbl)?)),
+                other => Ok(other),
+            };
         }
         let key = table_cache_key(schema, name);
         kvist_store::maybe_inject_inline_offload()?;
@@ -10986,24 +11078,9 @@ impl Session {
                     return Ok((names, types, vec![self.sequence_row(&seq)?]));
                 };
                 if as_of.is_some() || self.is_as_of_pinned() {
-                    // Prevent time-travel queries from bypassing RLS enabled or tightened after
-                    // the historical snapshot: apply current branch HEAD's RLS flags and policies.
-                    let head_snap = self.store.read_branch(&self.branch)?;
-                    let head_view = DbScopedView {
-                        inner: &head_snap,
-                        prefix: &self.db_prefix,
-                    };
-                    if let Some(head_tbl) =
-                        load_table_in_schema(&head_view, &tbl.schema, &tbl.name)?
-                        && head_tbl.row_security_enabled
-                        && self.rls_enforced(&head_tbl)?
-                    {
-                        let mut merged = (*tbl).clone();
-                        merged.row_security_enabled = head_tbl.row_security_enabled;
-                        merged.row_security_forced = head_tbl.row_security_forced;
-                        merged.policies = head_tbl.policies;
-                        tbl = Arc::new(merged);
-                    }
+                    // Prevent time-travel queries from bypassing RLS enabled, forced, or tightened
+                    // after the historical snapshot: apply current branch HEAD's RLS policies.
+                    tbl = self.with_head_rls(tbl)?;
                 }
                 let alias = alias.as_deref();
                 self.scan_table(
@@ -14786,11 +14863,15 @@ impl Session {
             Statement::Query(q) => {
                 let changed = self.with_in_place(q, params, &CteMap::new())?;
                 let q = changed.as_ref().unwrap_or(q);
-                let tables: HashMap<String, TableSchema> = self
-                    .with_view(|v| list_tables(v))?
-                    .into_iter()
-                    .map(|t| (t.name.to_ascii_lowercase(), t))
-                    .collect();
+                let mut tables: HashMap<String, TableSchema> = HashMap::new();
+                for t in self.with_view(|v| list_tables(v))? {
+                    let t = if self.is_as_of_pinned() {
+                        (*self.with_head_rls(Arc::new(t))?).clone()
+                    } else {
+                        t
+                    };
+                    tables.insert(t.name.to_ascii_lowercase(), t);
+                }
                 let has_known = Cell::new(false);
                 let tables = ExplainTables {
                     find: &|name| tables.get(&name.to_ascii_lowercase()).cloned(),
