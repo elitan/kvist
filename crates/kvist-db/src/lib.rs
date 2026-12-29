@@ -3,6 +3,7 @@
 
 pub mod admin;
 pub mod allocator;
+pub mod auto_analyze;
 pub mod cdc;
 pub mod cli;
 pub mod client;
@@ -20,6 +21,7 @@ pub mod pack;
 pub mod replication;
 pub mod tiering;
 
+pub use auto_analyze::{AUTO_ANALYZE_ENV_VAR, AutoAnalyzeConfig, AutoAnalyzeStats, AutoAnalyzer};
 pub use cdc::{CdcEvent, CdcHub, CdcOp, poll_cdc_changes};
 pub use client::{
     ActiveSession, BranchObservability, DASHBOARD_APP, DatabaseInfo, DiskUsage, LogEntry,
