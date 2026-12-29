@@ -1445,3 +1445,365 @@ async fn sql_unit_plan_respects_fast_multi_toggle_and_interrupt() {
     s.set_fast_multi_enabled(false);
     assert!(kvist_sql::FastMultiPlan::compile(&s, &stmt, q, None, &[]).is_none());
 }
+
+#[tokio::test]
+async fn index_prefix_order_by_differential_ties_nulls_overlay_and_bailout() {
+    let servers = DualServers::start().await;
+    let mut fast = servers.connect_fast("postgres").await;
+    let mut slow = servers.connect_slow("postgres").await;
+
+    // 1. Randomized table with ties, NULLs, TIMESTAMPTZ, TEXT (UTF-8/case/empty), NUMERIC (-0.0),
+    //    FLOAT8 (NaN/-0.0), plus composite (user_id, grp, created_at) and unique (user_id, u_ts).
+    assert_eq!(
+        fast.simple(
+            "CREATE TABLE feed (
+                id INT8 PRIMARY KEY,
+                user_id INT4 NOT NULL,
+                grp INT4 NOT NULL,
+                created_at TIMESTAMPTZ,
+                u_ts TIMESTAMPTZ,
+                label TEXT,
+                num NUMERIC,
+                flt DOUBLE PRECISION,
+                title TEXT NOT NULL
+             );
+             CREATE INDEX feed_u_ts ON feed (user_id, created_at);
+             CREATE UNIQUE INDEX feed_u_uts ON feed (user_id, u_ts);
+             CREATE INDEX feed_u_grp_ts ON feed (user_id, grp, created_at);
+             CREATE INDEX feed_u_label ON feed (user_id, label);
+             CREATE INDEX feed_u_num ON feed (user_id, num);
+             CREATE INDEX feed_u_flt ON feed (user_id, flt);
+
+             CREATE TABLE comp_pk (
+                k1 INT4 NOT NULL,
+                k2 TEXT NOT NULL,
+                u INT4 NOT NULL,
+                ts INT8,
+                v TEXT,
+                PRIMARY KEY (k1, k2)
+             );
+             CREATE INDEX comp_pk_u_ts ON comp_pk (u, ts);
+
+             CREATE TABLE keyless_feed (
+                u INT4 NOT NULL,
+                ts INT8,
+                v TEXT
+             );
+             CREATE INDEX keyless_u_ts ON keyless_feed (u, ts);"
+        )
+        .await
+        .error_code,
+        None
+    );
+
+    let mut rng = StdRng::seed_from_u64(0x3B20_2026);
+    let mut sql = String::from("INSERT INTO feed VALUES ");
+    let labels = [
+        "NULL", "'alpha'", "'Alpha'", "'beta'", "''", "'élan'", "'Ωmega'", "'a_0'", "'a_1'",
+    ];
+    let nums = [
+        "NULL",
+        "'-0.0'::numeric",
+        "'0.0'::numeric",
+        "'-1.5'",
+        "'1.5'",
+    ];
+    let flts = [
+        "NULL",
+        "'NaN'::float8",
+        "'-0.0'::float8",
+        "'0.0'::float8",
+        "'2.5'",
+    ];
+    for id in 1..=260i64 {
+        let uid = if id <= 180 {
+            rng.random_range(1..=4)
+        } else {
+            // user_id = 5: dense ties (only 6 distinct timestamps across 80 rows!)
+            5
+        };
+        let grp = rng.random_range(1..=3);
+        // Deliberately heavy ties + NULLs (~15% NULLs)
+        let ts = if rng.random_range(0..7) == 0 {
+            "NULL".to_string()
+        } else {
+            let bucket = if uid == 5 {
+                rng.random_range(1..=6)
+            } else {
+                rng.random_range(1..=12)
+            };
+            format!("TIMESTAMPTZ '2025-06-01 00:00:00+00' + INTERVAL '{bucket} seconds'")
+        };
+        // Unique nullable timestamp (distinct non-nulls + multiple NULLs for tie testing)
+        let uts = if id % 9 == 0 {
+            "NULL".to_string()
+        } else {
+            format!("TIMESTAMPTZ '2025-06-01 00:00:00+00' + INTERVAL '{id} seconds'")
+        };
+        let lbl = labels[rng.random_range(0..labels.len())];
+        let num = nums[rng.random_range(0..nums.len())];
+        let flt = flts[rng.random_range(0..flts.len())];
+        if id > 1 {
+            sql.push(',');
+        }
+        sql.push_str(&format!(
+            "({id},{uid},{grp},{ts},{uts},{lbl},{num},{flt},'post_{id}')"
+        ));
+    }
+    assert_eq!(fast.simple(&sql).await.error_code, None);
+
+    // Seed composite PK & keyless tables with heavy ties + NULLs.
+    let mut csql = String::from("INSERT INTO comp_pk VALUES ");
+    let mut ksql = String::from("INSERT INTO keyless_feed VALUES ");
+    for i in 1..=60i64 {
+        let u = (i % 2) + 1;
+        let ts = if i % 7 == 0 {
+            "NULL".to_string()
+        } else {
+            ((i % 5) * 10).to_string()
+        };
+        if i > 1 {
+            csql.push(',');
+            ksql.push(',');
+        }
+        csql.push_str(&format!("({},'k_{:02}',{u},{ts},'v_{i}')", (i * 7) % 13, i));
+        ksql.push_str(&format!("({u},{ts},'kv_{i}')"));
+    }
+    assert_eq!(fast.simple(&csql).await.error_code, None);
+    assert_eq!(fast.simple(&ksql).await.error_code, None);
+
+    // Differential checks across ASC/DESC, ties crossing LIMIT & OFFSET, NULLS FIRST/LAST,
+    // NULL equality param, parameterized $n LIMIT/OFFSET (valid, 0, NULL, negative, >128),
+    // trailing PK columns, composite 3-col index, unique nullable index, text/numeric/float keys.
+    let uid_params: Vec<Vec<Option<Vec<u8>>>> = vec![
+        vec![p_str("1")],
+        vec![p_str("2")],
+        vec![p_str("5")],
+        vec![p_str("999")],
+        vec![None], // NULL in equality parameter -> 0 rows
+    ];
+    for (name, query) in [
+        (
+            "q_desc_20",
+            "SELECT id, created_at, title FROM feed WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20",
+        ),
+        (
+            "q_asc_20",
+            "SELECT id, created_at, title FROM feed WHERE user_id = $1 ORDER BY created_at ASC LIMIT 20",
+        ),
+        (
+            "q_desc_tie_cut",
+            "SELECT id, created_at FROM feed WHERE user_id = $1 ORDER BY created_at DESC LIMIT 7 OFFSET 3",
+        ),
+        (
+            "q_asc_tie_cut",
+            "SELECT id, created_at FROM feed WHERE user_id = $1 ORDER BY created_at ASC LIMIT 7 OFFSET 3",
+        ),
+        (
+            "q_desc_nulls_last",
+            "SELECT id, created_at FROM feed WHERE user_id = $1 ORDER BY created_at DESC NULLS LAST LIMIT 15",
+        ),
+        (
+            "q_asc_nulls_first",
+            "SELECT id, created_at FROM feed WHERE user_id = $1 ORDER BY created_at ASC NULLS FIRST LIMIT 15",
+        ),
+        (
+            "q_desc_pk_desc",
+            "SELECT id, created_at FROM feed WHERE user_id = $1 ORDER BY created_at DESC, id DESC LIMIT 12 OFFSET 2",
+        ),
+        (
+            "q_asc_pk_asc",
+            "SELECT id, created_at FROM feed WHERE user_id = $1 ORDER BY created_at ASC, id ASC LIMIT 12 OFFSET 2",
+        ),
+        (
+            "q_uniq_desc",
+            "SELECT id, u_ts FROM feed WHERE user_id = $1 ORDER BY u_ts DESC LIMIT 15",
+        ),
+        (
+            "q_comp3_desc",
+            "SELECT id, grp, created_at FROM feed WHERE user_id = $1 ORDER BY grp DESC, created_at DESC LIMIT 15 OFFSET 4",
+        ),
+        (
+            "q_comp3_asc",
+            "SELECT id, grp, created_at FROM feed WHERE user_id = $1 ORDER BY grp ASC, created_at ASC LIMIT 15 OFFSET 4",
+        ),
+        (
+            "q_text_desc",
+            "SELECT id, label FROM feed WHERE user_id = $1 ORDER BY label DESC LIMIT 15 OFFSET 2",
+        ),
+        (
+            "q_text_asc",
+            "SELECT id, label FROM feed WHERE user_id = $1 ORDER BY label ASC LIMIT 15 OFFSET 2",
+        ),
+        (
+            "q_num_desc",
+            "SELECT id, num FROM feed WHERE user_id = $1 ORDER BY num DESC LIMIT 15",
+        ),
+        (
+            "q_flt_desc",
+            "SELECT id, flt FROM feed WHERE user_id = $1 ORDER BY flt DESC LIMIT 15",
+        ),
+        (
+            "q_comp_pk_desc",
+            "SELECT k1, k2, ts, v FROM comp_pk WHERE u = $1 ORDER BY ts DESC LIMIT 12 OFFSET 3",
+        ),
+        (
+            "q_keyless_desc",
+            "SELECT ts, v FROM keyless_feed WHERE u = $1 ORDER BY ts DESC LIMIT 12 OFFSET 3",
+        ),
+    ] {
+        assert_same_prepared(&mut fast, &mut slow, name, query, &[23], &uid_params).await;
+    }
+
+    // Two leading eq cols + trailing order col + parameterized LIMIT & OFFSET (incl. NULL/0/-1/200)
+    assert_same_prepared(
+        &mut fast,
+        &mut slow,
+        "q_param_lim",
+        "SELECT id, created_at FROM feed WHERE user_id = $1 AND grp = $2 ORDER BY created_at DESC LIMIT $3 OFFSET $4",
+        &[23, 23, 20, 20],
+        &[
+            vec![p_str("5"), p_str("1"), p_str("5"), p_str("2")],
+            vec![p_str("5"), p_str("1"), p_str("0"), p_str("0")],
+            vec![p_str("5"), p_str("1"), None, p_str("0")],
+            vec![p_str("5"), p_str("1"), p_str("200"), p_str("0")],
+            vec![p_str("5"), p_str("1"), p_str("-1"), p_str("0")],
+            vec![None, p_str("1"), p_str("5"), p_str("0")],
+            vec![p_str("5"), None, p_str("5"), p_str("0")],
+        ],
+    )
+    .await;
+
+    // 2. Oversized tie group (> MAX_TIE_GROUP = 128) AFTER 5 distinct earlier rows:
+    //    fast path emits 5 rows, then hits the tie-group cap at row 134, bails, truncates `out`,
+    //    and falls back to the general executor with zero duplicate/corrupt wire bytes.
+    let mut tie_sql = String::from("INSERT INTO feed VALUES ");
+    for i in 1..=5i64 {
+        let id = 10_000 + i;
+        if i > 1 {
+            tie_sql.push(',');
+        }
+        tie_sql.push_str(&format!(
+            "({id}, 77, 1, TIMESTAMPTZ '2026-01-01 00:00:00+00' + INTERVAL '{i} seconds', NULL, 'hi', 0, 0, 'top_{i}')"
+        ));
+    }
+    for i in 1..=160i64 {
+        let id = 20_000 + i;
+        tie_sql.push_str(&format!(
+            ",({id}, 77, 1, TIMESTAMPTZ '2025-12-31 00:00:00+00', NULL, 'tie', 0, 0, 'tie_{i}')"
+        ));
+    }
+    assert_eq!(fast.simple(&tie_sql).await.error_code, None);
+
+    assert_same_prepared(
+        &mut fast,
+        &mut slow,
+        "q_big_tie",
+        "SELECT id, title FROM feed WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20",
+        &[23],
+        &[vec![p_str("77")]],
+    )
+    .await;
+
+    // 3. Stale index entry whose `created_at` (order_col) changed while `user_id` stayed the same,
+    //    plus a dangling entry pointing to a deleted row.
+    assert_eq!(
+        fast.simple(
+            "INSERT INTO feed VALUES
+                (30001, 88, 1, TIMESTAMPTZ '2025-01-01 00:00:10+00', NULL, 'a', 0, 0, 'live_10'),
+                (30002, 88, 1, TIMESTAMPTZ '2025-01-01 00:00:20+00', NULL, 'a', 0, 0, 'live_20');"
+        )
+        .await
+        .error_code,
+        None
+    );
+    let snap = servers.store.read_branch("main").unwrap();
+    let schema = load_table(&snap, "feed").unwrap().unwrap();
+    let idx = schema
+        .indexes
+        .iter()
+        .find(|i| i.name == "feed_u_ts")
+        .unwrap();
+    let rk_deleted = encode_row_key_i64_stack(schema.id, 39999);
+    let fake_ts = Value::Timestamp(2_000_000_000_000_000);
+    let ik_dangling = encode_index_key(
+        schema.id,
+        idx.id,
+        &[Value::Int64(88), fake_ts.clone()],
+        &rk_deleted,
+    );
+    let mut wb = WriteBatch::new("main").with_message("inject dangling order_col index entry");
+    wb.put(ik_dangling, Vec::new());
+    servers.store.commit(wb).unwrap();
+
+    // Dangling entry must be skipped identically by both fast and slow paths.
+    assert_same_oneshot(
+        &mut fast,
+        &mut slow,
+        "SELECT id, created_at, title FROM feed WHERE user_id = $1 ORDER BY created_at DESC LIMIT 5",
+        &[23],
+        &[p_str("88")],
+    )
+    .await;
+
+    // Also verify `live_order_matches` rejects a stale order_col entry pointing to a live row
+    // whose live `created_at` no longer matches the index key.
+    let rk_live = encode_row_key_i64_stack(schema.id, 30001);
+    let ik_stale_order =
+        encode_index_key(schema.id, idx.id, &[Value::Int64(88), fake_ts], &rk_live);
+    let mut wb = WriteBatch::new("main").with_message("inject stale order_col index entry");
+    wb.put(ik_stale_order, Vec::new());
+    servers.store.commit(wb).unwrap();
+
+    let stale_res = fast
+        .extended_oneshot(
+            "SELECT id, title FROM feed WHERE user_id = $1 ORDER BY created_at DESC LIMIT 5",
+            &[23],
+            &[Some(b"88")],
+            0,
+        )
+        .await;
+    assert_eq!(stale_res.error_code, None);
+    assert_eq!(
+        stale_res.rows,
+        vec![
+            vec![Some(b"30002".to_vec()), Some(b"live_20".to_vec())],
+            vec![Some(b"30001".to_vec()), Some(b"live_10".to_vec())],
+        ]
+    );
+
+    // 4. Uncommitted overlay writes inside an explicit transaction must be visible (use clean
+    //    user_id = 89 with no synthetic stale entries).
+    assert_eq!(
+        fast.simple(
+            "INSERT INTO feed VALUES
+                (31001, 89, 1, TIMESTAMPTZ '2025-01-01 00:00:10+00', NULL, 'a', 0, 0, 'u89_10'),
+                (31002, 89, 1, TIMESTAMPTZ '2025-01-01 00:00:20+00', NULL, 'a', 0, 0, 'u89_20');"
+        )
+        .await
+        .error_code,
+        None
+    );
+    // 4. Uncommitted overlay writes inside an explicit transaction must be visible (run fast then
+    //    slow sequentially because both connections share the same store and row locks).
+    let overlay_dml = "INSERT INTO feed VALUES (40001, 89, 1, TIMESTAMPTZ '2026-06-01 00:00:00+00', NULL, 'new', 0, 0, 'staged_new');
+                       DELETE FROM feed WHERE id = 31002;";
+    assert_eq!(fast.simple("BEGIN").await.error_code, None);
+    assert_eq!(fast.simple(overlay_dml).await.error_code, None);
+    let f_ov = fast
+        .bind_describe_exec("q_desc_20", &[Some(b"89")], 0, 0)
+        .await;
+    assert_eq!(fast.simple("ROLLBACK").await.error_code, None);
+
+    assert_eq!(slow.simple("BEGIN").await.error_code, None);
+    assert_eq!(slow.simple(overlay_dml).await.error_code, None);
+    let s_ov = slow
+        .bind_describe_exec("q_desc_20", &[Some(b"89")], 0, 0)
+        .await;
+    assert_eq!(slow.simple("ROLLBACK").await.error_code, None);
+
+    assert_eq!(f_ov.error_code, None);
+    assert_eq!(f_ov, s_ov);
+    assert_eq!(f_ov.rows.len(), 2);
+    assert_eq!(f_ov.rows[0][0], Some(b"40001".to_vec()));
+}
