@@ -691,6 +691,7 @@ impl Session {
 impl Session {
     /// Write what `writes` has, so that triggers can see it.
     pub(super) fn flush(&mut self, writes: &mut Writes<'_>) -> SqlResult<()> {
+        writes.flush_hnsw(&self.interrupt)?;
         if writes.batch.is_empty() && writes.effects.locked.is_empty() {
             return Ok(());
         }

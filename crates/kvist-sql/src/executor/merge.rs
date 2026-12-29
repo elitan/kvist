@@ -423,6 +423,14 @@ impl Session {
         let has_not_matched_by_source = prepared
             .iter()
             .any(|c| c.match_kind == MergeMatchKind::NotMatchedBySource);
+        if !has_row_triggers {
+            let expected = source_rows.len().max(if has_not_matched_by_source {
+                target_rows.len()
+            } else {
+                0
+            });
+            writes.enable_hnsw_batch(self, expected)?;
+        }
 
         {
             let mut ctx = MergeExecState {
