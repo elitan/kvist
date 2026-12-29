@@ -524,8 +524,7 @@ fn fixed_where_cols(
     let Some(wc) = where_clause else {
         return Vec::new();
     };
-    let mut found = Predicates::default();
-    found.add(wc, table, alias);
+    let found = Predicates::of_without_prefixes(wc, table, alias);
     let mut fixed = Vec::new();
     for (i, col) in table.columns.iter().enumerate() {
         // Floats (-0.0 vs 0.0) and numerics (1.0 vs 1.00) can hold distinct bit patterns for equal values.
@@ -916,7 +915,8 @@ impl Session {
                         prefix_order,
                         Some(need_rows),
                         &base,
-                    ) else {
+                    )?
+                    else {
                         return Ok(None);
                     };
                     if !scan.sorted {

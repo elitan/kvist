@@ -220,6 +220,9 @@ impl TableStats {
     ) -> Option<f64> {
         let col_def = schema.columns.get(col_idx)?;
         let col_name = &col_def.name;
+        if low.has_empty() || high.has_empty() {
+            return Some(0.0);
+        }
         if matches!(low, BoundExpr::Unbounded) && matches!(high, BoundExpr::NotNull) {
             return self.estimate_is_null_selectivity(col_name, true);
         }
@@ -1719,7 +1722,9 @@ fn tighten_upper(current: &mut Bound<Value>, next: Bound<Value>) {
 
 fn tighten_lower_bound(bound: &BoundExpr, dt: &DataType, env: &RowEnv<'_>) -> Option<Bound<Value>> {
     match bound {
-        BoundExpr::Unbounded | BoundExpr::NotNull => Some(Bound::Unbounded),
+        BoundExpr::Unbounded | BoundExpr::NotNull | BoundExpr::PrefixEnd(_) | BoundExpr::Empty => {
+            Some(Bound::Unbounded)
+        }
         BoundExpr::Inclusive(e) => Some(Bound::Included(eval_const_for_col(e, dt, env)?)),
         BoundExpr::Exclusive(e) => Some(Bound::Excluded(eval_const_for_col(e, dt, env)?)),
         BoundExpr::All(parts) => {
@@ -1734,7 +1739,11 @@ fn tighten_lower_bound(bound: &BoundExpr, dt: &DataType, env: &RowEnv<'_>) -> Op
 
 fn tighten_upper_bound(bound: &BoundExpr, dt: &DataType, env: &RowEnv<'_>) -> Option<Bound<Value>> {
     match bound {
-        BoundExpr::Unbounded | BoundExpr::NotNull => Some(Bound::Unbounded),
+        BoundExpr::Unbounded | BoundExpr::NotNull | BoundExpr::Empty => Some(Bound::Unbounded),
+        BoundExpr::PrefixEnd(prefix) => Some(match crate::like::next_text_prefix(prefix) {
+            Some(upper) => Bound::Excluded(Value::Text(upper)),
+            None => Bound::Unbounded,
+        }),
         BoundExpr::Inclusive(e) => Some(Bound::Included(eval_const_for_col(e, dt, env)?)),
         BoundExpr::Exclusive(e) => Some(Bound::Excluded(eval_const_for_col(e, dt, env)?)),
         BoundExpr::All(parts) => {

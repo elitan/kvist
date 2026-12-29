@@ -5386,7 +5386,7 @@ impl Session {
                 stats: Some(&stats_lookup),
             };
             // If a bound is no valid key, reading all rows tells what is wrong, if there are any.
-            if let Some(plan) = plan_primary_key_range(&planning, table, Some(qual), condition)
+            if let Some(plan) = plan_primary_key_range(&planning, table, Some(qual), condition)?
                 && let ScanPlan::IndexRangeScan { eq, low, high, .. } = &plan
                 && let Ok(keys) = index_range(table, None, eq, low, high, &env)
                 && !has_odd_entries(view, table, (None, eq), &keys, &env)?
@@ -9242,7 +9242,7 @@ impl Session {
             return Ok(is_scan.then_some(AggSource::Scan(plan, rows)));
         }
         // If a bound is no valid key, reading all rows tells what is wrong, if there are any.
-        if let Some(range) = plan_primary_key_range(&planning(u64::MAX), table, alias, filter)
+        if let Some(range) = plan_primary_key_range(&planning(u64::MAX), table, alias, filter)?
             && let ScanPlan::IndexRangeScan { eq, low, high, .. } = &range
             && let Ok(keys) = index_range(table, None, eq, low, high, &env)
             && !has_odd_entries(&view, table, (None, eq), &keys, &env)?
@@ -11881,9 +11881,11 @@ impl Session {
         }
         // If the plan alone tells which rows it reads, it can be compared.
         let bound_plan = (reads.are_news() && base.decides_rows()).then(|| format!("{base:?}"));
-        let mut ordered = (!by_position)
-            .then(|| plan_ordered_scan(Some(&planning), tbl, alias, wc, order_by, limit, &base))
-            .flatten();
+        let mut ordered = if !by_position {
+            plan_ordered_scan(Some(&planning), tbl, alias, wc, order_by, limit, &base)?
+        } else {
+            None
+        };
         if let (ScanMode::FirstRows(max_waste), Some(scan)) = (mode, &mut ordered) {
             scan.may_give_up(max_waste);
         }
@@ -16213,18 +16215,24 @@ fn equal_prefix(
         None => row_prefix(schema.id),
         Some((_, index_id, _)) => index_prefix(schema.id, *index_id),
     };
-    for (name, value) in eq {
-        let column = (schema.col_index(name))
-            .ok_or_else(|| SqlError::internal("a planned column is missing"))?;
+    let idx = index.and_then(|(_, id, _)| schema.indexes.iter().find(|i| i.id == *id));
+    for (pos, (name, value)) in eq.iter().enumerate() {
+        let data_type = match idx {
+            Some(idx) => idx
+                .key_type(schema, pos)
+                .ok_or_else(|| SqlError::internal("a planned index key is missing"))?,
+            None => {
+                let column = (schema.col_index(name))
+                    .ok_or_else(|| SqlError::internal("a planned column is missing"))?;
+                &schema.columns[column].data_type
+            }
+        };
         let value = match value {
             KeyValue::Null => Value::Null,
-            KeyValue::Equal(value) => {
-                let data_type = &schema.columns[column].data_type;
-                match key_bound(eval_expr(value, env)?, data_type)? {
-                    (Value::Null, _) | (_, false) => return Ok(None),
-                    (value, true) => value,
-                }
-            }
+            KeyValue::Equal(value) => match key_bound(eval_expr(value, env)?, data_type)? {
+                (Value::Null, _) | (_, false) => return Ok(None),
+                (value, true) => value,
+            },
         };
         encode_sort_key(&[value], &mut prefix);
     }
@@ -16241,11 +16249,14 @@ pub(crate) fn index_range(
     env: &RowEnv<'_>,
 ) -> SqlResult<EncodedRange> {
     let nothing = |prefix: Vec<u8>| Ok((Some(prefix.clone()), Some(prefix)));
+    if low.has_empty() || high.has_empty() {
+        return nothing(row_prefix(schema.id));
+    }
     let Some(prefix) = equal_prefix(schema, index, eq, env)? else {
         return nothing(row_prefix(schema.id));
     };
-    let column = bounded_column(schema, index, eq.len());
-    let dt = &schema.columns[column].data_type;
+    let dt = bounded_type(schema, index, eq.len())
+        .ok_or_else(|| SqlError::internal("a planned range key is missing"))?;
     let mut start = prefix.clone();
     if let (BoundExpr::Unbounded, BoundExpr::Unbounded) = (low, high) {
         let end = next_prefix(&start);
@@ -16253,10 +16264,10 @@ pub(crate) fn index_range(
     }
     // NULLs come last. No bound allows them.
     let mut end = [&prefix[..], &[0xFF]].concat();
-    let low = low.parts().into_iter().map(|bound| (bound, true));
-    let high = high.parts().into_iter().map(|bound| (bound, false));
+    let low_parts = low.parts().into_iter().map(|bound| (bound, true));
+    let high_parts = high.parts().into_iter().map(|bound| (bound, false));
     let (mut is_known, mut error) = (false, None);
-    for ((e, inclusive), is_low) in low.chain(high) {
+    for ((e, inclusive), is_low) in low_parts.chain(high_parts) {
         let value = eval_expr(e, env);
         let value = value.map(|v| match v {
             // What rounds to this float lies between the two next to it.
@@ -16289,21 +16300,37 @@ pub(crate) fn index_range(
             end = end.min(key);
         }
     }
+    for text_prefix in high.prefix_ends() {
+        is_known = true;
+        let mut key = prefix.clone();
+        crate::types::encode_text_sort_prefix(text_prefix, &mut key);
+        key = next_prefix(&key).ok_or_else(|| SqlError::internal("corrupt lookup key"))?;
+        end = end.min(key);
+    }
     match error {
         Some(e) if !is_known => Err(e),
+        _ if start >= end => Ok((Some(end.clone()), Some(end))),
         _ => Ok((Some(start), Some(end))),
     }
 }
 
-/// The column that the bounds of an `IndexRangeScan` are for, which is after `equal` others.
-fn bounded_column(
-    schema: &TableSchema,
+/// The type of the key slot that the bounds of an `IndexRangeScan` are for, after `equal` others.
+fn bounded_type<'a>(
+    schema: &'a TableSchema,
     index: Option<&(String, u32, usize)>,
     equal: usize,
-) -> usize {
+) -> Option<&'a DataType> {
     match index {
-        None => schema.primary_key[equal],
-        Some((_, _, column)) => *column,
+        None => schema
+            .primary_key
+            .get(equal)
+            .and_then(|&c| schema.columns.get(c))
+            .map(|c| &c.data_type),
+        Some((_, id, _)) => schema
+            .indexes
+            .iter()
+            .find(|i| i.id == *id)
+            .and_then(|i| i.key_type(schema, equal)),
     }
 }
 
@@ -16319,8 +16346,8 @@ fn first_tag<'a>(
     let key = [start, end].into_iter().flatten().max_by_key(|k| k.len())?;
     let tag = match *key.get(prefix)? {
         crate::old_keys::NULL => {
-            let column = bounded_column(schema, index, equal);
-            ordered::tag_with_odd_keys(&schema.columns[column].data_type)?
+            let dt = bounded_type(schema, index, equal)?;
+            ordered::tag_with_odd_keys(dt)?
         }
         tag => tag,
     };

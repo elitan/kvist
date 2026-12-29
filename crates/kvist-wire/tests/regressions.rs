@@ -2214,3 +2214,72 @@ async fn prepared_rls_revalidates_across_role_settings_local_reset_and_ddl() {
     );
     assert_eq!(exec_q(&mut c).await, vec!["1", "2"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_like_statement_rebinds_prefix_patterns_in_turn() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let setup = "CREATE TABLE items (id INT PRIMARY KEY, email TEXT);
+                 CREATE INDEX items_email_idx ON items (email);
+                 INSERT INTO items VALUES
+                   (1, 'abc_one'),
+                   (2, 'abc_two'),
+                   (3, 'xyz_one'),
+                   (4, 'ba_match'),
+                   (5, 'za_match'),
+                   (6, 'other'),
+                   (7, NULL);
+                 INSERT INTO items
+                   SELECT 100 + i, 'fill_' || lpad(i::text, 4, '0')
+                   FROM generate_series(1, 500) i;
+                 ANALYZE items;";
+    assert_eq!(c.query(setup).await.0, None);
+
+    // Parse ONE named prepared statement with `$1` (OID 25 = text).
+    let mut parse = Vec::new();
+    parse.extend_from_slice(b"like_q\0SELECT id FROM items WHERE email LIKE $1 ORDER BY id\0");
+    parse.extend_from_slice(&1u16.to_be_bytes());
+    parse.extend_from_slice(&25u32.to_be_bytes());
+    c.send(b'P', &parse).await;
+    assert_eq!(c.sync().await, (None, b'I'));
+
+    let exec_like = async |c: &mut Raw, pat: Option<&str>| -> Vec<String> {
+        let mut b = Vec::new();
+        b.push(0); // unnamed portal
+        b.extend_from_slice(b"like_q\0");
+        b.extend_from_slice(&0u16.to_be_bytes()); // text param formats
+        b.extend_from_slice(&1u16.to_be_bytes()); // 1 param
+        match pat {
+            None => b.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(s) => {
+                b.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                b.extend_from_slice(s.as_bytes());
+            }
+        }
+        b.extend_from_slice(&0u16.to_be_bytes()); // text result formats
+        c.send(b'B', &b).await;
+        c.send(b'E', b"\0\0\0\0\0").await;
+        c.send(b'S', b"").await;
+        c.until(b'Z')
+            .await
+            .into_iter()
+            .filter(|(k, _)| *k == b'D')
+            .map(|(_, v)| {
+                let len = i32::from_be_bytes(v[2..6].try_into().unwrap()) as usize;
+                String::from_utf8(v[6..6 + len].to_vec()).unwrap()
+            })
+            .collect()
+    };
+
+    let expected_all: Vec<String> = [1, 2, 3, 4, 5, 6]
+        .into_iter()
+        .chain(101..=600)
+        .map(|i| i.to_string())
+        .collect();
+    assert_eq!(exec_like(&mut c, Some("abc%")).await, vec!["1", "2"]);
+    assert_eq!(exec_like(&mut c, Some("xyz%")).await, vec!["3"]);
+    assert_eq!(exec_like(&mut c, None).await, Vec::<String>::new());
+    assert_eq!(exec_like(&mut c, Some("%")).await, expected_all);
+    assert_eq!(exec_like(&mut c, Some("_a%")).await, vec!["4", "5"]);
+    assert_eq!(exec_like(&mut c, Some("abc%")).await, vec!["1", "2"]);
+}

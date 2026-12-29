@@ -273,6 +273,83 @@ fn ends_with_unescaped_escape(pattern: &str) -> bool {
     pattern.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
 
+/// Literal prefix extracted from a SQL `LIKE` / `ILIKE` pattern (with `\` escape).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LikePrefix {
+    /// Unescaped literal prefix before the first unescaped `%` or `_`.
+    pub prefix: String,
+    /// True if the pattern has no unescaped wildcards at all (exact match `= prefix`).
+    pub is_exact: bool,
+    /// True if everything after `prefix` is one or more `%` wildcards (so every string
+    /// starting with `prefix` matches the pattern).
+    pub is_prefix_only: bool,
+}
+
+/// Extract a usable B-Tree range prefix from a SQL `LIKE` / `ILIKE` pattern (normalized to `\`
+/// escape). Returns `None` if the pattern ends with an unescaped `\`, if it is `ILIKE` with any
+/// character that can match case-insensitively, or if the prefix is empty and not an exact match.
+pub(crate) fn extract_like_prefix(pattern: &str, ignore_case: bool) -> Option<LikePrefix> {
+    if ends_with_unescaped_escape(pattern) {
+        return None;
+    }
+    let mut prefix = String::new();
+    let mut chars = pattern.chars();
+    let mut wildcard: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let escaped = chars.next()?;
+                prefix.push(escaped);
+            }
+            '%' | '_' => {
+                wildcard = Some(c);
+                break;
+            }
+            _ => prefix.push(c),
+        }
+    }
+    if ignore_case
+        && !prefix
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let (is_exact, is_prefix_only) = match wildcard {
+        None => (true, false),
+        Some('%') => (false, chars.as_str().bytes().all(|b| b == b'%')),
+        Some('_') => (false, false),
+        _ => unreachable!(),
+    };
+    if prefix.is_empty() && !is_exact {
+        return None;
+    }
+    Some(LikePrefix {
+        prefix,
+        is_exact,
+        is_prefix_only,
+    })
+}
+
+/// Smallest valid UTF-8 string strictly greater than every string starting with `prefix`,
+/// or `None` if every character in `prefix` is `char::MAX` (`\u{10FFFF}`).
+pub(crate) fn next_text_prefix(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        let cp = c as u32;
+        let next = if cp == 0xD7FF {
+            char::from_u32(0xE000)
+        } else {
+            cp.checked_add(1).and_then(char::from_u32)
+        };
+        if let Some(next) = next {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
 #[derive(Debug)]
 enum PiecePart {
     Lit(Box<[u8]>),
@@ -1012,5 +1089,95 @@ mod tests {
             LikePattern::compile("a\\%", false).unwrap().exact,
             ExactMatcher::Exact(_)
         ));
+    }
+
+    #[test]
+    fn extracts_like_prefixes_and_next_text_prefix() {
+        assert_eq!(
+            extract_like_prefix("User500%", false),
+            Some(LikePrefix {
+                prefix: "User500".into(),
+                is_exact: false,
+                is_prefix_only: true,
+            })
+        );
+        assert_eq!(
+            extract_like_prefix("User500%%%", false),
+            Some(LikePrefix {
+                prefix: "User500".into(),
+                is_exact: false,
+                is_prefix_only: true,
+            })
+        );
+        assert_eq!(
+            extract_like_prefix("User500%foo", false),
+            Some(LikePrefix {
+                prefix: "User500".into(),
+                is_exact: false,
+                is_prefix_only: false,
+            })
+        );
+        assert_eq!(
+            extract_like_prefix("User500_", false),
+            Some(LikePrefix {
+                prefix: "User500".into(),
+                is_exact: false,
+                is_prefix_only: false,
+            })
+        );
+        assert_eq!(
+            extract_like_prefix("User500", false),
+            Some(LikePrefix {
+                prefix: "User500".into(),
+                is_exact: true,
+                is_prefix_only: false,
+            })
+        );
+        assert_eq!(
+            extract_like_prefix("", false),
+            Some(LikePrefix {
+                prefix: String::new(),
+                is_exact: true,
+                is_prefix_only: false,
+            })
+        );
+        assert_eq!(
+            extract_like_prefix("User\\%500\\_a\\\\b%", false),
+            Some(LikePrefix {
+                prefix: "User%500_a\\b".into(),
+                is_exact: false,
+                is_prefix_only: true,
+            })
+        );
+        // Empty non-exact prefixes and trailing unescaped escapes produce no range.
+        for pat in ["%", "%%", "%foo", "_", "_foo", "User500\\", "User500%\\"] {
+            assert_eq!(extract_like_prefix(pat, false), None, "{pat}");
+        }
+        // ILIKE only extracts a prefix when it has no letters (ASCII non-letters only).
+        assert_eq!(extract_like_prefix("User500%", true), None);
+        assert_eq!(extract_like_prefix("123a%", true), None);
+        assert_eq!(extract_like_prefix("µ%", true), None);
+        assert_eq!(
+            extract_like_prefix("2026-01-%", true),
+            Some(LikePrefix {
+                prefix: "2026-01-".into(),
+                is_exact: false,
+                is_prefix_only: true,
+            })
+        );
+        assert_eq!(
+            extract_like_prefix("2026-01-%foo", true),
+            Some(LikePrefix {
+                prefix: "2026-01-".into(),
+                is_exact: false,
+                is_prefix_only: false,
+            })
+        );
+        // UTF-8 boundary cases for `next_text_prefix`.
+        assert_eq!(next_text_prefix("User500").as_deref(), Some("User501"));
+        assert_eq!(next_text_prefix("a\u{7F}").as_deref(), Some("a\u{80}"));
+        assert_eq!(next_text_prefix("a\u{D7FF}").as_deref(), Some("a\u{E000}"));
+        assert_eq!(next_text_prefix("a\u{10FFFF}").as_deref(), Some("b"));
+        assert_eq!(next_text_prefix("\u{10FFFF}"), None);
     }
 }

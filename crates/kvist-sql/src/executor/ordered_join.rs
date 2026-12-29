@@ -1009,7 +1009,7 @@ impl Session {
                     order_by,
                     wanted,
                     &base,
-                );
+                )?;
                 let Some(mut scan) = scan else {
                     return Ok(None);
                 };

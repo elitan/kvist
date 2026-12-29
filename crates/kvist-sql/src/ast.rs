@@ -1774,6 +1774,8 @@ pub enum BinaryOp {
     NetWithinEq, // <<=
     /// The network has the address, or is the same.
     NetContainsEq, // >>=
+    /// Text prefix check (`^@`).
+    StartsWith, // ^@
 }
 
 impl BinaryOp {
@@ -1827,6 +1829,7 @@ impl BinaryOp {
             Self::NotILike => "!~~*",
             Self::NetWithinEq => "<<=",
             Self::NetContainsEq => ">>=",
+            Self::StartsWith => "^@",
         }
     }
 

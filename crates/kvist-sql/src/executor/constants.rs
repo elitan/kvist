@@ -518,7 +518,7 @@ fn shows_type(value: &Value) -> bool {
 /// Call `f` for all that the planner may look up in an index if it is a constant, with the other side
 /// and whether it is a lower bound of that.
 macro_rules! operands {
-    ($name:ident, $($mutable:tt)?) => {
+    ($name:ident, $split:ident, $($mutable:tt)?) => {
         fn $name(
             condition: &$($mutable)? Expr,
             f: &mut dyn FnMut(&$($mutable)? Expr, &Expr, bool),
@@ -537,6 +537,28 @@ macro_rules! operands {
                     f(left, right, matches!(op, Lt | Lte));
                     f(right, left, matches!(op, Gt | Gte));
                 }
+                Expr::Binary {
+                    left,
+                    op: Like | ILike,
+                    right,
+                } => {
+                    f(right, left, false);
+                }
+                Expr::Function {
+                    name,
+                    args,
+                    distinct: false,
+                    over: None,
+                    filter: None,
+                    order_by,
+                    ..
+                } if order_by.is_empty()
+                    && name.eq_ignore_ascii_case("starts_with")
+                    && args.len() == 2 =>
+                {
+                    let (first, rest) = args.$split(1);
+                    f(&$($mutable)? rest[0], &first[0], false);
+                }
                 Expr::Between { expr, low, high, negated: false } => {
                     f(low, expr, true);
                     f(high, expr, false);
@@ -552,8 +574,8 @@ macro_rules! operands {
         }
     };
 }
-operands!(for_each_operand,);
-operands!(for_each_operand_mut, mut);
+operands!(for_each_operand, split_at,);
+operands!(for_each_operand_mut, split_at_mut, mut);
 
 /// Is this a constant that has to be computed, and can be folded for this statement?
 fn is_foldable(e: &Expr, allow_session: bool) -> bool {

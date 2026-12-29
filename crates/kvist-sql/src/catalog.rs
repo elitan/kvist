@@ -276,9 +276,18 @@ impl IndexSchema {
 
     /// The type of the first value in every entry of a B-Tree index of `table`.
     pub(crate) fn leading_type<'a>(&'a self, table: &'a TableSchema) -> Option<&'a DataType> {
+        self.key_type(table, 0)
+    }
+
+    /// The type of the value at `position` in every entry of a B-Tree index of `table`.
+    pub(crate) fn key_type<'a>(
+        &'a self,
+        table: &'a TableSchema,
+        position: usize,
+    ) -> Option<&'a DataType> {
         match self.is_expression_index() {
-            true => self.expression_types.first()?.as_ref(),
-            false => Some(&table.columns[*self.columns.first()?].data_type),
+            true => self.expression_types.get(position)?.as_ref(),
+            false => Some(&table.columns[*self.columns.get(position)?].data_type),
         }
     }
 

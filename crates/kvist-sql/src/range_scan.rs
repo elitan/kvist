@@ -1,8 +1,10 @@
 //! Choosing between a scan of the table and all single ranges of keys that `=`, `<`, `>` and `BETWEEN`
 //! leave of the primary key and of each index.
 
-use crate::ast::{BinaryOp, Expr, OrderByExpr};
-use crate::catalog::{IndexSchema, TableSchema};
+use kvist_store::next_prefix;
+
+use crate::ast::{BinaryOp, Expr, IndexMethod, OrderByExpr};
+use crate::catalog::{IndexSchema, TableSchema, row_prefix};
 use crate::error::SqlResult;
 use crate::executor::{MAX_TOPK_CAP, OrderedScan, only_needs_row, plan_ordered_scan};
 use crate::key_lookup::{
@@ -10,7 +12,7 @@ use crate::key_lookup::{
 };
 use crate::planner::{
     BoundExpr, KeyValue, Planning, Predicates, ScanPlan, build_range_bounds, expression_lookups,
-    has_sorted_column_keys,
+    expression_prefix_ranges, has_sorted_column_keys,
 };
 use crate::stats::{SEQSCAN_SELECTIVITY_CUTOFF, STATS_SEQSCAN_MIN_ROWS, TableStats};
 
@@ -43,11 +45,11 @@ fn key_range(
     }
     let next = *columns.get(eq.len())?;
     let column = &schema.columns[next];
-    let ranges = match has_sorted_column_keys(column) {
-        true => &found.range[..],
-        false => &[],
+    let (ranges, prefixes) = match has_sorted_column_keys(column) {
+        true => (&found.range[..], &found.prefix[..]),
+        false => (&[][..], &[][..]),
     };
-    let (low, high) = build_range_bounds(&column.name, ranges, &found.not_null)?;
+    let (low, high) = build_range_bounds(&column.name, ranges, prefixes, &found.not_null)?;
     Some(ScanPlan::IndexRangeScan {
         table: schema.name.clone(),
         index: index.map(|i| (i.name.clone(), i.id, next)),
@@ -104,12 +106,17 @@ pub(crate) fn plan_primary_key_range(
     schema: &TableSchema,
     alias: Option<&str>,
     filter: &Expr,
-) -> Option<ScanPlan> {
+) -> SqlResult<Option<ScanPlan>> {
     if !schema.has_pk_row_key() {
-        return None;
+        return Ok(None);
     }
-    let found = Predicates::of(filter, schema, alias);
-    key_range(planning, schema, (None, &schema.primary_key), &found)
+    let found = Predicates::of(filter, schema, alias, planning.env)?;
+    Ok(key_range(
+        planning,
+        schema,
+        (None, &schema.primary_key),
+        &found,
+    ))
 }
 
 struct Candidate {
@@ -182,6 +189,17 @@ fn reads_no_others(schema: &TableSchema, range: &ScanPlan, plan: &ScanPlan) -> b
         ScanPlan::IndexRangeScan { index, .. } => index.as_ref().map(|(_, id, _)| *id),
         _ => None,
     };
+    let is_expr_id = |id: Option<u32>| {
+        id.is_some_and(|id| {
+            schema
+                .indexes
+                .iter()
+                .any(|i| i.id == id && i.is_expression_index())
+        })
+    };
+    if is_expr_id(id) || is_expr_id(own) {
+        return own == id;
+    }
     let is_partial = |i: &IndexSchema| Some(i.id) == own && i.where_clause.is_some();
     if own != id && schema.indexes.iter().any(is_partial) {
         return false;
@@ -240,7 +258,7 @@ fn secondary_plan_selectivity(
             ..
         } => {
             let idx = schema.indexes.iter().find(|i| i.id == *idx_id)?;
-            if idx.where_clause.is_some() {
+            if idx.where_clause.is_some() || idx.is_expression_index() {
                 return None;
             }
             let mut sel = 1.0f64;
@@ -267,6 +285,42 @@ fn range_exceeds_seqscan_cutoff(
             .is_some_and(|sel| sel > SEQSCAN_SELECTIVITY_CUTOFF)
 }
 
+/// Tables with at most this many rows are faster to `SeqScan` than to probe via a secondary
+/// prefix `IndexRangeScan` (which still does PK lookups and re-checks the `LIKE` filter).
+const SMALL_PREFIX_SCAN_ROWS: u64 = 128;
+
+fn is_secondary_prefix_only(plan: &ScanPlan) -> bool {
+    matches!(
+        plan,
+        ScanPlan::IndexRangeScan {
+            index: Some(_),
+            eq,
+            high: BoundExpr::PrefixEnd(_),
+            ..
+        } if eq.is_empty()
+    )
+}
+
+fn table_is_small_for_prefix(planning: &Planning<'_>, schema: &TableSchema) -> SqlResult<bool> {
+    if planning.view.kv_pending_writes(None, None, 1) == 0
+        && let Some(stats) = planning.table_stats(schema.id)?
+    {
+        return Ok(stats.row_count <= SMALL_PREFIX_SCAN_ROWS);
+    }
+    let start = row_prefix(schema.id);
+    let end = next_prefix(&start);
+    let stored = planning.view.kv_rough_size(Some(&start), end.as_deref())?;
+    if stored > SMALL_PREFIX_SCAN_ROWS {
+        return Ok(false);
+    }
+    let pending = planning.view.kv_pending_writes(
+        Some(&start),
+        end.as_deref(),
+        SMALL_PREFIX_SCAN_ROWS as usize + 1,
+    );
+    Ok(stored.saturating_add(pending as u64) <= SMALL_PREFIX_SCAN_ROWS)
+}
+
 /// The cheapest way to read all rows that `filter` allows, if `plan` is not that. `plan` stays if it
 /// is for something that this knows nothing about.
 ///
@@ -278,6 +332,7 @@ pub(crate) fn cheapest_scan(
     schema: &TableSchema,
     alias: Option<&str>,
     filter: &Expr,
+    found: &Predicates<'_>,
     order_by: &[OrderByExpr],
     limit: Option<usize>,
     mut plan: ScanPlan,
@@ -302,7 +357,6 @@ pub(crate) fn cheapest_scan(
         return Ok(plan);
     }
 
-    let found = Predicates::of(filter, schema, alias);
     let (equal, ranges) = (&found.eq, &found.range);
     let is_key = |name: &str| {
         let first = schema.primary_key.first();
@@ -310,12 +364,18 @@ pub(crate) fn cheapest_scan(
     };
     let is_partial = |i: &IndexSchema| i.where_clause.is_some();
     let has_partial = schema.indexes.iter().any(is_partial);
+    let has_expr_index = schema
+        .indexes
+        .iter()
+        .any(|i| i.method == IndexMethod::BTree && i.is_expression_index());
     let has_null_tests = !found.null.is_empty() || !found.not_null.is_empty();
     if own_index == Some(None)
         && !has_partial
+        && !has_expr_index
         && equal.is_empty()
         && !has_null_tests
         && ranges.iter().all(|(name, ..)| is_key(name))
+        && found.prefix.iter().all(|(name, _)| is_key(name))
     {
         // No index finds fewer rows.
         return Ok(plan);
@@ -335,9 +395,9 @@ pub(crate) fn cheapest_scan(
         return Ok(plan);
     }
     let mut others = Vec::new();
-    if !ranges.is_empty() || !found.not_null.is_empty() || has_partial {
+    if !ranges.is_empty() || !found.prefix.is_empty() || !found.not_null.is_empty() || has_partial {
         for (index, columns) in lookup_keys(schema, alias, Some(filter), planning.env) {
-            let range = key_range(planning, schema, (index, columns), &found);
+            let range = key_range(planning, schema, (index, columns), found);
             others.extend(range.or_else(|| whole_index(schema, index?, equal)));
         }
     }
@@ -345,6 +405,11 @@ pub(crate) fn cheapest_scan(
         let lookups = expression_lookups(schema, alias, filter, planning.env);
         let partial = lookups.filter(|(index, _)| index.where_clause.is_some());
         others.extend(partial.map(|(_, plan)| plan));
+    }
+    if has_expr_index {
+        for (_, expr_plan) in expression_prefix_ranges(schema, alias, filter, planning.env)? {
+            others.push(expr_plan);
+        }
     }
     let equal_columns = |plan: &ScanPlan| match plan {
         ScanPlan::IndexScan { next_keys, .. } => 1 + next_keys.len(),
@@ -356,18 +421,39 @@ pub(crate) fn cheapest_scan(
         // for partial ones.
         let column = |plan: &ScanPlan| match plan {
             ScanPlan::IndexRangeScan { index, .. } => match index {
-                Some((_, _, column)) => Some(*column),
+                Some((_, id, column)) => {
+                    let is_expr = schema
+                        .indexes
+                        .iter()
+                        .any(|i| i.id == *id && i.is_expression_index());
+                    (!is_expr).then_some(*column)
+                }
                 None => schema.primary_key.first().copied(),
             },
             _ => None,
         };
+        let index_id = |p: &ScanPlan| match p {
+            ScanPlan::IndexRangeScan {
+                index: Some((_, id, _)),
+                ..
+            } => Some(*id),
+            _ => None,
+        };
+        let plan_id = index_id(&plan);
+        let plan_col = column(&plan);
+        let plan_eq = equal_columns(&plan);
         others.retain(|p| {
+            let pid = index_id(p);
+            if pid.is_some() && pid == plan_id && equal_columns(p) <= plan_eq {
+                return false;
+            }
             let is_primary_key = matches!(p, ScanPlan::IndexRangeScan { index: None, .. });
             let is_smaller = matches!(p, ScanPlan::IndexRangeScan { index: Some((_, id, _)), .. }
                 if own_index != Some(Some(*id)) && schema.indexes.iter().any(|i| i.id == *id && is_partial(i)));
             equal_columns(p) > 0
                 || is_smaller
-                || column(p) != column(&plan)
+                || plan_col.is_none()
+                || column(p) != plan_col
                 || is_primary_key && own_index != Some(None)
         });
     }
@@ -399,9 +485,9 @@ pub(crate) fn cheapest_scan(
     let ends_early = walk.filter(|walk| walk.is_within_base());
     let walk = limit.filter(|_| ends_early.is_some());
     // Without a limit, rows in the right order can be sent while they are read.
-    let is_in_order = |plan: &ScanPlan| {
+    let is_in_order = |plan: &ScanPlan| -> SqlResult<bool> {
         let all = Some(usize::MAX);
-        !order_by.is_empty()
+        Ok(!order_by.is_empty()
             && limit.is_none()
             && plan_ordered_scan(
                 Some(planning),
@@ -411,10 +497,10 @@ pub(crate) fn cheapest_scan(
                 order_by,
                 all,
                 plan,
-            )
-            .is_some_and(|walk| walk.is_within_base() && walk.is_in_order())
+            )?
+            .is_some_and(|walk| walk.is_within_base() && walk.is_in_order()))
     };
-    let keeps_order = !reads_table && is_in_order(&plan);
+    let keeps_order = !reads_table && is_in_order(&plan)?;
     // When `TableStats` is cached for a non-LIMIT, non-tracked query, prune non-partial secondary
     // range scans whose selectivity exceeds `SEQSCAN_SELECTIVITY_CUTOFF` so `kv_rough_size` jitter
     // cannot override a stats-driven `SeqScan` (and skip needless B+Tree probes).
@@ -430,16 +516,21 @@ pub(crate) fn cheapest_scan(
     // Of the rows that an index has for a value, it is enough to look at a part that has all that
     // match. `wider` has all of them.
     let mut wider = None;
-    if matches!(plan, ScanPlan::IndexScan { .. })
-        && let Some(narrower) = others.iter().position(|p| {
+    if matches!(plan, ScanPlan::IndexScan { .. }) {
+        let mut narrower = None;
+        for (idx_pos, p) in others.iter().enumerate() {
             let is_as_good = match ends_early {
                 Some(walk) => walk.uses_index_of(p),
-                None => !keeps_order || is_in_order(p),
+                None => !keeps_order || is_in_order(p)?,
             };
-            is_as_good && reads_no_others(schema, p, &plan)
-        })
-    {
-        wider = Some(std::mem::replace(&mut plan, others.remove(narrower)));
+            if is_as_good && reads_no_others(schema, p, &plan) {
+                narrower = Some(idx_pos);
+                break;
+            }
+        }
+        if let Some(narrower) = narrower {
+            wider = Some(std::mem::replace(&mut plan, others.remove(narrower)));
+        }
     }
     // Only bypass the live `kv_rough_size` SeqScan comparison when uncommitted pending writes
     // exist in the index range (e.g. after bulk `UPDATE`/`DELETE` + `ANALYZE` inside an open
@@ -467,6 +558,20 @@ pub(crate) fn cheapest_scan(
             Err(e) if e.is_needs_offload() => return Err(e),
             Err(_) => false,
         };
+    if !tracks_reads && walk.is_none() && order_by.is_empty() && may_read_others && !keeps_order {
+        if is_secondary_prefix_only(&plan) && table_is_small_for_prefix(planning, schema)? {
+            return Ok(ScanPlan::SeqScan {
+                table: schema.name.clone(),
+                limit_pushdown: None,
+            });
+        }
+        if reads_table
+            && others.iter().any(is_secondary_prefix_only)
+            && table_is_small_for_prefix(planning, schema)?
+        {
+            others.retain(|p| !is_secondary_prefix_only(p));
+        }
+    }
     if !reads_table
         && !tracks_reads
         && walk.is_none()
@@ -537,7 +642,7 @@ pub(crate) fn cheapest_scan(
                     *in_table_order = reads_table;
                 }
                 // All that this finds has to be sorted in memory.
-                replaces |= keeps_order && !is_in_order(&other);
+                replaces |= keeps_order && !is_in_order(&other)?;
                 let other = match Candidate::new(planning, schema, other) {
                     Ok(c) => Some(c),
                     Err(e) if e.is_needs_offload() => return Err(e),
@@ -630,7 +735,7 @@ mod tests {
                 panic!("{sql}");
             };
             let filter = select.where_clause.unwrap();
-            let conditions = Predicates::of(&filter, &table, None);
+            let conditions = Predicates::of(&filter, &table, None, planning.env).unwrap();
             let found =
                 lookup_keys(&table, None, Some(&filter), planning.env).any(|(index, columns)| {
                     key_range(&planning, &table, (index, columns), &conditions).is_some()

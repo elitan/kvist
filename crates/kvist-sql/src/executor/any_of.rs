@@ -80,7 +80,7 @@ pub(crate) fn find_any_of(
             order_by,
             all,
             other,
-        );
+        )?;
         if walk.is_some_and(|w| w.starts_after_a_row()) {
             return Ok(None);
         }

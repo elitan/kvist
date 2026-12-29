@@ -6750,6 +6750,16 @@ impl Parser {
                 continue;
             }
 
+            if min_bp <= 40 && self.eat(&Token::CaretAt) {
+                if self.is_kw("ANY") || self.is_kw("SOME") || self.is_kw("ALL") {
+                    lhs = self.parse_any_all(lhs, BinaryOp::StartsWith)?;
+                } else {
+                    let rhs = self.parse_expr_bp(41)?;
+                    lhs = call("starts_with", vec![lhs, rhs]);
+                }
+                continue;
+            }
+
             // Infix binary operators
             let Some((op, l_bp, r_bp)) = self.peek_infix_op() else {
                 break;
@@ -7066,6 +7076,17 @@ impl Parser {
         if !is_ilike {
             self.expect_kw("LIKE")?;
         }
+        if (self.is_kw("ANY") || self.is_kw("SOME") || self.is_kw("ALL"))
+            && matches!(self.peek_at(1), Token::LParen)
+        {
+            let op = match (is_ilike, negated) {
+                (false, false) => BinaryOp::Like,
+                (true, false) => BinaryOp::ILike,
+                (false, true) => BinaryOp::NotLike,
+                (true, true) => BinaryOp::NotILike,
+            };
+            return self.parse_any_all(lhs, op);
+        }
         let mut rhs = self.parse_expr_bp(35)?;
         if self.eat_kw("ESCAPE") {
             let escape = self.parse_expr_bp(35)?;
@@ -7133,6 +7154,14 @@ impl Parser {
             Token::ILike => BinaryOp::ILike,
             Token::NotLike => BinaryOp::NotLike,
             Token::NotILike => BinaryOp::NotILike,
+            Token::CaretAt => {
+                self.expect(&Token::RParen)?;
+                if self.is_kw("ANY") || self.is_kw("SOME") || self.is_kw("ALL") {
+                    return self.parse_any_all(lhs, BinaryOp::StartsWith);
+                }
+                let rhs = self.parse_expr_bp(31)?;
+                return Ok(call("starts_with", vec![lhs, rhs]));
+            }
             Token::VecL2 => BinaryOp::VecL2,
             Token::VecCosine => BinaryOp::VecCosine,
             Token::VecIp => BinaryOp::VecIp,
