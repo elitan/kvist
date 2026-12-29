@@ -729,7 +729,10 @@ pub(crate) fn reads_if_repeatable(
 ) -> Option<Vec<(Option<String>, String, bool)>> {
     // A function with a schema may only have the name of one that is built in.
     let is_own = |name: &str| name.contains('.') && !name.starts_with("pg_catalog.");
-    let differs = |n: &str| is_own(n) || changes_state(n) || is_volatile_builtin(n);
+    let differs = |n: &str| {
+        let bare = n.rsplit('.').next().unwrap_or(n);
+        is_own(n) || changes_state(n) || is_volatile_builtin(bare)
+    };
     // Like in `is_read_only`, this reaches every nested query.
     let part = serde_json::to_value(part).ok()?;
     (!locks_or_calls(&part, true, &differs)).then(|| table_names(&part))

@@ -12,6 +12,7 @@ use crate::ast::{BinaryOp, Expr, UnaryOp};
 use crate::error::SqlResult;
 use crate::eval::{
     RowEnv, any_all_items, eval_binary, eval_expr, is_array_text, is_pg_zero_based_vector_expr,
+    value_to_json,
 };
 use crate::key_lookup::is_const_list;
 use crate::like::{LikePattern, like_escape, sql_like};
@@ -77,6 +78,14 @@ pub enum CompiledExpr {
         ignore_case: bool,
         negated: bool,
     },
+    /// `json_build_object` / `jsonb_build_object` with pre-compiled key/value pairs.
+    JsonBuildObject(Vec<(JsonObjectKey, CompiledExpr)>),
+}
+
+#[derive(Debug, Clone)]
+pub enum JsonObjectKey {
+    Static(String),
+    Dynamic(CompiledExpr),
 }
 
 /// Lists longer than this are hashed.
@@ -447,8 +456,54 @@ pub fn compile_expr(
                 else_result: er,
             })
         }
+        Expr::Function {
+            name,
+            function_id: None,
+            args,
+            distinct: false,
+            over: None,
+            filter: None,
+            order_by,
+        } if order_by.is_empty()
+            && args.len().is_multiple_of(2)
+            && (name.eq_ignore_ascii_case("json_build_object")
+                || name.eq_ignore_ascii_case("jsonb_build_object")) =>
+        {
+            compile_json_build_object(args, col_bindings, params)
+        }
         _ => None,
     }
+}
+
+/// Out-of-line so `compile_expr` keeps a small stack frame on deeply nested expressions.
+#[inline(never)]
+fn compile_json_build_object(
+    args: &[Expr],
+    col_bindings: &[(Option<String>, String)],
+    params: &[Value],
+) -> Option<CompiledExpr> {
+    let mut pairs = Vec::with_capacity(args.len() / 2);
+    for pair in args.as_chunks::<2>().0 {
+        let k = compile_expr(&pair[0], col_bindings, params)?;
+        let v = compile_expr(&pair[1], col_bindings, params)?;
+        let key = match k {
+            CompiledExpr::Lit(kv)
+                if !matches!(
+                    kv,
+                    Value::Null | Value::Array(_) | Value::Jsonb(_) | Value::Row(_)
+                ) =>
+            {
+                let s = match kv {
+                    Value::Bool(b) => b.to_string(),
+                    other => other.to_pg_text(),
+                };
+                JsonObjectKey::Static(s)
+            }
+            other => JsonObjectKey::Dynamic(other),
+        };
+        pairs.push((key, v));
+    }
+    Some(CompiledExpr::JsonBuildObject(pairs))
 }
 
 impl CompiledExpr {
@@ -513,6 +568,14 @@ impl CompiledExpr {
                 }
                 if let Some(e) = else_result {
                     e.mark_cols(mask);
+                }
+            }
+            CompiledExpr::JsonBuildObject(pairs) => {
+                for (k, v) in pairs {
+                    if let JsonObjectKey::Dynamic(ke) = k {
+                        ke.mark_cols(mask);
+                    }
+                    v.mark_cols(mask);
                 }
             }
         }
@@ -806,8 +869,41 @@ impl CompiledExpr {
                 let hit = sql_like(&lv.as_pg_text(), &rv.as_pg_text(), *ignore_case)?;
                 Ok(Value::Bool(hit != *negated))
             }
+            CompiledExpr::JsonBuildObject(pairs) => eval_json_build_object(pairs, row),
         }
     }
+}
+
+/// Out-of-line so `CompiledExpr::eval_val` keeps a small stack frame on deeply nested expressions.
+#[inline(never)]
+fn eval_json_build_object(
+    pairs: &[(JsonObjectKey, CompiledExpr)],
+    row: &[Value],
+) -> SqlResult<Value> {
+    let mut map = serde_json::Map::with_capacity(pairs.len());
+    for (i, (key, val_expr)) in pairs.iter().enumerate() {
+        let k = match key {
+            JsonObjectKey::Static(s) => s.clone(),
+            JsonObjectKey::Dynamic(ke) => match ke.eval_val(row)? {
+                Value::Null => {
+                    return Err(crate::error::SqlError::Pg {
+                        code: "22023",
+                        message: format!("argument {}: key must not be null", i * 2 + 1),
+                    });
+                }
+                Value::Array(_) | Value::Jsonb(_) | Value::Row(_) => {
+                    return Err(crate::error::SqlError::Pg {
+                        code: "22023",
+                        message: "key value must be scalar, not array, composite, or json".into(),
+                    });
+                }
+                Value::Bool(b) => b.to_string(),
+                other => other.to_pg_text(),
+            },
+        };
+        map.insert(k, value_to_json(val_expr.eval_val(row)?));
+    }
+    Value::jsonb(serde_json::Value::Object(map))
 }
 
 /// Does any item match? `None` as soon as `eq` cannot decide for an item before the first match.

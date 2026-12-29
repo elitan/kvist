@@ -22,6 +22,8 @@ const SEEK_COST: u64 = 16;
 pub(super) struct IndexCount {
     pub description: String,
     pub ranges: Vec<EncodedRange>,
+    /// Rough entry count from planning, used to skip parallel fanout on small correlated lookups.
+    pub est_entries: u64,
 }
 
 /// True iff `agg_exprs` can be answered purely from the number of matching rows.
@@ -189,7 +191,7 @@ pub(super) fn plan_index_count(
     alias: Option<&str>,
     filter: &Expr,
 ) -> SqlResult<Option<IndexCount>> {
-    if contains_volatile(filter) {
+    if contains_volatile(filter) || has_3part_ident(filter) {
         return Ok(None);
     }
     let mut all_conjuncts = Vec::new();
@@ -236,6 +238,7 @@ pub(super) fn plan_index_count(
             return Ok(Some(IndexCount {
                 description,
                 ranges,
+                est_entries: 0,
             }));
         }
         let cost = if ranges.len() == 1 {
@@ -288,6 +291,7 @@ pub(super) fn plan_index_count(
                 IndexCount {
                     description,
                     ranges,
+                    est_entries: cost,
                 },
             ));
         }
@@ -387,14 +391,30 @@ enum ExactVal {
 }
 
 fn exact_value(v: Value, dt: &DataType) -> ExactVal {
+    match exact_value_bound(v, dt) {
+        ExactBound::One(enc, _) => ExactVal::One(enc),
+        ExactBound::Null => ExactVal::Null,
+        ExactBound::NoMatch => ExactVal::NoMatch,
+        ExactBound::Unsupported => ExactVal::Unsupported,
+    }
+}
+
+enum ExactBound {
+    One(Vec<u8>, Value),
+    Null,
+    NoMatch,
+    Unsupported,
+}
+
+fn exact_value_bound(v: Value, dt: &DataType) -> ExactBound {
     if v.is_null() {
-        return ExactVal::Null;
+        return ExactBound::Null;
     }
     if is_rounded(&v, dt) {
-        return ExactVal::Unsupported;
+        return ExactBound::Unsupported;
     }
     if *dt == DataType::Text && !matches!(v, Value::Text(_)) {
-        return ExactVal::Unsupported;
+        return ExactBound::Unsupported;
     }
     if matches!(
         dt,
@@ -402,17 +422,31 @@ fn exact_value(v: Value, dt: &DataType) -> ExactVal {
     ) && v.data_type() != *dt
         && !time_zone::is_utc()
     {
-        return ExactVal::Unsupported;
+        return ExactBound::Unsupported;
     }
     match key_bound(v.clone(), dt) {
-        Ok((_, false)) => ExactVal::NoMatch,
+        Ok((_, false)) => ExactBound::NoMatch,
         Ok((bound, true)) if bound.cmp_sql(&v) == Some(Ordering::Equal) => {
             let mut enc = Vec::new();
-            encode_sort_key(&[bound], &mut enc);
-            ExactVal::One(enc)
+            encode_sort_key(std::slice::from_ref(&bound), &mut enc);
+            ExactBound::One(enc, bound)
         }
-        _ => ExactVal::Unsupported,
+        _ => ExactBound::Unsupported,
     }
+}
+
+/// Unresolved `schema.table.col` names only reach execution from legacy stored views and must be
+/// rejected with 42P01 by expression evaluation.
+fn has_3part_ident(expr: &Expr) -> bool {
+    let mut found = matches!(expr, Expr::CompoundIdent(parts) if parts.len() > 2);
+    if !found {
+        for_each_child(expr, &mut |e| {
+            if !found {
+                found = has_3part_ident(e);
+            }
+        });
+    }
+    found
 }
 
 fn col_in_key(
@@ -712,4 +746,206 @@ fn build_ranges(
     }
 
     Ok(Some(ranges))
+}
+
+fn conjunct_matches_eq(
+    expr: &Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    covered: &[(usize, &[u8])],
+    env: &RowEnv<'_>,
+) -> bool {
+    let Expr::Binary {
+        left,
+        op: BinaryOp::Eq,
+        right,
+    } = expr
+    else {
+        return false;
+    };
+    let (col_expr, val_expr) = if is_const_or_param(right) {
+        (left.as_ref(), right.as_ref())
+    } else if is_const_or_param(left) {
+        (right.as_ref(), left.as_ref())
+    } else {
+        return false;
+    };
+    let Some(col) = extract_col_for_scan(col_expr, schema, alias).and_then(|n| schema.col_index(n))
+    else {
+        return false;
+    };
+    let Some((_, want_key)) = covered.iter().find(|(c, _)| *c == col) else {
+        return false;
+    };
+    let Ok(v) = eval_expr(val_expr, env) else {
+        return false;
+    };
+    matches!(exact_value(v, &schema.columns[col].data_type), ExactVal::One(enc) if enc.as_slice() == *want_key)
+}
+
+/// How a scan's keys cover `WHERE`.
+pub(super) enum WhereCover {
+    /// Primary key or empty scan: no secondary index staleness is possible.
+    Exact,
+    /// Secondary index equality: recheck these `(col_idx, bound_value)` pairs on each fetched row
+    /// so stale secondary index entries are ignored without re-evaluating the `WHERE` AST.
+    VerifyCols(Vec<(usize, Value)>),
+}
+
+/// Proves that every row returned by `plan` (when `!was_full_scan`) satisfies `where_clause`
+/// directly or after checking the returned equality columns on the fetched row.
+pub(super) fn scan_covers_where(
+    plan: &ScanPlan,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    where_clause: &Expr,
+    env: &RowEnv<'_>,
+) -> Option<WhereCover> {
+    if contains_volatile(where_clause) || has_3part_ident(where_clause) {
+        return None;
+    }
+    let mut all_conjuncts = Vec::new();
+    split_and_conjuncts(where_clause, &mut all_conjuncts);
+    if all_conjuncts.is_empty() {
+        return None;
+    }
+    match plan {
+        ScanPlan::NoRows { .. } => Some(WhereCover::Exact),
+        ScanPlan::PkLookup { pk_expr, .. } => {
+            if !schema.has_pk_row_key() || schema.primary_key.len() != 1 {
+                return None;
+            }
+            let pk_col = schema.primary_key[0];
+            let col_def = &schema.columns[pk_col];
+            if !has_exact_index_keys(&col_def.data_type) {
+                return None;
+            }
+            let Ok(v) = eval_expr(pk_expr, env) else {
+                return None;
+            };
+            let ExactBound::One(target, _) = exact_value_bound(v, &col_def.data_type) else {
+                return None;
+            };
+            let refs = [(pk_col, target.as_slice())];
+            all_conjuncts
+                .iter()
+                .all(|c| conjunct_matches_eq(c, schema, alias, &refs, env))
+                .then_some(WhereCover::Exact)
+        }
+        ScanPlan::IndexScan {
+            index_id,
+            key_expr,
+            next_keys,
+            ..
+        } => {
+            let idx = schema.indexes.iter().find(|i| i.id == *index_id)?;
+            if !is_safe_index(schema, idx) || idx.where_clause.is_some() {
+                return None;
+            }
+            let key_len = 1 + next_keys.len();
+            if idx.columns.len() < key_len {
+                return None;
+            }
+            let mut covered: Vec<(usize, Vec<u8>, Value)> = Vec::with_capacity(key_len);
+            let first_col = idx.columns[0];
+            let first_def = &schema.columns[first_col];
+            let Ok(first_v) = eval_expr(key_expr, env) else {
+                return None;
+            };
+            let ExactBound::One(enc, bound) = exact_value_bound(first_v, &first_def.data_type)
+            else {
+                return None;
+            };
+            covered.push((first_col, enc, bound));
+            for (&col, val) in idx.columns[1..key_len].iter().zip(next_keys) {
+                let def = &schema.columns[col];
+                let ExactBound::One(enc, bound) = exact_value_bound(val.clone(), &def.data_type)
+                else {
+                    return None;
+                };
+                covered.push((col, enc, bound));
+            }
+            let refs: Vec<(usize, &[u8])> =
+                covered.iter().map(|(c, k, _)| (*c, k.as_slice())).collect();
+            if !all_conjuncts
+                .iter()
+                .all(|c| conjunct_matches_eq(c, schema, alias, &refs, env))
+            {
+                return None;
+            }
+            Some(WhereCover::VerifyCols(
+                covered.into_iter().map(|(c, _, v)| (c, v)).collect(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Proves that an equality-only `OrderedScan` over a safe index or PK covers every conjunct of
+/// `where_clause` (returning `VerifyCols` for secondary indexes so stale entries are skipped).
+pub(super) fn ordered_eq_covers_where(
+    schema: &TableSchema,
+    alias: Option<&str>,
+    index_id: Option<u32>,
+    eq_cols: &[usize],
+    eq_vals: &[crate::planner::KeyValue],
+    where_clause: &Expr,
+    env: &RowEnv<'_>,
+) -> Option<WhereCover> {
+    if contains_volatile(where_clause)
+        || has_3part_ident(where_clause)
+        || eq_cols.len() != eq_vals.len()
+        || eq_cols.is_empty()
+    {
+        return None;
+    }
+    let mut all_conjuncts = Vec::new();
+    split_and_conjuncts(where_clause, &mut all_conjuncts);
+    if all_conjuncts.is_empty() {
+        return None;
+    }
+    match index_id {
+        Some(id) => {
+            let idx = schema.indexes.iter().find(|i| i.id == id)?;
+            if !is_safe_index(schema, idx) || idx.where_clause.is_some() {
+                return None;
+            }
+        }
+        None => {
+            if !schema.has_pk_row_key() {
+                return None;
+            }
+        }
+    }
+    let mut covered: Vec<(usize, Vec<u8>, Value)> = Vec::with_capacity(eq_cols.len());
+    for (&col, kv) in eq_cols.iter().zip(eq_vals) {
+        let def = &schema.columns[col];
+        if !has_exact_index_keys(&def.data_type) {
+            return None;
+        }
+        let crate::planner::KeyValue::Equal(e) = kv else {
+            return None;
+        };
+        let Ok(v) = eval_expr(e, env) else {
+            return None;
+        };
+        let ExactBound::One(enc, bound) = exact_value_bound(v, &def.data_type) else {
+            return None;
+        };
+        covered.push((col, enc, bound));
+    }
+    let refs: Vec<(usize, &[u8])> = covered.iter().map(|(c, k, _)| (*c, k.as_slice())).collect();
+    if !all_conjuncts
+        .iter()
+        .all(|c| conjunct_matches_eq(c, schema, alias, &refs, env))
+    {
+        return None;
+    }
+    if index_id.is_none() {
+        Some(WhereCover::Exact)
+    } else {
+        Some(WhereCover::VerifyCols(
+            covered.into_iter().map(|(c, _, v)| (c, v)).collect(),
+        ))
+    }
 }

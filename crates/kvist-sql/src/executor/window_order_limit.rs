@@ -933,8 +933,19 @@ impl Session {
                         Some(v) => v,
                         None => view,
                     };
-                    let Some(mut walked) =
-                        ordered::run(self, &scan, row_view, &table, alias, wc, params, 0)?
+                    let empty_ctes = CteMap::new();
+                    let Some(mut walked) = ordered::run(
+                        self,
+                        &scan,
+                        row_view,
+                        &table,
+                        alias,
+                        wc,
+                        params,
+                        &empty_ctes,
+                        0,
+                        false,
+                    )?
                     else {
                         return Ok(None);
                     };

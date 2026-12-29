@@ -25,6 +25,13 @@ const MIN_FOUND: usize = 1_000;
 /// Filtered-out rows to accept per wanted row, and in any case, before falling back.
 const WASTE_PER_ROW: usize = 8;
 const MIN_WASTE: usize = 2_000;
+/// Cap rejected rows when `WHERE` runs `EXISTS` per outer row, so 0-match scans fall back early to
+/// `hashed_exists` instead of probing the whole table. Starts at `EXISTS_INITIAL_WASTE` while no
+/// row has matched and grows by `EXISTS_WASTE_PER_ROW` per matching row found.
+const EXISTS_INITIAL_WASTE: usize = 64;
+const EXISTS_WASTE_PER_ROW: usize = 32;
+const EXISTS_MIN_WASTE: usize = 256;
+const EXISTS_MAX_WASTE: usize = 2_048;
 
 type Range = (Vec<u8>, Option<Vec<u8>>);
 type Rows = Vec<(Vec<u8>, Vec<Value>)>;
@@ -67,6 +74,8 @@ pub(crate) struct OrderedScan {
     waste: Option<usize>,
     /// Never read more rows for nothing than this.
     waste_cap: usize,
+    /// `WHERE` contains an `EXISTS` / `NOT EXISTS` subquery.
+    has_exists: bool,
     /// How another index finds the rows, which is better if they are few. It also depends on fewer
     /// rows that others may change.
     pub(super) other: Option<Other>,
@@ -648,19 +657,45 @@ pub(super) fn is_float(dt: &DataType) -> bool {
     matches!(dt, DataType::Float4 | DataType::Float8)
 }
 
-/// Can `eval_expr` evaluate `expr` for one row of this table alone?
-fn only_uses_row(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> bool {
+/// Can `eval_expr` evaluate `expr` for one row of this table alone? When `allow_exists` is true,
+/// `EXISTS` / `NOT EXISTS` subqueries are also accepted (evaluated via `Session::all_true` with
+/// capped waste).
+fn only_uses_row(
+    expr: &Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    allow_exists: bool,
+) -> bool {
     match expr {
         Expr::Identifier(_) | Expr::CompoundIdent(_) => {
             extract_col_for_scan(expr, schema, alias).is_some()
         }
         Expr::Wildcard | Expr::Default => false,
-        Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => false,
+        Expr::Exists { .. } => allow_exists,
+        Expr::Subquery(_) | Expr::InSubquery { .. } => false,
         Expr::Function { name, .. } if is_session_function(name) => false,
         _ => {
             let mut ok = true;
-            for_each_child(expr, &mut |e| ok = ok && only_uses_row(e, schema, alias));
+            for_each_child(expr, &mut |e| {
+                ok = ok && only_uses_row(e, schema, alias, allow_exists);
+            });
             ok
+        }
+    }
+}
+
+pub(super) fn expr_has_exists(expr: &Expr) -> bool {
+    match expr {
+        Expr::Exists { .. } => true,
+        Expr::Subquery(_) | Expr::InSubquery { .. } => false,
+        _ => {
+            let mut found = false;
+            for_each_child(expr, &mut |e| {
+                if !found {
+                    found = expr_has_exists(e);
+                }
+            });
+            found
         }
     }
 }
@@ -676,16 +711,63 @@ pub(crate) fn plan_ordered_scan(
     limit: Option<usize>,
     base: &ScanPlan,
 ) -> SqlResult<Option<OrderedScan>> {
+    plan_ordered_scan_inner(
+        planning,
+        schema,
+        alias,
+        where_clause,
+        order_by,
+        limit,
+        base,
+        false,
+    )
+}
+
+/// Like [`plan_ordered_scan`], also allowing read-only `EXISTS` / `NOT EXISTS` in `WHERE`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_ordered_scan_with_exists(
+    planning: Option<&Planning<'_>>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    where_clause: Option<&Expr>,
+    order_by: &[OrderByExpr],
+    limit: Option<usize>,
+    base: &ScanPlan,
+) -> SqlResult<Option<OrderedScan>> {
+    plan_ordered_scan_inner(
+        planning,
+        schema,
+        alias,
+        where_clause,
+        order_by,
+        limit,
+        base,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_ordered_scan_inner(
+    planning: Option<&Planning<'_>>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    where_clause: Option<&Expr>,
+    order_by: &[OrderByExpr],
+    limit: Option<usize>,
+    base: &ScanPlan,
+    allow_exists: bool,
+) -> SqlResult<Option<OrderedScan>> {
     let Some(limit) = limit else {
         return Ok(None);
     };
     if where_clause.is_none() && order_by.is_empty()
-        || where_clause.is_some_and(|w| !only_uses_row(w, schema, alias))
+        || where_clause.is_some_and(|w| !only_uses_row(w, schema, alias, allow_exists))
     {
         return Ok(None);
     }
     let empty_env = RowEnv::empty(&[], "");
     let env = planning.map_or(&empty_env, |p| p.env);
+    let has_exists = allow_exists && where_clause.is_some_and(expr_has_exists);
     let mut found = Predicates::default();
     if let Some(w) = where_clause {
         found.add(w, schema, alias, env)?;
@@ -739,6 +821,7 @@ pub(crate) fn plan_ordered_scan(
             is_partial: index.is_some_and(|i| i.where_clause.is_some()),
             waste: None,
             waste_cap: usize::MAX,
+            has_exists,
             other: None,
         }
     };
@@ -965,15 +1048,24 @@ struct Filter<'a> {
     rows: RowDecoder,
     env: RowEnv<'a>,
     conditions: Vec<Condition<'a>>,
-    /// The columns that the conditions need, if that is known.
+    /// Direct equality rechecks on indexed columns so stale secondary index entries are ignored
+    /// without re-evaluating the `WHERE` AST.
+    eq_checks: Vec<(usize, Value)>,
+    /// The columns that the conditions or equality rechecks need, if that is known.
     mask: Option<Vec<bool>>,
+    /// True when no table columns are needed after filtering (e.g. normalized `EXISTS`).
+    skip_row_decode: bool,
+    table_shape: (u32, usize),
     row: Vec<Value>,
-    ctes: CteMap,
+    ctes: &'a CteMap,
 }
 
 impl Filter<'_> {
     fn read(&mut self, raw: &[u8]) -> SqlResult<Option<Vec<Value>>> {
-        if self.conditions.is_empty() {
+        if self.conditions.is_empty() && self.eq_checks.is_empty() {
+            if self.skip_row_decode {
+                return Ok(Some(row_not_loaded(self.table_shape.0, self.table_shape.1)));
+            }
             return self.rows.decode(raw).map(Some);
         }
         if let Some(mask) = &self.mask {
@@ -982,12 +1074,26 @@ impl Filter<'_> {
         } else {
             self.row = self.rows.decode(raw)?;
         }
-        let env = RowEnv {
-            values: &self.row,
-            ..self.env
-        };
-        if !(self.session).all_true(&self.conditions, &env, &self.ctes)? {
-            return Ok(None);
+        for (col, want) in &self.eq_checks {
+            if !self
+                .row
+                .get(*col)
+                .is_some_and(|v| !v.is_null() && v.cmp_sql(want) == Some(std::cmp::Ordering::Equal))
+            {
+                return Ok(None);
+            }
+        }
+        if !self.conditions.is_empty() {
+            let env = RowEnv {
+                values: &self.row,
+                ..self.env
+            };
+            if !(self.session).all_true(&self.conditions, &env, self.ctes)? {
+                return Ok(None);
+            }
+        }
+        if self.skip_row_decode {
+            return Ok(Some(row_not_loaded(self.table_shape.0, self.table_shape.1)));
         }
         Ok(Some(match self.mask {
             Some(_) => self.rows.decode(raw)?,
@@ -1037,7 +1143,8 @@ impl Walk<'_> {
             self.filter.session.interrupt.check()?;
             // Do not read what cannot be used before it gives up. Rows may be large.
             let wanted = limit.saturating_sub(self.rows.len()).saturating_add(1);
-            let n = page.min((self.max_waste.saturating_sub(self.waste())).saturating_add(wanted));
+            let n =
+                page.min((self.waste_limit().saturating_sub(self.waste())).saturating_add(wanted));
             let (start, end) = (Some(&lo[..]), hi.as_deref());
             let entries = match desc {
                 true => self.view.kv_range_rev_limit(start, end, n)?,
@@ -1060,7 +1167,7 @@ impl Walk<'_> {
                 }
                 self.seen += 1;
                 self.filter.session.interrupt.tick()?;
-                if !self.add(k, &v)? || self.waste() > self.max_waste {
+                if !self.add(k, &v)? || self.waste() > self.waste_limit() {
                     return Ok(Step::GiveUp);
                 }
             }
@@ -1089,6 +1196,18 @@ impl Walk<'_> {
                 lo.push(0);
             }
             page = (page * 2).min(MAX_PAGE);
+        }
+    }
+
+    /// Current waste limit: for `EXISTS`, starts small so 0-match scans bail early, and grows as
+    /// matching rows arrive.
+    fn waste_limit(&self) -> usize {
+        if self.scan.has_exists {
+            EXISTS_INITIAL_WASTE
+                .saturating_add(self.rows.len().saturating_mul(EXISTS_WASTE_PER_ROW))
+                .min(self.max_waste)
+        } else {
+            self.max_waste
         }
     }
 
@@ -1160,11 +1279,17 @@ fn max_waste(
     schema: &TableSchema,
     env: &RowEnv<'_>,
 ) -> SqlResult<Option<usize>> {
-    if scan.waste.is_some() {
-        return Ok(scan.waste);
+    let exists_cap = scan.has_exists.then(|| {
+        scan.limit
+            .saturating_mul(EXISTS_WASTE_PER_ROW)
+            .clamp(EXISTS_MIN_WASTE, EXISTS_MAX_WASTE)
+            .min(scan.waste_cap)
+    });
+    if let Some(w) = scan.waste {
+        return Ok(Some(exists_cap.map_or(w, |c| w.min(c))));
     }
     if scan.within_base {
-        return Ok(Some(usize::MAX));
+        return Ok(Some(exists_cap.unwrap_or(usize::MAX)));
     }
     let (mut found, ranges) = match &scan.other {
         Some(Other::Lookups(cost)) => (*cost as usize, Vec::new()),
@@ -1186,6 +1311,7 @@ fn max_waste(
         found += rough_size(view, Some(&lo), hi.as_deref(), far)? as usize;
     }
     let waste = waste.min(scan.waste_cap);
+    let waste = exists_cap.map_or(waste, |c| waste.min(c));
     Ok(match scan.other {
         Some(_) if found < MIN_FOUND && !scan.starts_at_lookup() || limit > found / 8 => None,
         Some(_) => Some(waste.min(found / 4)),
@@ -1215,7 +1341,9 @@ pub(super) fn run(
     alias: Option<&str>,
     where_clause: Option<&Expr>,
     params: &[Value],
+    ctes: &CteMap,
     barrier_prefix: usize,
+    allow_skip_row_fetch: bool,
 ) -> SqlResult<Option<Walked>> {
     let env = RowEnv::empty(params, &session.branch);
     let Some(ranges) = scan.ranges(schema, &env)? else {
@@ -1231,14 +1359,65 @@ pub(super) fn run(
         return Ok(None);
     }
 
+    let cover = if barrier_prefix == 0 && !scan.has_range() {
+        where_clause.and_then(|wc| {
+            index_count::ordered_eq_covers_where(
+                schema,
+                alias,
+                scan.index.as_ref().map(|(_, id)| *id),
+                &scan.key[..scan.eq.len()],
+                &scan.eq,
+                wc,
+                &env,
+            )
+        })
+    } else {
+        None
+    };
+    let (eq_covered, eq_checks) = match cover {
+        Some(index_count::WhereCover::Exact) => (true, Vec::new()),
+        Some(index_count::WhereCover::VerifyCols(checks)) => (true, checks),
+        None => (false, Vec::new()),
+    };
+    let skip_row_decode = allow_skip_row_fetch && eq_covered;
+
+    let outer = session.outer();
     let names = column_bindings(schema, alias.unwrap_or(&schema.name));
     let types = column_types(schema);
-    let mut conjuncts = Vec::new();
-    if let Some(wc) = where_clause {
-        split_and_conjuncts(wc, &mut conjuncts);
-    }
-    let conditions = session.compile_conditions_guarded(conjuncts, &names, params, barrier_prefix);
-    let mut mask = Some(vec![false; names.len()]);
+    let conditions = if eq_covered {
+        Vec::new()
+    } else {
+        let mut conjuncts = Vec::new();
+        if let Some(wc) = where_clause {
+            split_and_conjuncts(wc, &mut conjuncts);
+        }
+        if scan.has_exists {
+            session.try_compile_conditions_guarded(
+                conjuncts,
+                &names,
+                params,
+                ctes,
+                barrier_prefix,
+            )?
+        } else {
+            session.compile_conditions_guarded(conjuncts, &names, params, barrier_prefix)
+        }
+    };
+    let mut mask = if eq_covered {
+        if skip_row_decode && !eq_checks.is_empty() {
+            let mut m = vec![false; names.len()];
+            for &(c, _) in &eq_checks {
+                if let Some(slot) = m.get_mut(c) {
+                    *slot = true;
+                }
+            }
+            Some(m)
+        } else {
+            None
+        }
+    } else {
+        Some(vec![false; names.len()])
+    };
     for (compiled, _) in &conditions {
         mask = mask.zip(compiled.as_ref()).map(|(mut mask, c)| {
             c.mark_cols(&mut mask);
@@ -1254,12 +1433,16 @@ pub(super) fn run(
             env: RowEnv {
                 col_names: &names,
                 types: &types,
+                outer: &outer,
                 ..env
             },
             conditions,
+            eq_checks,
             mask,
+            skip_row_decode,
+            table_shape: (schema.id, names.len()),
             row: row_not_loaded(schema.id, names.len()),
-            ctes: CteMap::new(),
+            ctes,
         },
         rows: Vec::new(),
         seen: 0,
@@ -1708,7 +1891,19 @@ mod tests {
             .unwrap()
             .unwrap();
             let view = Counting(&snap, Cell::new(0));
-            let res = run(&session, &scan, &view, &table, None, wc, &[], 0).unwrap();
+            let res = run(
+                &session,
+                &scan,
+                &view,
+                &table,
+                None,
+                wc,
+                &[],
+                &CteMap::new(),
+                0,
+                false,
+            )
+            .unwrap();
             let (case, reads) = (format!("{filter} LIMIT {limit}"), view.1.get());
             assert_eq!(res.is_some(), walks, "{case}");
             assert!(

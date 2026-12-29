@@ -968,6 +968,8 @@ impl Session {
         let asked = Asked {
             offer: None,
             where_done: Cell::new(false),
+            where_resolved: Cell::new(false),
+            skip_row_fetch: false,
             select: None,
             is_selected: Cell::new(false),
         };
