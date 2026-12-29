@@ -46,6 +46,16 @@ fn explain(s: &mut Session, sql: &str) -> String {
         .join("\n")
 }
 
+fn full_scans(s: &mut Session, sql: &str) -> Vec<String> {
+    s.execute_sql("BEGIN READ ONLY; SET LOCAL kvist.track_reads = on")
+        .unwrap();
+    let _ = rows_text(s, sql);
+    let summary = rows_text(s, "SELECT kvist_register_read_set('expr_test')")[0][0].clone();
+    s.execute_sql("COMMIT").unwrap();
+    let summary: kvist_store::RegisterSummary = serde_json::from_str(&summary).unwrap();
+    summary.full_table_scans
+}
+
 fn exec_params(s: &mut Session, sql: &str, params: &[Value]) -> Vec<Vec<String>> {
     let stmt = kvist_sql::parse_one(sql).unwrap();
     let res = s
@@ -269,7 +279,8 @@ fn expression_index_joins_lateral_mixed_and_unique() {
         rows_text(&mut s, left_join_seq)
     );
 
-    // 2. LATERAL with lower(u2.email) = lower(u1.email) folds lower('lit') after bind_outer_refs.
+    // 2. LATERAL with lower(u2.email) = lower(u1.email) binds outer refs inside functions and
+    // uses the expression index (zero full scan on users).
     let lateral_sql = "SELECT u1.id, l.id FROM users u1 JOIN LATERAL (SELECT u2.id FROM users u2 WHERE lower(u2.email) = lower(u1.email) ORDER BY u2.id) l ON true WHERE u1.id = 42 ORDER BY l.id";
     assert_eq!(
         rows_text(&mut s, lateral_sql),
@@ -277,6 +288,95 @@ fn expression_index_joins_lateral_mixed_and_unique() {
             vec!["42".to_string(), "42".to_string()],
             vec!["42".to_string(), "2001".to_string()],
         ]
+    );
+    assert!(
+        full_scans(&mut s, lateral_sql).is_empty(),
+        "LATERAL must use expression index without full-scanning users"
+    );
+
+    // 2b. Correlated `bind_outer_refs` edge cases: shadowed names, nested subqueries in function
+    // arguments, and outer-query aggregates.
+    s.execute_sql(
+        "CREATE TABLE probe (id INT PRIMARY KEY, grp INT, email TEXT);
+         INSERT INTO probe VALUES
+           (1, 1, 'USER10@EXAMPLE.TEST'),
+           (2, 1, 'USER42@EXAMPLE.TEST'),
+           (3, 2, 'USER100@EXAMPLE.TEST'),
+           (4, 2, 'NO_MATCH@EXAMPLE.TEST');",
+    )
+    .unwrap();
+    // Shadowed unqualified column (`email` belongs to inner `users u`, NOT outer `probe p`).
+    let shadow_unqual = "SELECT p.id, l.id FROM probe p JOIN LATERAL (SELECT u.id FROM users u WHERE lower(email) = lower(p.email) ORDER BY u.id) l ON true WHERE p.id = 2 ORDER BY l.id";
+    assert_eq!(
+        rows_text(&mut s, shadow_unqual),
+        vec![
+            vec!["2".to_string(), "42".to_string()],
+            vec!["2".to_string(), "2001".to_string()],
+        ]
+    );
+    assert!(
+        !full_scans(&mut s, shadow_unqual).contains(&"users".to_string()),
+        "shadowed unqualified inner column must still use users expression index"
+    );
+    // Inner table reuses outer alias `p` (`p.email` inside LATERAL refers to inner `users p`).
+    let shadow_alias = "SELECT outer_p.id, l.id FROM probe outer_p JOIN LATERAL (SELECT p.id FROM users p WHERE lower(p.email) = lower(outer_p.email) ORDER BY p.id) l ON true WHERE outer_p.id = 2 ORDER BY l.id";
+    assert_eq!(
+        rows_text(&mut s, shadow_alias),
+        vec![
+            vec!["2".to_string(), "42".to_string()],
+            vec!["2".to_string(), "2001".to_string()],
+        ]
+    );
+    let shadow_same_alias = "SELECT p.id, l.id FROM probe p JOIN LATERAL (SELECT p.id FROM users p WHERE lower(p.email) = 'user42@example.test' ORDER BY p.id) l ON true WHERE p.id = 1 ORDER BY l.id";
+    assert_eq!(
+        rows_text(&mut s, shadow_same_alias),
+        vec![
+            vec!["1".to_string(), "42".to_string()],
+            vec!["1".to_string(), "2001".to_string()],
+        ]
+    );
+    // Nested subquery inside function argument: must not break scoping or misbind outer refs.
+    let nested_subq = "SELECT p.id, l.id FROM probe p JOIN LATERAL (SELECT u.id FROM users u WHERE lower(u.email) = lower((SELECT max(p2.email) FROM probe p2 WHERE p2.grp = p.grp)) ORDER BY u.id LIMIT 1) l ON true WHERE p.id = 1";
+    assert_eq!(
+        rows_text(&mut s, nested_subq),
+        vec![vec!["1".to_string(), "42".to_string()]]
+    );
+    let nested_subq_inner_ref = "SELECT p.id, l.id FROM probe p JOIN LATERAL (SELECT u.id FROM users u WHERE u.id = 42 AND lower(u.email) = coalesce((SELECT lower(p2.email) FROM probe p2 WHERE p2.id = u.id - 40 LIMIT 1), lower(p.email))) l ON true WHERE p.id = 1";
+    assert_eq!(
+        rows_text(&mut s, nested_subq_inner_ref),
+        vec![vec!["1".to_string(), "42".to_string()]]
+    );
+    // Outer-query aggregates referenced inside correlated subquery function arguments.
+    let outer_agg_sel = "SELECT p.grp, (SELECT u.id FROM users u WHERE lower(u.email) = lower(max(p.email)) ORDER BY u.id LIMIT 1) FROM probe p GROUP BY p.grp ORDER BY p.grp";
+    assert_eq!(
+        rows_text(&mut s, outer_agg_sel),
+        vec![
+            vec!["1".to_string(), "42".to_string()],
+            vec!["2".to_string(), "100".to_string()],
+        ]
+    );
+    assert!(
+        !full_scans(&mut s, outer_agg_sel).contains(&"users".to_string()),
+        "outer aggregate inside lower(...) must use users expression index"
+    );
+    let outer_agg_having = "SELECT p.grp FROM probe p GROUP BY p.grp HAVING EXISTS (SELECT 1 FROM users u WHERE lower(u.email) = lower(min(p.email))) ORDER BY p.grp";
+    assert_eq!(
+        rows_text(&mut s, outer_agg_having),
+        vec![vec!["1".to_string()]]
+    );
+    // LATERAL with IN (lower(outer), ...) uses KeyLookup without full-scanning users.
+    let lateral_in = "SELECT p.id, l.id FROM probe p JOIN LATERAL (SELECT u.id FROM users u WHERE lower(u.email) IN (lower(p.email), 'user10@example.test') ORDER BY u.id) l ON true WHERE p.id = 2 ORDER BY l.id";
+    assert_eq!(
+        rows_text(&mut s, lateral_in),
+        vec![
+            vec!["2".to_string(), "10".to_string()],
+            vec!["2".to_string(), "42".to_string()],
+            vec!["2".to_string(), "2001".to_string()],
+        ]
+    );
+    assert!(
+        !full_scans(&mut s, lateral_in).contains(&"users".to_string()),
+        "LATERAL IN (lower(outer), ...) must use expression index"
     );
 
     // 3. Multi-column mixed index (account_id, lower(email)): IN, range, ORDER BY LIMIT, and join.

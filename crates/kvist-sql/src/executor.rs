@@ -18640,6 +18640,57 @@ fn bind_outer_refs<'a>(
             high: bind(high),
             negated: *negated,
         },
+        Expr::Function {
+            name,
+            function_id,
+            args,
+            distinct: false,
+            filter: None,
+            over: None,
+            order_by,
+        } if order_by.is_empty() && !is_agg_name(name) && !contains_subquery(expr) => {
+            Expr::Function {
+                name: name.clone(),
+                function_id: *function_id,
+                args: args
+                    .iter()
+                    .map(|a| bind_outer_refs(a, schema, alias, outer, reads))
+                    .collect(),
+                distinct: false,
+                filter: None,
+                over: None,
+                order_by: Vec::new(),
+            }
+        }
+        Expr::InList {
+            expr: e,
+            list,
+            negated,
+        } if !contains_subquery(expr) => Expr::InList {
+            expr: bind(e),
+            list: list
+                .iter()
+                .map(|item| bind_outer_refs(item, schema, alias, outer, reads))
+                .collect(),
+            negated: *negated,
+        },
+        Expr::AnyAll {
+            expr: e,
+            op,
+            all,
+            right,
+        } if !contains_subquery(expr) => Expr::AnyAll {
+            expr: bind(e),
+            op: *op,
+            all: *all,
+            right: bind(right),
+        },
+        Expr::ArrayLiteral(items) if !contains_subquery(expr) => Expr::ArrayLiteral(
+            items
+                .iter()
+                .map(|item| bind_outer_refs(item, schema, alias, outer, reads))
+                .collect(),
+        ),
         _ => expr.clone(),
     }
 }
