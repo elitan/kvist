@@ -3458,3 +3458,154 @@ fn hnsw_batch_seeded_random_dml_5000_stress() {
         run_random_hnsw_parity(10_000 + seed * 37, 110);
     }
 }
+
+#[test]
+fn hnsw_insert_fast_reuses_search_candidates_and_matches_oracle_across_dims() {
+    let interrupt = Interrupt::default();
+    for (dim, base_n, add_n, metric) in [
+        (4usize, 180usize, 20usize, VectorMetric::L2),
+        (128, 120, 10, VectorMetric::Cosine),
+        (768, 40, 4, VectorMetric::InnerProduct),
+        (1536, 30, 3, VectorMetric::L2),
+    ] {
+        let (mut fast_fix, mut rng) = Fixture::with_vectors(metric, base_n, dim);
+        let mut oracle_store = fast_fix.store.clone();
+        fast_fix.store.reads.set(0);
+        oracle_store.reads.set(0);
+        for i in 0..add_n {
+            let v = rng.vector(dim);
+            let k = key(base_n + i);
+            let mut b_fast = WriteBatch::new("main");
+            hnsw_insert(
+                &fast_fix.store,
+                &mut b_fast,
+                INDEX,
+                metric,
+                &k,
+                &v,
+                &interrupt,
+            )
+            .unwrap();
+            fast_fix.store.apply(b_fast);
+
+            let mut b_oracle = WriteBatch::new("main");
+            FORCE_GRAPH_HNSW_INSERT.set(true);
+            let res = hnsw_insert(
+                &oracle_store,
+                &mut b_oracle,
+                INDEX,
+                metric,
+                &k,
+                &v,
+                &interrupt,
+            );
+            FORCE_GRAPH_HNSW_INSERT.set(false);
+            res.unwrap();
+            oracle_store.apply(b_oracle);
+
+            assert_eq!(
+                fast_fix.store.entries, oracle_store.entries,
+                "PREFIX_VEC mismatch dim={dim} metric={metric:?} step={i}"
+            );
+        }
+        // Also verify HnswSearch zero-copy parity against Graph oracle.
+        for q_i in 0..5 {
+            let q = rng.vector(dim);
+            let got = hnsw_search(
+                &fast_fix.store,
+                INDEX.0,
+                INDEX.1,
+                &q,
+                10,
+                metric,
+                &interrupt,
+            )
+            .unwrap();
+            FORCE_GRAPH_HNSW_SEARCH.set(true);
+            let want = hnsw_search(
+                &fast_fix.store,
+                INDEX.0,
+                INDEX.1,
+                &q,
+                10,
+                metric,
+                &interrupt,
+            );
+            FORCE_GRAPH_HNSW_SEARCH.set(false);
+            assert_nearest_eq(&got, &want.unwrap(), &format!("dim={dim} q={q_i}"));
+        }
+    }
+}
+
+#[test]
+fn hnsw_search_and_insert_handle_inline_and_heap_keys_identically() {
+    let interrupt = Interrupt::default();
+    let mut store_fast = Memory::default();
+    let mut store_oracle = Memory::default();
+    let mut rng = Random(0x5eed_cafe_1234_5678);
+    let dim = 16;
+
+    // Mix short keys (<= 22 B, InlineKey::Inline) and long keys (> 22 B, InlineKey::Heap).
+    for i in 0..160usize {
+        let k = if i % 2 == 0 {
+            key(i)
+        } else {
+            format!("long-primary-key-exceeding-22-bytes-{i:06}").into_bytes()
+        };
+        let v = rng.vector(dim);
+        let mut bf = WriteBatch::new("main");
+        hnsw_insert(
+            &store_fast,
+            &mut bf,
+            INDEX,
+            VectorMetric::L2,
+            &k,
+            &v,
+            &interrupt,
+        )
+        .unwrap();
+        store_fast.apply(bf);
+
+        let mut bo = WriteBatch::new("main");
+        FORCE_GRAPH_HNSW_INSERT.set(true);
+        let res = hnsw_insert(
+            &store_oracle,
+            &mut bo,
+            INDEX,
+            VectorMetric::L2,
+            &k,
+            &v,
+            &interrupt,
+        );
+        FORCE_GRAPH_HNSW_INSERT.set(false);
+        res.unwrap();
+        store_oracle.apply(bo);
+    }
+    assert_eq!(store_fast.entries, store_oracle.entries);
+
+    for q_i in 0..10 {
+        let q = rng.vector(dim);
+        let got = hnsw_search(
+            &store_fast,
+            INDEX.0,
+            INDEX.1,
+            &q,
+            10,
+            VectorMetric::L2,
+            &interrupt,
+        )
+        .unwrap();
+        FORCE_GRAPH_HNSW_SEARCH.set(true);
+        let want = hnsw_search(
+            &store_fast,
+            INDEX.0,
+            INDEX.1,
+            &q,
+            10,
+            VectorMetric::L2,
+            &interrupt,
+        );
+        FORCE_GRAPH_HNSW_SEARCH.set(false);
+        assert_nearest_eq(&got, &want.unwrap(), &format!("mixed-keys q={q_i}"));
+    }
+}

@@ -471,18 +471,53 @@ impl Page {
     }
 
     /// Fast inline lexicographical key comparison avoiding `libc::memcmp` dylib calls for common
-    /// 14-byte single-column integer row keys (`[prefix:1][table_id:4][tag:1][pk:8]`).
+    /// equal-length keys (14-byte int row keys, 24-byte HNSW/index keys, UUID keys up to 32 bytes).
     #[inline(always)]
     fn cmp_key_fast(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-        if a.len() == 14 && b.len() == 14 {
-            let a_hi = u64::from_be_bytes(a[0..8].try_into().unwrap());
-            let b_hi = u64::from_be_bytes(b[0..8].try_into().unwrap());
-            if a_hi != b_hi {
-                return a_hi.cmp(&b_hi);
+        let len = a.len();
+        if len == b.len() {
+            if len == 14 {
+                let a_hi = u64::from_be_bytes(a[0..8].try_into().unwrap());
+                let b_hi = u64::from_be_bytes(b[0..8].try_into().unwrap());
+                if a_hi != b_hi {
+                    return a_hi.cmp(&b_hi);
+                }
+                let a_lo = u64::from_be_bytes(a[6..14].try_into().unwrap());
+                let b_lo = u64::from_be_bytes(b[6..14].try_into().unwrap());
+                return a_lo.cmp(&b_lo);
             }
-            let a_lo = u64::from_be_bytes(a[6..14].try_into().unwrap());
-            let b_lo = u64::from_be_bytes(b[6..14].try_into().unwrap());
-            return a_lo.cmp(&b_lo);
+            if len == 24 {
+                let a0 = u64::from_be_bytes(a[0..8].try_into().unwrap());
+                let b0 = u64::from_be_bytes(b[0..8].try_into().unwrap());
+                if a0 != b0 {
+                    return a0.cmp(&b0);
+                }
+                let a1 = u64::from_be_bytes(a[8..16].try_into().unwrap());
+                let b1 = u64::from_be_bytes(b[8..16].try_into().unwrap());
+                if a1 != b1 {
+                    return a1.cmp(&b1);
+                }
+                let a2 = u64::from_be_bytes(a[16..24].try_into().unwrap());
+                let b2 = u64::from_be_bytes(b[16..24].try_into().unwrap());
+                return a2.cmp(&b2);
+            }
+            if (8..=32).contains(&len) {
+                let mut i = 0;
+                while i + 8 <= len {
+                    let aw = u64::from_be_bytes(a[i..i + 8].try_into().unwrap());
+                    let bw = u64::from_be_bytes(b[i..i + 8].try_into().unwrap());
+                    if aw != bw {
+                        return aw.cmp(&bw);
+                    }
+                    i += 8;
+                }
+                if i < len {
+                    let aw = u64::from_be_bytes(a[len - 8..len].try_into().unwrap());
+                    let bw = u64::from_be_bytes(b[len - 8..len].try_into().unwrap());
+                    return aw.cmp(&bw);
+                }
+                return std::cmp::Ordering::Equal;
+            }
         }
         a.cmp(b)
     }
@@ -848,5 +883,42 @@ impl Page {
         self.set_payload_len(bytes.len());
         self.set_extra(next_page);
         self.data[HEADER_SIZE..HEADER_SIZE + bytes.len()].copy_from_slice(bytes);
+    }
+}
+
+#[cfg(test)]
+mod cmp_tests {
+    use super::Page;
+
+    #[test]
+    fn cmp_key_fast_matches_slice_cmp_for_all_lengths() {
+        for len in 0..=40 {
+            let mut a = vec![0x42u8; len];
+            let mut b = vec![0x42u8; len];
+            assert_eq!(Page::cmp_key_fast(&a, &b), a.cmp(&b), "eq len={len}");
+            for pos in 0..len {
+                a[pos] = 0x41;
+                b[pos] = 0x43;
+                assert_eq!(
+                    Page::cmp_key_fast(&a, &b),
+                    a.cmp(&b),
+                    "lt len={len} pos={pos}"
+                );
+                assert_eq!(
+                    Page::cmp_key_fast(&b, &a),
+                    b.cmp(&a),
+                    "gt len={len} pos={pos}"
+                );
+                a[pos] = 0x42;
+                b[pos] = 0x42;
+            }
+            if len > 0 {
+                assert_eq!(
+                    Page::cmp_key_fast(&a[..len - 1], &b),
+                    a[..len - 1].cmp(&b),
+                    "diff len={len}"
+                );
+            }
+        }
     }
 }

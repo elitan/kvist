@@ -85,7 +85,7 @@ fn check_height(pid: PageId, height: usize) -> Result<()> {
     check_below(pid, height, MAX_HEIGHT)
 }
 
-fn check_depth(pid: PageId, depth: usize) -> Result<()> {
+pub(crate) fn check_depth(pid: PageId, depth: usize) -> Result<()> {
     check_below(pid, depth, MAX_DEPTH)
 }
 
@@ -1006,7 +1006,7 @@ pub fn btree_get_ascending<R>(
 fn get_and_pass<R>(
     io: &dyn StorageIo,
     cache: &PageCache,
-    mut root: PageId,
+    root: PageId,
     key: &[u8],
     f: impl FnOnce(&[u8]) -> R,
     mut pass: impl FnMut(&Page, usize),
@@ -1022,9 +1022,11 @@ fn get_and_pass<R>(
         Corrupt(PageKind),
     }
     let mut f_opt = Some(f);
-    for height in 0.. {
+    let (mut root, start_height, epoch) = cache.descend_tls_internal(root, key, &mut pass)?;
+    let mut skip_tls = true;
+    for height in start_height.. {
         check_depth(root, height)?;
-        let step = cache.with_page(io, root, |page| match page.kind() {
+        let visit = |page: &Page| match page.kind() {
             PageKind::Leaf => match page.leaf_search(key) {
                 Ok(idx) => {
                     let (_, vref) = page.leaf_entry(idx);
@@ -1050,7 +1052,13 @@ fn get_and_pass<R>(
                 Step::Next(child)
             }
             other => Step::Corrupt(other),
-        })?;
+        };
+        let step = if skip_tls {
+            skip_tls = false;
+            cache.with_page_after_tls_miss(io, root, epoch, visit)?
+        } else {
+            cache.with_page(io, root, visit)?
+        };
         match step {
             Step::Next(child) => root = child,
             Step::FoundInline(r) => return Ok(Some(r)),
@@ -1058,7 +1066,7 @@ fn get_and_pass<R>(
                 let len = total_len as usize;
                 let func = f_opt.take().unwrap();
                 if len <= Page::OVERFLOW_CAPACITY && first_page != 0 {
-                    let res = cache.with_page(io, first_page, |ov| {
+                    let res = cache.with_non_internal_page(io, first_page, |ov| {
                         if ov.kind() != PageKind::Overflow
                             || ov.payload_len() != len
                             || ov.extra() != 0

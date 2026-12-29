@@ -15,7 +15,7 @@ use crate::page::{Hash128, PAGE_SIZE, Page, PageId, PageKind};
 use crate::read_ahead::count_page_read;
 
 const NUM_SHARDS: usize = 64;
-const TLS_SLOTS: usize = 64;
+const TLS_SLOTS: usize = 256;
 
 /// The smallest cache that works well: a few pages for each shard.
 const MIN_PAGES: usize = 8 * NUM_SHARDS;
@@ -139,7 +139,7 @@ impl TlsInternalCache {
 
     #[inline]
     fn slot_idx(page_id: PageId) -> usize {
-        ((page_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize) & (TLS_SLOTS - 1)
+        ((page_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize) & (TLS_SLOTS - 1)
     }
 }
 
@@ -682,6 +682,119 @@ impl PageCache {
             .map(|c| c.0.load(Ordering::Relaxed))
             .sum();
         (hits, self.misses.load(Ordering::Relaxed), total)
+    }
+
+    /// Walks consecutive cached internal pages starting at `root` under a single `TLS_INTERNAL`
+    /// borrow and `gc_epoch` load, returning the first page not in `TLS_INTERNAL` and the depth
+    /// reached.
+    #[inline]
+    pub(crate) fn descend_tls_internal(
+        &self,
+        mut root: PageId,
+        key: &[u8],
+        pass: &mut impl FnMut(&Page, usize),
+    ) -> Result<(PageId, usize, u64)> {
+        let epoch = self.gc_epoch.load(Ordering::Acquire);
+        let mut height = 0usize;
+        TLS_INTERNAL.with(|cell| -> Result<()> {
+            let Ok(tls) = cell.try_borrow() else {
+                return Ok(());
+            };
+            if tls.store_id != self.store_id || tls.gc_epoch != epoch {
+                return Ok(());
+            }
+            loop {
+                let slot = &tls.slots[TlsInternalCache::slot_idx(root)];
+                let Some(page) = slot.page.as_ref().filter(|_| slot.page_id == root) else {
+                    break;
+                };
+                crate::btree::check_depth(root, height)?;
+                let (idx, child) = page.internal_find_child(key);
+                pass(page, idx);
+                root = child;
+                height += 1;
+            }
+            Ok(())
+        })?;
+        Ok((root, height, epoch))
+    }
+
+    /// Visits a page known not to be in `TLS_INTERNAL`, skipping the redundant TLS probe while
+    /// still populating `TLS_INTERNAL` if the page turns out to be an internal page.
+    #[inline]
+    pub(crate) fn with_page_after_tls_miss<R>(
+        &self,
+        io: &dyn StorageIo,
+        page_id: PageId,
+        epoch: u64,
+        f: impl FnOnce(&Page) -> R,
+    ) -> Result<R> {
+        let mut visit = Some(f);
+        let mut internal = None;
+        let res = {
+            let shard = self.shard(page_id).read();
+            shard.pages.get(&page_id).and_then(|entry| {
+                entry.record_hit();
+                if entry.page.kind() == PageKind::Internal {
+                    internal = Some(Arc::clone(&entry.page));
+                }
+                Some(visit.take()?(&entry.page))
+            })
+        };
+        let res = match (res, visit) {
+            (Some(res), _) => res,
+            (None, visit) => {
+                let page = self.get(io, page_id)?;
+                let visit = visit.expect("the page was not visited yet");
+                let res = visit(&page);
+                if page.kind() == PageKind::Internal {
+                    internal = Some(page);
+                }
+                res
+            }
+        };
+        if let Some(page) = internal
+            && self.gc_epoch.load(Ordering::Acquire) == epoch
+        {
+            let tls_idx = TlsInternalCache::slot_idx(page_id);
+            TLS_INTERNAL.with(|cell| {
+                if let Ok(mut tls) = cell.try_borrow_mut() {
+                    tls.ensure_valid(self.store_id, epoch);
+                    tls.slots[tls_idx] = TlsSlot {
+                        page_id,
+                        page: Some(page),
+                    };
+                }
+            });
+        }
+        Ok(res)
+    }
+
+    /// Visits a known non-internal page (e.g. an overflow page) directly via its cache shard,
+    /// avoiding `TLS_INTERNAL` probes and `gc_epoch` loads.
+    #[inline]
+    pub(crate) fn with_non_internal_page<R>(
+        &self,
+        io: &dyn StorageIo,
+        page_id: PageId,
+        f: impl FnOnce(&Page) -> R,
+    ) -> Result<R> {
+        let mut visit = Some(f);
+        let res = {
+            let shard = self.shard(page_id).read();
+            shard.pages.get(&page_id).and_then(|entry| {
+                entry.record_hit();
+                Some(visit.take()?(&entry.page))
+            })
+        };
+        match (res, visit) {
+            (Some(res), _) => Ok(res),
+            (None, visit) => {
+                let page = self.get(io, page_id)?;
+                let visit = visit.expect("the page was not visited yet");
+                Ok(visit(&page))
+            }
+        }
     }
 
     /// Zero-refcount-bounce page visit: hits thread-local immutable cache for hot internal pages
