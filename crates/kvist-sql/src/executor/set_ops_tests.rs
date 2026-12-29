@@ -221,23 +221,34 @@ fn except_and_intersect_types_untyped_params_enums_and_floats() {
     }
 
     // Untyped parameter `$1` in projection must fall back cleanly and coerce to right's type.
-    let stmts = parse_sql("SELECT $1 EXCEPT SELECT i4 FROM b").unwrap();
+    let stmt_p = crate::parser::parse_one("SELECT $1 EXCEPT SELECT i4 FROM b").unwrap();
     SET_OP_HITS.set((0, 0, 0));
     let fast_p = fmt_sorted(&[s
-        .execute_checked(&stmts[0], &[Value::Text("75".into())], Vec::new(), |_| {
-            Ok(())
-        })
+        .execute_checked(&stmt_p, &[Value::Text("75".into())], vec![None], |_| Ok(()))
         .unwrap()]);
     assert_eq!(SET_OP_HITS.get().0 + SET_OP_HITS.get().1, 0);
     DISABLE_SET_OP_FAST.set(true);
     let slow_p = fmt_sorted(&[s
-        .execute_checked(&stmts[0], &[Value::Text("75".into())], Vec::new(), |_| {
-            Ok(())
-        })
+        .execute_checked(&stmt_p, &[Value::Text("75".into())], vec![None], |_| Ok(()))
         .unwrap()]);
     DISABLE_SET_OP_FAST.set(false);
     assert_eq!(fast_p, slow_p);
     assert_eq!(fast_p, vec![vec!["75"]]);
+
+    // Untyped parameter `$1` in WHERE clause of a streaming candidate.
+    let stmt_w =
+        crate::parser::parse_one("SELECT i4 FROM a WHERE i4 > $1 EXCEPT SELECT i4 FROM b").unwrap();
+    SET_OP_HITS.set((0, 0, 0));
+    let fast_w = fmt_sorted(&[s
+        .execute_checked(&stmt_w, &[Value::Text("40".into())], vec![None], |_| Ok(()))
+        .unwrap()]);
+    assert_eq!(SET_OP_HITS.get().0 + SET_OP_HITS.get().1, 0);
+    DISABLE_SET_OP_FAST.set(true);
+    let slow_w = fmt_sorted(&[s
+        .execute_checked(&stmt_w, &[Value::Text("40".into())], vec![None], |_| Ok(()))
+        .unwrap()]);
+    DISABLE_SET_OP_FAST.set(false);
+    assert_eq!(fast_w, slow_w);
 }
 
 #[test]

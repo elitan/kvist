@@ -9552,7 +9552,7 @@ impl Session {
     }
 
     #[allow(clippy::type_complexity)]
-    pub(super) fn unify_operands(
+    fn unify_operands(
         &self,
         what: &str,
         (left, mut lcols, mut lrows): (&SetExpr, Vec<ColumnInfo>, Vec<Vec<Value>>),

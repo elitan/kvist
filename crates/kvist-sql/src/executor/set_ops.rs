@@ -819,8 +819,10 @@ impl Session {
 
         let is_serializable =
             (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
+        let has_untyped_param = self.param_types.borrow().iter().any(Option::is_none);
         let can_stream_env = !self.is_tracking_reads()
             && !is_serializable
+            && !has_untyped_param
             && self.outer().is_empty()
             && !self.needs_ctid.get()
             && !self.read_all_columns.get();
