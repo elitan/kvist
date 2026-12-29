@@ -894,10 +894,7 @@ mod tests {
         for (sql, want) in [
             ("UPDATE t SET n = n WHERE name ILIKE '%99'", (20, true)),
             ("DELETE FROM t WHERE name ILIKE '%77'", (20, true)),
-            (
-                "SELECT count(*) FILTER (WHERE id > 0) FROM t WHERE name ~* '99$'",
-                (20, true),
-            ),
+            ("SELECT json_agg(id) FROM t WHERE name ~* '99$'", (20, true)),
             (
                 "SELECT id FROM t WHERE name ILIKE '%9' ORDER BY name LIMIT 5",
                 (200, true),

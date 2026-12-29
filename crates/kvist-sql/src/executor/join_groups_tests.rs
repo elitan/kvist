@@ -354,7 +354,7 @@ fn only_some_queries_are_grouped_here() {
             format!("SELECT count(DISTINCT big.n) FROM big JOIN mid {on}"),
         ),
         (
-            false,
+            true,
             format!("SELECT count(*) FILTER (WHERE big.n > 3) FROM big JOIN mid {on}"),
         ),
         (
