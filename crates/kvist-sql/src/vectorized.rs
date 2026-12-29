@@ -405,6 +405,11 @@ impl JoinKeys {
         (self.exact && !self.same_key && !self.zoned).then_some(self.as_float)
     }
 
+    #[inline]
+    pub(crate) fn as_float(&self) -> bool {
+        self.as_float
+    }
+
     /// Is `left = right`, for two values with the same key?
     pub fn equal(&self, left: &Value, right: &Value) -> bool {
         self.exact || left.cmp_sql(right) == Some(std::cmp::Ordering::Equal)

@@ -694,7 +694,11 @@ fn is_plain_key(expr: &Expr) -> bool {
 
 /// Does the order of row keys satisfy `ORDER BY`? If so, whether that is from the last one. Only
 /// certain if the first column has no odd keys.
-fn key_order(table: &TableSchema, alias: Option<&str>, order_by: &[OrderByExpr]) -> Option<bool> {
+pub(super) fn key_order(
+    table: &TableSchema,
+    alias: Option<&str>,
+    order_by: &[OrderByExpr],
+) -> Option<bool> {
     let Some(first) = order_by.first() else {
         return Some(false);
     };

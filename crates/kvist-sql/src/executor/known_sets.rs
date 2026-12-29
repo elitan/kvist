@@ -145,6 +145,32 @@ impl<'a> Check<'a> {
                 let are_plain = wanted.iter().all(|e| is_row_expr(e, names, depth));
                 are_plain.then(|| Self::Set(SetCheck::new(subquery, Some(wanted), *negated)))
             }
+            Expr::AnyAll {
+                expr,
+                op: BinaryOp::Eq,
+                all: false,
+                right,
+            } => match &**right {
+                Expr::Subquery(subquery) => {
+                    let wanted = row_items(expr);
+                    let are_plain = wanted.iter().all(|e| is_row_expr(e, names, depth));
+                    are_plain.then(|| Self::Set(SetCheck::new(subquery, Some(wanted), false)))
+                }
+                _ => None,
+            },
+            Expr::AnyAll {
+                expr,
+                op: BinaryOp::Neq,
+                all: true,
+                right,
+            } => match &**right {
+                Expr::Subquery(subquery) => {
+                    let wanted = row_items(expr);
+                    let are_plain = wanted.iter().all(|e| is_row_expr(e, names, depth));
+                    are_plain.then(|| Self::Set(SetCheck::new(subquery, Some(wanted), true)))
+                }
+                _ => None,
+            },
             Expr::Exists { subquery, negated } => {
                 Some(Self::Set(SetCheck::new(subquery, None, *negated)))
             }
@@ -152,7 +178,7 @@ impl<'a> Check<'a> {
         }
     }
 
-    fn has_exists(&self) -> bool {
+    pub(super) fn has_exists(&self) -> bool {
         match self {
             Self::Row(_) => false,
             Self::And(a, b) | Self::Or(a, b) => a.has_exists() || b.has_exists(),
@@ -240,6 +266,7 @@ impl<'a> SetCheck<'a> {
 impl KnownSet {
     /// Is the row in the set? `None` is SQL's NULL. Fails if only comparing its values with each one
     /// can tell.
+    #[inline]
     fn find(
         &self,
         row: &[Value],
@@ -250,6 +277,30 @@ impl KnownSet {
             if !holds(compiled.as_ref(), e, row, env)? {
                 return Ok(Some(false));
             }
+        }
+        // Single-column fast path: avoid allocating a `Vec<Cow<Value>>` on every row.
+        if let [only] = &self.keys[..] {
+            let v = value_of(only, row, env)?;
+            let Some(found) = &self.found else {
+                return Ok(Some(false));
+            };
+            if v.is_null() {
+                return Ok(match found {
+                    Found::Exists(_) => Some(false),
+                    Found::List(_) => None,
+                    Found::Rows(_) => None,
+                });
+            }
+            let (kinds_found, as_float) = self.columns[0];
+            let keys = JoinKeys::for_kinds(kinds(&v), kinds_found);
+            if keys.are_enough() != Some(as_float) {
+                return Err(SqlError::internal("a value of another kind"));
+            }
+            return match found {
+                Found::List(list) => Ok(list.find(&v)),
+                Found::Exists(set) => Ok(Some(set.contains_value(&v))),
+                Found::Rows(list) => list.find(&[v.into_owned()], interrupt),
+            };
         }
         let wanted = (self.keys.iter())
             .map(|key| value_of(key, row, env))
@@ -276,6 +327,67 @@ impl KnownSet {
             Found::Rows(list) => {
                 let wanted: Vec<Value> = wanted.into_iter().map(Cow::into_owned).collect();
                 list.find(&wanted, interrupt)
+            }
+        }
+    }
+}
+
+/// Owned, resolved form of [`Check`] for streaming aggregation where every set is already known.
+pub(super) enum ResolvedCheck {
+    Row(super::stream::Check),
+    And(Box<ResolvedCheck>, Box<ResolvedCheck>),
+    Or(Box<ResolvedCheck>, Box<ResolvedCheck>),
+    Set { negated: bool, known: KnownSet },
+}
+
+impl ResolvedCheck {
+    pub(super) fn from_check(check: Check<'_>) -> Option<Self> {
+        match check {
+            Check::Row((compiled, e)) => Some(Self::Row((compiled, e.clone()))),
+            Check::And(a, b) => Some(Self::And(
+                Box::new(Self::from_check(*a)?),
+                Box::new(Self::from_check(*b)?),
+            )),
+            Check::Or(a, b) => Some(Self::Or(
+                Box::new(Self::from_check(*a)?),
+                Box::new(Self::from_check(*b)?),
+            )),
+            Check::Set(set) => Some(Self::Set {
+                negated: set.negated,
+                known: set.known.into_inner()?,
+            }),
+        }
+    }
+
+    pub(super) fn mark_columns(&self, names: &[(Option<String>, String)], used: &mut [bool]) {
+        match self {
+            Self::Row((_, e)) => mark_columns(e, names, used),
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.mark_columns(names, used);
+                b.mark_columns(names, used);
+            }
+            Self::Set { known, .. } => {
+                for (_, e) in known.conditions.iter().chain(&known.keys) {
+                    mark_columns(e, names, used);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn holds(
+        &self,
+        row: &[Value],
+        env: &RowEnv<'_>,
+        interrupt: &Interrupt,
+    ) -> SqlResult<bool> {
+        match self {
+            Self::Row((compiled, e)) => holds(compiled.as_ref(), e, row, env),
+            Self::And(a, b) => Ok(a.holds(row, env, interrupt)? && b.holds(row, env, interrupt)?),
+            Self::Or(a, b) => Ok(a.holds(row, env, interrupt)? || b.holds(row, env, interrupt)?),
+            Self::Set { negated, known } => {
+                let found = known.find(row, env, interrupt)?;
+                Ok(found == Some(!*negated))
             }
         }
     }

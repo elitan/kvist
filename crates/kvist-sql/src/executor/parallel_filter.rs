@@ -211,6 +211,16 @@ pub(super) struct Matching {
     pub is_selected: bool,
 }
 
+/// Outcome of [`Session::scan_matching_limit`].
+pub(super) enum LimitedMatch {
+    /// Found up to `limit` matching rows (or reached the end of the table).
+    Done(KeyedRows),
+    /// Too sparse after probing the start of the table; parallel `scan_matching` should scan all.
+    FallbackParallel,
+    /// Not eligible (incomplete check, small table, or row evaluation error).
+    None,
+}
+
 /// The first conditions of a `WHERE`, up to one that a thread without a session can't check.
 struct RowCheck<'a> {
     conditions: Vec<Check<'a>>,
@@ -409,6 +419,158 @@ impl Session {
             is_checked: check.is_complete,
             is_selected: select.is_some(),
         }))
+    }
+
+    /// Sequentially scan `table` in key order, stopping as soon as `limit` rows pass `where_clause`
+    /// (with resolved `IN (SELECT ...)` sets). If the first `SPARSE_PROBE_ROWS` rows produce zero
+    /// matches, returns [`LimitedMatch::FallbackParallel`] so a multi-core scan can finish quickly.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn scan_matching_limit(
+        &self,
+        (table, names, types): Source<'_>,
+        where_clause: &Expr,
+        columns: Option<&Columns<'_>>,
+        view: &dyn KvView,
+        snapshot: Option<&Arc<ReadSnapshot>>,
+        limit: usize,
+        backwards: bool,
+        params: &[Value],
+        ctes: &CteMap,
+        barrier_prefix: usize,
+    ) -> SqlResult<LimitedMatch> {
+        const SPARSE_PROBE_ROWS: usize = 8_192;
+        if self.is_tracking_reads() || limit == 0 {
+            return Ok(LimitedMatch::None);
+        }
+        let where_clause = self.fold_stable_session(where_clause, params);
+        let Some(check) = self.row_check(
+            (table, names, types),
+            Some(&where_clause),
+            params,
+            ctes,
+            true,
+            barrier_prefix,
+        )?
+        else {
+            return Ok(LimitedMatch::None);
+        };
+        if !check.is_complete {
+            return Ok(LimitedMatch::None);
+        }
+        let decoder = RowDecoder::new(table);
+        let start = row_prefix(table.id);
+        let end = next_prefix(&start);
+        let full_row_fixed = std::mem::size_of::<Vec<Value>>()
+            + table.columns.len() * std::mem::size_of::<Value>()
+            + 16;
+        let mut scratch = row_not_loaded(table.id, table.columns.len());
+        let mut rows: KeyedRows = Vec::with_capacity(limit.min(1024));
+        let mut mem = crate::memory::MemoryReservation::new();
+        let mut seen = 0usize;
+        let mut sparse = false;
+
+        let mut step = |key: Vec<u8>, raw: &[u8]| -> SqlResult<bool> {
+            self.interrupt.tick()?;
+            seen += 1;
+            decoder.decode_into_mask(raw, &check.columns, check.end, &mut scratch)?;
+            if check.holds(&scratch)? {
+                let row = match columns {
+                    Some(cols) => decoder.decode_columns(raw, cols)?,
+                    None => decoder.decode(raw)?,
+                };
+                mem.try_grow(raw.len() + key.len() + full_row_fixed)?;
+                rows.push((key, row));
+                if rows.len() >= limit {
+                    return Ok(false);
+                }
+            } else if seen >= SPARSE_PROBE_ROWS && rows.is_empty() {
+                sparse = true;
+                return Ok(false);
+            }
+            Ok(true)
+        };
+
+        let res: SqlResult<()> = if let Some(snap) = snapshot {
+            let prefix = self.db_prefix.len();
+            let scoped_start = [&self.db_prefix[..], &start].concat();
+            let scoped_end = end.as_ref().map(|e| [&self.db_prefix[..], e].concat());
+            let shorten = |row: &mut ValueReader<'_>| match columns {
+                Some(cols) => cols.shorten(row),
+                None => Ok(None),
+            };
+            snap.for_each_in_range(
+                (Some(&scoped_start[..]), scoped_end.as_deref()),
+                backwards,
+                Some(&shorten),
+                |key, raw| step(key[prefix..].to_vec(), raw),
+            )
+            .map_err(super::stream::scan_error)
+        } else {
+            let mut cur_start = start;
+            let mut cur_end = end;
+            let batch = limit.saturating_mul(4).clamp(64, 1024);
+            let mut err = Ok(());
+            loop {
+                let chunk = match backwards {
+                    false => view.kv_range_limit(Some(&cur_start), cur_end.as_deref(), Some(batch)),
+                    true => view.kv_range_rev_limit(Some(&cur_start), cur_end.as_deref(), batch),
+                };
+                let chunk = match chunk {
+                    Ok(c) => c,
+                    Err(e) => {
+                        err = Err(e.into());
+                        break;
+                    }
+                };
+                let full_chunk = chunk.len() == batch;
+                let mut last_key = None;
+                let mut keep_going = true;
+                for (key, raw) in chunk {
+                    last_key = Some(key.clone());
+                    match step(key, &raw) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            keep_going = false;
+                            break;
+                        }
+                        Err(e) => {
+                            err = Err(e);
+                            keep_going = false;
+                            break;
+                        }
+                    }
+                }
+                if !keep_going || !full_chunk {
+                    break;
+                }
+                let Some(last) = last_key else {
+                    break;
+                };
+                if backwards {
+                    cur_end = Some(last);
+                } else {
+                    cur_start = last;
+                    cur_start.push(0);
+                }
+            }
+            err
+        };
+
+        if let Err(e) = res {
+            if matches!(
+                e,
+                SqlError::ColumnNotRead { .. } | SqlError::Store(_) | SqlError::OutOfMemory(_)
+            ) {
+                return Err(e);
+            }
+            return self.if_retry_may_help(e).map(|()| LimitedMatch::None);
+        }
+        if sparse {
+            Ok(LimitedMatch::FallbackParallel)
+        } else {
+            Ok(LimitedMatch::Done(rows))
+        }
     }
 
     /// `None` if the first condition already needs more than a thread has.

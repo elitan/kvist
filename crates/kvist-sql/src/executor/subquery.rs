@@ -2,12 +2,14 @@
 
 use super::describe::Needs;
 use super::exists::Exists;
+use super::hashed_rows::{FastSet, PER_ALLOCATION, new_fast_set, set_bytes};
 use super::in_lookup::InAsExists;
 use super::known_sets::{Found, FoundKinds};
 use super::outer_joins::Joins;
 use super::*;
 use crate::eval::{any_all_items, eval_any_all, eval_binary, volatile_calls};
-use crate::vectorized::{ARRAY, kinds};
+use crate::numeric::PgNumeric;
+use crate::vectorized::{ARRAY, INT, TEXT, UUID, kinds};
 
 /// A subquery of the running statement.
 pub(super) struct Subquery {
@@ -170,46 +172,274 @@ impl Drop for OuterReads<'_> {
     }
 }
 
+#[inline]
+fn norm_f64_bits(f: f64) -> u64 {
+    let norm = match f {
+        0.0 => 0.0,
+        f if f.is_nan() => f64::NAN,
+        f => f,
+    };
+    norm.to_bits()
+}
+
+/// Compact typed hash set for single-column `IN (SELECT ...)` and `EXISTS` probes.
+pub(super) enum TypedSet {
+    Empty,
+    Int32s(FastSet<i32>),
+    Int64s(FastSet<i64>),
+    Floats(FastSet<u64>),
+    Texts(FastSet<String>),
+    Uuids(FastSet<[u8; 16]>),
+    Any(JoinKeys, FastSet<HashableValue>),
+}
+
+impl TypedSet {
+    /// Build a typed set from column 0 of `rows`, skipping NULLs. Returns `(set, has_null, mem)`.
+    pub(super) fn build(
+        rows: &[Vec<Value>],
+        keys: JoinKeys,
+        in_list_kinds: u32,
+        interrupt: &Interrupt,
+    ) -> SqlResult<(Self, bool, crate::memory::MemoryReservation)> {
+        let mut mem = crate::memory::MemoryReservation::new();
+        let tracking = crate::memory::is_tracking_active();
+        let mut has_null = false;
+        let init_cap = if tracking {
+            rows.len().min(256)
+        } else {
+            rows.len()
+        };
+        if !keys.as_float() && in_list_kinds == 0 {
+            has_null = rows.iter().any(|r| r[0].is_null());
+            return Ok((Self::Empty, has_null, mem));
+        }
+
+        macro_rules! track_cap {
+            ($set:expr, $last_cap:expr, $reserved:expr) => {
+                if tracking {
+                    let cap = $set.capacity();
+                    if cap != $last_cap {
+                        $last_cap = cap;
+                        let bytes = set_bytes(&$set);
+                        if bytes > $reserved {
+                            mem.try_grow(bytes - $reserved)?;
+                            $reserved = bytes;
+                        }
+                    }
+                }
+            };
+        }
+
+        if keys.as_float() {
+            let mut set: FastSet<u64> = new_fast_set(init_cap);
+            let (mut last_cap, mut reserved) = (0usize, 0usize);
+            track_cap!(set, last_cap, reserved);
+            let mut fallback = false;
+            for r in rows {
+                interrupt.tick()?;
+                match &r[0] {
+                    Value::Null => has_null = true,
+                    Value::Float64(f) => {
+                        set.insert(norm_f64_bits(*f));
+                        track_cap!(set, last_cap, reserved);
+                    }
+                    Value::Int64(i) => {
+                        set.insert(norm_f64_bits(*i as f64));
+                        track_cap!(set, last_cap, reserved);
+                    }
+                    Value::Numeric(n) => {
+                        set.insert(norm_f64_bits(n.to_f64()));
+                        track_cap!(set, last_cap, reserved);
+                    }
+                    _ => {
+                        fallback = true;
+                        break;
+                    }
+                }
+            }
+            if !fallback {
+                return Ok((Self::Floats(set), has_null, mem));
+            }
+            mem.clear();
+            has_null = false;
+        } else if in_list_kinds == INT {
+            let all_i32 = rows.iter().all(|r| match &r[0] {
+                Value::Int64(n) => i32::try_from(*n).is_ok(),
+                _ => true,
+            });
+            if all_i32 {
+                let mut set: FastSet<i32> = new_fast_set(init_cap);
+                let (mut last_cap, mut reserved) = (0usize, 0usize);
+                track_cap!(set, last_cap, reserved);
+                for r in rows {
+                    interrupt.tick()?;
+                    match &r[0] {
+                        Value::Null => has_null = true,
+                        Value::Int64(n) => {
+                            set.insert(*n as i32);
+                            track_cap!(set, last_cap, reserved);
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok((Self::Int32s(set), has_null, mem));
+            }
+            let mut set: FastSet<i64> = new_fast_set(init_cap);
+            let (mut last_cap, mut reserved) = (0usize, 0usize);
+            track_cap!(set, last_cap, reserved);
+            for r in rows {
+                interrupt.tick()?;
+                match &r[0] {
+                    Value::Null => has_null = true,
+                    Value::Int64(n) => {
+                        set.insert(*n);
+                        track_cap!(set, last_cap, reserved);
+                    }
+                    _ => {}
+                }
+            }
+            return Ok((Self::Int64s(set), has_null, mem));
+        } else if in_list_kinds == TEXT {
+            let mut set: FastSet<String> = new_fast_set(init_cap);
+            let (mut last_cap, mut reserved) = (0usize, 0usize);
+            track_cap!(set, last_cap, reserved);
+            for r in rows {
+                interrupt.tick()?;
+                match &r[0] {
+                    Value::Null => has_null = true,
+                    Value::Text(s) => {
+                        if !set.contains(s.as_str()) {
+                            let owned = s.clone();
+                            let heap = if tracking {
+                                owned.capacity() + PER_ALLOCATION
+                            } else {
+                                0
+                            };
+                            set.insert(owned);
+                            track_cap!(set, last_cap, reserved);
+                            if tracking {
+                                mem.try_grow(heap)?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return Ok((Self::Texts(set), has_null, mem));
+        } else if in_list_kinds == UUID {
+            let mut set: FastSet<[u8; 16]> = new_fast_set(init_cap);
+            let (mut last_cap, mut reserved) = (0usize, 0usize);
+            track_cap!(set, last_cap, reserved);
+            for r in rows {
+                interrupt.tick()?;
+                match &r[0] {
+                    Value::Null => has_null = true,
+                    Value::Uuid(u) => {
+                        set.insert(*u.as_bytes());
+                        track_cap!(set, last_cap, reserved);
+                    }
+                    _ => {}
+                }
+            }
+            return Ok((Self::Uuids(set), has_null, mem));
+        }
+
+        let mut set: FastSet<HashableValue> = new_fast_set(init_cap);
+        let (mut last_cap, mut reserved) = (0usize, 0usize);
+        track_cap!(set, last_cap, reserved);
+        for r in rows {
+            interrupt.tick()?;
+            match &r[0] {
+                Value::Null => has_null = true,
+                v => {
+                    let k = keys.key(v);
+                    let heap = if tracking {
+                        crate::memory::estimate_hashable_bytes(&k)
+                            .saturating_sub(size_of::<HashableValue>())
+                    } else {
+                        0
+                    };
+                    if set.insert(k) {
+                        track_cap!(set, last_cap, reserved);
+                        if tracking {
+                            mem.try_grow(heap)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok((Self::Any(keys, set), has_null, mem))
+    }
+
+    /// Whether non-NULL value `v` is in this set.
+    #[inline]
+    pub(super) fn contains(&self, v: &Value) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Int32s(set) => match v {
+                Value::Int64(n) => i32::try_from(*n).is_ok_and(|k| set.contains(&k)),
+                Value::Numeric(num) => num
+                    .to_i64()
+                    .ok()
+                    .filter(|&i| PgNumeric::from_i64(i) == *num)
+                    .and_then(|i| i32::try_from(i).ok())
+                    .is_some_and(|k| set.contains(&k)),
+                _ => false,
+            },
+            Self::Int64s(set) => match v {
+                Value::Int64(n) => set.contains(n),
+                Value::Numeric(num) => num
+                    .to_i64()
+                    .ok()
+                    .filter(|&i| PgNumeric::from_i64(i) == *num)
+                    .is_some_and(|i| set.contains(&i)),
+                _ => false,
+            },
+            Self::Floats(set) => match v {
+                Value::Float64(f) => set.contains(&norm_f64_bits(*f)),
+                Value::Int64(i) => set.contains(&norm_f64_bits(*i as f64)),
+                Value::Numeric(n) => set.contains(&norm_f64_bits(n.to_f64())),
+                _ => false,
+            },
+            Self::Texts(set) => match v {
+                Value::Text(s) => set.contains(s.as_str()),
+                _ => false,
+            },
+            Self::Uuids(set) => match v {
+                Value::Uuid(u) => set.contains(u.as_bytes()),
+                _ => false,
+            },
+            Self::Any(keys, set) => set.contains(&keys.key(v)),
+        }
+    }
+}
+
 /// The hashed list of `x IN (SELECT ...)`.
 pub(super) struct InList {
-    keys: JoinKeys,
-    values: HashSet<HashableValue>,
+    values: TypedSet,
     has_null: bool,
     _mem: crate::memory::MemoryReservation,
 }
 
 impl InList {
-    fn new(qr: &QueryResult, keys: JoinKeys, interrupt: &Interrupt) -> SqlResult<Self> {
-        let mut new = Self {
-            keys,
-            values: HashSet::with_capacity(qr.rows.len()),
-            has_null: false,
-            _mem: crate::memory::MemoryReservation::new(),
-        };
-        let tracking = crate::memory::is_tracking_active();
-        for r in &qr.rows {
-            interrupt.tick()?;
-            match &r[0] {
-                Value::Null => new.has_null = true,
-                v => {
-                    let k = keys.key(v);
-                    let bytes = if tracking {
-                        crate::memory::estimate_hashable_bytes(&k) + 8
-                    } else {
-                        0
-                    };
-                    if new.values.insert(k) && tracking {
-                        new._mem.try_grow(bytes)?;
-                    }
-                }
-            }
-        }
-        Ok(new)
+    fn new(
+        qr: &QueryResult,
+        keys: JoinKeys,
+        in_list_kinds: u32,
+        interrupt: &Interrupt,
+    ) -> SqlResult<Self> {
+        let (values, has_null, _mem) = TypedSet::build(&qr.rows, keys, in_list_kinds, interrupt)?;
+        Ok(Self {
+            values,
+            has_null,
+            _mem,
+        })
     }
 
     /// Whether `v`, which is not NULL, is in the list.
+    #[inline]
     pub fn find(&self, v: &Value) -> Option<bool> {
-        let found = self.values.contains(&self.keys.key(v));
+        let found = self.values.contains(v);
         (found || !self.has_null).then_some(found)
     }
 }
@@ -226,20 +456,25 @@ struct RowLists {
 pub(super) struct RowList {
     keys: Vec<JoinKeys>,
     /// Those without NULL.
-    rows: HashSet<Vec<HashableValue>>,
-    with_null: HashSet<Vec<HashableValue>>,
+    rows: FastSet<Vec<HashableValue>>,
+    with_null: FastSet<Vec<HashableValue>>,
     _mem: crate::memory::MemoryReservation,
 }
 
 impl RowList {
     fn new(qr: &QueryResult, keys: Vec<JoinKeys>, interrupt: &Interrupt) -> SqlResult<Self> {
+        let tracking = crate::memory::is_tracking_active();
+        let init_cap = if tracking {
+            qr.rows.len().min(256)
+        } else {
+            qr.rows.len()
+        };
         let mut new = Self {
             keys,
-            rows: HashSet::with_capacity(qr.rows.len()),
-            with_null: HashSet::new(),
+            rows: new_fast_set(init_cap),
+            with_null: new_fast_set(0),
             _mem: crate::memory::MemoryReservation::new(),
         };
-        let tracking = crate::memory::is_tracking_active();
         for row in &qr.rows {
             interrupt.tick()?;
             let key = new.key(row);
@@ -870,7 +1105,7 @@ impl Session {
         };
         let list = &mut entry.lists[usize::from(as_float)];
         if list.is_none() {
-            *list = Some(Arc::new(InList::new(qr, keys, &self.interrupt)?));
+            *list = Some(Arc::new(InList::new(qr, keys, in_list, &self.interrupt)?));
         }
         Ok(list.clone())
     }

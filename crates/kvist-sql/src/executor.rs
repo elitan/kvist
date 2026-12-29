@@ -187,6 +187,8 @@ mod group_skip;
 mod group_topk;
 mod hashed_rows;
 mod in_lookup;
+#[cfg(test)]
+mod in_subquery_tests;
 mod index_count;
 mod index_entries;
 mod join_groups;
@@ -8871,7 +8873,11 @@ impl Session {
                 in_subquery_budget,
             };
             let split = rls::split_where_for_rls(sel.where_clause.as_ref(), &ctx)?;
-            if split.has_barrier_user {
+            if split.has_barrier_user
+                && (!run
+                    || self.is_as_of_pinned()
+                    || !sel.where_clause.as_ref().is_some_and(has_real_subquery))
+            {
                 return Ok(None);
             }
             Some(split)
@@ -8921,81 +8927,167 @@ impl Session {
         };
         let grouping = Grouping::new(&group_by, &col_bindings);
 
+        let has_barrier_user = rls_split.as_ref().is_some_and(|s| s.has_barrier_user);
         let effective_user_where = match &rls_split {
-            Some(split) => split.leakproof_user.as_ref(),
-            None => sel.where_clause.as_ref(),
+            Some(split) if !split.has_barrier_user => split.leakproof_user.as_ref(),
+            _ => sel.where_clause.as_ref(),
         };
-        let (where_clause, own_where_for_known, known, barrier_prefix) = if let Some(pred) =
-            rls_pred.as_ref()
-        {
-            // Keep policy conjuncts strictly on the left and count them AFTER index/session
-            // folding so `plan_ends` / `ordered::run` never reorder user predicates ahead of
-            // the policy.
-            let empty_ctes = CteMap::new();
-            let rls_res =
-                self.resolve_condition(pred, "POLICY", &col_bindings, &col_types, &empty_ctes)?;
-            let rls_idx = self.condition_for_indexes((&schema, &qual), &rls_res, params);
-            let rls_folded = self.fold_stable_session(&rls_idx, params).into_owned();
-            let prefix = rls::count_and_conjuncts(&rls_folded);
-            let user_folded = match effective_user_where {
-                Some(wc) => {
+        let (where_clause, plan_where, own_where_for_known, known, barrier_prefix) =
+            if let Some(pred) = rls_pred.as_ref() {
+                // Keep policy conjuncts strictly on the left and count them AFTER index/session
+                // folding so `plan_ends` / `ordered::run` never reorder user predicates ahead of
+                // the policy.
+                let empty_ctes = CteMap::new();
+                let rls_res =
+                    self.resolve_condition(pred, "POLICY", &col_bindings, &col_types, &empty_ctes)?;
+                let rls_idx = self.condition_for_indexes((&schema, &qual), &rls_res, params);
+                let rls_folded = self.fold_stable_session(&rls_idx, params).into_owned();
+                let prefix = rls::count_and_conjuncts(&rls_folded);
+                let fold_user = |wc: &Expr| -> SqlResult<Expr> {
                     let user_res =
                         self.resolve_condition(wc, "WHERE", &col_bindings, &col_types, ctes)?;
                     let user_idx = self.condition_for_indexes((&schema, &qual), &user_res, params);
-                    Some(self.fold_stable_session(&user_idx, params).into_owned())
-                }
-                None => None,
+                    Ok(self.fold_stable_session(&user_idx, params).into_owned())
+                };
+                let user_folded = effective_user_where.map(fold_user).transpose()?;
+                let leakproof_folded = if has_barrier_user {
+                    rls_split
+                        .as_ref()
+                        .and_then(|s| s.leakproof_user.as_ref())
+                        .map(fold_user)
+                        .transpose()?
+                } else {
+                    user_folded.clone()
+                };
+                let plan_wc =
+                    rls::combine_rls_and_where(Some(rls_folded.clone()), leakproof_folded.as_ref())
+                        .map(Cow::Owned);
+                (
+                    rls::combine_rls_and_where(Some(rls_folded), user_folded.as_ref())
+                        .map(Cow::Owned),
+                    plan_wc,
+                    None,
+                    None,
+                    prefix,
+                )
+            } else {
+                let resolved_where = match effective_user_where {
+                    Some(wc) => Some(self.resolve_condition(
+                        wc,
+                        "WHERE",
+                        &col_bindings,
+                        &col_types,
+                        ctes,
+                    )?),
+                    None => None,
+                };
+                let own_where = resolved_where.as_deref();
+                let known = match own_where {
+                    Some(wc) if has_real_subquery(wc) => {
+                        let target = Target {
+                            table: &schema,
+                            alias: alias.as_deref(),
+                            names: &col_bindings,
+                            types: &col_types,
+                        };
+                        self.with_known_values(&planning, target, wc, ctes, run)?
+                    }
+                    _ => None,
+                };
+                let for_indexes = |c: &Expr| -> Expr {
+                    let c = self.condition_for_indexes((&schema, &qual), c, params);
+                    match self.fold_stable_session(&c, params) {
+                        Cow::Borrowed(_) => c.into_owned(),
+                        Cow::Owned(folded) => folded,
+                    }
+                };
+                let folded = known.as_ref().or(own_where).map(for_indexes);
+                (
+                    folded.clone().map(Cow::Owned),
+                    folded.map(Cow::Owned),
+                    resolved_where.map(Cow::into_owned),
+                    known,
+                    0,
+                )
             };
-            (
-                rls::combine_rls_and_where(Some(rls_folded), user_folded.as_ref()).map(Cow::Owned),
-                None,
-                None,
-                prefix,
-            )
-        } else {
-            let resolved_where = match effective_user_where {
-                Some(wc) => {
-                    Some(self.resolve_condition(wc, "WHERE", &col_bindings, &col_types, ctes)?)
-                }
-                None => None,
-            };
-            let own_where = resolved_where.as_deref();
-            let known = match own_where {
-                Some(wc) if has_real_subquery(wc) => {
-                    let target = Target {
-                        table: &schema,
-                        alias: alias.as_deref(),
-                        names: &col_bindings,
-                        types: &col_types,
-                    };
-                    self.with_known_values(&planning, target, wc, ctes, run)?
-                }
-                _ => None,
-            };
-            let for_indexes = |c: &Expr| -> Expr {
-                let c = self.condition_for_indexes((&schema, &qual), c, params);
-                match self.fold_stable_session(&c, params) {
-                    Cow::Borrowed(_) => c.into_owned(),
-                    Cow::Owned(folded) => folded,
-                }
-            };
-            let folded = known.as_ref().or(own_where).map(for_indexes);
-            (
-                folded.map(Cow::Owned),
-                resolved_where.map(Cow::into_owned),
-                known,
-                0,
-            )
-        };
         let filter = where_clause.as_deref();
-        // The general path runs other subqueries.
-        if filter.is_some_and(has_real_subquery) {
+        let plan_filter = plan_where.as_deref();
+        let has_subquery = filter.is_some_and(has_real_subquery);
+        // Plain `EXPLAIN` must not run subqueries, and `as_of_commit` keeps HEAD RLS via `scan_table`.
+        if has_subquery && (!run || self.is_as_of_pinned()) {
             return Ok(None);
         }
         let alias = alias.as_deref();
-        let count_only =
-            index_count::is_count_only_agg(&schema, alias, filter, &agg_exprs, &group_by);
-        let mut source = self.plan_agg_source(&schema, alias, filter, count_only, params)?;
+        let count_only = !has_subquery
+            && !has_barrier_user
+            && index_count::is_count_only_agg(&schema, alias, plan_filter, &agg_exprs, &group_by);
+        let mut source = self.plan_agg_source(&schema, alias, plan_filter, count_only, params)?;
+        let mut mask = vec![false; schema.columns.len()];
+        let set_checks = if has_subquery {
+            // Only materialize subquery sets when the non-subquery predicates still leave a large
+            // table/PK-range scan. If another index or narrow PK range already found few rows
+            // (e.g. `id <= 25 AND x IN (SELECT ...)`), defer to `scan_table` + `in_lookup`.
+            let Some(AggSource::Scan(plan, (from, to))) = &source else {
+                return Ok(None);
+            };
+            let range_rows = rough_size(&view, from.as_deref(), to.as_deref(), FEW_PENDING_WRITES)?;
+            if range_rows < parallel_filter::MIN_ROWS {
+                return Ok(None);
+            }
+            let wc = filter.expect("has_subquery implies filter is Some");
+            let mut conjuncts = Vec::new();
+            split_and_conjuncts(wc, &mut conjuncts);
+            let all = conjuncts.len();
+            let ordered = self.compile_conditions_guarded(
+                conjuncts,
+                &col_bindings,
+                params,
+                Some(ctes),
+                barrier_prefix,
+            );
+            let mut checks = Vec::with_capacity(all);
+            for (_, c) in ordered {
+                let Some(check) = known_sets::Check::new(c, &col_bindings, params, true) else {
+                    return Ok(None);
+                };
+                if check.has_exists() {
+                    return Ok(None);
+                }
+                checks.push(check);
+            }
+            let checks =
+                self.with_known_sets(&schema, checks, (&col_bindings, &col_types), params, ctes)?;
+            if checks.len() < all {
+                return Ok(None);
+            }
+            let mut resolved_checks = Vec::with_capacity(all);
+            for check in checks {
+                let Some(rc) = known_sets::ResolvedCheck::from_check(check) else {
+                    return Ok(None);
+                };
+                rc.mark_columns(&col_bindings, &mut mask);
+                resolved_checks.push(rc);
+            }
+            if rls_pred.is_none() && self.tx.is_none() && !self.is_as_of_pinned() {
+                let caps = (
+                    (range_rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS),
+                    (range_rows / STREAMED_ROWS_PER_INDEX_ROW).max(FEW_LOOKUPS),
+                );
+                if let Some((key_plan, keys)) = self.plan_known_keys_capped(
+                    (&schema, &qual),
+                    Some(plan),
+                    filter,
+                    caps,
+                    params,
+                    ctes,
+                )? {
+                    source = Some(AggSource::Lookup(key_plan, keys));
+                }
+            }
+            Some(resolved_checks)
+        } else {
+            None
+        };
         if let Some(own) = known.as_ref().and(own_where_for_known.as_ref()).map(|c| {
             let c = self.condition_for_indexes((&schema, &qual), c, params);
             match self.fold_stable_session(&c, params) {
@@ -9012,10 +9104,14 @@ impl Session {
                 source = None;
             }
         }
-        let ends = match group_by.is_empty() && !matches!(source, Some(AggSource::IndexCount(_))) {
+        let ends = match group_by.is_empty()
+            && !has_subquery
+            && !has_barrier_user
+            && !matches!(source, Some(AggSource::IndexCount(_)))
+        {
             true => self.plan_ends(
                 (&schema, alias),
-                filter,
+                plan_filter,
                 barrier_prefix,
                 &agg_exprs,
                 source.as_ref(),
@@ -9025,43 +9121,46 @@ impl Session {
         if source.is_none() && ends.is_none() {
             return Ok(None);
         }
-        let mut mask = vec![false; schema.columns.len()];
-        let where_c = match where_clause.as_deref() {
-            Some(_) if matches!(source, Some(AggSource::IndexCount(_))) => StreamingWhere::None,
-            Some(wc) => {
-                let mut conjuncts = Vec::new();
-                split_and_conjuncts(wc, &mut conjuncts);
-                let ordered = self.compile_conditions_guarded(
-                    conjuncts,
-                    &col_bindings,
-                    params,
-                    None,
-                    barrier_prefix,
-                );
-                let mut checks = Vec::with_capacity(ordered.len());
-                for (_, c) in &ordered {
-                    let Some(check) = join_groups::row_expr(c, &col_bindings, params) else {
-                        return Ok(None);
-                    };
-                    stream::mark_columns(&check.1, &col_bindings, &mut mask);
-                    checks.push(check);
+        let where_c = if let Some(checks) = set_checks {
+            StreamingWhere::SetChecks(checks)
+        } else {
+            match where_clause.as_deref() {
+                Some(_) if matches!(source, Some(AggSource::IndexCount(_))) => StreamingWhere::None,
+                Some(wc) => {
+                    let mut conjuncts = Vec::new();
+                    split_and_conjuncts(wc, &mut conjuncts);
+                    let ordered = self.compile_conditions_guarded(
+                        conjuncts,
+                        &col_bindings,
+                        params,
+                        None,
+                        barrier_prefix,
+                    );
+                    let mut checks = Vec::with_capacity(ordered.len());
+                    for (_, c) in &ordered {
+                        let Some(check) = join_groups::row_expr(c, &col_bindings, params) else {
+                            return Ok(None);
+                        };
+                        stream::mark_columns(&check.1, &col_bindings, &mut mask);
+                        checks.push(check);
+                    }
+                    let all_compiled = checks.iter().all(|c| c.0.is_some());
+                    // Every user conjunct here is proven leakproof (`!has_barrier_user`), and `checks`
+                    // already has the RLS policy strictly on the left (`barrier_prefix`). Keeping
+                    // `StreamingWhere::Compiled` preserves the compiled lone-worker fast path (#436).
+                    if all_compiled
+                        && let Some(combined) = checks
+                            .iter()
+                            .fold(None, |all, (_, c)| first_table::and(all, c.clone()))
+                        && let Some(ce) = compile_expr(&combined, &col_bindings, params)
+                    {
+                        StreamingWhere::Compiled(ce)
+                    } else {
+                        StreamingWhere::Checks(checks)
+                    }
                 }
-                let all_compiled = checks.iter().all(|c| c.0.is_some());
-                // Every user conjunct here is proven leakproof (`!has_barrier_user`), and `checks`
-                // already has the RLS policy strictly on the left (`barrier_prefix`). Keeping
-                // `StreamingWhere::Compiled` preserves the compiled lone-worker fast path (#436).
-                if all_compiled
-                    && let Some(combined) = checks
-                        .iter()
-                        .fold(None, |all, (_, c)| first_table::and(all, c.clone()))
-                    && let Some(ce) = compile_expr(&combined, &col_bindings, params)
-                {
-                    StreamingWhere::Compiled(ce)
-                } else {
-                    StreamingWhere::Checks(checks)
-                }
+                None => StreamingWhere::None,
             }
-            None => StreamingWhere::None,
         };
         let mut group_c = Vec::with_capacity(group_by.len());
         for ge in &group_by {
@@ -9278,8 +9377,10 @@ impl Session {
             AggSource::Scan(_, keys) => {
                 let decoder = RowDecoder::new(&agg.schema);
                 let max_col = agg.mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
-                let has_interpreted = matches!(agg.where_c, StreamingWhere::Checks(_))
-                    || agg.group_c.iter().any(|c| c.0.is_none())
+                let has_interpreted = matches!(
+                    agg.where_c,
+                    StreamingWhere::Checks(_) | StreamingWhere::SetChecks(_)
+                ) || agg.group_c.iter().any(|c| c.0.is_none())
                     || agg
                         .agg_args_c
                         .iter()
@@ -9295,6 +9396,7 @@ impl Session {
                     })
                 } else {
                     let has_failed = std::sync::atomic::AtomicBool::new(false);
+                    let fatal_error: OnceLock<SqlError> = OnceLock::new();
                     self.fold_keyed_range(
                         keys.clone(),
                         None,
@@ -9308,12 +9410,23 @@ impl Session {
                             let res = decoder
                                 .decode_into_mask(raw, &agg.mask, max_col, row(acc))
                                 .and_then(|()| fold(acc));
-                            if res.is_err() {
+                            if let Err(e) = res {
                                 has_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                if matches!(
+                                    e,
+                                    SqlError::ColumnNotRead { .. }
+                                        | SqlError::Store(_)
+                                        | SqlError::OutOfMemory(_)
+                                ) {
+                                    let _ = fatal_error.set(e);
+                                    return Err(SqlError::internal("another thread has failed"));
+                                }
+                                return Err(e);
                             }
-                            res
+                            Ok(())
                         },
                     )
+                    .map_err(|e| fatal_error.into_inner().unwrap_or(e))
                 }
             }
             AggSource::Lookup(plan, filter) => {
@@ -9385,8 +9498,10 @@ impl Session {
             AggSource::Scan(_, keys) => {
                 let decoder = RowDecoder::new(&agg.schema);
                 let max_col = agg.mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
-                let has_interpreted = matches!(agg.where_c, StreamingWhere::Checks(_))
-                    || agg.group_c.iter().any(|c| c.0.is_none())
+                let has_interpreted = matches!(
+                    agg.where_c,
+                    StreamingWhere::Checks(_) | StreamingWhere::SetChecks(_)
+                ) || agg.group_c.iter().any(|c| c.0.is_none())
                     || agg
                         .agg_args_c
                         .iter()
@@ -9409,6 +9524,7 @@ impl Session {
                     )
                 } else {
                     let has_failed = std::sync::atomic::AtomicBool::new(false);
+                    let fatal_error: OnceLock<SqlError> = OnceLock::new();
                     self.fold_keyed_range_merged(
                         keys.clone(),
                         Some(&columns),
@@ -9421,13 +9537,24 @@ impl Session {
                             let res = decoder
                                 .decode_into_mask(raw, &agg.mask, max_col, row(acc))
                                 .and_then(|()| fold(acc));
-                            if res.is_err() {
+                            if let Err(e) = res {
                                 has_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                if matches!(
+                                    e,
+                                    SqlError::ColumnNotRead { .. }
+                                        | SqlError::Store(_)
+                                        | SqlError::OutOfMemory(_)
+                                ) {
+                                    let _ = fatal_error.set(e);
+                                    return Err(SqlError::internal("another thread has failed"));
+                                }
+                                return Err(e);
                             }
-                            res
+                            Ok(())
                         },
                         merge,
                     )
+                    .map_err(|e| fatal_error.into_inner().unwrap_or(e))
                 }
             }
             AggSource::Lookup(plan, filter) => {
@@ -9480,6 +9607,7 @@ impl Session {
             ..
         } = agg;
         let outer = self.outer();
+        let interrupt = &self.interrupt;
         let empty_env = RowEnv::empty(params, &self.branch);
         let row_env = RowEnv {
             col_names: col_bindings,
@@ -9500,6 +9628,14 @@ impl Session {
                             }
                         };
                         if !ok {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                StreamingWhere::SetChecks(checks) => {
+                    for wc in checks {
+                        if !wc.holds(row, &row_env, interrupt)? {
                             return Ok(false);
                         }
                     }
@@ -9736,7 +9872,7 @@ impl Session {
                 read: usize,
                 hit_probe_cap: bool,
             }
-            let mut parts = self.fold_key_range_until_seq(
+            let mut parts = match self.fold_key_range_until_seq(
                 keys.clone(),
                 Some(&columns),
                 || EarlyAcc {
@@ -9759,7 +9895,13 @@ impl Session {
                         .find_row(&by, &aggregates, &acc.scratch, &row_env)?;
                     Ok(acc.groups.len < want)
                 },
-            )?;
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.if_retry_may_help(e)?;
+                    return Ok(None);
+                }
+            };
             match parts.pop() {
                 Some(acc) if acc.groups.len >= want || !acc.hit_probe_cap => Some(acc.groups),
                 None => Some(join_groups::Groups::new(&by, &aggregates)),
@@ -11830,14 +11972,15 @@ impl Session {
                     && outer.is_empty()
             })
             .and_then(|items| parallel_filter::Selected::new(items, &names));
-        let matching = |max_bytes| match &base {
+        let matching = |max_bytes, force_sets: bool| match &base {
             ScanPlan::SeqScan {
                 limit_pushdown: None,
                 ..
             } if own_where.is_some() || select.is_some() => {
                 let columns = columns_view.as_ref().map(|v| &v.columns);
                 let from = (tbl, &names[..], &types[..]);
-                let may_have_sets = !is_as_of && (limit.is_none() || !own_order_by.is_empty());
+                let may_have_sets =
+                    !is_as_of && (force_sets || limit.is_none() || !own_order_by.is_empty());
                 let empty_ctes = CteMap::new();
                 let match_ctes = if rls_active { &empty_ctes } else { ctes };
                 self.scan_matching(
@@ -11862,7 +12005,7 @@ impl Session {
         // Only a large result is worth sending in parts.
         let few = match offer {
             Some(_) if limit.is_none() && stream::is_key_order(tbl, alias, order_by) => {
-                matching(Some(stream::few_bytes()))?
+                matching(Some(stream::few_bytes()), false)?
             }
             _ => None,
         };
@@ -11931,92 +12074,162 @@ impl Session {
                     }
                     _ => None,
                 };
-                // If many match, reading them for the first ones alone needs less memory.
-                let is_top_k = mode == ScanMode::Any && !order_by.is_empty();
-                let max_bytes = limit.filter(|_| is_top_k).map(|_| stream::few_bytes());
-                let found = match (few, &known_keys) {
-                    (None, None) => matching(max_bytes)?,
-                    (few, _) => few,
-                };
-                let (base, wc) = match &known_keys {
-                    Some((plan, keys)) => (plan.clone(), Some(keys)),
-                    None => (base, wc),
-                };
-                let streamed = match limit {
-                    Some(cap) if is_top_k && found.is_none() => {
-                        self.scan_top_k(topk::TopKScanParams {
-                            view,
-                            row_view,
-                            snapshot,
-                            track_standalone,
-                            is_as_of,
-                            table: tbl,
-                            alias,
-                            names: &names,
-                            types: &types,
-                            columns: columns_view.as_ref().map(|v| &v.columns),
-                            base: &base,
-                            where_clause: wc,
-                            barrier_prefix,
-                            order_by,
-                            limit: cap,
-                            in_table_order: ordered.as_ref().is_some_and(|scan| scan.sorted),
-                            params,
-                            ctes,
-                        })?
-                    }
-                    _ => None,
-                };
-                if let Some(topk_scan) = streamed {
-                    was_full_scan = topk_scan.full_scan;
-                    where_done = true;
-                    if topk_scan.rows.is_empty() {
-                        reads.chose_rows();
+                // Early-stopping sequential scan for `WHERE ... IN (SELECT ...) LIMIT k` (and
+                // `ORDER BY pk LIMIT k`), avoiding full-table materialization.
+                let limited_order = if let Some(cap) = limit
+                    && cap > 0
+                    && few.is_none()
+                    && known_keys.is_none()
+                    && !is_as_of
+                    && !self.is_as_of_pinned()
+                    && !tracks_reads
+                    && !by_position
+                    && !self.needs_ctid.get()
+                    && outer.is_empty()
+                    && !barrier_split
+                    && matches!(
+                        base,
+                        ScanPlan::SeqScan {
+                            limit_pushdown: None,
+                            ..
+                        }
+                    )
+                    && own_where.is_some_and(has_real_subquery)
+                {
+                    if own_order_by.is_empty() {
+                        Some((cap, false))
+                    } else if let Some(backwards) = stream::key_order(tbl, alias, own_order_by) {
+                        let has_odd = match tbl.primary_key.first() {
+                            Some(&c) => ordered::has_odd_keys(
+                                view,
+                                &row_prefix(tbl.id),
+                                &tbl.columns[c].data_type,
+                            )?,
+                            None => false,
+                        };
+                        (!has_odd).then_some((cap, backwards))
                     } else {
-                        drop(reads);
+                        None
                     }
-                    self.count_read(view, tbl.id, (!was_full_scan).then_some(topk_scan.seen))?;
-                    topk_scan.rows
                 } else {
-                    let rows = if let Some(found) = found {
-                        was_full_scan = true;
-                        where_done = found.is_checked;
-                        // Under `barrier_split`, `own_where` is the exact resolved `rls_pred`
-                        // (when `!rls_needs_eval && !by_position`). If `scan_matching` checked
-                        // every conjunct of it, skip re-evaluating the same predicate per row.
-                        rls_checked_by_matching = found.is_checked
-                            && barrier_split
-                            && own_where.is_some()
-                            && !rls_needs_eval
-                            && !by_position
-                            && !rls::force_old_rls_eval();
-                        is_selected = found.is_selected;
-                        found.rows
-                    } else {
-                        run_table_scan(
-                            base,
-                            row_view,
-                            tbl,
-                            alias,
-                            wc,
-                            order_by,
-                            params,
-                            &self.branch,
-                            &self.interrupt,
-                            &mut was_full_scan,
-                        )?
-                    };
-                    self.count_read(view, tbl.id, (!was_full_scan).then_some(rows.len()))?;
-                    // Outer values that only take part in WHERE are looked up when it runs. Here those
-                    // count that may decide what to read from the index.
-                    let own = || plan(planned_where, own_order_by).map(|own| format!("{own:?}"));
-                    if was_full_scan || bound_plan.is_some_and(|b| own().is_ok_and(|own| own == b))
-                    {
-                        reads.not_used();
-                    } else {
-                        reads.chose_rows();
-                    }
+                    None
+                };
+                let limited = if let Some((cap, backwards)) = limited_order {
+                    let columns = columns_view.as_ref().map(|v| &v.columns);
+                    let empty_ctes = CteMap::new();
+                    let match_ctes = if rls_active { &empty_ctes } else { ctes };
+                    self.scan_matching_limit(
+                        (tbl, &names[..], &types[..]),
+                        own_where.expect("own_where checked above"),
+                        columns,
+                        row_view,
+                        snapshot,
+                        cap,
+                        backwards,
+                        params,
+                        match_ctes,
+                        barrier_prefix,
+                    )?
+                } else {
+                    parallel_filter::LimitedMatch::None
+                };
+                if let parallel_filter::LimitedMatch::Done(rows) = limited {
+                    where_done = true;
+                    self.count_read(view, tbl.id, Some(rows.len()))?;
+                    reads.not_used();
                     rows
+                } else {
+                    let force_sets =
+                        matches!(limited, parallel_filter::LimitedMatch::FallbackParallel);
+                    // If many match, reading them for the first ones alone needs less memory.
+                    let is_top_k = mode == ScanMode::Any && !order_by.is_empty();
+                    let max_bytes = limit.filter(|_| is_top_k).map(|_| stream::few_bytes());
+                    let found = match (few, &known_keys) {
+                        (None, None) => matching(max_bytes, force_sets)?,
+                        (few, _) => few,
+                    };
+                    let (base, wc) = match &known_keys {
+                        Some((plan, keys)) => (plan.clone(), Some(keys)),
+                        None => (base, wc),
+                    };
+                    let streamed = match limit {
+                        Some(cap) if is_top_k && found.is_none() => {
+                            self.scan_top_k(topk::TopKScanParams {
+                                view,
+                                row_view,
+                                snapshot,
+                                track_standalone,
+                                is_as_of,
+                                table: tbl,
+                                alias,
+                                names: &names,
+                                types: &types,
+                                columns: columns_view.as_ref().map(|v| &v.columns),
+                                base: &base,
+                                where_clause: wc,
+                                barrier_prefix,
+                                order_by,
+                                limit: cap,
+                                in_table_order: ordered.as_ref().is_some_and(|scan| scan.sorted),
+                                params,
+                                ctes,
+                            })?
+                        }
+                        _ => None,
+                    };
+                    if let Some(topk_scan) = streamed {
+                        was_full_scan = topk_scan.full_scan;
+                        where_done = true;
+                        if topk_scan.rows.is_empty() {
+                            reads.chose_rows();
+                        } else {
+                            drop(reads);
+                        }
+                        self.count_read(view, tbl.id, (!was_full_scan).then_some(topk_scan.seen))?;
+                        topk_scan.rows
+                    } else {
+                        let rows = if let Some(found) = found {
+                            was_full_scan = true;
+                            where_done = found.is_checked;
+                            // Under `barrier_split`, `own_where` is the exact resolved `rls_pred`
+                            // (when `!rls_needs_eval && !by_position`). If `scan_matching` checked
+                            // every conjunct of it, skip re-evaluating the same predicate per row.
+                            rls_checked_by_matching = found.is_checked
+                                && barrier_split
+                                && own_where.is_some()
+                                && !rls_needs_eval
+                                && !by_position
+                                && !rls::force_old_rls_eval();
+                            is_selected = found.is_selected;
+                            found.rows
+                        } else {
+                            run_table_scan(
+                                base,
+                                row_view,
+                                tbl,
+                                alias,
+                                wc,
+                                order_by,
+                                params,
+                                &self.branch,
+                                &self.interrupt,
+                                &mut was_full_scan,
+                            )?
+                        };
+                        self.count_read(view, tbl.id, (!was_full_scan).then_some(rows.len()))?;
+                        // Outer values that only take part in WHERE are looked up when it runs. Here those
+                        // count that may decide what to read from the index.
+                        let own =
+                            || plan(planned_where, own_order_by).map(|own| format!("{own:?}"));
+                        if was_full_scan
+                            || bound_plan.is_some_and(|b| own().is_ok_and(|own| own == b))
+                        {
+                            reads.not_used();
+                        } else {
+                            reads.chose_rows();
+                        }
+                        rows
+                    }
                 }
             }
         };
@@ -15502,6 +15715,7 @@ enum StreamingWhere {
     None,
     Compiled(CompiledExpr),
     Checks(Vec<stream::Check>),
+    SetChecks(Vec<known_sets::ResolvedCheck>),
 }
 
 /// Aggregates of one table that are computed while its rows are read.
