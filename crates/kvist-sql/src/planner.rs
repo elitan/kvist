@@ -1807,7 +1807,23 @@ fn plan_gin_scan(
             }
         };
         match est {
-            GinEstimate::FullScan => {}
+            GinEstimate::FullScan => {
+                // Report full-table cost so `cheapest_scan` replaces non-narrowing GIN predicates
+                // (`{}`, `[]`, `!term`) with `SeqScan` or selective B-Tree indexes on real tables,
+                // while tiny tables (<= FEW_LOOKUPS) keep existing plan behavior.
+                let full = GinCost {
+                    table_rows,
+                    est_rows: table_rows,
+                    cost: table_rows,
+                    exact_postings: false,
+                };
+                if best_known
+                    .as_ref()
+                    .is_none_or(|(best, _)| full.cost < *best)
+                {
+                    best_known = Some((full.cost, make_plan(cand, Some(full))));
+                }
+            }
             GinEstimate::Empty => {
                 let zero = GinCost {
                     table_rows,
