@@ -210,9 +210,13 @@ fn union_all_types_collation_nulls_and_errors() {
          CREATE TABLE ti8 (id INT PRIMARY KEY, v INT8, y INT);
          CREATE TABLE tf8 (id INT PRIMARY KEY, v FLOAT8, y INT);
          INSERT INTO ti4 VALUES (1, 10, 'ä'), (2, NULL, 'z'), (3, -5, '🚀'), (4, 100, 'a');
+         INSERT INTO ti4 SELECT i, i, 'm' || i FROM generate_series(10, 90) i;
          INSERT INTO tnum VALUES (10, 10.5, 'ö'), (11, NULL, 'b'), (12, -5.5, 'α'), (13, 2, 'Z');
+         INSERT INTO tnum SELECT i, i + 0.25, 'n' || i FROM generate_series(20, 100) i;
          INSERT INTO ti8 VALUES (1, 9007199254740992, 100), (2, 9007199254740993, 1);
-         INSERT INTO tf8 VALUES (10, 9007199254740994.0, 5);",
+         INSERT INTO ti8 SELECT i, 9007199254740995 + i, i FROM generate_series(10, 90) i;
+         INSERT INTO tf8 VALUES (10, 9007199254740994.0, 5);
+         INSERT INTO tf8 SELECT i, 9007199254741100.0 + i, i FROM generate_series(20, 100) i;",
     )
     .unwrap();
 
@@ -230,15 +234,22 @@ fn union_all_types_collation_nulls_and_errors() {
         // so secondary key y=1 MUST beat y=100!
         "SELECT v, y FROM ti8 UNION ALL SELECT v, y FROM tf8 ORDER BY v ASC, y ASC LIMIT 1",
         "SELECT v, y FROM ti8 UNION ALL SELECT v, y FROM tf8 ORDER BY v ASC, y ASC LIMIT 2",
-        // Unknown string literals unified with int4: '9' < '100' numerically, NOT lexicographically!
-        "(VALUES ('9'), ('100')) UNION ALL (VALUES (10)) ORDER BY 1 ASC LIMIT 2",
-        "SELECT '9' AS x UNION ALL SELECT 10 AS x ORDER BY x ASC LIMIT 1",
-        "SELECT NULL AS x UNION ALL SELECT 42 AS x LIMIT 1",
         // Wildcard *, shadowed alias, constant leading sort key
         "SELECT * FROM ti4 UNION ALL SELECT * FROM tnum ORDER BY 2 DESC NULLS LAST, 1 ASC LIMIT 4",
         "SELECT 'left' AS kind, id, v FROM ti4 UNION ALL SELECT 'right' AS kind, id, v FROM tnum ORDER BY kind, v DESC NULLS LAST, id ASC LIMIT 4",
+        "SELECT '9' AS x FROM ti4 UNION ALL SELECT v AS x FROM ti4 ORDER BY x ASC LIMIT 5",
+        "SELECT NULL AS x FROM ti4 UNION ALL SELECT v AS x FROM ti4 LIMIT 2",
     ] {
         assert_matches_legacy(&mut s, sql, &[], true);
+    }
+
+    // VALUES and tiny constant queries fall back cleanly and match legacy.
+    for sql in [
+        "(VALUES ('9'), ('100')) UNION ALL (VALUES (10)) ORDER BY 1 ASC LIMIT 2",
+        "SELECT '9' AS x UNION ALL SELECT 10 AS x ORDER BY x ASC LIMIT 1",
+        "SELECT NULL AS x UNION ALL SELECT 42 AS x LIMIT 1",
+    ] {
+        assert_matches_legacy(&mut s, sql, &[], false);
     }
 
     // Shadowed column name: SELECT b AS a, a AS b
@@ -246,7 +257,9 @@ fn union_all_types_collation_nulls_and_errors() {
         "CREATE TABLE sh1 (a INT, b INT);
          CREATE TABLE sh2 (a INT, b INT);
          INSERT INTO sh1 VALUES (1, 100), (2, 50), (3, 200);
-         INSERT INTO sh2 VALUES (75, 1), (150, 2);",
+         INSERT INTO sh1 SELECT i, i FROM generate_series(10, 80) i;
+         INSERT INTO sh2 VALUES (75, 1), (150, 2);
+         INSERT INTO sh2 SELECT i, i FROM generate_series(10, 80) i;",
     )
     .unwrap();
     assert_matches_legacy(
@@ -259,16 +272,16 @@ fn union_all_types_collation_nulls_and_errors() {
     // Check output column type when right branch is skipped (LIMIT 1 and LIMIT 0).
     let res = assert_matches_legacy(
         &mut s,
-        "SELECT 1::int4 AS x UNION ALL SELECT 1.5::numeric AS x LIMIT 1",
+        "SELECT 1::int4 AS x FROM ti4 UNION ALL SELECT 1.5::numeric AS x FROM tnum LIMIT 1",
         &[],
         true,
     );
     assert_eq!(res.columns[0].data_type, DataType::Numeric);
     let res0 = assert_matches_legacy(
         &mut s,
-        "SELECT 1::int4 AS x UNION ALL SELECT 1.5::numeric AS x LIMIT 0",
+        "SELECT 1::int4 AS x FROM ti4 UNION ALL SELECT 1.5::numeric AS x FROM tnum LIMIT 0",
         &[],
-        true,
+        false,
     );
     assert_eq!(res0.columns[0].data_type, DataType::Numeric);
     assert!(res0.rows.is_empty());
@@ -345,7 +358,12 @@ fn union_nested_plain_and_limit_variants() {
         &[Value::Int64(10), Value::Int64(2)],
         true,
     );
-    assert_matches_legacy(&mut s, param_sql, &[Value::Int64(0), Value::Int64(0)], true);
+    assert_matches_legacy(
+        &mut s,
+        param_sql,
+        &[Value::Int64(0), Value::Int64(0)],
+        false,
+    );
     assert_matches_legacy(&mut s, param_sql, &[Value::Null, Value::Int64(990)], false);
     assert_both_err(
         &mut s,
@@ -465,8 +483,8 @@ fn union_all_rls_as_of_commit_and_same_tx() {
          CREATE TABLE b (id INT PRIMARY KEY, tenant INT NOT NULL, ts INT NOT NULL);
          CREATE INDEX idx_a_ts ON a (ts DESC, id DESC);
          CREATE INDEX idx_b_ts ON b (ts DESC, id DESC);
-         INSERT INTO a SELECT i, i % 2, i * 10 FROM generate_series(1, 50) i;
-         INSERT INTO b SELECT i, i % 2, i * 10 + 5 FROM generate_series(1, 50) i;",
+         INSERT INTO a SELECT i, i % 2, i * 10 FROM generate_series(1, 100) i;
+         INSERT INTO b SELECT i, i % 2, i * 10 + 5 FROM generate_series(1, 100) i;",
     )
     .unwrap();
     let commit_before_rls = s.store.branch_head(&s.branch).unwrap();
@@ -560,5 +578,288 @@ fn union_all_needs_offload_and_memory_release() {
             .execute_stmt(&stmt, &[])
             .expect_err("expected NeedsOffload");
         assert!(err.is_needs_offload(), "got {err}");
+    }
+}
+
+/// Regression tests for review findings 1-5:
+/// DISTINCT ON in nested Query, untyped params, startup/plan errors in skipped branches & LIMIT 0,
+/// SERIALIZABLE read tracking, and bailouts on tiny tables / 120 branches / large cap.
+#[test]
+fn union_limit_review_findings_regressions() {
+    let io = || Arc::new(SimIo::new());
+    let store = KvistStore::open_with_io(io(), io(), Arc::new(SystemClock), StoreConfig::default())
+        .unwrap();
+    let mut s = Session::new(store.clone(), "main");
+    s.execute_sql(
+        "SET statement_timeout = '10s';
+         CREATE TABLE t1 (a INT, b INT);
+         CREATE TABLE t2 (a INT, b INT);
+         CREATE TABLE t3 (id INT PRIMARY KEY);
+         CREATE TABLE tiny1 (a INT, b INT);
+         CREATE TABLE tiny2 (a INT, b INT);
+         INSERT INTO t1 SELECT (i % 10) + 1, i * 3 FROM generate_series(1, 120) i;
+         INSERT INTO t2 SELECT (i % 10) + 1, i * 3 + 1 FROM generate_series(1, 120) i;
+         INSERT INTO tiny1 SELECT i, i * 2 FROM generate_series(1, 10) i;
+         INSERT INTO tiny2 SELECT i, i * 2 + 1 FROM generate_series(1, 10) i;
+         CREATE MATERIALIZED VIEW mv_unpop AS SELECT a, b FROM t1 WITH NO DATA;
+         CREATE VIEW v_over_mv AS SELECT a, b FROM mv_unpop;",
+    )
+    .unwrap();
+
+    // Finding 1: DISTINCT ON inside parenthesized Query (with CTE and doubly nested) must not 42P10.
+    for sql in [
+        "(WITH _w AS (SELECT 1) SELECT DISTINCT ON (a) a, b FROM t1 ORDER BY a, b DESC) UNION ALL SELECT a, b FROM t2 ORDER BY b DESC LIMIT 2",
+        "(WITH _w AS (SELECT 1) SELECT DISTINCT ON (a) a, b FROM t1) UNION ALL SELECT a, b FROM t2 ORDER BY b DESC LIMIT 2",
+        "((SELECT DISTINCT ON (a) a, b FROM t1)) UNION ALL SELECT a, b FROM t2 ORDER BY b DESC, a ASC LIMIT 3",
+    ] {
+        assert_matches_legacy(&mut s, sql, &[], false);
+    }
+
+    // Finding 2: Untyped parameters in projections must fall back so runtime types govern order/casts.
+    let res = assert_matches_legacy(
+        &mut s,
+        "SELECT $1 UNION ALL SELECT $2 ORDER BY 1 LIMIT 2",
+        &[Value::Int64(100), Value::Int64(20)],
+        false,
+    );
+    assert_eq!(
+        res.rows,
+        vec![vec![Value::Int64(20)], vec![Value::Int64(100)]]
+    );
+
+    let half = crate::numeric::PgNumeric::parse("1.5").unwrap();
+    let res = assert_matches_legacy(
+        &mut s,
+        "SELECT $1 UNION ALL SELECT 10 LIMIT 1",
+        &[Value::Numeric(half.clone())],
+        false,
+    );
+    assert_eq!(res.rows, vec![vec![Value::Numeric(half.clone())]]);
+
+    // Same untyped parameter cases over >100-row tables (must still bail out cleanly).
+    let res = assert_matches_legacy(
+        &mut s,
+        "SELECT $1 FROM t1 UNION ALL SELECT $2 FROM t2 ORDER BY 1 LIMIT 2",
+        &[Value::Int64(100), Value::Int64(20)],
+        false,
+    );
+    assert_eq!(
+        res.rows,
+        vec![vec![Value::Int64(20)], vec![Value::Int64(20)]]
+    );
+    let res = assert_matches_legacy(
+        &mut s,
+        "SELECT $1 FROM t1 UNION ALL SELECT a FROM t2 LIMIT 1",
+        &[Value::Numeric(half.clone())],
+        false,
+    );
+    assert_eq!(res.rows, vec![vec![Value::Numeric(half)]]);
+
+    // Finding 3: Skipped branches and LIMIT 0 must still surface PG startup/plan/set-op errors.
+    for (sql, code) in [
+        (
+            "SELECT a, b FROM t1 UNION ALL SELECT a, b FROM mv_unpop LIMIT 1",
+            "55000",
+        ),
+        (
+            "SELECT a, b FROM t1 UNION ALL SELECT a, b FROM mv_unpop LIMIT 0",
+            "55000",
+        ),
+        (
+            "SELECT a, b FROM t1 UNION ALL SELECT a, b FROM v_over_mv LIMIT 1",
+            "55000",
+        ),
+        (
+            "SELECT a FROM t1 UNION ALL SELECT 'abc'::int FROM t2 LIMIT 1",
+            "22P02",
+        ),
+        (
+            "SELECT a FROM t1 UNION ALL SELECT 'abc'::int FROM t2 LIMIT 0",
+            "22P02",
+        ),
+        (
+            "SELECT a FROM t1 UNION ALL (SELECT a FROM t2 EXCEPT SELECT a, b FROM t2) LIMIT 1",
+            "42601",
+        ),
+        (
+            "SELECT a FROM t1 UNION ALL (SELECT a FROM t2 INTERSECT SELECT '2020-01-01'::date FROM t2) LIMIT 1",
+            "42804",
+        ),
+        (
+            "SELECT a FROM t1 UNION ALL (VALUES (1), (1, 2)) LIMIT 1",
+            "42601",
+        ),
+    ] {
+        assert_both_err(&mut s, sql, &[], code);
+    }
+
+    // Finding 4: SERIALIZABLE read tracking must not skip branch 2 (SSI conflict must fire).
+    let mut s1 = Session::new(store.clone(), "main");
+    let mut s2 = Session::new(store.clone(), "main");
+    s1.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        .unwrap();
+    UNION_LIMIT_HITS.set(0);
+    let r = s1
+        .execute_sql("SELECT a FROM t1 UNION ALL SELECT a FROM t2 LIMIT 1")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(
+        UNION_LIMIT_HITS.get(),
+        0,
+        "SERIALIZABLE must bail out of bounded UNION"
+    );
+    s1.execute_sql("INSERT INTO t3 VALUES (1)").unwrap();
+
+    s2.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        .unwrap();
+    s2.execute_sql("SELECT id FROM t3").unwrap();
+    s2.execute_sql("INSERT INTO t2 VALUES (999, 999)").unwrap();
+    s2.execute_sql("COMMIT").unwrap();
+
+    let commit_err = s1
+        .execute_sql("COMMIT")
+        .expect_err("SERIALIZABLE conflict on second UNION branch must fail");
+    assert_eq!(commit_err.sqlstate(), "40001", "got {commit_err}");
+
+    // Finding 5: Tiny tables, 120 branches, and cap > estimated rows bail out cleanly.
+    let (_, _, hits_tiny) = run_fast_and_legacy(
+        &mut s,
+        "SELECT a, b FROM tiny1 UNION ALL SELECT a, b FROM tiny2 ORDER BY b DESC, a ASC LIMIT 5",
+        &[],
+    );
+    assert_eq!(hits_tiny, 0, "tiny tables should skip ordered pushdown");
+
+    let many_sql = (0..120)
+        .map(|i| format!("SELECT a, b + {i} AS b FROM tiny1"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ")
+        + " ORDER BY b DESC, a ASC LIMIT 10";
+    let (fast, legacy, hits_many) = run_fast_and_legacy(&mut s, &many_sql, &[]);
+    assert_eq!(fast.unwrap().rows, legacy.unwrap().rows);
+    assert_eq!(
+        hits_many, 0,
+        "120 tiny branches should skip ordered pushdown"
+    );
+
+    let (fast, legacy, hits_big_cap) = run_fast_and_legacy(
+        &mut s,
+        "SELECT a, b FROM t1 UNION ALL SELECT a, b FROM t2 ORDER BY b DESC, a ASC LIMIT 50000",
+        &[],
+    );
+    assert_eq!(fast.unwrap().rows, legacy.unwrap().rows);
+    assert_eq!(
+        hits_big_cap, 0,
+        "cap exceeding estimated rows should skip ordered pushdown"
+    );
+}
+
+/// Deterministic randomized differential check of bounded UNION [ALL] vs legacy execution,
+/// covering untyped params, DISTINCT ON in nested queries, SERIALIZABLE, NULLS, casts, and views.
+#[test]
+fn union_limit_random_differential() {
+    let mut s = session();
+    s.execute_sql(
+        "SET statement_timeout = '10s';
+         CREATE TABLE ra (id INT PRIMARY KEY, k INT, v INT, num NUMERIC, txt TEXT);
+         CREATE TABLE rb (id INT PRIMARY KEY, k INT, v INT, num NUMERIC, txt VARCHAR(16));
+         CREATE INDEX idx_ra_v ON ra (v DESC, id DESC);
+         CREATE INDEX idx_rb_v ON rb (v DESC, id DESC);
+         INSERT INTO ra SELECT i, i % 7, CASE WHEN i % 11 = 0 THEN NULL ELSE (i * 13) % 200 END, i + 0.5, 'a-' || (i % 19) FROM generate_series(1, 110) i;
+         INSERT INTO rb SELECT i, i % 7, CASE WHEN i % 9 = 0 THEN NULL ELSE (i * 17) % 200 END, i + 0.25, 'b-' || (i % 19) FROM generate_series(1, 110) i;
+         CREATE VIEW rv AS SELECT id, k, v FROM ra UNION ALL SELECT id, k, v FROM rb;",
+    )
+    .unwrap();
+
+    let mut seed: u64 = 0x51A7_1047_4474_0001;
+    let mut next = || -> usize {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+
+    for i in 0..120 {
+        let serializable = i % 15 == 0;
+        if serializable {
+            s.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
+        }
+        let kind = next() % 6;
+        let lim = [0usize, 1, 2, 5, 15, 250][next() % 6];
+        let off = [0usize, 0, 1, 4][next() % 4];
+        let dir = if next() % 2 == 0 { "ASC" } else { "DESC" };
+        let nulls = ["", " NULLS FIRST", " NULLS LAST"][next() % 3];
+        let op = if next() % 4 == 0 {
+            "UNION"
+        } else {
+            "UNION ALL"
+        };
+        let tail = format!("ORDER BY 2 {dir}{nulls}, 1 ASC LIMIT {lim} OFFSET {off}");
+
+        match kind {
+            0 => {
+                // Plain two-table UNION [ALL] with type widening
+                let col_a = ["v", "num", "txt"][next() % 3];
+                let col_b = match col_a {
+                    "v" => ["v", "num"][next() % 2],
+                    "num" => ["v", "num"][next() % 2],
+                    _ => "txt",
+                };
+                let sql =
+                    format!("SELECT id, {col_a} FROM ra {op} SELECT id, {col_b} FROM rb {tail}");
+                assert_matches_legacy(&mut s, &sql, &[], false);
+            }
+            1 => {
+                // Nested Query with DISTINCT ON + CTE
+                let sql = format!(
+                    "(WITH _c AS (SELECT 1) SELECT DISTINCT ON (k) id, v FROM ra ORDER BY k, id) {op} (SELECT id, v FROM rb) {tail}"
+                );
+                assert_matches_legacy(&mut s, &sql, &[], false);
+            }
+            2 => {
+                // Untyped parameters in projection
+                let p1 = Value::Int64((next() % 200) as i64);
+                let p2 = Value::Int64((next() % 200) as i64);
+                let sql =
+                    format!("SELECT id, $1 AS x FROM ra {op} SELECT id, $2 AS x FROM rb {tail}");
+                assert_matches_legacy(&mut s, &sql, &[p1, p2], false);
+            }
+            3 => {
+                // View with optional WHERE
+                let wh = if next() % 2 == 0 {
+                    format!("WHERE k = {}", next() % 7)
+                } else {
+                    String::new()
+                };
+                let sql = format!("SELECT id, v FROM rv {wh} {tail}");
+                assert_matches_legacy(&mut s, &sql, &[], false);
+            }
+            4 => {
+                // Unordered LIMIT (compare row count & column types; order is unspecified)
+                let sql = format!(
+                    "SELECT id, v FROM ra {op} SELECT id, num FROM rb LIMIT {lim} OFFSET {off}"
+                );
+                let (fast, legacy, _) = run_fast_and_legacy(&mut s, &sql, &[]);
+                let fast = fast.unwrap();
+                let legacy = legacy.unwrap();
+                assert_eq!(fast.columns.len(), legacy.columns.len());
+                for (fc, lc) in fast.columns.iter().zip(&legacy.columns) {
+                    assert_eq!(fc.data_type, lc.data_type);
+                }
+                assert_eq!(fast.rows.len(), legacy.rows.len());
+            }
+            _ => {
+                // Subquery wrapper
+                let sql = format!(
+                    "SELECT id, v FROM (SELECT id, v FROM ra {op} SELECT id, v FROM rb) sub {tail}"
+                );
+                assert_matches_legacy(&mut s, &sql, &[], false);
+            }
+        }
+
+        if serializable {
+            s.execute_sql("ROLLBACK").unwrap();
+        }
     }
 }

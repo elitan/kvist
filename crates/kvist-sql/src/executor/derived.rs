@@ -584,6 +584,7 @@ impl Session {
                 if all_pushed
                     && let Some(cap) = limit_hint
                     && !self.needs_ctid.get()
+                    && !self.must_record_all_reads()
                     && matches!(query.body, SetExpr::Union { .. })
                 {
                     let _ =
@@ -604,6 +605,7 @@ impl Session {
             && let Some(cap) = limit_hint
             && !self.as_written.get()
             && !self.needs_ctid.get()
+            && !self.must_record_all_reads()
             && matches!(derived.query.body, SetExpr::Union { .. })
             && may_filter(derived.query)
         {

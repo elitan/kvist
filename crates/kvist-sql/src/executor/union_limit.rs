@@ -12,9 +12,17 @@
 
 use super::derived::Purity;
 use super::describe::{Describer, columns_of};
-use super::select::{bad_position, column_of, star_columns};
+use super::select::{bad_position, column_of, for_each_child, star_columns};
 use super::topk::{MAX_TOPK_CAP, TopK};
 use super::*;
+
+/// Skip the ordered `UNION ... ORDER BY ... LIMIT` pushdown when every leaf is tiny (avoiding
+/// per-branch planning overhead on small tables or many tiny branches).
+const TINY_ORDERED_LEAF_ROWS: u64 = 64;
+const TINY_ORDERED_TOTAL_ROWS: u64 = 8_192;
+const MANY_BRANCHES_THRESHOLD: usize = 16;
+const MANY_BRANCHES_TOTAL_ROWS: u64 = 16_384;
+const MAX_MATVIEW_VIEW_DEPTH: usize = 8;
 
 #[cfg(test)]
 thread_local! {
@@ -121,6 +129,161 @@ fn can_cast_order_key(to: &DataType) -> bool {
             | Timestamptz
             | Interval
     )
+}
+
+/// Unwrap a plain `SELECT` leaf (including parenthesized `(SELECT ...)`), rejecting `VALUES`,
+/// `INTERSECT`, `EXCEPT`, and nested set-op leaves whose errors `Describer::body` does not check.
+fn unwrap_plain_select(leaf: &SetExpr) -> Option<&SelectStmt> {
+    match leaf {
+        SetExpr::Select(sel) => Some(sel),
+        SetExpr::Query(q) => unwrap_plain_select(&q.body),
+        _ => None,
+    }
+}
+
+/// True if `body` is a `SELECT DISTINCT ON (...)` (directly or wrapped in nested `SetExpr::Query`).
+fn body_has_distinct_on(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(sel) => !sel.distinct_on.is_empty(),
+        SetExpr::Query(q) => body_has_distinct_on(&q.body),
+        _ => false,
+    }
+}
+
+/// True if `expr` contains a `$n` parameter whose type is not statically bound in `param_types`.
+fn expr_has_untyped_param(expr: &Expr, param_types: &[Option<DataType>]) -> bool {
+    match expr {
+        Expr::Param(n) => param_types
+            .get(n.saturating_sub(1))
+            .and_then(Option::as_ref)
+            .is_none(),
+        Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
+            query_has_untyped_param(q, param_types)
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            expr_has_untyped_param(expr, param_types)
+                || query_has_untyped_param(subquery, param_types)
+        }
+        _ => {
+            let mut found = false;
+            for_each_child(expr, &mut |child| {
+                if !found && expr_has_untyped_param(child, param_types) {
+                    found = true;
+                }
+            });
+            found
+        }
+    }
+}
+
+fn query_has_untyped_param(q: &Query, param_types: &[Option<DataType>]) -> bool {
+    q.with.iter().any(|cte| match &cte.body {
+        CteBody::Query(cq) => query_has_untyped_param(cq, param_types),
+        _ => true,
+    }) || set_expr_has_untyped_param(&q.body, param_types)
+}
+
+fn set_expr_has_untyped_param(body: &SetExpr, param_types: &[Option<DataType>]) -> bool {
+    match body {
+        SetExpr::Select(sel) => sel.projection.iter().any(|item| match item {
+            SelectItem::Expr { expr, .. } => expr_has_untyped_param(expr, param_types),
+            _ => false,
+        }),
+        SetExpr::Query(q) => query_has_untyped_param(q, param_types),
+        SetExpr::Union { left, right, .. }
+        | SetExpr::Intersect { left, right, .. }
+        | SetExpr::Except { left, right, .. } => {
+            set_expr_has_untyped_param(left, param_types)
+                || set_expr_has_untyped_param(right, param_types)
+        }
+        SetExpr::Values(rows) => rows
+            .iter()
+            .any(|row| row.iter().any(|e| expr_has_untyped_param(e, param_types))),
+    }
+}
+
+/// True if `expr` contains a constant literal cast that fails (e.g. `'abc'::int`, SQLSTATE 22P02),
+/// which PostgreSQL raises at plan time even for unexecuted `UNION ALL` branches.
+fn expr_has_bad_literal_cast(expr: &Expr) -> bool {
+    match expr {
+        Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            if let Expr::Literal(v) = inner.as_ref()
+                && !v.is_null()
+                && v.cast_to(data_type).is_err()
+            {
+                return true;
+            }
+            expr_has_bad_literal_cast(inner)
+        }
+        Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => query_has_bad_literal_cast(q),
+        Expr::InSubquery { expr, subquery, .. } => {
+            expr_has_bad_literal_cast(expr) || query_has_bad_literal_cast(subquery)
+        }
+        _ => {
+            let mut bad = false;
+            for_each_child(expr, &mut |child| {
+                if !bad && expr_has_bad_literal_cast(child) {
+                    bad = true;
+                }
+            });
+            bad
+        }
+    }
+}
+
+fn select_has_bad_literal_cast(sel: &SelectStmt) -> bool {
+    sel.projection.iter().any(|item| match item {
+        SelectItem::Expr { expr, .. } => expr_has_bad_literal_cast(expr),
+        _ => false,
+    }) || sel
+        .where_clause
+        .as_ref()
+        .is_some_and(expr_has_bad_literal_cast)
+        || sel.having.as_ref().is_some_and(expr_has_bad_literal_cast)
+        || sel.distinct_on.iter().any(expr_has_bad_literal_cast)
+        || sel.joins.iter().any(|j| {
+            j.on.as_ref().is_some_and(expr_has_bad_literal_cast)
+                || factor_has_bad_literal_cast(&j.right)
+        })
+        || sel.from.iter().any(factor_has_bad_literal_cast)
+}
+
+fn factor_has_bad_literal_cast(tf: &TableFactor) -> bool {
+    match tf {
+        TableFactor::Subquery { query, .. } => query_has_bad_literal_cast(query),
+        _ => false,
+    }
+}
+
+fn query_has_bad_literal_cast(q: &Query) -> bool {
+    q.with.iter().any(|cte| match &cte.body {
+        CteBody::Query(cq) => query_has_bad_literal_cast(cq),
+        _ => false,
+    }) || set_expr_has_bad_literal_cast(&q.body)
+        || q.order_by
+            .iter()
+            .any(|o| expr_has_bad_literal_cast(&o.expr))
+        || q.limit.as_ref().is_some_and(expr_has_bad_literal_cast)
+        || q.offset.as_ref().is_some_and(expr_has_bad_literal_cast)
+}
+
+fn set_expr_has_bad_literal_cast(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(sel) => select_has_bad_literal_cast(sel),
+        SetExpr::Query(q) => query_has_bad_literal_cast(q),
+        SetExpr::Union { left, right, .. }
+        | SetExpr::Intersect { left, right, .. }
+        | SetExpr::Except { left, right, .. } => {
+            set_expr_has_bad_literal_cast(left) || set_expr_has_bad_literal_cast(right)
+        }
+        SetExpr::Values(rows) => rows
+            .iter()
+            .any(|row| row.iter().any(expr_has_bad_literal_cast)),
+    }
 }
 
 fn select_has_set_ops_or_aggs(sel: &SelectStmt) -> bool {
@@ -253,34 +416,194 @@ fn resolve_union_order(
 }
 
 impl Session {
-    /// Statically validate column counts and unify column types across all `UNION` leaves.
-    /// Returns `Ok(None)` if any leaf's columns cannot be determined statically.
+    /// Rough row estimate for a plain single-table (or tableless) `UNION` leaf, or `Ok(None)` when
+    /// the leaf's size cannot be cheaply estimated.
+    fn estimate_leaf_rows(&self, leaf: &SetExpr, ctes: &CteMap) -> SqlResult<Option<u64>> {
+        let sel = match leaf {
+            SetExpr::Select(sel) => sel,
+            SetExpr::Query(q)
+                if q.with.is_empty()
+                    && q.limit.is_none()
+                    && q.offset.is_none()
+                    && q.order_by.is_empty()
+                    && q.locking.is_none() =>
+            {
+                match &q.body {
+                    SetExpr::Select(sel) => sel,
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        if sel.from.is_empty() {
+            return Ok(Some(1));
+        }
+        if sel.from.len() != 1 || !sel.joins.is_empty() {
+            return Ok(None);
+        }
+        let TableFactor::Table {
+            schema,
+            name,
+            as_of: None,
+            ..
+        } = &sel.from[0]
+        else {
+            return Ok(None);
+        };
+        if (schema.is_none() && ctes.contains_key(&name.to_ascii_lowercase()))
+            || is_system_name(schema.as_deref(), name)
+        {
+            return Ok(None);
+        }
+        let Some(table) = self.resolve_table_cached(schema.as_deref(), name)? else {
+            return Ok(None);
+        };
+        if table.is_unpopulated_matview() {
+            return Ok(None);
+        }
+        Ok(Some(self.rough_rows(&table)?))
+    }
+
+    /// True if `leaf` references an unpopulated materialized view (directly, via a view, or via a
+    /// subquery/CTE) or contains an invalid literal cast (`22P02`), so early-stop must bail out
+    /// and let the standard path raise PostgreSQL's startup/plan error.
+    fn leaf_has_startup_error(
+        &self,
+        leaf: &SetExpr,
+        ctes: &CteMap,
+        depth: usize,
+    ) -> SqlResult<bool> {
+        if set_expr_has_bad_literal_cast(leaf) {
+            return Ok(true);
+        }
+        self.set_expr_has_unpopulated_matview(leaf, ctes, depth)
+    }
+
+    fn set_expr_has_unpopulated_matview(
+        &self,
+        body: &SetExpr,
+        ctes: &CteMap,
+        depth: usize,
+    ) -> SqlResult<bool> {
+        if depth > MAX_MATVIEW_VIEW_DEPTH {
+            return Ok(true);
+        }
+        match body {
+            SetExpr::Select(sel) => {
+                for tf in sel.from.iter().chain(sel.joins.iter().map(|j| &j.right)) {
+                    if self.factor_has_unpopulated_matview(tf, ctes, depth)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            SetExpr::Query(q) => {
+                for cte in &q.with {
+                    if let CteBody::Query(cq) = &cte.body
+                        && self.set_expr_has_unpopulated_matview(&cq.body, ctes, depth + 1)?
+                    {
+                        return Ok(true);
+                    }
+                }
+                self.set_expr_has_unpopulated_matview(&q.body, ctes, depth)
+            }
+            SetExpr::Union { left, right, .. }
+            | SetExpr::Intersect { left, right, .. }
+            | SetExpr::Except { left, right, .. } => {
+                Ok(
+                    self.set_expr_has_unpopulated_matview(left, ctes, depth + 1)?
+                        || self.set_expr_has_unpopulated_matview(right, ctes, depth + 1)?,
+                )
+            }
+            SetExpr::Values(_) => Ok(false),
+        }
+    }
+
+    fn factor_has_unpopulated_matview(
+        &self,
+        tf: &TableFactor,
+        ctes: &CteMap,
+        depth: usize,
+    ) -> SqlResult<bool> {
+        match tf {
+            TableFactor::Table { schema, name, .. } => {
+                if (schema.is_none() && ctes.contains_key(&name.to_ascii_lowercase()))
+                    || is_system_name(schema.as_deref(), name)
+                {
+                    return Ok(false);
+                }
+                if let Some(table) = self.resolve_table_cached(schema.as_deref(), name)? {
+                    return Ok(table.is_unpopulated_matview());
+                }
+                if let Some(view) = self.find_view(schema.as_deref(), name)? {
+                    return self.set_expr_has_unpopulated_matview(
+                        &view.query.body,
+                        &CteMap::new(),
+                        depth + 1,
+                    );
+                }
+                Ok(false)
+            }
+            TableFactor::Subquery { query, .. } => {
+                self.set_expr_has_unpopulated_matview(&query.body, ctes, depth + 1)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Statically validate column counts and unify column types across all `UNION` leaves using a
+    /// single shared `Describer` with `check_types = true`.
+    /// Returns `Ok(None)` if any leaf is not a plain select, has untyped params / unknown-type
+    /// expressions, or has a startup/plan error.
     fn build_union_schema(
         &self,
+        describer: &Describer<'_>,
         leaves: &[&SetExpr],
         ctes: &CteMap,
     ) -> SqlResult<Option<UnionSchema>> {
         if leaves.is_empty() {
             return Ok(None);
         }
+        let param_types = self.param_types.borrow();
         let mut names: Option<Vec<String>> = None;
         let mut leaf_types: Vec<Vec<Option<DataType>>> = Vec::with_capacity(leaves.len());
         for leaf in leaves {
-            if let SetExpr::Values(rows) = leaf {
-                let Some(first_len) = rows.first().map(Vec::len) else {
-                    return Ok(None);
-                };
-                if rows.iter().any(|r| r.len() != first_len) {
-                    return Ok(None);
-                }
+            let Some(sel) = unwrap_plain_select(leaf) else {
+                return Ok(None);
+            };
+            if set_expr_has_untyped_param(leaf, &param_types) {
+                return Ok(None);
             }
-            let describer = Describer::new(self, Some(ctes));
+            if self.leaf_has_startup_error(leaf, ctes, 0)? {
+                return Ok(None);
+            }
             let cols = describer.body(leaf, None);
             if kvist_store::offload_triggered() {
                 return Err(SqlError::needs_offload());
             }
             if describer.is_unsure() || describer.has_problem() {
                 return Ok(None);
+            }
+            // Only treat a `None` static column type as an unknown literal when the projected
+            // expression is literally `NULL` or a string literal (never an untyped param, call,
+            // or CTE/subquery column whose runtime type could differ from `Text`).
+            if cols.iter().any(|(_, t)| t.is_none()) {
+                let Some(exprs) = projection_exprs(describer, sel, cols.len()) else {
+                    return Ok(None);
+                };
+                if kvist_store::offload_triggered() {
+                    return Err(SqlError::needs_offload());
+                }
+                for (i, (_, ty)) in cols.iter().enumerate() {
+                    if ty.is_none()
+                        && !matches!(
+                            exprs.get(i),
+                            Some(Expr::Literal(Value::Null | Value::Text(_)))
+                        )
+                    {
+                        return Ok(None);
+                    }
+                }
             }
             match &names {
                 None => {
@@ -315,6 +638,7 @@ impl Session {
     /// in the projection, with equality-preserving casts to `schema.columns`).
     fn select_is_pk_distinct(
         &self,
+        describer: &Describer<'_>,
         sel: &SelectStmt,
         leaf_types: &[Option<DataType>],
         schema: &UnionSchema,
@@ -322,6 +646,8 @@ impl Session {
     ) -> SqlResult<bool> {
         if !sel.joins.is_empty()
             || sel.from.len() != 1
+            || self.is_as_of_pinned()
+            || !self.transitions.borrow().is_empty()
             || select_has_set_ops_or_aggs(sel)
             || sel
                 .from
@@ -351,8 +677,7 @@ impl Session {
         if table.primary_key.is_empty() || !table.has_pk_row_key() {
             return Ok(false);
         }
-        let describer = Describer::new(self, Some(ctes));
-        let exprs = projection_exprs(&describer, sel, schema.columns.len());
+        let exprs = projection_exprs(describer, sel, schema.columns.len());
         if kvist_store::offload_triggered() {
             return Err(SqlError::needs_offload());
         }
@@ -382,24 +707,23 @@ impl Session {
     /// unbounded and be merged into the outer `TopK` heap).
     fn branch_order_for_select(
         &self,
+        describer: &Describer<'_>,
+        purity: &mut Purity<'_>,
         sel: &SelectStmt,
         sort_cols: &[(usize, OrderByExpr)],
         leaf_types: &[Option<DataType>],
         schema: &UnionSchema,
-        ctes: &CteMap,
     ) -> SqlResult<Option<Vec<OrderByExpr>>> {
         if sel.from.is_empty() || select_has_set_ops_or_aggs(sel) {
             return Ok(None);
         }
-        let describer = Describer::new(self, Some(ctes));
-        let exprs = projection_exprs(&describer, sel, schema.columns.len());
+        let exprs = projection_exprs(describer, sel, schema.columns.len());
         if kvist_store::offload_triggered() {
             return Err(SqlError::needs_offload());
         }
         let Some(exprs) = exprs else {
             return Ok(None);
         };
-        let mut purity = Purity::new(self);
         let mut branch_order = Vec::with_capacity(sort_cols.len());
         for &(col_idx, ref ob) in sort_cols {
             let Some(expr) = exprs.get(col_idx) else {
@@ -484,19 +808,24 @@ impl Session {
     #[allow(clippy::type_complexity)]
     fn exec_union_leaf_ordered(
         &self,
-        (leaf_idx, leaf): (usize, &SetExpr),
+        (describer, purity): (&Describer<'_>, &mut Purity<'_>),
+        (leaf_idx, leaf, leaf_est): (usize, &SetExpr, Option<u64>),
         sort_cols: &[(usize, OrderByExpr)],
         cap: usize,
         schema: &UnionSchema,
-        params: &[Value],
-        ctes: &CteMap,
+        (params, ctes): (&[Value], &CteMap),
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+        // When a single branch already has fewer estimated rows than `cap` (or is tiny), pushing
+        // `ORDER BY ... LIMIT cap` into it would sort twice for zero rows saved.
+        if leaf_est.is_some_and(|r| r <= cap as u64 || r <= TINY_ORDERED_LEAF_ROWS) {
+            return self.exec_set_expr(leaf, params, ctes, &[], None, None);
+        }
         let leaf_types = &schema.leaf_types[leaf_idx];
         match leaf {
             SetExpr::Select(sel) => {
-                if let Some(branch_order) =
-                    self.branch_order_for_select(sel, sort_cols, leaf_types, schema, ctes)?
-                {
+                if let Some(branch_order) = self.branch_order_for_select(
+                    describer, purity, sel, sort_cols, leaf_types, schema,
+                )? {
                     return self.exec_set_expr(leaf, params, ctes, &branch_order, Some(cap), None);
                 }
                 self.exec_set_expr(leaf, params, ctes, &[], None, None)
@@ -506,6 +835,7 @@ impl Session {
                     && q.offset.is_none()
                     && q.order_by.is_empty()
                     && q.locking.is_none()
+                    && !body_has_distinct_on(&q.body)
                     && sort_cols.iter().all(|(col_idx, _)| {
                         cast_preserves_order(
                             leaf_types.get(*col_idx).and_then(Option::as_ref),
@@ -532,6 +862,16 @@ impl Session {
         }
     }
 
+    /// True when the session must record reads of all branches (live-query tracking or
+    /// `SERIALIZABLE` SSI), so skipping branches would miss read-set ranges.
+    pub(super) fn must_record_all_reads(&self) -> bool {
+        self.is_tracking_reads()
+            || self
+                .tx
+                .as_ref()
+                .is_some_and(|tx| tx.isolation == IsolationLevel::Serializable)
+    }
+
     /// Bounded `SetExpr::Union` without outer `ORDER BY` (callable from both `exec_query_body`
     /// and nested `exec_set_expr`). Returns `Ok(None)` to fall back to full execution.
     #[allow(clippy::type_complexity)]
@@ -543,7 +883,7 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
-        if is_disabled() {
+        if is_disabled() || cap == 0 || self.must_record_all_reads() {
             return Ok(None);
         }
         let SetExpr::Union { all, .. } = body else {
@@ -555,13 +895,25 @@ impl Session {
         } else {
             flatten_union_distinct(body, &mut leaves);
         }
-        let Some(schema) = self.build_union_schema(&leaves, ctes)? else {
+        let mut all_known = true;
+        let mut total = 0u64;
+        for leaf in &leaves {
+            if let Some(r) = self.estimate_leaf_rows(leaf, ctes)? {
+                total = total.saturating_add(r);
+            } else {
+                all_known = false;
+                break;
+            }
+        }
+        if all_known && total <= cap as u64 {
+            return Ok(None);
+        }
+        let mut describer = Describer::new(self, Some(ctes));
+        describer.check_types = true;
+        let Some(schema) = self.build_union_schema(&describer, &leaves, ctes)? else {
             return Ok(None);
         };
         record_hit();
-        if cap == 0 {
-            return Ok(Some((schema.columns, Vec::new())));
-        }
 
         if *all {
             let mut out_rows = Vec::with_capacity(cap.min(1024));
@@ -603,18 +955,19 @@ impl Session {
         let mut kept: Vec<Vec<Value>> = Vec::with_capacity(cap.min(1024));
         let mut mem = MemoryReservation::new();
         let tracking = memory::is_tracking_active();
+        let mut purity = Purity::new(self);
         for (leaf_idx, leaf) in leaves.iter().enumerate() {
             self.interrupt.check()?;
             if kept.len() >= cap {
                 break;
             }
             let (cols, mut rows) = self.exec_distinct_union_leaf(
+                (&describer, &mut purity),
                 leaf,
                 cap,
                 &schema.leaf_types[leaf_idx],
                 &schema,
-                params,
-                ctes,
+                (params, ctes),
             )?;
             if cols.len() != schema.columns.len() {
                 return Err(unequal_width("UNION"));
@@ -653,12 +1006,12 @@ impl Session {
     #[allow(clippy::type_complexity)]
     fn exec_distinct_union_leaf(
         &self,
+        (describer, purity): (&Describer<'_>, &mut Purity<'_>),
         leaf: &SetExpr,
         cap: usize,
         leaf_types: &[Option<DataType>],
         schema: &UnionSchema,
-        params: &[Value],
-        ctes: &CteMap,
+        (params, ctes): (&[Value], &CteMap),
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
         if let SetExpr::Select(sel) = leaf {
             let all_eq_preserved = (0..schema.columns.len()).all(|i| {
@@ -668,7 +1021,7 @@ impl Session {
                 )
             });
             if all_eq_preserved {
-                if self.select_is_pk_distinct(sel, leaf_types, schema, ctes)? {
+                if self.select_is_pk_distinct(describer, sel, leaf_types, schema, ctes)? {
                     return self.exec_set_expr(leaf, params, ctes, &[], Some(cap), None);
                 }
                 if sel.distinct && sel.distinct_on.is_empty() && !has_aggregates(sel) {
@@ -677,7 +1030,7 @@ impl Session {
                 if sel.joins.is_empty()
                     && sel.from.len() == 1
                     && !select_has_set_ops_or_aggs(sel)
-                    && Purity::new(self).select(sel)?
+                    && purity.select(sel)?
                 {
                     let mut distinct_sel = (**sel).clone();
                     distinct_sel.distinct = true;
@@ -701,7 +1054,7 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Option<QueryResult>> {
-        if is_disabled() {
+        if is_disabled() || self.must_record_all_reads() {
             return Ok(None);
         }
         let SetExpr::Union { all, .. } = body else {
@@ -712,6 +1065,9 @@ impl Session {
         } else {
             lim_val.saturating_add(off_val)
         };
+        if cap == 0 {
+            return Ok(None);
+        }
 
         if order_by.is_empty() {
             let Some((cols, mut rows)) = self.try_exec_union_unordered(body, cap, params, ctes)?
@@ -732,18 +1088,39 @@ impl Session {
         } else {
             flatten_union_distinct(body, &mut leaves);
         }
-        let Some(schema) = self.build_union_schema(&leaves, ctes)? else {
+        let mut leaf_ests = Vec::with_capacity(leaves.len());
+        let mut all_known = true;
+        let mut total = 0u64;
+        let mut max_leaf = 0u64;
+        for leaf in &leaves {
+            let est = self.estimate_leaf_rows(leaf, ctes)?;
+            if let Some(r) = est {
+                total = total.saturating_add(r);
+                max_leaf = max_leaf.max(r);
+            } else {
+                all_known = false;
+            }
+            leaf_ests.push(est);
+        }
+        if all_known
+            && (total <= cap as u64
+                || (max_leaf <= TINY_ORDERED_LEAF_ROWS && total <= TINY_ORDERED_TOTAL_ROWS)
+                || (leaves.len() >= MANY_BRANCHES_THRESHOLD && total <= MANY_BRANCHES_TOTAL_ROWS)
+                || (cap >= 512 && total <= (cap as u64).saturating_mul(2)))
+        {
+            return Ok(None);
+        }
+
+        let mut describer = Describer::new(self, Some(ctes));
+        describer.check_types = true;
+        let Some(schema) = self.build_union_schema(&describer, &leaves, ctes)? else {
             return Ok(None);
         };
         let Some(sort_cols) = resolve_union_order(order_by, &schema.columns)? else {
             return Ok(None);
         };
 
-        if cap == 0 {
-            record_hit();
-            return Ok(Some(QueryResult::rows(schema.columns, Vec::new())));
-        }
-
+        let mut purity = Purity::new(self);
         if !*all {
             // Plain `UNION` with `ORDER BY ... LIMIT k`: only exact when every leaf is guaranteed
             // duplicate-free in the unified types (e.g. projects its primary key).
@@ -751,7 +1128,13 @@ impl Session {
                 let SetExpr::Select(sel) = leaf else {
                     return Ok(None);
                 };
-                if !self.select_is_pk_distinct(sel, &schema.leaf_types[leaf_idx], &schema, ctes)? {
+                if !self.select_is_pk_distinct(
+                    &describer,
+                    sel,
+                    &schema.leaf_types[leaf_idx],
+                    &schema,
+                    ctes,
+                )? {
                     return Ok(None);
                 }
             }
@@ -763,12 +1146,12 @@ impl Session {
             for (leaf_idx, leaf) in leaves.iter().enumerate() {
                 self.interrupt.check()?;
                 let (cols, mut rows) = self.exec_union_leaf_ordered(
-                    (leaf_idx, leaf),
+                    (&describer, &mut purity),
+                    (leaf_idx, leaf, leaf_ests[leaf_idx]),
                     &sort_cols,
                     cap,
                     &schema,
-                    params,
-                    ctes,
+                    (params, ctes),
                 )?;
                 if cols.len() != schema.columns.len() {
                     return Err(unequal_width("UNION"));
@@ -823,12 +1206,12 @@ impl Session {
         for (leaf_idx, leaf) in leaves.iter().enumerate() {
             self.interrupt.check()?;
             let (cols, mut rows) = self.exec_union_leaf_ordered(
-                (leaf_idx, leaf),
+                (&describer, &mut purity),
+                (leaf_idx, leaf, leaf_ests[leaf_idx]),
                 &sort_cols,
                 cap,
                 &schema,
-                params,
-                ctes,
+                (params, ctes),
             )?;
             if cols.len() != schema.columns.len() {
                 return Err(unequal_width("UNION"));
