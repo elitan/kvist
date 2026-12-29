@@ -11,7 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: jlimit3, sha: de472946d735043fb524fdd8254d52d066f231dd, with: "" }
+          - { name: likeprefix, sha: ad68abfef7971959328d65817420a37fa09e25bb, with: "" }
+          - { name: exprindex, sha: 9954991613563f5c20ab65a4ddfd7934e80e9395, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
