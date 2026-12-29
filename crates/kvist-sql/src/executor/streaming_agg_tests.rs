@@ -1605,3 +1605,293 @@ fn streaming_agg_filter_correctness_and_edge_cases() {
         .unwrap_err();
     assert_eq!(cancel_err.sqlstate(), "57P01");
 }
+
+#[test]
+fn streaming_window_over_group_by_correctness_and_edge_cases() {
+    let mut s = seed_session();
+    s.execute_sql(
+        "CREATE TYPE w_status AS ENUM ('draft', 'paid', 'archived');
+         CREATE TABLE orders_w (
+             id INT PRIMARY KEY,
+             acct INT,
+             region TEXT,
+             st w_status,
+             amt INT,
+             ts TIMESTAMP
+         );
+         CREATE INDEX orders_w_acct_idx ON orders_w (acct);
+         INSERT INTO orders_w SELECT
+             i,
+             CASE WHEN i % 23 = 0 THEN NULL ELSE i % 15 END,
+             CASE WHEN i % 17 = 0 THEN NULL ELSE 'r' || (i % 4) END,
+             CASE i % 4
+                 WHEN 0 THEN 'draft'::w_status
+                 WHEN 1 THEN 'paid'::w_status
+                 WHEN 2 THEN 'archived'::w_status
+                 ELSE NULL
+             END,
+             CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 50) - 10 END,
+             '2026-01-01 00:00:00'::timestamp + ((i % 7) * interval '1 day')
+         FROM generate_series(1, 2600) i;",
+    )
+    .unwrap();
+
+    // 1. Queries that MUST stream GROUP BY first, then evaluate windows over grouped rows.
+    let must_stream = [
+        // Classic dashboard leaderboard: window over GROUP BY + ORDER BY window result + LIMIT
+        "SELECT acct, sum(amt) AS total, rank() OVER (ORDER BY sum(amt) DESC) AS rnk
+         FROM orders_w
+         GROUP BY acct
+         ORDER BY rnk, acct NULLS LAST
+         LIMIT 5 OFFSET 2",
+        // ORDER BY a window expression NOT in SELECT list
+        "SELECT acct, sum(amt) AS total
+         FROM orders_w
+         GROUP BY acct
+         ORDER BY rank() OVER (ORDER BY sum(amt) DESC), acct NULLS LAST
+         LIMIT 6",
+        // HAVING filters groups BEFORE window functions evaluate
+        "SELECT acct, count(*) AS cnt, sum(amt) AS total,
+                rank() OVER (ORDER BY sum(amt) DESC) AS rnk,
+                count(*) OVER () AS kept_groups
+         FROM orders_w
+         GROUP BY acct
+         HAVING sum(amt) > 2000
+         ORDER BY rnk, acct NULLS LAST",
+        // HAVING filters out ALL groups -> 0 rows
+        "SELECT acct, sum(amt), rank() OVER (ORDER BY sum(amt) DESC)
+         FROM orders_w
+         GROUP BY acct
+         HAVING count(*) > 999999",
+        // DISTINCT runs AFTER window functions
+        "SELECT DISTINCT rank() OVER (ORDER BY count(*) DESC) AS rnk
+         FROM orders_w
+         GROUP BY acct
+         ORDER BY rnk",
+        // Several windows (different partitions, frames, running sums, share of total)
+        "SELECT region, acct, sum(amt) AS total,
+                rank() OVER (PARTITION BY region ORDER BY sum(amt) DESC) AS reg_rnk,
+                dense_rank() OVER (ORDER BY sum(amt) DESC) AS global_drnk,
+                row_number() OVER (PARTITION BY region ORDER BY acct NULLS LAST) AS rn,
+                sum(sum(amt)) OVER (PARTITION BY region) AS reg_total,
+                sum(sum(amt)) OVER () AS grand_total
+         FROM orders_w
+         GROUP BY region, acct
+         ORDER BY region NULLS LAST, acct NULLS LAST",
+        // Grouped expressions (in SELECT and in OVER PARTITION BY / ORDER BY)
+        "SELECT date_trunc('day', ts) AS day, sum(amt) AS total,
+                rank() OVER (ORDER BY sum(amt) DESC) AS rnk,
+                sum(sum(amt)) OVER (ORDER BY date_trunc('day', ts)) AS running
+         FROM orders_w
+         GROUP BY date_trunc('day', ts)
+         ORDER BY day",
+        "SELECT acct % 5 AS bucket, sum(amt),
+                rank() OVER (PARTITION BY acct % 2 ORDER BY sum(amt) DESC)
+         FROM orders_w
+         WHERE acct IS NOT NULL
+         GROUP BY acct % 5, acct % 2
+         ORDER BY bucket, 3",
+        // Grouping columns NOT selected (neither in SELECT nor in OVER; and only in OVER)
+        "SELECT sum(amt) AS total, rank() OVER (ORDER BY sum(amt) DESC) AS rnk
+         FROM orders_w
+         GROUP BY acct
+         ORDER BY rnk, total DESC NULLS LAST",
+        "SELECT sum(amt) AS total, rank() OVER (ORDER BY acct DESC NULLS LAST) AS rnk
+         FROM orders_w
+         GROUP BY acct
+         ORDER BY rnk",
+        // Window over GROUP BY without any aggregate function (pure grouping + window)
+        "SELECT acct, row_number() OVER (ORDER BY acct NULLS LAST) AS rn
+         FROM orders_w
+         GROUP BY acct
+         ORDER BY rn",
+        // Global (no GROUP BY) + window, including IndexCount (`count(*)`) and Ends (`max(id)`)
+        "SELECT count(*), rank() OVER (ORDER BY count(*) DESC) FROM orders_w",
+        "SELECT max(id), rank() OVER (ORDER BY max(id) DESC) FROM orders_w",
+        "SELECT count(*), sum(amt), rank() OVER (ORDER BY sum(amt) DESC) FROM orders_w HAVING count(*) > 0",
+        "SELECT count(*), rank() OVER (ORDER BY count(*) DESC) FROM orders_w HAVING count(*) < 0",
+        // Empty input table: global emits 1 row; GROUP BY emits 0 rows
+        "SELECT count(*), rank() OVER (ORDER BY count(*) DESC) FROM empty_t",
+        "SELECT k, sum(v), rank() OVER (ORDER BY sum(v) DESC) FROM empty_t GROUP BY k",
+        // Enum ordering in OVER (ORDER BY st) and OVER (ORDER BY min(st))
+        "SELECT st, count(*), rank() OVER (ORDER BY st DESC NULLS LAST) AS rnk
+         FROM orders_w
+         GROUP BY st
+         ORDER BY rnk",
+        "SELECT acct, min(st) AS first_st, rank() OVER (ORDER BY min(st) ASC NULLS LAST) AS rnk
+         FROM orders_w
+         WHERE st IS NOT NULL
+         GROUP BY acct
+         ORDER BY rnk, acct NULLS LAST",
+    ];
+    for sql in must_stream {
+        STREAMING_AGG_HITS.set(0);
+        let multi = run_snapshot(&mut s, sql);
+        assert!(
+            STREAMING_AGG_HITS.get() > 0,
+            "expected streaming path to run for: {sql}"
+        );
+        let lone = kvist_store::with_single_scan_thread(|| run_snapshot(&mut s, sql));
+        DISABLE_STREAMING_AGG.set(true);
+        let general = run_snapshot(&mut s, sql);
+        DISABLE_STREAMING_AGG.set(false);
+        assert_eq!(lone, multi, "1-thread vs multi-thread mismatch: {sql}");
+        assert_eq!(multi, general, "streaming vs general mismatch: {sql}");
+    }
+
+    // Verify exact PostgreSQL 18 enum order for `rank() OVER (ORDER BY st DESC NULLS LAST)`:
+    // Enum order: draft < paid < archived => DESC NULLS LAST: archived(1), paid(2), draft(3), NULL(4).
+    let enum_ranks = run_snapshot(
+        &mut s,
+        "SELECT st, rank() OVER (ORDER BY st DESC NULLS LAST) AS rnk
+         FROM orders_w
+         GROUP BY st
+         ORDER BY rnk",
+    )
+    .unwrap()
+    .1;
+    assert_eq!(
+        enum_ranks,
+        vec![
+            vec!["archived", "1"],
+            vec!["paid", "2"],
+            vec!["draft", "3"],
+            vec!["NULL", "4"],
+        ]
+    );
+
+    // 2. Illegal window queries must match general path errors (42803).
+    for bad_sql in [
+        "SELECT acct, count(*) FROM orders_w GROUP BY acct HAVING rank() OVER (ORDER BY count(*)) = 1",
+        "SELECT sum(rank() OVER (ORDER BY id)) FROM orders_w",
+        "SELECT sum(amt) OVER (ORDER BY acct) FROM orders_w GROUP BY acct",
+    ] {
+        let streaming = run_snapshot(&mut s, bad_sql);
+        DISABLE_STREAMING_AGG.set(true);
+        let general = run_snapshot(&mut s, bad_sql);
+        DISABLE_STREAMING_AGG.set(false);
+        assert!(streaming.is_err(), "expected error for: {bad_sql}");
+        assert_eq!(streaming, general, "error mismatch for: {bad_sql}");
+    }
+
+    // 3. Parameterized query with window over GROUP BY.
+    let stmt = crate::parser::parse_one(
+        "SELECT acct, sum(amt), rank() OVER (ORDER BY sum(amt) DESC) AS rnk
+         FROM orders_w
+         WHERE amt > $1
+         GROUP BY acct
+         HAVING count(*) > $2
+         ORDER BY rnk, acct NULLS LAST",
+    )
+    .unwrap();
+    let params = [Value::Int64(0), Value::Int64(50)];
+    STREAMING_AGG_HITS.set(0);
+    let prep = s.execute_stmt(&stmt, &params).unwrap().rows;
+    assert!(STREAMING_AGG_HITS.get() > 0);
+    DISABLE_STREAMING_AGG.set(true);
+    let prep_gen = s.execute_stmt(&stmt, &params).unwrap().rows;
+    DISABLE_STREAMING_AGG.set(false);
+    assert_eq!(prep, prep_gen);
+
+    // 4. Same-transaction uncommitted INSERT / UPDATE / DELETE visible to streaming window-over-GROUP BY.
+    s.execute_sql(
+        "BEGIN;
+         INSERT INTO orders_w VALUES (9999, 99, 'r0', 'paid', 50000, '2026-01-02 00:00:00');
+         UPDATE orders_w SET amt = 0 WHERE acct = 1;
+         DELETE FROM orders_w WHERE acct = 2;",
+    )
+    .unwrap();
+    let tx_sql = "SELECT acct, sum(amt), rank() OVER (ORDER BY sum(amt) DESC) AS rnk
+                  FROM orders_w GROUP BY acct ORDER BY rnk, acct NULLS LAST";
+    STREAMING_AGG_HITS.set(0);
+    let tx_st = run_snapshot(&mut s, tx_sql);
+    assert!(STREAMING_AGG_HITS.get() > 0);
+    DISABLE_STREAMING_AGG.set(true);
+    let tx_gen = run_snapshot(&mut s, tx_sql);
+    DISABLE_STREAMING_AGG.set(false);
+    assert_eq!(tx_st, tx_gen);
+    s.execute_sql("ROLLBACK").unwrap();
+
+    // 5. Memory tracker returns to 0 on success and on error in window evaluation.
+    let budget = Arc::new(crate::memory::QueryMemoryBudget::new(
+        crate::interrupt::BranchTier::Protected,
+        16 * 1024 * 1024,
+        None,
+        None,
+    ));
+    {
+        let _guard = crate::memory::enter_query(Arc::clone(&budget));
+        let ok = run_snapshot(
+            &mut s,
+            "SELECT acct, sum(amt), rank() OVER (ORDER BY sum(amt) DESC)
+             FROM orders_w GROUP BY acct",
+        );
+        assert!(ok.is_ok());
+    }
+    assert_eq!(budget.used_bytes(), 0);
+    {
+        let _guard = crate::memory::enter_query(Arc::clone(&budget));
+        let err = run_snapshot(
+            &mut s,
+            "SELECT acct, 1 / (acct - acct), rank() OVER (ORDER BY sum(amt) DESC)
+             FROM orders_w WHERE acct IS NOT NULL GROUP BY acct",
+        );
+        assert_eq!(err, Err("22012"));
+    }
+    assert_eq!(budget.used_bytes(), 0);
+
+    // 6. RLS + time-travel `kvist.as_of_commit` after RLS is enabled.
+    s.execute_sql(
+        "CREATE TABLE rls_w (id INT PRIMARY KEY, owner TEXT, grp INT, amt INT);
+         INSERT INTO rls_w VALUES (1, 'alice', 1, 10), (2, 'alice', 2, 20), (3, 'bob', 1, 900), (4, 'bob', 3, 500);",
+    )
+    .unwrap();
+    let before_rls = s
+        .execute_sql("SELECT kvist_current_commit()")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows[0][0]
+        .to_pg_text();
+    s.execute_sql(
+        "ALTER TABLE rls_w ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_alice_w ON rls_w FOR SELECT TO alice USING (owner = 'alice');",
+    )
+    .unwrap();
+    s.execute_sql(&format!(
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL kvist.as_of_commit = '{before_rls}';"
+    ))
+    .unwrap();
+    let rls_rows = run_snapshot(
+        &mut s,
+        "SELECT grp, sum(amt), rank() OVER (ORDER BY sum(amt) DESC) AS rnk
+         FROM rls_w GROUP BY grp ORDER BY rnk",
+    )
+    .unwrap()
+    .1;
+    assert_eq!(rls_rows, vec![vec!["2", "20", "1"], vec!["1", "10", "2"]]);
+    s.execute_sql("COMMIT;").unwrap();
+
+    // 7. Inline NeedsOffload propagates unchanged.
+    {
+        let _guard = kvist_store::enter_inline_guard();
+        let res = s.execute_sql(
+            "SELECT acct, sum(amt), rank() OVER (ORDER BY sum(amt) DESC)
+             FROM orders_w GROUP BY acct",
+        );
+        assert!(
+            matches!(res, Err(ref e) if e.is_needs_offload()),
+            "expected NeedsOffload under inline guard, got {res:?}"
+        );
+    }
+
+    // 8. Cancellation aborts promptly (57P01).
+    s.interrupt.terminate();
+    let cancel_err = s
+        .execute_sql(
+            "SELECT acct, sum(amt), rank() OVER (ORDER BY sum(amt) DESC)
+             FROM orders_w GROUP BY acct",
+        )
+        .unwrap_err();
+    assert_eq!(cancel_err.sqlstate(), "57P01");
+}

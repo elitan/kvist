@@ -1438,6 +1438,7 @@ impl Session {
         // This is before all other work, which a join of a few rows would notice.
         if self.needs_ctid.get()
             || self.is_tracking_reads()
+            || self.is_as_of_pinned()
             || !self.outer().is_empty()
             || !may_stream_join(&sel.from, &sel.joins)
             || !sel.is_plain_group_by()
@@ -1520,8 +1521,8 @@ impl Session {
             }
         }
         own_exprs.extend(&sel.having);
-        let is_other = |e: &&Expr| contains_window(e) || contains_srf(e) || contains_subquery(e);
-        if own_exprs.iter().any(is_other) {
+        let is_other = |e: &&Expr| contains_srf(e) || contains_subquery(e);
+        if own_exprs.iter().any(is_other) || sel.having.as_ref().is_some_and(contains_window) {
             return Ok(None);
         }
 
