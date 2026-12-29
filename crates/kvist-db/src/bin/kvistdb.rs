@@ -17,7 +17,10 @@ use kvist_db::cli::{
 use kvist_db::handoff::{
     DataDirLock, Inherited, Socket, StopSignals, Upgrades, check_store, share,
 };
-use kvist_db::{HaCoordinator, HaCoordinatorConfig, HaRole, KvistDb, NodeEndpoint};
+use kvist_db::{
+    AutoAnalyzeConfig, AutoAnalyzer, HaCoordinator, HaCoordinatorConfig, HaRole, KvistDb,
+    NodeEndpoint,
+};
 use kvist_store::{HistoryPolicy, KvistStore, StoreConfig, TieredRetention};
 use kvist_wire::{
     AuthMode, DEFAULT_MAX_CONNECTIONS, PgWireServer, StoreResolver, load_tls_acceptor,
@@ -231,6 +234,8 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
         eprintln!("Warning: --no-password lets anyone on the network open every branch");
     }
 
+    let auto_analyzer = AutoAnalyzer::spawn(db.store().clone(), AutoAnalyzeConfig::from_env());
+
     let db_vacuum = db.clone();
     tokio::spawn(async move {
         let mut last_vacuum = Instant::now();
@@ -273,6 +278,7 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
     };
     let (served, ()) = tokio::join!(server.serve_listener(listener, &mut shutdown), stop);
     served?;
+    auto_analyzer.stop().await;
     if let Some(tx) = http_stop_tx {
         let _ = tx.send(true);
     }
@@ -468,6 +474,59 @@ async fn serve_ha(
         eprintln!("Warning: --no-password lets anyone on the network open every branch");
     }
 
+    let auto_analyze_cfg = AutoAnalyzeConfig::from_env();
+    let (auto_analyze_stop_tx, mut auto_analyze_stop_rx) = watch::channel(false);
+    let auto_analyze_task = if auto_analyze_cfg.enabled {
+        let aa_coord = Arc::clone(&coord);
+        Some(tokio::spawn(async move {
+            let mut status_rx = aa_coord.subscribe_status();
+            let mut active: Option<(u64, AutoAnalyzer)> = None;
+            loop {
+                if *auto_analyze_stop_rx.borrow() {
+                    break;
+                }
+                let (role, term) = {
+                    let st = status_rx.borrow_and_update();
+                    (st.role, st.term)
+                };
+                if role == HaRole::Primary {
+                    if active.as_ref().is_some_and(|(t, _)| *t != term)
+                        && let Some((_, old)) = active.take()
+                    {
+                        old.stop().await;
+                    }
+                    if active.is_none()
+                        && let Some(store) = aa_coord.store()
+                    {
+                        active = Some((term, AutoAnalyzer::spawn(store, auto_analyze_cfg.clone())));
+                    }
+                } else if let Some((_, aa)) = active.take() {
+                    // Stop and drop immediately on step-down/fence so no background task pins a
+                    // stale `KvistStore` or `DirLock` during KREP rejoin.
+                    aa.stop().await;
+                }
+                tokio::select! {
+                    biased;
+                    _ = auto_analyze_stop_rx.changed() => {
+                        if *auto_analyze_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    res = status_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((_, aa)) = active.take() {
+                aa.stop().await;
+            }
+        }))
+    } else {
+        None
+    };
+
     let drain = server.drain();
     let (_never, mut shutdown) = watch::channel(false);
     let checkpoint = || async {
@@ -485,6 +544,10 @@ async fn serve_ha(
     };
     let (served, ()) = tokio::join!(server.serve_listener(listener, &mut shutdown), stop);
     served?;
+    let _ = auto_analyze_stop_tx.send(true);
+    if let Some(task) = auto_analyze_task {
+        let _ = task.await;
+    }
     epoch_task.abort();
     let _ = epoch_task.await;
     drop(server);

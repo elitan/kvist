@@ -3,12 +3,13 @@
 
 use std::collections::HashSet;
 
-use kvist_store::{WriteBatch, next_prefix};
+use kvist_store::{CommitId, KvOp, StoreError, WriteBatch, next_prefix};
 
 use super::*;
 use crate::ast::AnalyzeTarget;
 use crate::catalog::{
-    RowDecoder, TableSchema, list_tables, load_sequence, load_view_in_schema, row_prefix,
+    RowDecoder, TableSchema, list_tables, load_sequence, load_view_in_schema, read_table,
+    row_prefix, table_catalog_key_in_schema, table_stats_key, to_json,
 };
 use crate::stats::{
     DEFAULT_SAMPLE_SIZE, ReservoirSampler, TableStats, compute_column_stats, load_table_stats,
@@ -236,5 +237,204 @@ impl Session {
             updated_cols,
             &live_columns,
         ))
+    }
+
+    /// Sample statistics for a single table by `(schema, name, table_id)` without committing.
+    ///
+    /// Intended for background lazy auto-`ANALYZE`: runs inside a read-only statement snapshot
+    /// with full interrupt support (`self.interrupt`), takes zero table/row locks, and returns
+    /// `Ok(None)` if the store is in recovery, the branch was deleted/replaced (mismatching
+    /// `expected_branch_id`), the table was dropped/recreated (different `table_id`), or the
+    /// table is an unpopulated materialized view.
+    ///
+    /// On success, returns `Some((catalog_key, catalog_bytes, expected_stat_bytes, sample_est_rows, stats))`
+    /// where `catalog_bytes` and `expected_stat_bytes` are passed to
+    /// [`Self::commit_auto_analyze_stats`] so concurrent DDL, `TRUNCATE`, or manual `ANALYZE`
+    /// cannot be overwritten by stale background stats.
+    #[allow(clippy::type_complexity)]
+    pub fn sample_table_stats_by_id(
+        &mut self,
+        schema: &str,
+        name: &str,
+        table_id: u32,
+        expected_branch_id: Option<u64>,
+    ) -> SqlResult<Option<(Vec<u8>, Vec<u8>, Option<Vec<u8>>, u64, TableStats)>> {
+        if self.store.is_in_recovery() {
+            return Ok(None);
+        }
+        let Some(actual_branch_id) = self.branch_id else {
+            return Ok(None);
+        };
+        if expected_branch_id.is_some_and(|want| actual_branch_id != want) {
+            return Ok(None);
+        }
+        let cat_key = table_catalog_key_in_schema(schema, name);
+        let stat_key = table_stats_key(table_id);
+        let row_pref = row_prefix(table_id);
+        let row_end = next_prefix(&row_pref);
+        self.run_statement(|sess| {
+            if sess.store.is_in_recovery() {
+                return Ok(None);
+            }
+            let Some(raw_cat) = sess.with_view(|v| v.kv_get(&cat_key))? else {
+                return Ok(None);
+            };
+            let table = read_table(&raw_cat)?;
+            if table.id != table_id || (table.is_matview() && !table.matview_populated) {
+                return Ok(None);
+            }
+            let expected_stat = sess.with_view(|v| v.kv_get(&stat_key))?;
+            let sample_est_rows =
+                sess.with_view(|v| v.kv_rough_size(Some(&row_pref), row_end.as_deref()))?;
+            let now_ms = sess.now_us() / 1_000;
+            let stats = sess.analyze_one_table(&table, &[], now_ms)?;
+            Ok(Some((
+                cat_key.clone(),
+                raw_cat,
+                expected_stat,
+                sample_est_rows,
+                stats,
+            )))
+        })
+    }
+
+    /// Atomically commit a batch of background auto-`ANALYZE` [`TableStats`] into a single DAG
+    /// commit on this session's `(branch, database)`.
+    ///
+    /// Each entry is `(table_id, catalog_key, expected_catalog_bytes, expected_stat_bytes, stats)`
+    /// as produced by [`Self::sample_table_stats_by_id`]. Inside the store's commit validation
+    /// closure, any table whose catalog entry OR existing stats entry changed concurrently
+    /// (`DROP TABLE`, `ALTER TABLE`, `TRUNCATE`, or manual `ANALYZE`) is skipped rather than
+    /// failing the whole batch or clobbering newer stats.
+    ///
+    /// Fails closed if the session's branch was deleted or replaced (`expected_branch_id`
+    /// mismatch). Returns `Ok(Some((commit_id, committed_table_ids)))`, or `Ok(None)` if no
+    /// tables remained valid (creating zero commits).
+    #[allow(clippy::type_complexity)]
+    pub fn commit_auto_analyze_stats(
+        &mut self,
+        entries: Vec<(u32, Vec<u8>, Vec<u8>, Option<Vec<u8>>, TableStats)>,
+        expected_branch_id: Option<u64>,
+    ) -> SqlResult<Option<(CommitId, Vec<u32>)>> {
+        if entries.is_empty() || self.store.is_in_recovery() {
+            return Ok(None);
+        }
+        let Some(actual_branch_id) = self.branch_id else {
+            return Err(StoreError::BranchNotFound(self.branch.clone()).into());
+        };
+        if expected_branch_id.is_some_and(|want| actual_branch_id != want) {
+            return Ok(None);
+        }
+        self.interrupt.check()?;
+
+        struct ScopedCheck {
+            table_id: u32,
+            scoped_cat: Vec<u8>,
+            expected_cat: Vec<u8>,
+            scoped_stat: Vec<u8>,
+            expected_stat: Option<Vec<u8>>,
+        }
+
+        let mut scoped_checks: Vec<ScopedCheck> = Vec::with_capacity(entries.len());
+        let mut wb = WriteBatch::new(&self.branch)
+            .for_branch_id(Some(actual_branch_id))
+            .with_message("AUTO ANALYZE");
+        for (table_id, cat_key, expected_cat, expected_stat, stats) in entries {
+            let scoped_cat = self.scope_physical_key(&cat_key);
+            let scoped_stat = self.scope_physical_key(&table_stats_key(table_id));
+            wb.put(scoped_stat.clone(), to_json(&stats)?);
+            scoped_checks.push(ScopedCheck {
+                table_id,
+                scoped_cat,
+                expected_cat,
+                scoped_stat,
+                expected_stat,
+            });
+        }
+
+        enum AutoCommitErr {
+            Sql(SqlError),
+            NothingToCommit,
+        }
+        impl From<StoreError> for AutoCommitErr {
+            fn from(e: StoreError) -> Self {
+                Self::Sql(SqlError::Store(e))
+            }
+        }
+
+        let why = Arc::<StopReason>::default();
+        let mut committed_ids: Vec<u32> = Vec::new();
+        let res = self.store.stage_commit::<AutoCommitErr>(
+            wb.stop_if(self.must_stop(&why)),
+            |head, ops| {
+                if self.store.is_in_recovery() {
+                    return Err(AutoCommitErr::Sql(SqlError::Store(StoreError::ReadOnly)));
+                }
+                let mut valid_stat_keys: HashSet<Vec<u8>> =
+                    HashSet::with_capacity(scoped_checks.len());
+                for check in &scoped_checks {
+                    let cat_ok = match head.kv_get(&check.scoped_cat) {
+                        Ok(Some(cur)) => cur == check.expected_cat,
+                        Ok(None) => false,
+                        Err(e) => return Err(AutoCommitErr::Sql(e)),
+                    };
+                    if !cat_ok {
+                        continue;
+                    }
+                    let stat_ok = match head.kv_get(&check.scoped_stat) {
+                        Ok(cur) => cur == check.expected_stat,
+                        Err(e) => return Err(AutoCommitErr::Sql(e)),
+                    };
+                    if stat_ok {
+                        valid_stat_keys.insert(check.scoped_stat.clone());
+                        committed_ids.push(check.table_id);
+                    }
+                }
+                if valid_stat_keys.is_empty() {
+                    return Err(AutoCommitErr::NothingToCommit);
+                }
+                ops.retain(|op| match op {
+                    KvOp::Put { key, .. } => valid_stat_keys.contains(key),
+                    _ => false,
+                });
+                if ops.is_empty() {
+                    return Err(AutoCommitErr::NothingToCommit);
+                }
+                Ok(())
+            },
+            || {},
+        );
+        match res {
+            Ok((commit_id, synced)) => {
+                self.last_commit_id = Some(commit_id);
+                synced.wait()?;
+                Ok(Some((commit_id, committed_ids)))
+            }
+            Err(AutoCommitErr::NothingToCommit) => Ok(None),
+            Err(AutoCommitErr::Sql(e)) => Err(why.lock().unwrap().take().unwrap_or(e)),
+        }
+    }
+
+    /// Analyze and commit statistics for a single table by `(schema, name, table_id)`.
+    pub fn analyze_table_by_id(
+        &mut self,
+        schema: &str,
+        name: &str,
+        table_id: u32,
+    ) -> SqlResult<Option<(CommitId, TableStats)>> {
+        let Some((cat_key, raw_cat, expected_stat, _, stats)) =
+            self.sample_table_stats_by_id(schema, name, table_id, self.branch_id)?
+        else {
+            return Ok(None);
+        };
+        let stats_out = stats.clone();
+        let Some((commit_id, _)) = self.commit_auto_analyze_stats(
+            vec![(table_id, cat_key, raw_cat, expected_stat, stats)],
+            self.branch_id,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((commit_id, stats_out)))
     }
 }
