@@ -2200,12 +2200,25 @@ impl Session {
                 let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
                 let mut effects = Effects::redefining(&table);
                 sess.adopt_implicit_sequences(&mut wb, &mut table)?;
+                let before_missing: Option<Vec<Option<String>>> = matches!(
+                    action,
+                    AlterTableAction::AlterColumnType { .. }
+                        | AlterTableAction::AlterColumnSetExpression { .. }
+                )
+                .then(|| table.columns.iter().map(|c| c.missing.clone()).collect());
                 sess.alter_table(&mut wb, &mut effects, &mut table, action, params)?;
                 if let AlterTableAction::AlterColumnType { name, .. }
                 | AlterTableAction::AlterColumnSetExpression { name, .. } = action
                 {
                     retyped.push(name.as_str());
-                    has_other_rows |= !wb.is_empty();
+                    let missing_changed = before_missing.is_some_and(|before| {
+                        before.len() != table.columns.len()
+                            || before
+                                .iter()
+                                .zip(&table.columns)
+                                .any(|(b, c)| b.as_deref() != c.missing.as_deref())
+                    });
+                    has_other_rows |= batch_touches_table_rows(&wb, table.id) || missing_changed;
                 }
                 save_table_to_batch(&mut wb, &table)?;
                 // Several actions together may change both columns of a foreign key.
@@ -4181,26 +4194,44 @@ impl Session {
         is_other_type: bool,
     ) -> SqlResult<(bool, super::columns::RowRules)> {
         let old_name = schema.columns[c].name.clone();
+        let table_schema = schema.schema.clone();
+        let table_name = schema.name.clone();
+        let has_table_col = schema.col_index(&table_name).is_some();
         schema.columns[c] = col;
         // Expressions that use the altered column may bind to another overload for its new type.
         for expr in row_exprs(schema) {
-            if uses_column(expr, &old_name) {
+            if expr_uses_column_or_row(expr, &table_schema, &table_name, has_table_col, &old_name) {
                 functions::unbind_functions(expr);
             }
         }
         self.check_default(schema, c)?;
         self.check_generated(schema, c)?;
-        for check in &schema.check_constraints {
-            self.check_table_expr(check, TableExpr::Check, schema)?;
-        }
         let mut changed = false;
+        for (i, check) in schema.check_constraints.iter().enumerate() {
+            self.check_table_expr(check, TableExpr::Check, schema)?;
+            if is_other_type
+                && schema.check_is_validated(i)
+                && expr_uses_column_or_row(
+                    check,
+                    &table_schema,
+                    &table_name,
+                    has_table_col,
+                    &old_name,
+                )
+                && (functions::has_user_call(check) || expr_calls_pg_typeof(check))
+            {
+                changed = true;
+            }
+        }
         for i in 0..schema.indexes.len() {
             let idx = &schema.indexes[i];
             self.check_index_types(schema, idx)?;
             let types = self.check_index_exprs(schema, idx)?;
             // Other rows may match now.
             changed |= is_other_type
-                && (idx.where_clause.as_ref()).is_some_and(|e| uses_column(e, &old_name));
+                && (idx.where_clause.as_ref()).is_some_and(|e| {
+                    expr_uses_column_or_row(e, &table_schema, &table_name, has_table_col, &old_name)
+                });
             if !idx.expression_types.is_empty() {
                 schema.indexes[i].expression_types = types;
             }
@@ -4297,11 +4328,19 @@ impl Session {
         let is_other_enum = col.type_display != schema.columns[c].type_display;
         let is_other_type = is_other_enum || col.data_type != schema.columns[c].data_type;
         let old_name = schema.columns[c].name.clone();
+        let has_table_col = schema.col_index(&schema.name).is_some();
         let expr_idx_uses_col = is_other_type
-            && schema
-                .indexes
-                .iter()
-                .any(|idx| idx.expressions.iter().any(|e| uses_column(e, &old_name)));
+            && schema.indexes.iter().any(|idx| {
+                idx.expressions.iter().any(|e| {
+                    expr_uses_column_or_row(
+                        e,
+                        &schema.schema,
+                        &schema.name,
+                        has_table_col,
+                        &old_name,
+                    )
+                })
+            });
 
         if !force_scan_on_ddl()
             && using.is_none()
@@ -4315,7 +4354,7 @@ impl Session {
                     let mut next = schema.clone();
                     let (schema_changed, rules) =
                         self.apply_column_type_metadata(&mut next, c, next_col, is_other_type)?;
-                    if !schema_changed && rules.is_empty() {
+                    if !schema_changed && !rules.affects_column(&next, c, &old_name) {
                         if is_other_type {
                             self.drop_column_stats(wb, schema.id, &old_name)?;
                         }
@@ -4332,7 +4371,7 @@ impl Session {
                         let mut next = schema.clone();
                         let (schema_changed, rules) =
                             self.apply_column_type_metadata(&mut next, c, next_col, is_other_type)?;
-                        if !schema_changed && rules.is_empty() {
+                        if !schema_changed && !rules.affects_column(&next, c, &old_name) {
                             if is_other_type {
                                 self.drop_column_stats(wb, schema.id, &old_name)?;
                             }
@@ -4379,7 +4418,7 @@ impl Session {
         }
         changed |= schema_changed;
         let invalidate_stats = is_other_type || using.is_some() || is_generated;
-        if !changed && rules.is_empty() {
+        if !changed && !rules.affects_column(schema, c, &old_name) {
             if invalidate_stats {
                 self.drop_column_stats(wb, schema.id, &old_name)?;
             }
@@ -5293,6 +5332,79 @@ pub(super) fn uses_column(expr: &Expr, column: &str) -> bool {
         });
     }
     found
+}
+
+/// Whether `expr` mentions `column` or may depend on it via a whole-row reference or subquery.
+pub(super) fn expr_uses_column_or_row(
+    expr: &Expr,
+    table_schema: &str,
+    table_name: &str,
+    has_table_col: bool,
+    column: &str,
+) -> bool {
+    match expr {
+        Expr::Wildcard | Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+            return true;
+        }
+        Expr::Identifier(name) => {
+            if name.eq_ignore_ascii_case(column)
+                || (!has_table_col && name.eq_ignore_ascii_case(table_name))
+            {
+                return true;
+            }
+        }
+        Expr::CompoundIdent(parts) => {
+            if parts
+                .last()
+                .is_some_and(|n| n.eq_ignore_ascii_case(column) || n == "*")
+            {
+                return true;
+            }
+            if parts.len() == 2
+                && parts[0].eq_ignore_ascii_case(table_schema)
+                && parts[1].eq_ignore_ascii_case(table_name)
+            {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    let mut found = false;
+    for_each_child(expr, &mut |child| {
+        if !found {
+            found = expr_uses_column_or_row(child, table_schema, table_name, has_table_col, column);
+        }
+    });
+    found
+}
+
+fn expr_calls_pg_typeof(expr: &Expr) -> bool {
+    if let Expr::Function { name, .. } = expr
+        && name.eq_ignore_ascii_case("pg_typeof")
+    {
+        return true;
+    }
+    let mut found = false;
+    for_each_child(expr, &mut |child| {
+        if !found {
+            found = expr_calls_pg_typeof(child);
+        }
+    });
+    found
+}
+
+/// Whether `wb` writes or deletes any row key of `table_id` (ignoring catalog/stats entries).
+fn batch_touches_table_rows(wb: &WriteBatch, table_id: u32) -> bool {
+    let pfx = row_prefix(table_id);
+    let pfx_end = next_prefix(&pfx);
+    wb.ops().iter().any(|op| match op {
+        KvOp::Put { key, .. } | KvOp::Delete { key } => key.starts_with(&pfx),
+        KvOp::DeleteRange { start, end } => {
+            let starts_before_end = pfx_end.as_deref().is_none_or(|pe| start.as_slice() < pe);
+            let ends_after_start = end.as_slice() > pfx.as_slice();
+            starts_before_end && ends_after_start
+        }
+    })
 }
 
 /// Follow a new name of a column.
