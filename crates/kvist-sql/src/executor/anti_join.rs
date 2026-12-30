@@ -42,12 +42,16 @@ fn norm_f64_bits(f: f64) -> u64 {
 }
 
 /// Find an unused top-level `WHERE` conjunct `r.col IS NULL` whose tested column belongs
-/// unambiguously to `right_names` and cannot be NULL in any real match.
+/// unambiguously to `right_names` and cannot evaluate `IS NULL` to true in any real match.
+///
+/// Composite values (and domains over composites) are excluded because SQL defines
+/// `ROW(NULL, NULL) IS NULL` as true even when the column itself is `NOT NULL`, a PK, or a join key.
 fn find_anti_join_conjunct(
     conjuncts: &[&Expr],
     used: &[bool],
     left_names: &[(Option<String>, String)],
     right_names: &[(Option<String>, String)],
+    right_types: &[DataType],
     key_right_cols: &[usize],
     right_non_null_cols: &[bool],
 ) -> Option<usize> {
@@ -65,6 +69,9 @@ fn find_anti_join_conjunct(
         let Some(r_col) = resolve_right_column(expr, left_names, right_names) else {
             continue;
         };
+        if matches!(right_types.get(r_col), Some(DataType::Composite(_))) {
+            continue;
+        }
         let non_null_in_match =
             key_right_cols.contains(&r_col) || right_non_null_cols.get(r_col) == Some(&true);
         if non_null_in_match {
@@ -355,13 +362,16 @@ impl AntiPart {
                 }
             }
             (AntiSet::Int32s(dst), AntiSet::Int64s(mut src)) => {
-                for &k in dst.iter() {
-                    interrupt.tick()?;
-                    src.insert(i64::from(k));
-                }
                 *last_cap = 0;
                 if tracking {
                     sync_cap(mem, last_cap, reserved, src.capacity(), set_bytes(&src))?;
+                }
+                for &k in dst.iter() {
+                    interrupt.tick()?;
+                    src.insert(i64::from(k));
+                    if tracking {
+                        sync_cap(mem, last_cap, reserved, src.capacity(), set_bytes(&src))?;
+                    }
                 }
                 self.set = AntiSet::Int64s(src);
             }
@@ -579,7 +589,6 @@ impl Session {
             (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
         if self.needs_ctid.get()
             || self.is_tracking_reads()
-            || self.is_as_of_pinned()
             || is_serializable
             || !self.outer().is_empty()
         {
@@ -608,6 +617,15 @@ impl Session {
             return Ok(None);
         };
         if r_table.is_unpopulated_matview() {
+            return Ok(None);
+        }
+        // Keep tiny right tables on the standard path before paying for ON resolution/planning.
+        let r_rows_est = if lrows.is_empty() {
+            parallel_filter::MIN_ROWS
+        } else {
+            self.rough_rows(&r_table)?
+        };
+        if r_rows_est < parallel_filter::MIN_ROWS {
             return Ok(None);
         }
         let r_qual = alias.as_deref().unwrap_or(&r_table.name);
@@ -673,13 +691,18 @@ impl Session {
             .columns
             .iter()
             .enumerate()
-            .map(|(i, col)| !col.nullable || r_table.primary_key.contains(&i))
+            .map(|(i, col)| {
+                !col.is_domain
+                    && !matches!(col.data_type, DataType::Composite(_))
+                    && (!col.nullable || r_table.primary_key.contains(&i))
+            })
             .collect();
         let Some(anti_idx) = find_anti_join_conjunct(
             conjuncts,
             used_conjuncts,
             lnames,
             &rnames,
+            &rtypes,
             &key_right_cols,
             &right_non_null,
         ) else {
@@ -694,13 +717,11 @@ impl Session {
             return Ok(Some((all_names, all_types, Vec::new())));
         }
 
-        // Keep small tables and tiny indexed-lookup left sets on the standard index-probe path.
-        let r_rows_est = self.rough_rows(&r_table)?;
-        if r_rows_est < parallel_filter::MIN_ROWS
-            || (lrows.len() as u64 <= (r_rows_est / 32).max(FEW_LOOKUPS)
-                && key_right_cols
-                    .iter()
-                    .any(|&r| starts_lookup_key(&r_table, r)))
+        // Keep tiny indexed-lookup left sets on the standard index-probe path.
+        if lrows.len() as u64 <= (r_rows_est / 32).max(FEW_LOOKUPS)
+            && key_right_cols
+                .iter()
+                .any(|&r| starts_lookup_key(&r_table, r))
         {
             return Ok(None);
         }
@@ -940,17 +961,29 @@ impl Session {
         }
 
         let key_right_cols: Vec<usize> = keys.iter().map(|&(_, r, _)| r).collect();
+        let rtypes = &all_types[lnames.len()..];
         let right_non_null = self.non_null_columns_of_factor(&join.right, ctes)?;
         let Some(anti_idx) = find_anti_join_conjunct(
             where_.conditions,
             where_.used,
             lnames,
             rnames,
+            rtypes,
             &key_right_cols,
             &right_non_null,
         ) else {
             return Ok(None);
         };
+        // A runtime row can still hold `Value::Row` if the static column type was unknown/record;
+        // verify the tested column never carries a composite value.
+        if let Expr::IsNull { expr, .. } = where_.conditions[anti_idx]
+            && let Some(r_col) = resolve_right_column(expr, lnames, rnames)
+            && rrows
+                .iter()
+                .any(|row| matches!(row.get(r_col), Some(Value::Row(_))))
+        {
+            return Ok(None);
+        }
         where_.used[anti_idx] = true;
         let limit = join_limit.before(later, where_.used);
 
@@ -1137,6 +1170,31 @@ impl Session {
             let outer = self.outer();
             let compiled_res =
                 self.compile_conditions(residual_on.to_vec(), all_names, params, Some(ctes));
+            // Only stop at the first matching right row in a bucket when residual ON is proven
+            // leakproof (cannot fail with runtime errors such as division by zero or invalid cast).
+            // Otherwise evaluate every candidate in the bucket so errors match main and PostgreSQL.
+            let can_stop_early = if compiled_res.is_empty() {
+                true
+            } else {
+                let rls_ctx = rls::RlsSplitCtx {
+                    session: self,
+                    names: all_names,
+                    types: all_types,
+                    outer: &outer,
+                    params,
+                    ctes: Some(ctes),
+                    allow_subquery_eval: false,
+                    in_subquery_budget: None,
+                };
+                let mut safe = true;
+                for &expr in residual_on {
+                    if rls::split_where_for_rls(Some(expr), &rls_ctx)?.has_barrier_user {
+                        safe = false;
+                        break;
+                    }
+                }
+                safe
+            };
             let mut probe = Vec::with_capacity(keys.len());
             let mut cand = Vec::with_capacity(lwidth + rwidth);
             for lrow in lrows {
@@ -1179,7 +1237,9 @@ impl Session {
                         };
                         if self.all_true_for(&compiled_res, None, &env, ctes)? {
                             matched = true;
-                            break;
+                            if can_stop_early {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1198,15 +1258,13 @@ impl Session {
         Ok(Some(out))
     }
 
-    /// Which columns of a plain current-snapshot table factor cannot be NULL (PK or NOT NULL).
+    /// Which columns of a plain table factor cannot evaluate `IS NULL` to true in a real match
+    /// (non-composite, non-domain PK or NOT NULL columns).
     fn non_null_columns_of_factor(
         &self,
         factor: &TableFactor,
         ctes: &CteMap,
     ) -> SqlResult<Vec<bool>> {
-        if self.is_as_of_pinned() {
-            return Ok(Vec::new());
-        }
         let TableFactor::Table {
             schema,
             name,
@@ -1230,7 +1288,11 @@ impl Session {
             .columns
             .iter()
             .enumerate()
-            .map(|(i, col)| !col.nullable || table.primary_key.contains(&i))
+            .map(|(i, col)| {
+                !col.is_domain
+                    && !matches!(col.data_type, DataType::Composite(_))
+                    && (!col.nullable || table.primary_key.contains(&i))
+            })
             .collect())
     }
 }

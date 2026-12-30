@@ -369,3 +369,105 @@ fn anti_join_tx_rls_as_of_memory_and_offload() {
     );
     s.execute_sql("SET kvist.as_of_commit = 'latest'").unwrap();
 }
+
+/// Regression tests for review findings on both streaming and hash anti-join paths:
+/// 1. Composite columns (and domains over composites) can evaluate `IS NULL` to true for a real
+///    match (`ROW(NULL, NULL)`), even when `NOT NULL`, PK, or join key, so anti-join must skip them.
+/// 2. Non-leakproof residual `ON` predicates (e.g. `1 / re.div = 1`) must still raise errors on
+///    later rows in the same hash bucket instead of hiding them by stopping at the first match.
+#[test]
+fn anti_join_composite_is_null_and_failing_on_errors() {
+    let mut s = Session::new(new_store(), "main");
+    s.execute_sql(
+        "CREATE TYPE pair AS (a INT, b INT);
+         CREATE DOMAIN pair_dom AS pair;
+         CREATE TABLE u (id INT PRIMARY KEY);
+         INSERT INTO u VALUES (1), (2);
+         CREATE TABLE r_small (id INT PRIMARY KEY, uid INT, p pair NOT NULL, pd pair_dom NOT NULL);
+         INSERT INTO r_small VALUES
+             (1, 1, ROW(NULL, NULL)::pair, ROW(NULL, NULL)::pair_dom);
+         -- Large right table (> MIN_ROWS) to exercise the streaming anti-join candidate check too.
+         CREATE TABLE r_big (id INT PRIMARY KEY, uid INT, p pair NOT NULL, pd pair_dom NOT NULL);
+         INSERT INTO r_big SELECT
+             g,
+             CASE WHEN g = 1 THEN 1 ELSE 100 + g END,
+             CASE WHEN g = 1 THEN ROW(NULL, NULL)::pair ELSE ROW(g, g)::pair END,
+             CASE WHEN g = 1 THEN ROW(NULL, NULL)::pair_dom ELSE ROW(g, g)::pair_dom END
+         FROM generate_series(1, 600) g;",
+    )
+    .unwrap();
+
+    // 1. Composite NOT NULL, domain over composite, and composite join key on both small (hash)
+    //    and large (streaming) right tables must NOT drop the real `(1, 1)` match!
+    for (tbl, col) in [
+        ("r_small", "p"),
+        ("r_small", "pd"),
+        ("r_big", "p"),
+        ("r_big", "pd"),
+    ] {
+        let sql = format!(
+            "SELECT u.id, r.id FROM u LEFT JOIN {tbl} r ON r.uid = u.id WHERE r.{col} IS NULL ORDER BY u.id"
+        );
+        let (rows, hits) = assert_matches_full_join(&mut s, &sql);
+        assert_eq!(rows, vec![vec!["1", "1"], vec!["2", "NULL"]], "{sql}");
+        assert_eq!(hits, (0, 0), "composite column must skip anti-join: {sql}");
+    }
+
+    // Composite column used as the join key itself (with derived table + plain table).
+    s.execute_sql(
+        "CREATE TABLE u_comp (id INT PRIMARY KEY, p pair);
+         INSERT INTO u_comp VALUES (1, ROW(NULL, NULL)::pair), (2, ROW(1, 2)::pair);
+         CREATE TABLE r_comp (id INT PRIMARY KEY, p pair NOT NULL);
+         INSERT INTO r_comp SELECT
+             g,
+             CASE WHEN g = 1 THEN ROW(NULL, NULL)::pair ELSE ROW(g, g)::pair END
+         FROM generate_series(1, 600) g;",
+    )
+    .unwrap();
+    let (_, hits) = assert_matches_full_join(
+        &mut s,
+        "SELECT u.id, r.id FROM u_comp u LEFT JOIN r_comp r ON r.p = u.p WHERE r.p IS NULL ORDER BY u.id",
+    );
+    assert_eq!(hits, (0, 0));
+
+    // 2. Failing ON predicate on a later row in the same hash bucket must raise 22012 on both
+    //    small (hash anti-join) and large (streaming + hash) tables!
+    s.execute_sql(
+        "CREATE TABLE le (id INT PRIMARY KEY, k INT);
+         INSERT INTO le VALUES (1, 1), (2, 1);
+         CREATE TABLE re_small (id INT PRIMARY KEY, uid INT, div INT);
+         INSERT INTO re_small VALUES (1, 1, 1), (2, 1, 0);
+         CREATE TABLE re_big (id INT PRIMARY KEY, uid INT, div INT);
+         INSERT INTO re_big SELECT
+             g,
+             CASE WHEN g <= 2 THEN 1 ELSE 100 + g END,
+             CASE WHEN g = 2 THEN 0 ELSE 1 END
+         FROM generate_series(1, 600) g;",
+    )
+    .unwrap();
+
+    for sql in [
+        // Hash anti-join with cross-table residual ON (`1 / re.div = le.k`): row 1 matches first,
+        // row 2 in the same bucket divides by zero -> MUST raise 22012!
+        "SELECT le.id FROM le LEFT JOIN re_small re ON re.uid = le.id AND 1 / re.div = le.k WHERE re.id IS NULL",
+        "SELECT le.id FROM le LEFT JOIN re_big re ON re.uid = le.id AND 1 / re.div = le.k WHERE re.id IS NULL",
+        // Right-only failing ON on streaming anti-join (`1 / re.div = 1`): MUST raise 22012!
+        "SELECT le.id FROM le LEFT JOIN re_big re ON re.uid = le.id AND 1 / re.div = 1 WHERE re.id IS NULL",
+        "SELECT le.id FROM le LEFT JOIN re_small re ON re.uid = le.id AND 1 / re.div = 1 WHERE re.id IS NULL",
+    ] {
+        let fast_err = s.execute_sql(sql).unwrap_err();
+        DISABLE_ANTI_JOIN.set(true);
+        let slow_err = s.execute_sql(sql).unwrap_err();
+        DISABLE_ANTI_JOIN.set(false);
+        assert_eq!(
+            fast_err.sqlstate(),
+            "22012",
+            "fast path must raise 22012 for: {sql}"
+        );
+        assert_eq!(
+            slow_err.sqlstate(),
+            "22012",
+            "slow path must raise 22012 for: {sql}"
+        );
+    }
+}
