@@ -597,11 +597,16 @@ impl Session {
         // With an outer row, this would run for each of them.
         let may_have_sets = may_have_sets && self.outer().is_empty();
         // Those after it may have effects, or fail, for a row that it leaves out.
-        let conditions: Vec<Check> =
-            (self.compile_conditions_guarded(conjuncts, names, params, Some(ctes), barrier_prefix))
-                .into_iter()
-                .map_while(|(_, c)| Check::new(c, names, params, may_have_sets))
-                .collect();
+        let conditions: Vec<Check> = (self.try_compile_conditions_guarded(
+            conjuncts,
+            names,
+            params,
+            ctes,
+            barrier_prefix,
+        )?)
+        .into_iter()
+        .map_while(|(_, c)| Check::new(c, names, params, may_have_sets))
+        .collect();
         // Keep `EXISTS ... LIMIT` on its lazy per-row probe instead of materializing all of `EXISTS`.
         if !allow_exists && (conditions.len() < all || conditions.iter().any(Check::has_exists)) {
             return Ok(None);

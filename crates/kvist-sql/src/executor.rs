@@ -7469,7 +7469,7 @@ impl Session {
             Some(wc) if others.is_none() => {
                 let mut conjuncts = Vec::new();
                 split_and_conjuncts(wc, &mut conjuncts);
-                conditions = self.compile_conditions(conjuncts, &names, params, Some(ctes));
+                conditions = self.try_compile_conditions(conjuncts, &names, params, ctes)?;
             }
             wc => conditions.extend(wc.map(|e| (None, e))),
         }
@@ -8874,9 +8874,7 @@ impl Session {
             };
             let split = rls::split_where_for_rls(sel.where_clause.as_ref(), &ctx)?;
             if split.has_barrier_user
-                && (!run
-                    || self.is_as_of_pinned()
-                    || !sel.where_clause.as_ref().is_some_and(has_real_subquery))
+                && (!run || !sel.where_clause.as_ref().is_some_and(has_real_subquery))
             {
                 return Ok(None);
             }
@@ -9013,8 +9011,8 @@ impl Session {
         let filter = where_clause.as_deref();
         let plan_filter = plan_where.as_deref();
         let has_subquery = filter.is_some_and(has_real_subquery);
-        // Plain `EXPLAIN` must not run subqueries, and `as_of_commit` keeps HEAD RLS via `scan_table`.
-        if has_subquery && (!run || self.is_as_of_pinned()) {
+        // Plain `EXPLAIN` must not run subqueries.
+        if has_subquery && !run {
             return Ok(None);
         }
         let alias = alias.as_deref();
@@ -9038,13 +9036,13 @@ impl Session {
             let mut conjuncts = Vec::new();
             split_and_conjuncts(wc, &mut conjuncts);
             let all = conjuncts.len();
-            let ordered = self.compile_conditions_guarded(
+            let ordered = self.try_compile_conditions_guarded(
                 conjuncts,
                 &col_bindings,
                 params,
-                Some(ctes),
+                ctes,
                 barrier_prefix,
-            );
+            )?;
             let mut checks = Vec::with_capacity(all);
             for (_, c) in ordered {
                 let Some(check) = known_sets::Check::new(c, &col_bindings, params, true) else {
@@ -9068,19 +9066,36 @@ impl Session {
                 rc.mark_columns(&col_bindings, &mut mask);
                 resolved_checks.push(rc);
             }
-            if rls_pred.is_none() && self.tx.is_none() && !self.is_as_of_pinned() {
-                let caps = (
-                    (range_rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS),
-                    (range_rows / STREAMED_ROWS_PER_INDEX_ROW).max(FEW_LOOKUPS),
-                );
-                if let Some((key_plan, keys)) = self.plan_known_keys_capped(
-                    (&schema, &qual),
-                    Some(plan),
-                    filter,
-                    caps,
-                    params,
-                    ctes,
-                )? {
+            if rls_pred.is_none() {
+                let is_serializable = (self.tx.as_ref())
+                    .is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
+                // Under SERIALIZABLE keep `plan_known_keys` uncapped so narrow key ranges stay
+                // narrow and never widen SSI conflict tracking to the whole table.
+                let found = if is_serializable {
+                    self.plan_known_keys(
+                        (&schema, &qual),
+                        Some(plan),
+                        filter,
+                        None,
+                        None,
+                        params,
+                        ctes,
+                    )?
+                } else {
+                    let caps = (
+                        (range_rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS),
+                        (range_rows / STREAMED_ROWS_PER_INDEX_ROW).max(FEW_LOOKUPS),
+                    );
+                    self.plan_known_keys_capped(
+                        (&schema, &qual),
+                        Some(plan),
+                        filter,
+                        caps,
+                        params,
+                        ctes,
+                    )?
+                };
+                if let Some((key_plan, keys)) = found {
                     source = Some(AggSource::Lookup(key_plan, keys));
                 }
             }
@@ -9133,7 +9148,6 @@ impl Session {
                         conjuncts,
                         &col_bindings,
                         params,
-                        None,
                         barrier_prefix,
                     );
                     let mut checks = Vec::with_capacity(ordered.len());
@@ -9634,12 +9648,7 @@ impl Session {
                     Ok(true)
                 }
                 StreamingWhere::SetChecks(checks) => {
-                    for wc in checks {
-                        if !wc.holds(row, &row_env, interrupt)? {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
+                    eval_set_checks(checks, row, &row_env, interrupt)
                 }
             }
         };
@@ -10804,8 +10813,11 @@ impl Session {
     ) -> SqlResult<Vec<Vec<Value>>> {
         let conditions = conditions.iter().map(|e| &**e).collect();
         // For a few rows, running the subqueries takes no longer than finding out if they can wait.
-        let ctes_if_many = (rows.len() > 4).then_some(ctes);
-        let conditions = self.compile_conditions(conditions, names, params, ctes_if_many);
+        let conditions = if rows.len() > 4 {
+            self.try_compile_conditions(conditions, names, params, ctes)?
+        } else {
+            self.compile_conditions(conditions, names, params)
+        };
         // An `EXISTS` (or positive `IN` that may run as one) is checked alone, so that it is known
         // for how many rows it runs. With a limit, nobody knows that.
         let is_alone = |(_, e): &Condition| {
@@ -10858,7 +10870,7 @@ impl Session {
                 true => {
                     // This keeps the order as long as one needs a subquery.
                     let filled = filled.iter().map(|e| &**e).collect();
-                    compiled = self.compile_conditions(filled, names, params, None);
+                    compiled = self.compile_conditions(filled, names, params);
                     &compiled[..]
                 }
                 false => conditions,
@@ -12890,10 +12902,8 @@ impl Session {
         conjuncts: Vec<&'e Expr>,
         names: &[(Option<String>, String)],
         params: &[Value],
-        // Only if subqueries run for the rows that are left.
-        ctes: Option<&CteMap>,
     ) -> Vec<Condition<'e>> {
-        self.compile_conditions_guarded(conjuncts, names, params, ctes, 0)
+        self.compile_conditions_guarded(conjuncts, names, params, 0)
     }
 
     /// Like [`Self::compile_conditions`], keeping the first `barrier_prefix` conjuncts (an active
@@ -12904,9 +12914,44 @@ impl Session {
         conjuncts: Vec<&'e Expr>,
         names: &[(Option<String>, String)],
         params: &[Value],
-        ctes: Option<&CteMap>,
         barrier_prefix: usize,
     ) -> Vec<Condition<'e>> {
+        let mut conditions: Vec<Condition> = (conjuncts.into_iter())
+            .map(|e| (compile_expr(e, names, params), e))
+            .collect();
+        let split = barrier_prefix.min(conditions.len());
+        let rest = &mut conditions[split..];
+        let can_wait = |(compiled, e): &Condition| {
+            compiled.is_some() || only_needs_row(e) && has_names(e, names)
+        };
+        if rest.len() >= 2 && rest.iter().all(can_wait) {
+            rest.sort_by_cached_key(|(_, e)| !self.is_comparison(e, params));
+        }
+        conditions
+    }
+
+    /// Like [`Self::compile_conditions`], also checking whether subqueries can wait (propagating
+    /// store/offload errors unchanged).
+    fn try_compile_conditions<'e>(
+        &self,
+        conjuncts: Vec<&'e Expr>,
+        names: &[(Option<String>, String)],
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Vec<Condition<'e>>> {
+        self.try_compile_conditions_guarded(conjuncts, names, params, ctes, 0)
+    }
+
+    /// Like [`Self::compile_conditions_guarded`], also checking whether subqueries can wait and
+    /// propagating `NeedsOffload` / store errors unchanged.
+    fn try_compile_conditions_guarded<'e>(
+        &self,
+        conjuncts: Vec<&'e Expr>,
+        names: &[(Option<String>, String)],
+        params: &[Value],
+        ctes: &CteMap,
+        barrier_prefix: usize,
+    ) -> SqlResult<Vec<Condition<'e>>> {
         let mut conditions: Vec<Condition> = (conjuncts.into_iter())
             .map(|e| (compile_expr(e, names, params), e))
             .collect();
@@ -12920,29 +12965,45 @@ impl Session {
             {
                 rest.sort_by_cached_key(|(_, e)| !self.is_comparison(e, params));
             }
-            return conditions;
+            return Ok(conditions);
         }
-        // A wrong name has to be reported, even if no row gets there. `cheapest_scan` does not read
-        // more rows for the other ones that cannot wait.
         let can_wait = |(compiled, e): &Condition| {
             compiled.is_some() || only_needs_row(e) && has_names(e, names)
         };
         if conditions.len() < 2 {
-            return conditions;
+            return Ok(conditions);
         }
         if conditions.iter().all(can_wait) {
             conditions.sort_by_cached_key(|(_, e)| !self.is_comparison(e, params));
-        } else if let Some(ctes) = ctes.filter(|_| self.names_exist.get()) {
+        } else if self.names_exist.get() {
             let is_late = |(_, e): &Condition| !self.is_comparison(e, params);
-            // An error comes back when the subquery runs.
-            let subqueries_can_wait = |c: &Condition| {
-                can_wait(c) || self.subqueries_can_wait(c.1, names, ctes).unwrap_or(false)
-            };
-            if !conditions.is_sorted_by_key(is_late) && conditions.iter().all(subqueries_can_wait) {
-                conditions.sort_by_cached_key(is_late);
+            if !conditions.is_sorted_by_key(is_late) {
+                let mut all_can_wait = true;
+                for c in &conditions {
+                    if can_wait(c) {
+                        continue;
+                    }
+                    match self.subqueries_can_wait(c.1, names, ctes) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            all_can_wait = false;
+                            break;
+                        }
+                        Err(e) if e.is_needs_offload() || matches!(e, SqlError::Store(_)) => {
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            all_can_wait = false;
+                            break;
+                        }
+                    }
+                }
+                if all_can_wait {
+                    conditions.sort_by_cached_key(is_late);
+                }
             }
         }
-        conditions
+        Ok(conditions)
     }
 
     /// Does this compare a column with a constant?
@@ -18131,6 +18192,21 @@ fn check_columns(qr: &QueryResult, n: usize) -> SqlResult<()> {
 }
 
 /// What makes two rows equal for `DISTINCT` and set operations.
+#[inline(never)]
+fn eval_set_checks(
+    checks: &[known_sets::ResolvedCheck],
+    row: &[Value],
+    row_env: &RowEnv<'_>,
+    interrupt: &Interrupt,
+) -> SqlResult<bool> {
+    for wc in checks {
+        if !wc.holds(row, row_env, interrupt)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn row_key(row: &[Value]) -> GroupKey {
     GroupKey(row.iter().map(HashableValue::from_value).collect())
 }

@@ -629,6 +629,7 @@ fn needs_offload_propagates_unchanged() {
 
     for sql in [
         "SELECT count(*) FROM o WHERE uid IN (SELECT id FROM u)",
+        "SELECT count(*) FROM o WHERE uid IN (SELECT id FROM u) AND id > 0",
         "SELECT id FROM o WHERE uid IN (SELECT id FROM u) LIMIT 5",
     ] {
         let stmt = parse_sql(sql).unwrap().pop().unwrap();
@@ -642,4 +643,200 @@ fn needs_offload_propagates_unchanged() {
             "expected NeedsOffload for {sql}, got {res:?}"
         );
     }
+}
+
+#[derive(Default)]
+struct CountingIo {
+    disk: SimIo,
+    reads: std::sync::atomic::AtomicU64,
+}
+
+impl kvist_store::StorageIo for CountingIo {
+    fn read_at(&self, o: u64, b: &mut [u8]) -> kvist_store::Result<usize> {
+        let n = self.disk.read_at(o, b)?;
+        self.reads.fetch_add(
+            n.div_ceil(kvist_store::PAGE_SIZE) as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        Ok(n)
+    }
+    fn write_at(&self, o: u64, b: &[u8]) -> kvist_store::Result<()> {
+        self.disk.write_at(o, b)
+    }
+    fn sync(&self) -> kvist_store::Result<()> {
+        self.disk.sync()
+    }
+    fn len(&self) -> kvist_store::Result<u64> {
+        self.disk.len()
+    }
+    fn truncate(&self, len: u64) -> kvist_store::Result<()> {
+        self.disk.truncate(len)
+    }
+}
+
+/// Inside a `BEGIN` block, a 1-key `IN (SELECT ...)` aggregate keeps using the secondary index
+/// (tiny page-read count, not a full table scan), and under `SERIALIZABLE` two concurrent sessions
+/// touching disjoint keys both commit without a false `40001`.
+#[test]
+fn in_tx_1key_agg_uses_index_and_serializable_disjoint_commits() {
+    let counting = Arc::new(CountingIo::default());
+    let data_io: Arc<dyn kvist_store::StorageIo> = Arc::clone(&counting) as _;
+    let wal_io: Arc<dyn kvist_store::StorageIo> = Arc::new(SimIo::new());
+    let store = KvistStore::open_with_io(
+        Arc::clone(&data_io),
+        Arc::clone(&wal_io),
+        Arc::new(SystemClock),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    let mut s1 = Session::new(store.clone(), "main");
+    let mut s2 = Session::new(store.clone(), "main");
+    s1.execute_sql(
+        "CREATE TABLE users (id INT PRIMARY KEY);
+         INSERT INTO users SELECT g FROM generate_series(1, 500) g;
+         CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, pad TEXT);
+         CREATE INDEX orders_uid_idx ON orders (user_id);
+         INSERT INTO orders SELECT g, (g % 500) + 1, repeat('p', 200) FROM generate_series(1, 3000) g;
+         CREATE TABLE audit (id INT PRIMARY KEY);",
+    )
+    .unwrap();
+
+    // 1. Two-session SERIALIZABLE with disjoint keys: both commit cleanly (no false 40001).
+    s1.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        .unwrap();
+    let c1 = fmt_rows(
+        &s1.execute_sql(
+            "SELECT count(*) FROM orders WHERE user_id IN (SELECT id FROM users WHERE id = 1)",
+        )
+        .unwrap(),
+    );
+    assert_eq!(c1, vec![vec!["6"]]);
+    // s2 inserts an order for disjoint user_id = 9999 and commits.
+    s2.execute_sql("INSERT INTO orders VALUES (99999, 9999, 'disjoint')")
+        .unwrap();
+    // s1 writes to another table and commits: must NOT fail with 40001!
+    s1.execute_sql("INSERT INTO audit VALUES (1); COMMIT;")
+        .unwrap();
+
+    // Colliding key (user_id = 1) under SERIALIZABLE MUST conflict with 40001.
+    s1.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        .unwrap();
+    s1.execute_sql(
+        "SELECT count(*) FROM orders WHERE user_id IN (SELECT id FROM users WHERE id = 1)",
+    )
+    .unwrap();
+    s2.execute_sql("INSERT INTO orders VALUES (99998, 1, 'collide')")
+        .unwrap();
+    let err = s1
+        .execute_sql("INSERT INTO audit VALUES (2); COMMIT;")
+        .unwrap_err();
+    assert_eq!(
+        err.sqlstate(),
+        "40001",
+        "expected 40001 conflict, got {err:?}"
+    );
+    let _ = s1.execute_sql("ROLLBACK");
+
+    // 2. Page reads of the 1-key aggregate inside BEGIN stay an index lookup (far below a full scan).
+    store.checkpoint().unwrap();
+    drop(s1);
+    drop(s2);
+    drop(store);
+
+    let cold_idx = KvistStore::open_with_io(
+        Arc::clone(&data_io),
+        Arc::clone(&wal_io),
+        Arc::new(SystemClock),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    let mut s_idx = Session::new(cold_idx, "main");
+    s_idx
+        .execute_sql("SELECT count(*) FROM users WHERE id = 2")
+        .unwrap();
+    s_idx.execute_sql("BEGIN").unwrap();
+    let p0 = counting.reads.load(std::sync::atomic::Ordering::SeqCst);
+    let c_idx = fmt_rows(
+        &s_idx
+            .execute_sql(
+                "SELECT count(*) FROM orders WHERE user_id IN (SELECT id FROM users WHERE id = 2)",
+            )
+            .unwrap(),
+    );
+    let idx_pages = counting.reads.load(std::sync::atomic::Ordering::SeqCst) - p0;
+    assert_eq!(c_idx, vec![vec!["6"]]);
+    s_idx.execute_sql("COMMIT").unwrap();
+    drop(s_idx);
+
+    let cold_full = KvistStore::open_with_io(
+        Arc::clone(&data_io),
+        Arc::clone(&wal_io),
+        Arc::new(SystemClock),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    let mut s_full = Session::new(cold_full, "main");
+    s_full
+        .execute_sql("SELECT count(*) FROM users WHERE id = 2")
+        .unwrap();
+    s_full.execute_sql("BEGIN").unwrap();
+    let p1 = counting.reads.load(std::sync::atomic::Ordering::SeqCst);
+    let c_full = fmt_rows(
+        &s_full
+            .execute_sql("SELECT count(pad) FROM orders WHERE user_id + 0 = 2")
+            .unwrap(),
+    );
+    let full_pages = counting.reads.load(std::sync::atomic::Ordering::SeqCst) - p1;
+    assert_eq!(c_full, vec![vec!["6"]]);
+    s_full.execute_sql("COMMIT").unwrap();
+
+    assert!(
+        full_pages >= 50 && idx_pages * 4 < full_pages,
+        "1-key IN agg inside BEGIN should use index lookup, not full scan: idx_pages={idx_pages}, full_pages={full_pages}"
+    );
+}
+
+/// `NeedsOffload` inside `try_compile_conditions_guarded` (`subqueries_can_wait`) propagates
+/// unchanged when ordering multiple conjuncts with a subquery.
+#[test]
+fn needs_offload_propagates_from_compile_conditions_guarded() {
+    let mut s = Session::new(new_store(), "main");
+    s.execute_sql(
+        "CREATE TABLE u (id INT PRIMARY KEY);
+         INSERT INTO u SELECT g FROM generate_series(1, 300) g;
+         CREATE TABLE o (id INT PRIMARY KEY, uid INT, v INT);
+         INSERT INTO o SELECT g, (g % 300) + 1, g % 10 FROM generate_series(1, 600) g;",
+    )
+    .unwrap();
+
+    // Put the subquery FIRST and a column comparison SECOND so `conditions.is_sorted_by_key(is_late)`
+    // is false and `try_compile_conditions_guarded` calls `subqueries_can_wait`.
+    let stmt = parse_sql("SELECT count(*) FROM o WHERE uid IN (SELECT id FROM u) AND v = 1")
+        .unwrap()
+        .pop()
+        .unwrap();
+    // Sweep fault injection points so at least one hits inside `subqueries_can_wait` (after table load).
+    let mut saw_offload = false;
+    for at in 1..=12 {
+        let res = {
+            let _fault = kvist_store::enter_thread_inline_fault_inject(at);
+            let _guard = kvist_store::enter_inline_guard();
+            s.execute_checked(&stmt, &[], Vec::new(), |_| Ok(()))
+        };
+        if res.as_ref().is_err_and(SqlError::is_needs_offload) {
+            saw_offload = true;
+        } else {
+            assert!(
+                res.is_ok(),
+                "expected Ok or NeedsOffload at fault {at}, got {res:?}"
+            );
+        }
+    }
+    assert!(saw_offload, "expected NeedsOffload during fault sweep");
+    // Retry outside inline guard must succeed cleanly (no poisoned cache).
+    let ok = fmt_rows(
+        &s.execute_sql("SELECT count(*) FROM o WHERE uid IN (SELECT id FROM u) AND v = 1")
+            .unwrap(),
+    );
+    assert_eq!(ok, vec![vec!["60"]]);
 }

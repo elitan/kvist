@@ -1082,8 +1082,7 @@ pub(super) fn run(
     if let Some(wc) = where_clause {
         split_and_conjuncts(wc, &mut conjuncts);
     }
-    let conditions =
-        session.compile_conditions_guarded(conjuncts, &names, params, None, barrier_prefix);
+    let conditions = session.compile_conditions_guarded(conjuncts, &names, params, barrier_prefix);
     let mut mask = Some(vec![false; names.len()]);
     for (compiled, _) in &conditions {
         mask = mask.zip(compiled.as_ref()).map(|(mut mask, c)| {
