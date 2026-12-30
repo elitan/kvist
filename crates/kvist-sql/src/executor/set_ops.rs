@@ -544,13 +544,15 @@ impl SetOpSet {
                     unreachable!();
                 };
                 let null_flag = *dn | sn;
-                for &k in dst.iter() {
-                    interrupt.tick()?;
-                    src.insert(i64::from(k));
-                }
                 mem.last_cap = 0;
                 if tracking {
                     mem.sync_cap(src.capacity(), set_bytes(&src))?;
+                }
+                for &k in dst.iter() {
+                    interrupt.tick()?;
+                    if src.insert(i64::from(k)) && tracking {
+                        mem.sync_cap(src.capacity(), set_bytes(&src))?;
+                    }
                 }
                 *dst_self = Self::Int64s {
                     set: src,

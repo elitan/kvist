@@ -249,6 +249,22 @@ fn except_and_intersect_types_untyped_params_enums_and_floats() {
         .unwrap()]);
     DISABLE_SET_OP_FAST.set(false);
     assert_eq!(fast_w, slow_w);
+
+    // Composite values (`ROW(NULL, NULL)` vs SQL `NULL` vs distinct composite values) stay exact.
+    s.execute_sql(
+        "CREATE TYPE pair AS (x INT, y INT);
+         CREATE TABLE ca (id INT PRIMARY KEY, p pair);
+         INSERT INTO ca VALUES (1, NULL), (2, ROW(NULL, NULL)::pair), (3, ROW(1, NULL)::pair), (4, ROW(1, 2)::pair);
+         CREATE TABLE cb (id INT PRIMARY KEY, p pair);
+         INSERT INTO cb VALUES (1, ROW(NULL, NULL)::pair), (2, ROW(1, 2)::pair);",
+    )
+    .unwrap();
+    for q in [
+        "SELECT p FROM ca EXCEPT SELECT p FROM cb",
+        "SELECT p FROM ca INTERSECT SELECT p FROM cb",
+    ] {
+        assert_matches_baseline(&mut s, q);
+    }
 }
 
 #[test]
