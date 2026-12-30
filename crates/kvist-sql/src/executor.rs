@@ -161,6 +161,7 @@ mod filtered_first;
 mod first_table;
 mod functions;
 mod group_skip;
+mod group_topk;
 mod hashed_rows;
 mod in_lookup;
 mod index_count;

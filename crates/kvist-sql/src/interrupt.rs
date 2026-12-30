@@ -396,6 +396,9 @@ pub(crate) fn limits_scans() -> bool {
 
 /// Count the `rows` that such a scan is about to go through.
 pub(crate) fn spend_scan(rows: u64) -> SqlResult<()> {
+    if !limits_scans() {
+        return Ok(());
+    }
     match SCAN_BUDGET.get().checked_sub(rows) {
         Some(left) => {
             SCAN_BUDGET.set(left);

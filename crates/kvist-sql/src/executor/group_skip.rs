@@ -50,6 +50,7 @@ pub(super) struct GroupSkipSpec<'a> {
     pub(super) columns: Option<Columns<'a>>,
     pub(super) params: &'a [Value],
     pub(super) tracks_reads: bool,
+    pub(super) rough_rows: u64,
 }
 
 /// One winning row from a group: `(row_key, decoded_row, 1-based rank within group)`.
@@ -63,6 +64,7 @@ pub(super) struct GroupRow {
 struct GroupSkipPlan {
     /// `None` = primary key table entries.
     index: Option<(String, u32)>,
+    is_partial: bool,
     key: Vec<usize>,
     index_width: usize,
     eq: Vec<KeyValue>,
@@ -402,6 +404,7 @@ fn plan_group_skip(
             is_seq_base && index.is_none() || (base_index_id.is_some() && base_index_id == idx_id);
         let cand = GroupSkipPlan {
             index: index.map(|i| (i.name.clone(), i.id)),
+            is_partial: index.is_some_and(|i| i.where_clause.is_some()),
             key,
             index_width,
             eq,
@@ -986,18 +989,38 @@ fn worth_jumping(
     let Some((flo, fhi)) = ranges.first() else {
         return Ok(None);
     };
-    let Some((front_rpg, front_groups, front_p0)) =
-        sample_side(view, plan, flo, fhi.as_deref(), sample_n, false)?
-    else {
-        return Ok(None);
-    };
     let Some((blo, bhi)) = ranges.last() else {
         return Ok(None);
     };
-    let Some((back_rpg, back_groups, back_p0)) =
-        sample_side(view, plan, blo, bhi.as_deref(), sample_n, true)?
-    else {
-        return Ok(None);
+
+    // Sample the starting end first: if it already has fewer than `min_rpg` rows per group,
+    // we always fall back regardless of the far end, so skip scanning the far end.
+    let (front_rpg, front_groups, front_p0, back_rpg, back_groups, back_p0) = if plan.outer_desc {
+        let Some((br, bg, bp)) = sample_side(view, plan, blo, bhi.as_deref(), sample_n, true)?
+        else {
+            return Ok(None);
+        };
+        if br < min_rpg {
+            return Ok(None);
+        }
+        let Some((fr, fg, fp)) = sample_side(view, plan, flo, fhi.as_deref(), sample_n, false)?
+        else {
+            return Ok(None);
+        };
+        (fr, fg, fp, br, bg, bp)
+    } else {
+        let Some((fr, fg, fp)) = sample_side(view, plan, flo, fhi.as_deref(), sample_n, false)?
+        else {
+            return Ok(None);
+        };
+        if fr < min_rpg {
+            return Ok(None);
+        }
+        let Some((br, bg, bp)) = sample_side(view, plan, blo, bhi.as_deref(), sample_n, true)?
+        else {
+            return Ok(None);
+        };
+        (fr, fg, fp, br, bg, bp)
     };
 
     let refine =
@@ -1101,20 +1124,29 @@ fn base_scan_work(
 pub(super) struct GroupSkipResult {
     pub(super) rows: Vec<GroupRow>,
     pub(super) seen: usize,
+    pub(super) _mem: crate::memory::MemoryReservation,
 }
 
-/// Try executing a group-skip index walk for `spec`. Returns `Ok(None)` when a full scan is better
-/// or the walk aborted on waste/skew budget.
+/// Result of attempting [`run`]: either the index walk completed, or it fell back and returns
+/// the planned `base` scan so callers can consider streaming top-k without re-planning.
+pub(super) enum GroupSkipOutcome {
+    Hit(GroupSkipResult),
+    Fallback(Box<ScanPlan>),
+}
+
+/// Try executing a group-skip index walk for `spec`. Returns [`GroupSkipOutcome::Fallback`] when
+/// a full scan is better or the walk aborted on waste/skew budget.
 pub(super) fn run<'a>(
     session: &Session,
-    mut spec: GroupSkipSpec<'a>,
+    spec: GroupSkipSpec<'a>,
     view: &'a dyn KvView,
-) -> SqlResult<Option<GroupSkipResult>> {
+) -> SqlResult<GroupSkipOutcome> {
     session.interrupt.check()?;
     if spec.per_group == 0 {
-        return Ok(Some(GroupSkipResult {
+        return Ok(GroupSkipOutcome::Hit(GroupSkipResult {
             rows: Vec::new(),
             seen: 0,
+            _mem: crate::memory::MemoryReservation::new(),
         }));
     }
     let env = RowEnv::empty(spec.params, &session.branch);
@@ -1135,7 +1167,21 @@ pub(super) fn run<'a>(
         &[],
         None,
     )?;
-    let Some(plan) = plan_group_skip(&planning, &spec, &base) else {
+    match run_with_base(session, spec, view, &env, &planning, &base)? {
+        Some(res) => Ok(GroupSkipOutcome::Hit(res)),
+        None => Ok(GroupSkipOutcome::Fallback(Box::new(base))),
+    }
+}
+
+fn run_with_base<'a>(
+    session: &Session,
+    mut spec: GroupSkipSpec<'a>,
+    view: &'a dyn KvView,
+    env: &RowEnv<'_>,
+    planning: &Planning<'_>,
+    base: &ScanPlan,
+) -> SqlResult<Option<GroupSkipResult>> {
+    let Some(plan) = plan_group_skip(planning, &spec, base) else {
         return Ok(None);
     };
     // If `plan_table_scan` chose a different index/lookup (e.g. `WHERE user_id = $1` or
@@ -1149,7 +1195,7 @@ pub(super) fn run<'a>(
         if spec.tracks_reads {
             return Ok(None);
         }
-        let Some((base_rows, base_cost)) = base_scan_work(&planning, spec.table, &base)? else {
+        let Some((base_rows, base_cost)) = base_scan_work(planning, spec.table, base)? else {
             return Ok(None);
         };
         if base_cost <= crate::key_lookup::FEW_LOOKUPS {
@@ -1159,13 +1205,14 @@ pub(super) fn run<'a>(
     } else {
         None
     };
-    let Some(ranges) = plan.ranges(spec.table, &env) else {
+    let Some(ranges) = plan.ranges(spec.table, env) else {
         return Ok(None);
     };
     if ranges.is_empty() {
         return Ok(Some(GroupSkipResult {
             rows: Vec::new(),
             seen: 0,
+            _mem: crate::memory::MemoryReservation::new(),
         }));
     }
     // Guard against legacy odd keys on equality-prefix columns (or column 0).
@@ -1193,15 +1240,21 @@ pub(super) fn run<'a>(
         None => view,
     };
 
-    let mut total_rows = 0u64;
-    for (lo, hi) in &ranges {
-        total_rows = total_rows.saturating_add(rough_size(
-            probe_view,
-            Some(lo),
-            hi.as_deref(),
-            FEW_PENDING_WRITES,
-        )?);
-    }
+    let full_non_partial = plan.eq.is_empty() && !plan.has_range() && !plan.is_partial;
+    let total_rows = if full_non_partial && spec.rough_rows > 0 {
+        spec.rough_rows
+    } else {
+        let mut rows = 0u64;
+        for (lo, hi) in &ranges {
+            rows = rows.saturating_add(rough_size(
+                probe_view,
+                Some(lo),
+                hi.as_deref(),
+                FEW_PENDING_WRITES,
+            )?);
+        }
+        rows
+    };
 
     let walk_row_divisor = if plan.index.is_some() {
         1
@@ -1333,7 +1386,7 @@ pub(super) fn run<'a>(
             env: RowEnv {
                 col_names: &names,
                 types: &types,
-                ..env
+                ..*env
             },
             conditions,
             mask,
@@ -1452,5 +1505,6 @@ pub(super) fn run<'a>(
     Ok(Some(GroupSkipResult {
         rows: out,
         seen: walker.seen,
+        _mem: crate::memory::MemoryReservation::new(),
     }))
 }

@@ -5,7 +5,8 @@
 //! directly from group to group in O(log N) instead of reading, sorting, and deduplicating the
 //! whole table.
 
-use super::group_skip::{GroupSkipSpec, OuterGroupOrder};
+use super::group_skip::{GroupSkipOutcome, GroupSkipSpec, OuterGroupOrder};
+use super::group_topk::GroupTopKSpec;
 use super::ordered::is_sortable_column;
 use super::select::SortKey;
 use super::topk::MAX_TOPK_CAP;
@@ -83,6 +84,7 @@ impl Session {
         };
         if !(self.in_statement || self.tx.is_some())
             || !self.outer().is_empty()
+            || self.is_as_of_pinned()
             || self.is_tracking_reads()
             || self.needs_ctid.get()
             || self.read_all_columns.get()
@@ -221,6 +223,8 @@ impl Session {
 
         let names = column_bindings(&table, qual);
         let types = column_types(&table);
+        let sel_cow = self.with_enum_order(sel, params, ctes)?;
+        let sel = sel_cow.as_ref();
         let resolved_where = match &sel.where_clause {
             Some(wc) => {
                 if !is_infallible_pred(wc, &names, &types, params) {
@@ -295,6 +299,7 @@ impl Session {
         let row_budget = (rough_rows / 4).max(4_096);
         let scan_budget = (rough_rows / 8).max(1);
 
+        let mut fallback_base: Option<Box<ScanPlan>> = None;
         let skipped = self.try_plan(|| {
             let res = with_budget(row_budget, scan_budget, || {
                 #[cfg(test)]
@@ -316,13 +321,19 @@ impl Session {
                         columns,
                         params,
                         tracks_reads,
+                        rough_rows,
                     };
-                    let Some(mut res) = group_skip::run(self, gspec, view)? else {
-                        return Ok(None);
-                    };
-                    self.count_read(view, table.id, Some(res.seen))?;
-                    res.rows.sort_by(|a, b| a.row_key.cmp(&b.row_key));
-                    Ok(Some(res.rows))
+                    match group_skip::run(self, gspec, view)? {
+                        GroupSkipOutcome::Hit(mut res) => {
+                            self.count_read(view, table.id, Some(res.seen))?;
+                            res.rows.sort_by(|a, b| a.row_key.cmp(&b.row_key));
+                            Ok(Some(res.rows))
+                        }
+                        GroupSkipOutcome::Fallback(base) => {
+                            fallback_base = Some(base);
+                            Ok(None)
+                        }
+                    }
                 })
             });
             match res {
@@ -331,8 +342,41 @@ impl Session {
                 Err(e) => Err(e),
             }
         })?;
-        let Some(group_rows) = skipped else {
-            return Ok(None);
+        #[cfg(test)]
+        let used_group_skip = skipped.is_some();
+        let (group_rows, _group_mem) = match skipped {
+            Some(rows) => (rows, crate::memory::MemoryReservation::new()),
+            None => {
+                if rough_rows < group_topk::MIN_TABLE_ROWS {
+                    return Ok(None);
+                }
+                let Some(base) = fallback_base else {
+                    return Ok(None);
+                };
+                let out_mask = UsedNames::output_of(sel)
+                    .columns_of(qual, &table)
+                    .map_or_else(|| vec![true; table.columns.len()], |c| c.wanted);
+                let streamed = self.try_plan(|| {
+                    let tspec = GroupTopKSpec {
+                        table: &table,
+                        alias,
+                        qual,
+                        partition_cols: &part_cols,
+                        order_by: &inner_order,
+                        where_clause: wc,
+                        per_group: 1,
+                        base: base.as_ref(),
+                        out_mask: &out_mask,
+                        params,
+                        rough_rows,
+                    };
+                    Ok(group_topk::run(self, tspec)?.map(|res| (res.rows, res._mem)))
+                })?;
+                let Some(pair) = streamed else {
+                    return Ok(None);
+                };
+                pair
+            }
         };
 
         let raw_rows: Vec<Vec<Value>> = group_rows.into_iter().map(|gr| gr.row).collect();
@@ -345,6 +389,7 @@ impl Session {
             params,
             ctes,
         )?;
+        drop(_group_mem);
         let width = cols.len().saturating_sub(plan.hidden.len());
         if !cols.is_empty() {
             plan.check_width(width)?;
@@ -371,7 +416,9 @@ impl Session {
         }
 
         #[cfg(test)]
-        DISTINCT_ON_HITS.set(DISTINCT_ON_HITS.get() + 1);
+        if used_group_skip {
+            DISTINCT_ON_HITS.set(DISTINCT_ON_HITS.get() + 1);
+        }
         Ok(Some(QueryResult::rows(cols, out_rows)))
     }
 }
@@ -399,10 +446,16 @@ mod tests {
 
     fn assert_matches_old(s: &mut Session, sql: &str, expect_hit: bool) {
         DISTINCT_ON_HITS.set(0);
+        group_topk::GROUP_TOPK_HITS.set(0);
         let got = exec(s, sql);
         let hits = DISTINCT_ON_HITS.get();
         if expect_hit {
             assert_eq!(hits, 1, "expected DISTINCT ON fast path hit for: {sql}");
+            assert_eq!(
+                group_topk::GROUP_TOPK_HITS.get(),
+                0,
+                "indexed DISTINCT ON must use group_skip, not group_topk: {sql}"
+            );
         } else {
             assert_eq!(hits, 0, "expected DISTINCT ON fallback for: {sql}");
         }
@@ -689,13 +742,13 @@ mod tests {
         assert_eq!(got.columns, want.columns);
         assert_eq!(got.rows, want.rows);
 
-        // Session AS OF hits fast path.
+        // Session AS OF stays off fast path so later RLS policies are always enforced.
         let pin = exec(&mut s, "SELECT kvist_current_commit()").rows[0][0].to_pg_text();
         s.execute_sql("INSERT INTO rls_t VALUES (20001, 0, 200000, true)")
             .unwrap();
         s.execute_sql(&format!("SET kvist.as_of_commit = {pin}"))
             .unwrap();
-        assert_matches_old(&mut s, rls_sql, true);
+        assert_matches_old(&mut s, rls_sql, false);
         s.execute_sql("SET kvist.as_of_commit = 'latest'").unwrap();
 
         // Real cancellation propagates as 57014.

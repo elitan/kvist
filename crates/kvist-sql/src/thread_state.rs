@@ -5,9 +5,17 @@
 use crate::eval::{pinned_now_us, switch_now_us};
 use crate::{interrupt, memory, time_zone, trgm};
 
-/// To be called first by each thread that helps this one with a statement. On this thread it
-/// changes nothing.
-pub(crate) fn share() -> impl Fn() + Sync {
+/// RAII guard installed for the lifetime of a parallel scan helper thread.
+///
+/// Dropping it flushes and releases the helper's query memory budget inside the worker closure
+/// (on normal return, error, or panic), so `std::thread::scope` never returns while a helper still
+/// holds `Arc<QueryMemoryBudget>` or unflushed thread-local deltas.
+pub(crate) struct WorkerGuard {
+    _mem: Option<memory::MemoryScopeGuard>,
+}
+
+/// To be called once at the start of each helper thread that assists this one with a statement.
+pub(crate) fn share_worker() -> impl Fn() -> WorkerGuard + Sync {
     let (zone, now) = (time_zone::current(), pinned_now_us());
     let (limits, running) = (trgm::limits(), interrupt::running());
     let mem_budget = memory::current_query();
@@ -16,7 +24,12 @@ pub(crate) fn share() -> impl Fn() + Sync {
         switch_now_us(now);
         trgm::switch_limits(limits);
         interrupt::switch_running(running.clone());
-        memory::switch_query(mem_budget.clone());
+        let _mem = match mem_budget.clone() {
+            Some(budget) => Some(memory::enter_query(budget)),
+            None if memory::is_tracking_active() => Some(memory::enter_inactive()),
+            None => None,
+        };
+        WorkerGuard { _mem }
     }
 }
 
@@ -40,6 +53,7 @@ mod tests {
     const OWN: &[&str] = &[
         "ASKED",
         "BEFORE_DISTINCT_ON_SCAN",
+        "BEFORE_GROUP_TOPK_SCAN",
         "BEFORE_WINDOW_ORDER_SCAN",
         "BEFORE_WINDOW_TOPN_SCAN",
         "BETWEEN_WINDOW_READS",
@@ -50,6 +64,7 @@ mod tests {
         "DECODED_VIEWS",
         "DECODE_ALL",
         "DISABLE_DISTINCT_ON",
+        "DISABLE_GROUP_TOPK",
         "DISABLE_STREAMING_AGG",
         "DISABLE_WINDOW_LIMIT",
         "DISABLE_WINDOW_ORDER_LIMIT",
@@ -67,6 +82,8 @@ mod tests {
         "FORCE_UPDATE_ALL_INDEXES",
         "FOUND",
         "GROUPED",
+        "GROUP_TOPK_HITS",
+        "GROUP_TOPK_MEM_LIMIT",
         "HASHED",
         "HNSW_BATCH_SPILLS",
         "INTERPRETED",

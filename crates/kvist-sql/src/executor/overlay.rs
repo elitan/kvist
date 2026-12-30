@@ -873,11 +873,7 @@ impl Overlay {
             Ok(e) => SqlError::from(e),
             Err(e) => e,
         };
-        let share_state = thread_state::share();
-        let init_shared = || {
-            share_state();
-            init()
-        };
+        let share_worker = thread_state::share_worker();
 
         let mut out = Vec::new();
         let mut gap_writes = self.pending_range(start, end).peekable();
@@ -908,16 +904,24 @@ impl Overlay {
             let mut sub_writes = self.pending_range(sub.0, sub.1).peekable();
             if sub_writes.peek().is_none() {
                 out.extend(
-                    base.parallel_for_each_in_range(sub, shorten, row_cost, init_shared, &fold)
-                        .map_err(scan_error)?,
-                );
-            } else {
-                let workers = base
-                    .parallel_for_each_in_range(
+                    base.parallel_for_each_in_range_with_worker(
                         sub,
                         shorten,
                         row_cost,
-                        || (init_shared(), None),
+                        &share_worker,
+                        &init,
+                        &fold,
+                    )
+                    .map_err(scan_error)?,
+                );
+            } else {
+                let workers = base
+                    .parallel_for_each_in_range_with_worker(
+                        sub,
+                        shorten,
+                        row_cost,
+                        &share_worker,
+                        || (init(), None),
                         |(acc, state), k, raw| {
                             let (_, writes) = state.get_or_insert_with(|| {
                                 let writes = self.pending_range(Some(k), sub.1).peekable();
@@ -1016,13 +1020,17 @@ impl Overlay {
             Err(e) => e,
         };
         if !single_core && !self.has_changes_in(start, end) {
-            let share_state = thread_state::share();
-            let init = || {
-                share_state();
-                init()
-            };
+            let share_worker = thread_state::share_worker();
             return base
-                .parallel_fold_in_range((start, end), shorten, row_cost, init, fold, merge)
+                .parallel_fold_in_range_with_worker(
+                    (start, end),
+                    shorten,
+                    row_cost,
+                    share_worker,
+                    init,
+                    fold,
+                    merge,
+                )
                 .map_err(scan_error);
         }
         let parts = self.fold_rows_until(

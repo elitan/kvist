@@ -928,6 +928,17 @@ impl Groups {
         Ok(idx)
     }
 
+    /// Look up or insert the group index of `row` when `Groups` is used as a key-to-group map
+    /// without aggregates or kept row copies.
+    pub(super) fn group_of(
+        &mut self,
+        by: &GroupBy,
+        row: &[Value],
+        env: &RowEnv<'_>,
+    ) -> SqlResult<usize> {
+        self.find_inner(by, &[], None, row, env, false, &mut NoTrack)
+    }
+
     pub(super) fn add_row(
         &mut self,
         group: usize,
@@ -986,10 +997,33 @@ impl Groups {
     /// Add the groups of the next part of the table.
     pub(super) fn merge(
         &mut self,
+        other: Self,
+        aggregates: &[Aggregate],
+        interrupt: &Interrupt,
+        strict_size: bool,
+    ) -> SqlResult<()> {
+        self.merge_inner(other, aggregates, interrupt, strict_size, |_, _, _| Ok(()))
+    }
+
+    /// Merge keys of a non-empty later part `other` into a non-empty earlier `self`, calling
+    /// `on_group(dst_group, src_group, is_new)` in `other`'s discovery order.
+    pub(super) fn merge_keys(
+        &mut self,
+        other: Self,
+        interrupt: &Interrupt,
+        on_group: impl FnMut(usize, usize, bool) -> SqlResult<()>,
+    ) -> SqlResult<()> {
+        debug_assert!(self.len > 0 && other.len > 0);
+        self.merge_inner(other, &[], interrupt, false, on_group)
+    }
+
+    fn merge_inner(
+        &mut self,
         mut other: Self,
         aggregates: &[Aggregate],
         interrupt: &Interrupt,
         strict_size: bool,
+        mut on_group: impl FnMut(usize, usize, bool) -> SqlResult<()>,
     ) -> SqlResult<()> {
         if other.len == 0 {
             return Ok(());
@@ -1172,10 +1206,11 @@ impl Groups {
                 }
                 _ => (self.len > 0).then_some(0),
             };
-            let group = match known {
-                Some(group) => group as usize,
-                None => self.add_group(aggregates),
+            let (group, is_new) = match known {
+                Some(group) => (group as usize, false),
+                None => (self.add_group(aggregates), true),
             };
+            on_group(group, from, is_new)?;
             for ((totals, other), of) in self
                 .totals
                 .iter_mut()
@@ -1335,7 +1370,7 @@ fn group_key(exprs: &[Check], row: &[Value], env: &RowEnv<'_>) -> SqlResult<Hash
 
 /// How many groups there will be after `all` rows, if there were `half` after half of the first `read`
 /// rows and `now` after them.
-fn expected_groups(read: usize, half: usize, now: usize, all: usize) -> f64 {
+pub(super) fn expected_groups(read: usize, half: usize, now: usize, all: usize) -> f64 {
     let [read, half, now, all] = [read, half, now, all].map(|n| n as f64);
     // If each row has one of `of` groups by chance.
     let after = |rows: f64, of: f64| of * (1.0 - (-rows / of).exp());
@@ -1853,11 +1888,8 @@ impl Session {
         let decoder = RowDecoder::new(table);
         let [start, end] =
             [&range.0, &range.1].map(|k| k.as_ref().map(|k| self.scope_physical_key(k)));
-        let share_state = thread_state::share();
-        let new_part = || {
-            share_state();
-            (row_not_loaded(table.id, width), 0, T::default())
-        };
+        let share_worker = thread_state::share_worker();
+        let new_part = || (row_not_loaded(table.id, width), 0, T::default());
         let read = |(row, read, found): &mut (Vec<Value>, usize, T), _: &[u8], raw: &[u8]| {
             decoder.decode_into_mask(raw, &columns.wanted, columns.end, row)?;
             *read += 1;
@@ -1874,9 +1906,16 @@ impl Session {
             }
         };
         let range = (start.as_deref(), end.as_deref());
-        let parts =
-            (snapshot.parallel_for_each_in_range(range, Some(&shorten), ROW_COST, new_part, read))
-                .map_err(scan_error)?;
+        let parts = snapshot
+            .parallel_for_each_in_range_with_worker(
+                range,
+                Some(&shorten),
+                ROW_COST,
+                share_worker,
+                new_part,
+                read,
+            )
+            .map_err(scan_error)?;
         Ok(parts.into_iter().map(|p| (p.1, p.2)).collect())
     }
 
