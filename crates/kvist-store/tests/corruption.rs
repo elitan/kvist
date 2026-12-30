@@ -349,7 +349,9 @@ fn an_audit_finds_the_same_as_reading_every_tree() {
     let roots = roots(&sample.open().unwrap());
     assert!(roots.len() > 40);
     let (mut good, mut bad) = (0, 0);
-    for seed in seeds(300) {
+    let range = seeds(300);
+    let seed_count = (range.end - range.start) as usize;
+    for seed in range {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut image = sample.clone();
         if seed > 0 {
@@ -387,7 +389,11 @@ fn an_audit_finds_the_same_as_reading_every_tree() {
         good += g;
         bad += b;
     }
-    assert!(good > 1_000 && bad > 1_000, "{good} {bad}");
+    let total = seed_count * roots.len();
+    assert!(
+        good > total / 10 && bad > total / 10,
+        "good={good} bad={bad} total={total} seeds={seed_count}"
+    );
 }
 
 #[test]
