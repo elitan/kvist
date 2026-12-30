@@ -115,6 +115,28 @@ impl Session {
         self.settings.time_zone()
     }
 
+    /// Pending `set_config('timezone', ...)` value queued on this session, if any.
+    pub(super) fn pending_time_zone(&self) -> Option<Option<Arc<SessionZone>>> {
+        let pending = self.pending_settings.try_borrow().ok()?;
+        let (_, val, _) = pending
+            .iter()
+            .rev()
+            .find(|(k, _, _)| k == "timezone" || k == "time zone")?;
+        let name = match val.as_deref() {
+            Some(v) => Some(v.to_string()),
+            None => self.initial_setting("timezone"),
+        };
+        Some(
+            name.filter(|n| n != "UTC")
+                .and_then(|n| SessionZone::of_name(&n)),
+        )
+    }
+
+    /// Time zone including any deferred `set_config('timezone', ...)` update on this session.
+    pub(super) fn live_time_zone(&self) -> Option<Arc<SessionZone>> {
+        self.pending_time_zone().unwrap_or_else(|| self.time_zone())
+    }
+
     /// Work in the time zone of this session on this thread until the guard is dropped. Statements
     /// do that themselves.
     pub fn use_time_zone(&self) -> ZoneGuard {

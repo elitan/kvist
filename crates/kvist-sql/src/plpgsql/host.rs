@@ -166,9 +166,19 @@ impl Budget {
         self.steps() > self.0.limits.max_steps
     }
 
-    /// Count one step, and return how many there were.
-    pub(super) fn step(&self) -> SqlResult<u64> {
-        let steps = 1 + self.0.steps.fetch_add(1, Ordering::Relaxed);
+    /// Maximum steps allowed by this budget.
+    pub(super) fn max_steps(&self) -> u64 {
+        self.0.limits.max_steps
+    }
+
+    /// Steps remaining before exceeding `max_steps`.
+    pub(super) fn remaining(&self) -> u64 {
+        self.0.limits.max_steps.saturating_sub(self.steps())
+    }
+
+    /// Count `count` steps in one atomic update.
+    pub(super) fn add_steps(&self, count: u64) -> SqlResult<u64> {
+        let steps = count + self.0.steps.fetch_add(count, Ordering::Relaxed);
         let max = self.0.limits.max_steps;
         if steps > max {
             return Err(SqlError::Pg {

@@ -590,7 +590,10 @@ fn ddl_replace_function_and_drop_recreate_types_between_calls() {
     );
     assert_eq!(q(&mut s, "SELECT f_comp_swap(10)"), "11");
     assert_eq!(code(&mut s, "SELECT f_comp_swap(2147483647)"), "22003");
-    run(&mut s, "DROP TYPE c_swap; CREATE TYPE c_swap AS (a bigint);");
+    run(
+        &mut s,
+        "DROP TYPE c_swap; CREATE TYPE c_swap AS (a bigint);",
+    );
     assert_eq!(q(&mut s, "SELECT f_comp_swap(2147483647)"), "2147483648");
 
     // 3. DROP DOMAIN / CREATE DOMAIN changing base type between calls in one session.
@@ -619,4 +622,144 @@ fn ddl_replace_function_and_drop_recreate_types_between_calls() {
     assert_eq!(code(&mut s, "SELECT f_row_swap(2147483647)"), "22003");
     run(&mut s, "ALTER TABLE t_row_swap ALTER COLUMN a TYPE bigint");
     assert_eq!(q(&mut s, "SELECT f_row_swap(2147483647)"), "2147483648");
+}
+
+/// Finding 1: thread-local TimeZone stays synced across two functions in one SELECT,
+/// across rows of a multi-row SELECT, across PERFORM inner_set_tz(), and after set_config().
+#[test]
+fn timezone_stays_synced_across_calls_rows_and_set_config() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE FUNCTION set_tz_tokyo() RETURNS int LANGUAGE plpgsql AS $$
+         BEGIN
+             SET LOCAL timezone = 'Asia/Tokyo';
+             RETURN 1;
+         END; $$;
+
+         CREATE FUNCTION get_hour() RETURNS int LANGUAGE plpgsql AS $$
+         DECLARE ts timestamptz := '2025-06-15 12:00:00+00'::timestamptz;
+         BEGIN
+             RETURN extract(hour FROM ts)::int;
+         END; $$;
+
+         CREATE FUNCTION tz_per_row(x int) RETURNS int LANGUAGE plpgsql AS $$
+         DECLARE h int;
+         BEGIN
+             h := extract(hour FROM '2025-06-15 12:00:00+00'::timestamptz)::int;
+             IF x = 1 THEN
+                 SET LOCAL timezone = 'Asia/Tokyo';
+             END IF;
+             RETURN h;
+         END; $$;
+
+         CREATE FUNCTION inner_set_tz() RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN
+             SET LOCAL timezone = 'Asia/Tokyo';
+         END; $$;
+
+         CREATE FUNCTION outer_reads_tz() RETURNS text LANGUAGE plpgsql AS $$
+         DECLARE ts timestamptz := '2025-06-15 12:00:00+00'::timestamptz;
+         BEGIN
+             PERFORM inner_set_tz();
+             RETURN extract(hour FROM ts)::int::text || '|' || to_char(ts, 'HH24');
+         END; $$;
+
+         CREATE FUNCTION f_set_config_tz() RETURNS text LANGUAGE plpgsql AS $$
+         DECLARE
+             x text;
+             ts timestamptz := '2025-06-15 12:00:00+00'::timestamptz;
+         BEGIN
+             x := set_config('TimeZone', 'Asia/Tokyo', true);
+             RETURN x || '|' || extract(hour FROM ts)::int::text;
+         END; $$;
+
+         CREATE FUNCTION f_opt_tz() RETURNS int LANGUAGE plpgsql SET timezone = 'Asia/Tokyo' AS $$
+         DECLARE ts timestamptz := '2025-06-15 12:00:00+00'::timestamptz;
+         BEGIN
+             RETURN extract(hour FROM ts)::int;
+         END; $$;",
+    );
+    // Two functions in one SELECT (autocommit -> reverted after statement).
+    assert_eq!(q(&mut s, "SELECT set_tz_tokyo(), get_hour()"), "1|21");
+    // Next statement sees original UTC again.
+    assert_eq!(q(&mut s, "SELECT get_hour()"), "12");
+    // Multi-row SELECT where row 1 changes timezone for row 2.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT x, tz_per_row(x) FROM (VALUES (1), (2)) AS v(x) ORDER BY x"
+        ),
+        "1|12;2|21"
+    );
+    // Outer function calls PERFORM inner_set_tz() then evaluates simple extract/to_char.
+    assert_eq!(q(&mut s, "SELECT outer_reads_tz()"), "21|21");
+    // set_config('TimeZone', ...) inside an expression without an existing fork.
+    assert_eq!(q(&mut s, "SELECT f_set_config_tz()"), "Asia/Tokyo|21");
+    // Function-level SET timezone restores caller's timezone on exit.
+    assert_eq!(q(&mut s, "SELECT f_opt_tz(), get_hour()"), "21|12");
+}
+
+/// Finding 2: AnyAll with pg_trgm / `%` operators stays off the simple path and honors
+/// `pg_trgm.similarity_threshold` changed inside the function.
+#[test]
+fn any_all_trgm_operators_honor_session_thresholds() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE EXTENSION pg_trgm;
+         CREATE FUNCTION check_trgm_any() RETURNS text LANGUAGE plpgsql AS $$
+         DECLARE a bool; b bool; c bool; d bool;
+         BEGIN
+             SET LOCAL pg_trgm.similarity_threshold = 0.1;
+             a := 'abcd' % ANY(ARRAY['abce', 'zzzz']);
+             SET LOCAL pg_trgm.similarity_threshold = 0.99;
+             b := 'abcd' % ANY(ARRAY['abce', 'zzzz']);
+             SET LOCAL pg_trgm.word_similarity_threshold = 0.1;
+             c := 'abc' <% ANY(ARRAY['xxabcyy', 'zzzz']);
+             SET LOCAL pg_trgm.word_similarity_threshold = 0.99;
+             d := 'abc' <% ANY(ARRAY['xxabcyy', 'zzzz']);
+             RETURN a::text || '|' || b::text || '|' || c::text || '|' || d::text;
+         END; $$;",
+    );
+    assert_eq!(
+        q(&mut s, "SELECT check_trgm_any()"),
+        "true|false|true|false"
+    );
+}
+
+/// Finding 3: Enum casts in PL/pgSQL resolve by `search_path` (not `public` first) and validate
+/// enum arrays and enum fields inside composites.
+#[test]
+fn enum_cast_resolves_by_search_path_and_checks_arrays_and_composites() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TYPE mood AS ENUM ('pub_a', 'pub_b');
+         CREATE SCHEMA s2;
+         CREATE TYPE s2.mood AS ENUM ('s2_x', 's2_y');
+         CREATE TYPE person_mood AS (name text, m mood);
+
+         CREATE FUNCTION f_enum_sp() RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN
+             SET LOCAL search_path = s2;
+             RETURN ('s2_x'::mood)::text;
+         END; $$;
+
+         CREATE FUNCTION f_enum_arr(x text[]) RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN
+             RETURN (x::mood[])::text;
+         END; $$;
+
+         CREATE FUNCTION f_comp_enum(x text) RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN
+             RETURN (x::person_mood)::text;
+         END; $$;",
+    );
+    assert_eq!(q(&mut s, "SELECT f_enum_sp()"), "s2_x");
+    assert_eq!(
+        code(&mut s, "SELECT f_enum_arr(ARRAY['pub_a', 'bad'])"),
+        "22P02"
+    );
+    assert_eq!(code(&mut s, "SELECT f_comp_enum('(alice,bad)')"), "22P02");
 }

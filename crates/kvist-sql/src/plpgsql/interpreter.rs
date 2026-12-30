@@ -1,5 +1,6 @@
 //! Runs a function statement by statement.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::{ControlFlow, Deref};
 use std::rc::Rc;
@@ -15,7 +16,10 @@ use super::conditions::{intern_state, is_state, state_of};
 use super::host::{Budget, Notice, Params, PlPgSqlHost};
 use super::lexer::tokenize;
 use super::parser::{array_of, unknown_condition};
-use super::simple::{Atom, DynamicPrepared, PreparedExpr, SimpleCache, resolve_simple};
+use super::simple::{
+    DynamicCache, DynamicPrepared, FastAtom, FastExpr, PreparedExpr, SimpleCell, SimpleSlot,
+    resolve_simple,
+};
 use super::value::{
     Columns, Datum, Record, Type, assign_cast, cannot_subscript, dimensions, parts_at,
     row_by_position, set_element,
@@ -107,6 +111,9 @@ impl Function {
             )));
         }
         let _call = budget.enter()?;
+        #[cfg(debug_assertions)]
+        let mut frame = Frame::new_boxed(self, host, budget);
+        #[cfg(not(debug_assertions))]
         let mut frame = Frame::new(self, host, budget);
         let result = frame.call(args);
         result.map_err(|e| frame.add_context(e))
@@ -218,9 +225,32 @@ struct Frame<'a, 'h> {
     next_portal_id: u64,
     /// Reusable parameter value buffer for direct simple-expression evaluation.
     eval_values: Vec<Value>,
+    /// Steps counted locally since the last flush into `budget`.
+    pending_steps: u64,
+    /// Local step threshold (`<= CHECK_EVERY`) before flushing to `budget`.
+    step_batch: u64,
+}
+
+impl Drop for Frame<'_, '_> {
+    fn drop(&mut self) {
+        if self.pending_steps > 0 {
+            let _ = self.budget.add_steps(self.pending_steps);
+            self.pending_steps = 0;
+        }
+    }
 }
 
 impl<'a, 'h> Frame<'a, 'h> {
+    #[cfg(debug_assertions)]
+    #[inline(never)]
+    fn new_boxed(
+        function: &'a Function,
+        host: &'h mut dyn PlPgSqlHost,
+        budget: &'h Budget,
+    ) -> Box<Self> {
+        Box::new(Self::new(function, host, budget))
+    }
+
     fn new(function: &'a Function, host: &'h mut dyn PlPgSqlHost, budget: &'h Budget) -> Self {
         let slot = |v: &Variable| Slot {
             ty: match &v.ty {
@@ -230,6 +260,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             },
             value: Datum::Value(Value::Null),
         };
+        let step_batch = budget.remaining().clamp(1, CHECK_EVERY);
         Self {
             function,
             host,
@@ -246,6 +277,8 @@ impl<'a, 'h> Frame<'a, 'h> {
             cursors: HashMap::new(),
             next_portal_id: 0,
             eval_values: Vec::new(),
+            pending_steps: 0,
+            step_batch,
         }
     }
 
@@ -778,11 +811,15 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     /// Run `f` with the variables that `bound` needs. They are not copied, as an array can be large:
     /// `f` borrows them, whatever it returns.
+    #[cfg_attr(debug_assertions, inline(never))]
     fn with_params<T>(
         &mut self,
         bound: &Bound,
         f: impl FnOnce(&mut dyn PlPgSqlHost, &Params) -> SqlResult<T>,
     ) -> SqlResult<T> {
+        if self.pending_steps > 0 {
+            self.flush_steps(false)?;
+        }
         let name = |v: usize| self.function.variables[v].name.clone();
         let mut params = params(&self.slots, &bound.params, &name, true)?;
         self.swap_values(bound, &mut params);
@@ -837,28 +874,30 @@ impl<'a, 'h> Frame<'a, 'h> {
             return Ok(false);
         };
         let bound = &sql.bound;
-        let (Plan::Expr(expr), Some(simple)) = (&bound.plan, &bound.simple) else {
+        let Plan::Expr(expr) = &bound.plan else {
             return Ok(false);
         };
-        let Some(fixed_types) = &simple.fixed_types else {
-            return Ok(false);
-        };
-        let Some(PreparedExpr::Binary {
-            left: Atom::Param(0),
-            op: BinaryOp::Concat,
-            right,
-            narrow: None,
-        }) = simple
-            .fixed
-            .get_or_init(|| resolve_simple(expr, fixed_types))
+        let SimpleSlot::Fixed(Some(prepared)) =
+            bound
+                .simple
+                .get_or_init(expr, &bound.params, &self.function.variables)
         else {
             return Ok(false);
         };
-        if bound.params.first() != Some(&Reference::Whole(variable)) {
+        let PreparedExpr::Binary {
+            left: FastAtom::WholeVar(lhs),
+            op: BinaryOp::Concat,
+            right,
+            narrow: None,
+        } = &**prepared
+        else {
+            return Ok(false);
+        };
+        if *lhs != variable {
             return Ok(false);
         }
-        let rhs = self.read_atom(right, &bound.params, None)?;
-        match rhs {
+        let rhs = self.atom_ref(right, &bound.params, None)?;
+        match rhs.into_owned() {
             Value::Null => {
                 self.set(variable, Datum::Value(Value::Null))?;
                 Ok(true)
@@ -897,15 +936,10 @@ impl<'a, 'h> Frame<'a, 'h> {
             }
             Plan::Variable(reference) => self.read_reference(reference, None)?,
             Plan::Row(fields) => return self.eval_row_plan(&bound, fields),
-            Plan::Expr(expr) => {
-                if let Some(simple) = &bound.simple
-                    && let Some(val) = self.eval_simple(simple, expr, &bound.params)?
-                {
-                    val
-                } else {
-                    self.with_params(&bound, |host, params| host.eval(expr, params))?
-                }
-            }
+            Plan::Expr(expr) => match self.eval_simple(&bound.simple, expr, &bound.params)? {
+                Some(val) => val,
+                None => self.with_params(&bound, |host, params| host.eval(expr, params))?,
+            },
             Plan::DeferredError {
                 code,
                 message,
@@ -939,9 +973,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             }
             Plan::Row(fields) => return Ok((self.eval_row_plan(&bound, fields)?, None)),
             Plan::Expr(expr) => {
-                if let Some(simple) = &bound.simple
-                    && let Some(val) = self.eval_simple(simple, expr, &bound.params)?
-                {
+                if let Some(val) = self.eval_simple(&bound.simple, expr, &bound.params)? {
                     val
                 } else {
                     self.with_params(&bound, |host, params| host.eval(expr, params))?
@@ -991,31 +1023,45 @@ impl<'a, 'h> Frame<'a, 'h> {
     #[cfg_attr(debug_assertions, inline(never))]
     fn eval_simple(
         &mut self,
-        cache: &SimpleCache,
+        cache: &SimpleCell,
         expr: &Expr,
         params: &[Reference],
     ) -> SqlResult<Option<Value>> {
-        if let Some(fixed_types) = &cache.fixed_types {
-            let Some(prepared) = cache
-                .fixed
-                .get_or_init(|| resolve_simple(expr, fixed_types))
-            else {
-                return Ok(None);
-            };
-            return self.run_prepared(prepared, params, None).map(Some);
+        #[cfg(test)]
+        if super::simple::DISABLE_SIMPLE_EXPR.get() {
+            return Ok(None);
         }
-        // Dynamic-type path (trigger NEW/OLD fields, RECORD, %TYPE, %ROWTYPE, CASE operand).
-        if let Some(first) = cache.first_dynamic.get()
-            && self.matches_dynamic(params, first)
-        {
-            return match &first.prepared {
-                Some(prepared) => self
-                    .run_prepared(prepared, params, Some(&first.field_layout))
-                    .map(Some),
-                None => Ok(None),
-            };
+        match cache.get_or_init(expr, params, &self.function.variables) {
+            SimpleSlot::NotSimple | SimpleSlot::Fixed(None) => Ok(None),
+            SimpleSlot::Fixed(Some(prepared)) => {
+                self.run_prepared(prepared, params, None).map(Some)
+            }
+            SimpleSlot::Dynamic(dyn_cache) => {
+                // Named scalar variables (domains/enums) always use `Host::eval` so DROP/ALTER
+                // TYPE between calls in one session cannot reuse a stale base type.
+                for reference in params {
+                    if let Reference::Whole(v) = reference
+                        && matches!(
+                            self.slots[*v].ty,
+                            Type::Scalar(ScalarType { name: Some(_), .. })
+                        )
+                    {
+                        return Ok(None);
+                    }
+                }
+                if let Some(first) = dyn_cache.first.get()
+                    && self.matches_dynamic(params, first)
+                {
+                    return match &first.prepared {
+                        Some(prepared) => self
+                            .run_prepared(prepared, params, Some(&first.field_layout))
+                            .map(Some),
+                        None => Ok(None),
+                    };
+                }
+                self.eval_simple_dynamic_slow(dyn_cache, expr, params)
+            }
         }
-        self.eval_simple_dynamic_slow(cache, expr, params)
     }
 
     fn matches_dynamic(&self, params: &[Reference], entry: &DynamicPrepared) -> bool {
@@ -1048,12 +1094,12 @@ impl<'a, 'h> Frame<'a, 'h> {
     #[inline(never)]
     fn eval_simple_dynamic_slow(
         &mut self,
-        cache: &SimpleCache,
+        cache: &DynamicCache,
         expr: &Expr,
         params: &[Reference],
     ) -> SqlResult<Option<Value>> {
-        // Check latest_dynamic cache before scanning field names.
-        if let Ok(guard) = cache.latest_dynamic.lock()
+        // Check latest dynamic cache before scanning field names.
+        if let Ok(guard) = cache.latest.lock()
             && let Some(latest) = &*guard
             && self.matches_dynamic(params, latest)
         {
@@ -1101,15 +1147,15 @@ impl<'a, 'h> Frame<'a, 'h> {
                 }
             }
         }
-        let prepared = resolve_simple(expr, &param_types);
+        let prepared = resolve_simple(expr, params, &param_types);
         let entry = Arc::new(DynamicPrepared {
             param_types,
             field_layout,
             prepared,
         });
-        if cache.first_dynamic.get().is_none() {
-            let _ = cache.first_dynamic.set(Arc::clone(&entry));
-        } else if let Ok(mut guard) = cache.latest_dynamic.lock() {
+        if cache.first.get().is_none() {
+            let _ = cache.first.set(Arc::clone(&entry));
+        } else if let Ok(mut guard) = cache.latest.lock() {
             *guard = Some(Arc::clone(&entry));
         }
         match &entry.prepared {
@@ -1135,73 +1181,130 @@ impl<'a, 'h> Frame<'a, 'h> {
                 right,
                 narrow,
             } => {
-                let lv = self.read_atom(left, params, field_layout)?;
-                let rv = self.read_atom(right, params, field_layout)?;
-                let mut val = match (&lv, &rv) {
-                    (Value::Int64(a), Value::Int64(b)) => match op {
-                        BinaryOp::Add => Value::Int64(
-                            a.checked_add(*b)
-                                .ok_or_else(|| SqlError::out_of_range("bigint"))?,
-                        ),
-                        BinaryOp::Sub => Value::Int64(
-                            a.checked_sub(*b)
-                                .ok_or_else(|| SqlError::out_of_range("bigint"))?,
-                        ),
-                        BinaryOp::Mul => Value::Int64(
-                            a.checked_mul(*b)
-                                .ok_or_else(|| SqlError::out_of_range("bigint"))?,
-                        ),
-                        BinaryOp::Div => {
-                            if *b == 0 {
-                                return Err(SqlError::division_by_zero());
-                            }
-                            Value::Int64(
-                                a.checked_div(*b)
-                                    .ok_or_else(|| SqlError::out_of_range("bigint"))?,
-                            )
-                        }
-                        BinaryOp::Mod => {
-                            if *b == 0 {
-                                return Err(SqlError::division_by_zero());
-                            }
-                            Value::Int64(a.wrapping_rem(*b))
-                        }
-                        BinaryOp::Eq => Value::Bool(a == b),
-                        BinaryOp::Neq => Value::Bool(a != b),
-                        BinaryOp::Lt => Value::Bool(a < b),
-                        BinaryOp::Lte => Value::Bool(a <= b),
-                        BinaryOp::Gt => Value::Bool(a > b),
-                        BinaryOp::Gte => Value::Bool(a >= b),
-                        _ => eval_binary(*op, lv, rv)?,
-                    },
-                    _ => eval_binary(*op, lv, rv)?,
-                };
-                if let Some(narrow) = narrow {
-                    match (&val, narrow) {
-                        (Value::Int64(n), DataType::Int4) if i32::try_from(*n).is_ok() => {}
-                        (Value::Int64(n), DataType::Int2) if i16::try_from(*n).is_ok() => {}
-                        (Value::Null, _) => {}
-                        _ => val = eval_cast(val, narrow, None, None)?,
-                    }
-                }
-                Ok(val)
+                let lv = self.atom_ref(left, params, field_layout)?;
+                let rv = self.atom_ref(right, params, field_layout)?;
+                eval_fast_binary_refs(*op, lv, rv, narrow.as_ref())
             }
+            PreparedExpr::Fast(fast) => self.eval_fast_expr(fast, params, field_layout),
             PreparedExpr::Expr(resolved) => self.eval_simple_expr(resolved, params, field_layout),
         }
     }
 
-    fn read_atom(
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn eval_fast_expr(
         &self,
-        atom: &Atom,
+        expr: &FastExpr,
         params: &[Reference],
         field_layout: Option<&[Option<(Columns, usize)>]>,
     ) -> SqlResult<Value> {
-        match atom {
-            Atom::Literal(v) => Ok(v.clone()),
-            Atom::Param(idx) => {
-                let col_idx = field_layout.and_then(|l| l[*idx].as_ref().map(|(_, c)| *c));
-                self.read_reference(&params[*idx], col_idx)
+        match expr {
+            FastExpr::Atom(atom) => self
+                .atom_ref(atom, params, field_layout)
+                .map(Cow::into_owned),
+            FastExpr::Binary {
+                left,
+                op,
+                right,
+                narrow,
+            } => {
+                let lv = self.eval_fast_ref(left, params, field_layout)?;
+                let rv = self.eval_fast_ref(right, params, field_layout)?;
+                eval_fast_binary_refs(*op, lv, rv, narrow.as_ref())
             }
+            FastExpr::Subscript { array, index } => {
+                let base = self.atom_ref(array, params, field_layout)?;
+                let idx = self.eval_fast_expr(index, params, field_layout)?;
+                if base.is_null() || idx.is_null() {
+                    return Ok(Value::Null);
+                }
+                Ok(match &*base {
+                    Value::Array(items) => {
+                        let i = idx.as_i64()?.unwrap_or(0);
+                        i.checked_sub(1)
+                            .and_then(|pos| usize::try_from(pos).ok())
+                            .and_then(|pos| items.get(pos))
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    }
+                    _ => Value::Null,
+                })
+            }
+            FastExpr::Narrow { expr, ty } => {
+                let val = self.eval_fast_expr(expr, params, field_layout)?;
+                narrow_value(val, ty)
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_fast_ref<'b>(
+        &'b self,
+        expr: &'b FastExpr,
+        params: &[Reference],
+        field_layout: Option<&[Option<(Columns, usize)>]>,
+    ) -> SqlResult<Cow<'b, Value>> {
+        match expr {
+            FastExpr::Atom(atom) => self.atom_ref(atom, params, field_layout),
+            other => self
+                .eval_fast_expr(other, params, field_layout)
+                .map(Cow::Owned),
+        }
+    }
+
+    #[inline]
+    fn atom_ref<'b>(
+        &'b self,
+        atom: &'b FastAtom,
+        params: &[Reference],
+        field_layout: Option<&[Option<(Columns, usize)>]>,
+    ) -> SqlResult<Cow<'b, Value>> {
+        match atom {
+            FastAtom::WholeVar(v) => match &self.slots[*v].value {
+                Datum::Value(val) => Ok(Cow::Borrowed(val.loaded()?)),
+                Datum::Record(r) => r.to_value().map(Cow::Owned),
+                Datum::Unassigned => Ok(Cow::Owned(Value::Null)),
+            },
+            FastAtom::Literal(v) => Ok(Cow::Borrowed(v)),
+            FastAtom::Param(idx) => {
+                let col_idx = field_layout.and_then(|l| l[*idx].as_ref().map(|(_, c)| *c));
+                self.read_reference_ref(&params[*idx], col_idx)
+            }
+        }
+    }
+
+    fn read_reference_ref<'b>(
+        &'b self,
+        reference: &Reference,
+        col_idx: Option<usize>,
+    ) -> SqlResult<Cow<'b, Value>> {
+        match reference {
+            Reference::Whole(v) => match &self.slots[*v].value {
+                Datum::Value(val) => Ok(Cow::Borrowed(val.loaded()?)),
+                Datum::Record(r) => r.to_value().map(Cow::Owned),
+                Datum::Unassigned => Ok(Cow::Owned(Value::Null)),
+            },
+            Reference::Field(v, field) => match &self.slots[*v].value {
+                Datum::Record(r) => {
+                    let index =
+                        match col_idx {
+                            Some(idx) => idx,
+                            None => r.columns.iter().position(|c| c.name == *field).ok_or_else(
+                                || no_field(&self.function.variables[*v].name, field),
+                            )?,
+                        };
+                    let val = match &r.values {
+                        Some(values) => values.get(index).unwrap_or(&Value::Null),
+                        None => &Value::Null,
+                    };
+                    Ok(Cow::Borrowed(val.loaded()?))
+                }
+                Datum::Unassigned => Err(not_assigned(&self.function.variables[*v].name)),
+                Datum::Value(_) => Err(SqlError::undefined_column_in(
+                    &self.function.variables[*v].name,
+                    field,
+                )),
+            },
+            Reference::IsNull(_, _) => self.read_reference(reference, col_idx).map(Cow::Owned),
         }
     }
 
@@ -1416,6 +1519,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         {
             return Err(no_rows());
         }
+        self.flush_steps(false)?;
         let mut result = QueryResult::empty("");
         for stmt in &stmts {
             result = self.host.execute(stmt, &params, None)?;
@@ -1532,7 +1636,7 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     /// Whether no handler may see an error, because the whole statement has to end.
     fn is_fatal(&self, e: &SqlError) -> bool {
-        self.budget.is_used_up()
+        self.budget.steps().saturating_add(self.pending_steps) > self.budget.max_steps()
             || self.host.must_end(e)
             // The statement is run again with all columns or on the offload pool.
             || matches!(e, SqlError::ColumnNotRead { .. })
@@ -1541,9 +1645,24 @@ impl<'a, 'h> Frame<'a, 'h> {
             || e.sqlstate().starts_with("57P")
     }
 
+    #[cfg_attr(not(debug_assertions), inline)]
     fn step(&mut self) -> SqlResult<()> {
-        if self.budget.step()? % CHECK_EVERY == 0 {
-            self.host.check_interrupt()?;
+        self.pending_steps += 1;
+        if self.pending_steps >= self.step_batch {
+            return self.flush_steps(true);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn flush_steps(&mut self, check_interrupt: bool) -> SqlResult<()> {
+        let count = std::mem::replace(&mut self.pending_steps, 0);
+        if count > 0 {
+            let steps = self.budget.add_steps(count)?;
+            self.step_batch = self.budget.remaining().clamp(1, CHECK_EVERY);
+            if check_interrupt && (steps % CHECK_EVERY == 0 || count >= CHECK_EVERY) {
+                self.host.check_interrupt()?;
+            }
         }
         Ok(())
     }
@@ -1639,7 +1758,22 @@ impl<'a, 'h> Frame<'a, 'h> {
     fn simple_statement(&mut self, stmt: &'a StmtKind) -> SqlResult<()> {
         match stmt {
             StmtKind::Assign { target, value } => {
-                if !self.extend_array(target, value)? && !self.append_text(target, value)? {
+                let handled = if target.field.is_none() && target.subscripts.is_empty() {
+                    match &self.slots[target.variable].value {
+                        Datum::Value(Value::Array(_)) => self.extend_array(target, value)?,
+                        #[cfg(test)]
+                        Datum::Value(Value::Text(_))
+                            if super::simple::DISABLE_SIMPLE_EXPR.get() =>
+                        {
+                            false
+                        }
+                        Datum::Value(Value::Text(_)) => self.append_text(target, value)?,
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if !handled {
                     let value = self.eval(value)?;
                     self.assign(target, value)?;
                 }
@@ -2270,6 +2404,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         let Statement::Call(call) = &**stmt else {
             return Err(SqlError::internal("expected CALL"));
         };
+        self.flush_steps(false)?;
         let params = self.params(&bound)?;
         let outputs = self.host.call_procedure(call, &params)?;
         self.row_count = 0;
@@ -2867,6 +3002,73 @@ fn params(
     Ok(params)
 }
 
+#[inline]
+fn narrow_value(val: Value, ty: &DataType) -> SqlResult<Value> {
+    match (&val, ty) {
+        (Value::Int64(n), DataType::Int4) if i32::try_from(*n).is_ok() => Ok(val),
+        (Value::Int64(n), DataType::Int2) if i16::try_from(*n).is_ok() => Ok(val),
+        (Value::Null, _) => Ok(val),
+        _ => eval_cast(val, ty, None, None),
+    }
+}
+
+#[inline]
+fn eval_fast_binary_refs(
+    op: BinaryOp,
+    lv: Cow<'_, Value>,
+    rv: Cow<'_, Value>,
+    narrow: Option<&DataType>,
+) -> SqlResult<Value> {
+    let val = match (&*lv, &*rv) {
+        (Value::Int64(a), Value::Int64(b)) => match op {
+            BinaryOp::Add => Value::Int64(
+                a.checked_add(*b)
+                    .ok_or_else(|| SqlError::out_of_range("bigint"))?,
+            ),
+            BinaryOp::Sub => Value::Int64(
+                a.checked_sub(*b)
+                    .ok_or_else(|| SqlError::out_of_range("bigint"))?,
+            ),
+            BinaryOp::Mul => Value::Int64(
+                a.checked_mul(*b)
+                    .ok_or_else(|| SqlError::out_of_range("bigint"))?,
+            ),
+            BinaryOp::Div => {
+                if *b == 0 {
+                    return Err(SqlError::division_by_zero());
+                }
+                Value::Int64(
+                    a.checked_div(*b)
+                        .ok_or_else(|| SqlError::out_of_range("bigint"))?,
+                )
+            }
+            BinaryOp::Mod => {
+                if *b == 0 {
+                    return Err(SqlError::division_by_zero());
+                }
+                Value::Int64(a.wrapping_rem(*b))
+            }
+            BinaryOp::Eq => Value::Bool(a == b),
+            BinaryOp::Neq => Value::Bool(a != b),
+            BinaryOp::Lt => Value::Bool(a < b),
+            BinaryOp::Lte => Value::Bool(a <= b),
+            BinaryOp::Gt => Value::Bool(a > b),
+            BinaryOp::Gte => Value::Bool(a >= b),
+            _ => eval_binary(op, lv.into_owned(), rv.into_owned())?,
+        },
+        (Value::Text(a), Value::Text(b)) => match op {
+            BinaryOp::Eq => Value::Bool(a == b),
+            BinaryOp::Neq => Value::Bool(a != b),
+            _ => eval_binary(op, lv.into_owned(), rv.into_owned())?,
+        },
+        _ => eval_binary(op, lv.into_owned(), rv.into_owned())?,
+    };
+    match narrow {
+        Some(ty) => narrow_value(val, ty),
+        None => Ok(val),
+    }
+}
+
 /// Bind the parameters of a dynamic command if some are records, for `$1.*` and `($1).column`.
 fn bind_records(text: &str, args: &[Slot]) -> SqlResult<Bound> {
     let names = (0..args.len()).map(|variable| {
@@ -2886,7 +3088,7 @@ fn bind_records(text: &str, args: &[Slot]) -> SqlResult<Bound> {
     let tokens = tokenize(text).map_err(|(_, e)| e)?;
     let is_variable = |name: &str| scopes.resolve(&[name.to_string()]).is_some();
     let source = sql_text(text, &tokens, is_variable);
-    let sql = Sql::new(0, source, SqlKind::Command, &scopes, &[], false)?;
+    let sql = Sql::new(0, source, SqlKind::Command, &scopes, false)?;
     let Some(late) = &sql.late else {
         return Ok(*sql.bound);
     };

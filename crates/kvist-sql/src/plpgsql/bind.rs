@@ -15,10 +15,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::ast::Variable;
 use super::interpreter::returns_rows;
 use super::lexer::{Tok, Token, no_parameter};
-use super::simple::{SimpleCache, is_simple_expr};
+use super::simple::SimpleCell;
 use crate::ast::{
     BinaryOp, Cte, CteBody, DeleteStmt, Expr, FrameBound, InsertSource, InsertStmt, Join,
     MergeAction, MergeMatchKind, MergeStmt, OnConflictAction, OrderByExpr, Query, SelectItem,
@@ -53,8 +52,8 @@ pub(super) struct Bound {
     pub plan: Plan,
     /// What to pass for `$1`, `$2`, ...
     pub params: Vec<Reference>,
-    /// Present when `plan` is a simple `Plan::Expr` that can bypass `Host::eval`.
-    pub simple: Option<Arc<SimpleCache>>,
+    /// Lazily-initialized simple-expression cache for `Plan::Expr` (zero bind-time allocation).
+    pub simple: SimpleCell,
 }
 
 #[derive(Debug, Clone)]
@@ -184,11 +183,10 @@ impl Sql {
         source: String,
         kind: SqlKind,
         scopes: &Scopes,
-        variables: &[Variable],
         defer_unsupported: bool,
     ) -> SqlResult<Self> {
         let mut binder = Binder::new(Mode::First(scopes), scopes.argv);
-        let bound = binder.bind(&source, kind, variables, defer_unsupported)?;
+        let bound = binder.bind(&source, kind, defer_unsupported)?;
         let on_conflict = scopes.on_conflict;
         // With `use_column` or in `ORDER BY`, a conflict changes what a name means.
         let changes = |c: &Conflict| on_conflict == OnConflict::UseColumn || !c.outputs.is_empty();
@@ -236,7 +234,7 @@ impl LateBinding {
             columns,
             not_variables,
         };
-        Binder::new(mode, self.argv).bind(&self.source, self.kind, &[], false)
+        Binder::new(mode, self.argv).bind(&self.source, self.kind, false)
     }
 }
 
@@ -346,13 +344,7 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn bind(
-        &mut self,
-        source: &str,
-        kind: SqlKind,
-        variables: &[Variable],
-        defer_unsupported: bool,
-    ) -> SqlResult<Bound> {
+    fn bind(&mut self, source: &str, kind: SqlKind, defer_unsupported: bool) -> SqlResult<Bound> {
         let mut stmt = match parse_unsettled(source) {
             Ok(stmt) => stmt,
             Err(e) if defer_unsupported && e.sqlstate() == "0A000" => {
@@ -364,7 +356,7 @@ impl<'a> Binder<'a> {
                         fields,
                     },
                     params: Vec::new(),
-                    simple: None,
+                    simple: SimpleCell::default(),
                 });
             }
             Err(e) => return Err(e),
@@ -377,7 +369,7 @@ impl<'a> Binder<'a> {
             return Ok(Bound {
                 plan,
                 params,
-                simple: None,
+                simple: SimpleCell::default(),
             });
         }
         let plan = match only_expression(stmt) {
@@ -387,16 +379,10 @@ impl<'a> Binder<'a> {
             Ok(expr) => Plan::Expr(expr),
             Err(stmt) => Plan::Statement(stmt),
         };
-        let simple = match &plan {
-            Plan::Expr(expr) if is_simple_expr(expr) => {
-                Some(Arc::new(SimpleCache::new(&params, variables)))
-            }
-            _ => None,
-        };
         Ok(Bound {
             plan,
             params,
-            simple,
+            simple: SimpleCell::default(),
         })
     }
 

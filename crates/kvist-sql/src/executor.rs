@@ -1363,6 +1363,9 @@ pub struct Session {
     function_may_write: Cell<bool>,
     /// True unless `check_statement` proved this statement cannot change session settings.
     settings_may_change: Cell<bool>,
+    /// Validate enum/composite cast values inside `eval_apart` without adding per-row catalog
+    /// lookups to plain SQL queries (which already run `with_enum_order`).
+    check_enum_casts: Cell<bool>,
     /// Stable per-statement `QueryId` per `(policy_query_id, table_alias)` so distinct aliases
     /// never collide in `subqueries` while repeated checks of the same alias reuse entries.
     rls_query_ids: RefCell<HashMap<(QueryId, String), QueryId>>,
@@ -1989,6 +1992,7 @@ impl Session {
             function_budget: RefCell::default(),
             function_may_write: Cell::new(false),
             settings_may_change: Cell::new(true),
+            check_enum_casts: Cell::new(false),
             rls_query_ids: RefCell::default(),
             functions_in_utc: Cell::new(false),
             stack_start: Cell::new(0),
@@ -13217,6 +13221,267 @@ impl Session {
     }
 
     #[inline(never)]
+    fn eval_session_function(
+        &self,
+        name: &str,
+        args: &[Expr],
+        env: &RowEnv<'_>,
+        ctes: &CteMap,
+    ) -> SqlResult<Value> {
+        let lname = name.to_ascii_lowercase();
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(self.eval_expr_full(a, env, ctes)?);
+        }
+        match lname.as_str() {
+            "pg_get_indexdef" => {
+                let oid = vals
+                    .first()
+                    .and_then(|v| v.as_i64().ok().flatten())
+                    .unwrap_or(0);
+                let colno = vals
+                    .get(1)
+                    .and_then(|v| v.as_i64().ok().flatten())
+                    .filter(|&n| n > 0)
+                    .map(|n| n as usize);
+                let def = self.with_catalog(|c, v| c.indexdef(v, oid, colno))?;
+                Ok(def.map(Value::Text).unwrap_or(Value::Null))
+            }
+            "pg_get_serial_sequence" => {
+                let tbl = match vals.first() {
+                    Some(v) if !v.is_null() => v.to_pg_text(),
+                    _ => return Ok(Value::Null),
+                };
+                let col = match vals.get(1) {
+                    Some(v) if !v.is_null() => v.to_pg_text(),
+                    _ => return Ok(Value::Null),
+                };
+                self.serial_sequence(&tbl, &col)
+            }
+            "pg_get_constraintdef" => {
+                let oid = vals
+                    .first()
+                    .and_then(|v| v.as_i64().ok().flatten())
+                    .unwrap_or(0);
+                let def = self.with_catalog(|c, v| c.constraintdef(v, oid))?;
+                Ok(def.map(Value::Text).unwrap_or(Value::Null))
+            }
+            "pg_get_viewdef" => self.viewdef(vals.first()),
+            "format_type" => {
+                let toid = vals
+                    .first()
+                    .and_then(|v| v.as_i64().ok().flatten())
+                    .unwrap_or(25) as i32;
+                let typmod = vals
+                    .get(1)
+                    .and_then(|v| v.as_i64().ok().flatten())
+                    .unwrap_or(-1) as i32;
+                if let Some(name) = self.format_domain_oid(toid.into())? {
+                    return Ok(Value::Text(name));
+                }
+                if let Some(ty) = self.composite_with_oid(toid.into())? {
+                    return Ok(Value::Text(ty.pg_display_name()));
+                }
+                self.with_catalog(|c, v| Ok(Value::Text(format_pg_type(toid, typmod, c.enums(v)?))))
+            }
+            "current_database" => Ok(Value::Text(self.database.clone())),
+            "current_user" | "current_role" => {
+                if !self.settings_are_fixed() {
+                    count_volatile_call();
+                }
+                Ok(Value::Text(self.current_role()))
+            }
+            "session_user" => Ok(Value::Text("postgres".into())),
+            "current_schema" => {
+                if !self.settings_are_fixed() {
+                    count_volatile_call();
+                }
+                Ok(Value::Text(self.default_create_schema()))
+            }
+            "current_schemas" => {
+                if !self.settings_are_fixed() {
+                    count_volatile_call();
+                }
+                let inc_implicit = vals
+                    .first()
+                    .and_then(|v| v.as_bool().ok().flatten())
+                    .unwrap_or(false);
+                let mut list: Vec<Value> =
+                    self.search_path().into_iter().map(Value::Text).collect();
+                if inc_implicit {
+                    list.insert(0, Value::Text("pg_catalog".into()));
+                }
+                Ok(Value::Array(list))
+            }
+            "current_setting" => {
+                if !self.settings_are_fixed() {
+                    count_volatile_call();
+                }
+                self.eval_current_setting(&vals)
+            }
+            "pg_is_in_recovery" => {
+                if !vals.is_empty() {
+                    return Err(crate::extensions::undefined_function(
+                        "pg_is_in_recovery",
+                        &vals,
+                    ));
+                }
+                count_volatile_call();
+                Ok(Value::Bool(self.store.is_in_recovery()))
+            }
+            "set_config" => {
+                interrupt::before_side_effect("set_config")?;
+                count_volatile_call();
+                let Some(key_v) = vals.first().filter(|v| !v.is_null()) else {
+                    return Ok(Value::Null);
+                };
+                let key = key_v.to_pg_text().to_ascii_lowercase();
+                let raw_opt = match vals.get(1) {
+                    Some(v) if !v.is_null() => Some(v.to_pg_text()),
+                    _ => None,
+                };
+                let is_local = vals
+                    .get(2)
+                    .and_then(|v| v.as_bool().ok().flatten())
+                    .unwrap_or(false);
+                if key == "kvist.as_of_commit" {
+                    self.ensure_tx_can_move("kvist.as_of_commit")?;
+                }
+                if key == "transaction_read_only" {
+                    let desired = match raw_opt.as_deref() {
+                        Some(raw) => parse_bool_setting(raw.trim().trim_matches('\''))?,
+                        None => self.default_read_only(),
+                    };
+                    if !desired && self.store.is_in_recovery() {
+                        return Err(SqlError::Pg {
+                            code: "25006",
+                            message: "cannot set transaction read-write mode during recovery"
+                                .into(),
+                        });
+                    }
+                    let canonical = if desired || self.is_read_only_tx() {
+                        "on"
+                    } else {
+                        "off"
+                    };
+                    self.pending_settings.borrow_mut().push((
+                        key,
+                        Some(canonical.to_string()),
+                        is_local,
+                    ));
+                    return Ok(Value::Text(canonical.into()));
+                }
+                // Checked before any changes of the statement are committed.
+                let raw_opt = match raw_opt {
+                    Some(raw) => Some(self.checked_setting(&key, &raw)?),
+                    None => self.initial_setting(&key),
+                };
+                let returned = if is_capped_timeout(&key) {
+                    self.effective_timeout_display(&key, raw_opt.as_deref())
+                } else if key == "work_mem" {
+                    self.effective_work_mem_display(raw_opt.as_deref())
+                } else {
+                    raw_opt.clone().unwrap_or_default()
+                };
+                if raw_opt.is_some() && key.contains('.') && !key.starts_with("kvist.") {
+                    self.known_custom_settings.borrow_mut().insert(key.clone());
+                }
+                self.pending_settings
+                    .borrow_mut()
+                    .push((key, raw_opt, is_local));
+                Ok(Value::Text(returned))
+            }
+            "pg_get_functiondef"
+            | "pg_get_function_arguments"
+            | "pg_get_function_identity_arguments"
+            | "pg_get_function_result" => self.function_text(&lname, vals.first()),
+            "pg_get_triggerdef" => self.trigger_text(&vals),
+            "pg_trigger_depth" => Ok(Value::Int64(self.trigger_depth.get())),
+            "pg_sleep" => self.sleep(&vals),
+            "pg_notify" => self.eval_pg_notify(&vals),
+            "pg_basetype" => self.eval_pg_basetype(&vals),
+            "pg_relation_is_updatable" => self.eval_pg_relation_is_updatable(&vals),
+            "set_limit" => {
+                interrupt::before_side_effect("set_limit")?;
+                let [limit] = &vals[..] else {
+                    return Err(crate::extensions::undefined_function(&lname, &vals));
+                };
+                let Value::Float64(limit) = limit.cast_to(&DataType::Float4)? else {
+                    return Ok(Value::Null);
+                };
+                let value = trgm::set_limit(limit)?;
+                let key = trgm::SIMILARITY_THRESHOLD.to_string();
+                (self.pending_settings.borrow_mut()).push((key, Some(value), false));
+                Ok(trgm::show_limit())
+            }
+            "pg_advisory_unlock_all" => {
+                interrupt::before_side_effect("pg_advisory_unlock_all")?;
+                self.changed_session_locks.set(true);
+                self.session_advisory_locks.set(0);
+                count_volatile_call();
+                self.store.advisory_unlock_all(self.lock_owner);
+                Ok(Value::Text(String::new()))
+            }
+            "pg_advisory_unlock"
+            | "pg_advisory_lock"
+            | "pg_advisory_xact_lock"
+            | "pg_try_advisory_lock"
+            | "pg_try_advisory_xact_lock" => {
+                interrupt::before_side_effect("pg_advisory_lock")?;
+                count_volatile_call();
+                let Some(key) = self.advisory_key(&vals)? else {
+                    return Ok(Value::Null);
+                };
+                let name = name.to_ascii_lowercase();
+                let for_tx = name.contains("_xact_");
+                let owner = self.lock_owner;
+                if !for_tx {
+                    self.changed_session_locks.set(true);
+                }
+                Ok(match name.as_str() {
+                    "pg_advisory_unlock" => {
+                        let unlocked = self.store.advisory_unlock(&key, owner);
+                        if unlocked {
+                            self.session_advisory_locks
+                                .set(self.session_advisory_locks.get().saturating_sub(1));
+                        }
+                        Value::Bool(unlocked)
+                    }
+                    "pg_advisory_lock" | "pg_advisory_xact_lock" => {
+                        self.locker().lock_advisory(&key, for_tx)?;
+                        if for_tx {
+                            if let Some(tx) = &self.tx {
+                                tx.has_xact_advisory_locks.set(true);
+                            }
+                        } else {
+                            self.session_advisory_locks
+                                .set(self.session_advisory_locks.get().saturating_add(1));
+                        }
+                        Value::Text(String::new())
+                    }
+                    _ => {
+                        let acquired = self.store.try_advisory_lock(&key, owner, for_tx);
+                        if acquired {
+                            if for_tx {
+                                if let Some(tx) = &self.tx {
+                                    tx.has_xact_advisory_locks.set(true);
+                                }
+                            } else {
+                                self.session_advisory_locks
+                                    .set(self.session_advisory_locks.get().saturating_add(1));
+                            }
+                        }
+                        Value::Bool(acquired)
+                    }
+                })
+            }
+            _ => Err(SqlError::internal(format!(
+                "unhandled session function: {lname}"
+            ))),
+        }
+    }
+
+    #[inline(never)]
     fn eval_cast_full(
         &self,
         v: Value,
@@ -13233,9 +13498,11 @@ impl Session {
             return self.check_domain_value(v, &domain, is_array);
         }
         let v = crate::eval::eval_cast(v, data_type, numeric_precision, numeric_scale)?;
-        if let Some(name) = type_name {
+        if self.check_enum_casts.get()
+            && let Some(name) = type_name
+        {
             let is_array = matches!(data_type, DataType::Array(_));
-            if let Some(enum_ty) = self.type_named(name, is_array)? {
+            if let Some(enum_ty) = self.cast_enum_type(name, is_array)? {
                 enum_ty.check(&v)?;
             }
         }
@@ -13536,262 +13803,7 @@ impl Session {
                         | "pg_relation_is_updatable"
                 ) =>
             {
-                let lname = name.to_ascii_lowercase();
-                let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    vals.push(self.eval_expr_full(a, env, ctes)?);
-                }
-                match lname.as_str() {
-                    "pg_get_indexdef" => {
-                        let oid = vals
-                            .first()
-                            .and_then(|v| v.as_i64().ok().flatten())
-                            .unwrap_or(0);
-                        let colno = vals
-                            .get(1)
-                            .and_then(|v| v.as_i64().ok().flatten())
-                            .filter(|&n| n > 0)
-                            .map(|n| n as usize);
-                        let def = self.with_catalog(|c, v| c.indexdef(v, oid, colno))?;
-                        Ok(def.map(Value::Text).unwrap_or(Value::Null))
-                    }
-                    "pg_get_serial_sequence" => {
-                        let tbl = match vals.first() {
-                            Some(v) if !v.is_null() => v.to_pg_text(),
-                            _ => return Ok(Value::Null),
-                        };
-                        let col = match vals.get(1) {
-                            Some(v) if !v.is_null() => v.to_pg_text(),
-                            _ => return Ok(Value::Null),
-                        };
-                        self.serial_sequence(&tbl, &col)
-                    }
-                    "pg_get_constraintdef" => {
-                        let oid = vals
-                            .first()
-                            .and_then(|v| v.as_i64().ok().flatten())
-                            .unwrap_or(0);
-                        let def = self.with_catalog(|c, v| c.constraintdef(v, oid))?;
-                        Ok(def.map(Value::Text).unwrap_or(Value::Null))
-                    }
-                    "pg_get_viewdef" => self.viewdef(vals.first()),
-                    "format_type" => {
-                        let toid = vals
-                            .first()
-                            .and_then(|v| v.as_i64().ok().flatten())
-                            .unwrap_or(25) as i32;
-                        let typmod = vals
-                            .get(1)
-                            .and_then(|v| v.as_i64().ok().flatten())
-                            .unwrap_or(-1) as i32;
-                        if let Some(name) = self.format_domain_oid(toid.into())? {
-                            return Ok(Value::Text(name));
-                        }
-                        if let Some(ty) = self.composite_with_oid(toid.into())? {
-                            return Ok(Value::Text(ty.pg_display_name()));
-                        }
-                        self.with_catalog(|c, v| {
-                            Ok(Value::Text(format_pg_type(toid, typmod, c.enums(v)?)))
-                        })
-                    }
-                    "current_database" => Ok(Value::Text(self.database.clone())),
-                    "current_user" | "current_role" => {
-                        if !self.settings_are_fixed() {
-                            count_volatile_call();
-                        }
-                        Ok(Value::Text(self.current_role()))
-                    }
-                    "session_user" => Ok(Value::Text("postgres".into())),
-                    "current_schema" => {
-                        if !self.settings_are_fixed() {
-                            count_volatile_call();
-                        }
-                        Ok(Value::Text(self.default_create_schema()))
-                    }
-                    "current_schemas" => {
-                        if !self.settings_are_fixed() {
-                            count_volatile_call();
-                        }
-                        let inc_implicit = vals
-                            .first()
-                            .and_then(|v| v.as_bool().ok().flatten())
-                            .unwrap_or(false);
-                        let mut list: Vec<Value> =
-                            self.search_path().into_iter().map(Value::Text).collect();
-                        if inc_implicit {
-                            list.insert(0, Value::Text("pg_catalog".into()));
-                        }
-                        Ok(Value::Array(list))
-                    }
-                    "current_setting" => {
-                        if !self.settings_are_fixed() {
-                            count_volatile_call();
-                        }
-                        self.eval_current_setting(&vals)
-                    }
-                    "pg_is_in_recovery" => {
-                        if !vals.is_empty() {
-                            return Err(crate::extensions::undefined_function(
-                                "pg_is_in_recovery",
-                                &vals,
-                            ));
-                        }
-                        count_volatile_call();
-                        Ok(Value::Bool(self.store.is_in_recovery()))
-                    }
-                    "set_config" => {
-                        interrupt::before_side_effect("set_config")?;
-                        count_volatile_call();
-                        let Some(key_v) = vals.first().filter(|v| !v.is_null()) else {
-                            return Ok(Value::Null);
-                        };
-                        let key = key_v.to_pg_text().to_ascii_lowercase();
-                        let raw_opt = match vals.get(1) {
-                            Some(v) if !v.is_null() => Some(v.to_pg_text()),
-                            _ => None,
-                        };
-                        let is_local = vals
-                            .get(2)
-                            .and_then(|v| v.as_bool().ok().flatten())
-                            .unwrap_or(false);
-                        if key == "kvist.as_of_commit" {
-                            self.ensure_tx_can_move("kvist.as_of_commit")?;
-                        }
-                        if key == "transaction_read_only" {
-                            let desired = match raw_opt.as_deref() {
-                                Some(raw) => parse_bool_setting(raw.trim().trim_matches('\''))?,
-                                None => self.default_read_only(),
-                            };
-                            if !desired && self.store.is_in_recovery() {
-                                return Err(SqlError::Pg {
-                                    code: "25006",
-                                    message:
-                                        "cannot set transaction read-write mode during recovery"
-                                            .into(),
-                                });
-                            }
-                            let canonical = if desired || self.is_read_only_tx() {
-                                "on"
-                            } else {
-                                "off"
-                            };
-                            self.pending_settings.borrow_mut().push((
-                                key,
-                                Some(canonical.to_string()),
-                                is_local,
-                            ));
-                            return Ok(Value::Text(canonical.into()));
-                        }
-                        // Checked before any changes of the statement are committed.
-                        let raw_opt = match raw_opt {
-                            Some(raw) => Some(self.checked_setting(&key, &raw)?),
-                            None => self.initial_setting(&key),
-                        };
-                        let returned = if is_capped_timeout(&key) {
-                            self.effective_timeout_display(&key, raw_opt.as_deref())
-                        } else if key == "work_mem" {
-                            self.effective_work_mem_display(raw_opt.as_deref())
-                        } else {
-                            raw_opt.clone().unwrap_or_default()
-                        };
-                        if raw_opt.is_some() && key.contains('.') && !key.starts_with("kvist.") {
-                            self.known_custom_settings.borrow_mut().insert(key.clone());
-                        }
-                        self.pending_settings
-                            .borrow_mut()
-                            .push((key, raw_opt, is_local));
-                        Ok(Value::Text(returned))
-                    }
-
-                    "pg_get_functiondef"
-                    | "pg_get_function_arguments"
-                    | "pg_get_function_identity_arguments"
-                    | "pg_get_function_result" => self.function_text(&lname, vals.first()),
-                    "pg_get_triggerdef" => self.trigger_text(&vals),
-                    "pg_trigger_depth" => Ok(Value::Int64(self.trigger_depth.get())),
-                    "pg_sleep" => self.sleep(&vals),
-                    "pg_notify" => self.eval_pg_notify(&vals),
-                    "pg_basetype" => self.eval_pg_basetype(&vals),
-                    "pg_relation_is_updatable" => self.eval_pg_relation_is_updatable(&vals),
-                    "set_limit" => {
-                        interrupt::before_side_effect("set_limit")?;
-                        let [limit] = &vals[..] else {
-                            return Err(crate::extensions::undefined_function(&lname, &vals));
-                        };
-                        let Value::Float64(limit) = limit.cast_to(&DataType::Float4)? else {
-                            return Ok(Value::Null);
-                        };
-                        let value = trgm::set_limit(limit)?;
-                        let key = trgm::SIMILARITY_THRESHOLD.to_string();
-                        (self.pending_settings.borrow_mut()).push((key, Some(value), false));
-                        Ok(trgm::show_limit())
-                    }
-                    "pg_advisory_unlock_all" => {
-                        interrupt::before_side_effect("pg_advisory_unlock_all")?;
-                        self.changed_session_locks.set(true);
-                        self.session_advisory_locks.set(0);
-                        count_volatile_call();
-                        self.store.advisory_unlock_all(self.lock_owner);
-                        Ok(Value::Text(String::new()))
-                    }
-                    "pg_advisory_unlock"
-                    | "pg_advisory_lock"
-                    | "pg_advisory_xact_lock"
-                    | "pg_try_advisory_lock"
-                    | "pg_try_advisory_xact_lock" => {
-                        interrupt::before_side_effect("pg_advisory_lock")?;
-                        count_volatile_call();
-                        let Some(key) = self.advisory_key(&vals)? else {
-                            return Ok(Value::Null);
-                        };
-                        let name = name.to_ascii_lowercase();
-                        let for_tx = name.contains("_xact_");
-                        let owner = self.lock_owner;
-                        if !for_tx {
-                            self.changed_session_locks.set(true);
-                        }
-                        Ok(match name.as_str() {
-                            "pg_advisory_unlock" => {
-                                let unlocked = self.store.advisory_unlock(&key, owner);
-                                if unlocked {
-                                    self.session_advisory_locks
-                                        .set(self.session_advisory_locks.get().saturating_sub(1));
-                                }
-                                Value::Bool(unlocked)
-                            }
-                            "pg_advisory_lock" | "pg_advisory_xact_lock" => {
-                                self.locker().lock_advisory(&key, for_tx)?;
-                                if for_tx {
-                                    if let Some(tx) = &self.tx {
-                                        tx.has_xact_advisory_locks.set(true);
-                                    }
-                                } else {
-                                    self.session_advisory_locks
-                                        .set(self.session_advisory_locks.get().saturating_add(1));
-                                }
-                                Value::Text(String::new())
-                            }
-                            _ => {
-                                let acquired = self.store.try_advisory_lock(&key, owner, for_tx);
-                                if acquired {
-                                    if for_tx {
-                                        if let Some(tx) = &self.tx {
-                                            tx.has_xact_advisory_locks.set(true);
-                                        }
-                                    } else {
-                                        self.session_advisory_locks.set(
-                                            self.session_advisory_locks.get().saturating_add(1),
-                                        );
-                                    }
-                                }
-                                Value::Bool(acquired)
-                            }
-                        })
-                    }
-                    _ => Err(SqlError::internal(format!(
-                        "unhandled session function: {lname}"
-                    ))),
-                }
+                self.eval_session_function(name, args, env, ctes)
             }
             Expr::Function { name, args, .. }
                 if name.eq_ignore_ascii_case("coalesce") && args.iter().any(contains_subquery) =>
