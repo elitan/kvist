@@ -113,10 +113,18 @@ pub enum Statement {
         verbose: bool,
         targets: Vec<AnalyzeTarget>,
     },
+    /// Define a SQL-level prepared statement (`PREPARE name [(types)] AS stmt`).
+    Prepare(Box<PrepareStmt>),
+    /// Execute a prepared statement (`EXECUTE name [(args)]`).
+    Execute {
+        name: String,
+        args: Vec<Expr>,
+    },
     /// Forget a prepared statement, or all of them.
     Deallocate(Option<String>),
     ResetAll,
     DiscardAll,
+    DiscardPlans,
     AlterTable {
         schema: Option<String>,
         name: String,
@@ -666,7 +674,7 @@ impl Statement {
             } => Self::Query((**q).clone()).is_read_only(),
             Self::CopyToStdout { .. } => true,
             Self::Explain { inner, .. } => inner.is_read_only(),
-            Self::Show { .. } | Self::Deallocate(_) | Self::Empty => true,
+            Self::Show { .. } | Self::Deallocate(_) | Self::DiscardPlans | Self::Empty => true,
             _ => false,
         }
     }
@@ -1978,4 +1986,25 @@ pub enum Expr {
     Wildcard,
     /// `DEFAULT` as an `INSERT ... VALUES` cell. The executor treats the column as omitted.
     Default,
+}
+
+/// Explicit parameter type declared in `PREPARE name (t1, t2, ...) AS ...`.
+#[derive(Debug, Clone)]
+pub struct PreparedParamType {
+    pub data_type: DataType,
+    pub is_serial: bool,
+    pub numeric_precision: Option<u16>,
+    pub numeric_scale: Option<u16>,
+    pub type_name: Option<String>,
+    pub char_max_length: Option<u32>,
+}
+
+/// SQL-level `PREPARE name [(param_types)] AS stmt`.
+#[derive(Debug, Clone)]
+pub struct PrepareStmt {
+    pub name: String,
+    pub param_types: Vec<PreparedParamType>,
+    pub stmt: Statement,
+    /// Exact original SQL text of this `PREPARE` statement (for `pg_prepared_statements.statement`).
+    pub sql: String,
 }

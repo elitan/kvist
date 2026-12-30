@@ -3557,6 +3557,7 @@ impl Session {
             in_statement: true,
             statement: RefCell::default(),
             param_types: RefCell::default(),
+            prepared_statements: self.prepared_statements.clone(),
             statement_locks: LockSet::default(),
             earlier_locks: RefCell::default(),
             retry: Cell::new(false),
@@ -3666,6 +3667,7 @@ impl Session {
         self.known_custom_settings
             .get_mut()
             .extend(fork.known_custom_settings.take());
+        self.prepared_statements = std::mem::take(&mut fork.prepared_statements);
         self.retry.set(self.retry.get() || fork.retry.get());
         if result.is_err()
             && self.retry.get()

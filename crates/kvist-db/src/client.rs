@@ -962,6 +962,10 @@ mod tests {
             "SELECT * FROM (SELECT * FROM t FOR SHARE) s",
             // Like `SET`.
             "SELECT set_config('default_transaction_read_only', 'off', false)",
+            "PREPARE p AS DELETE FROM t",
+            "PREPARE p AS SELECT 1",
+            "EXECUTE p",
+            "EXPLAIN EXECUTE p",
         ] {
             assert!(kvist_sql::parse_sql(sql).is_ok(), "{sql}");
             assert!(is_mutating_sql(sql), "{sql}");

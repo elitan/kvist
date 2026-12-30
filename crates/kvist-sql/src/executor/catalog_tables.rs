@@ -168,6 +168,8 @@ impl Session {
         let mut rows = table.rows;
         if name.eq_ignore_ascii_case("pg_sequences") {
             self.show_last_values(&mut rows)?;
+        } else if name.eq_ignore_ascii_case("pg_prepared_statements") {
+            self.fill_prepared_statements(&mut rows);
         }
         let (names, types) = bindings(&table.columns, qual);
         Ok(Some((names, types, rows)))

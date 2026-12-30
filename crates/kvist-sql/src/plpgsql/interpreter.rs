@@ -934,13 +934,21 @@ impl<'a, 'h> Frame<'a, 'h> {
         };
         stmts.iter().try_for_each(|s| check_command(s, true))?;
         if let Some(no_rows) = no_rows
-            && !(stmts.last()).is_some_and(|s| returns_rows(s) || matches!(s, Statement::Call(_)))
+            && !(stmts.last()).is_some_and(|s| {
+                returns_rows(s) || matches!(s, Statement::Call(_) | Statement::Execute { .. })
+            })
         {
             return Err(no_rows());
         }
         let mut result = QueryResult::empty("");
         for stmt in &stmts {
             result = self.host.execute(stmt, &params, None)?;
+        }
+        if let Some(no_rows) = no_rows
+            && matches!(stmts.last(), Some(Statement::Execute { .. }))
+            && result.columns.is_empty()
+        {
+            return Err(no_rows());
         }
         // Unlike without `EXECUTE`, all rows count, even if `INTO` takes only the first.
         self.row_count = result.count(None);
