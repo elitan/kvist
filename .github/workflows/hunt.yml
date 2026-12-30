@@ -11,8 +11,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: rjoin2, sha: 7e92ebd6c60d3db41829c38bafa8ffe062270f87, with: "" }
-          - { name: feedtie2, sha: 0ade92d5036cdc0525694ef41ba49ab8cdb9e899, with: "" }
+          - { name: main69, sha: 6d9963769837cdf88f5c13941c416650c80aa74c, with: "" }
+          - { name: insub2, sha: 8cbbc152e04f74edc77ef900514383d3e07be81a, with: "" }
+          - { name: antijoin2, sha: ae87a2c9b0225c658f44a166447a1e4abf2facdd, with: "" }
+          - { name: exceptset, sha: cce771f643cc2dc2265b46e4121beef1e3e884c8, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
