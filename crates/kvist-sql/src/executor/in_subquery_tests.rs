@@ -840,3 +840,163 @@ fn needs_offload_propagates_from_compile_conditions_guarded() {
     );
     assert_eq!(ok, vec![vec!["60"]]);
 }
+
+/// Measure cold-cache page reads and SERIALIZABLE disjoint-key behavior for 1-key `IN (SELECT ...)`
+/// aggregates when the outer table has an active RLS policy.
+#[test]
+fn rls_outer_1key_in_agg_uses_index_and_serializable_disjoint_commits() {
+    use std::sync::atomic::Ordering;
+
+    let counting = Arc::new(CountingIo::default());
+    let data_io: Arc<dyn kvist_store::StorageIo> = Arc::clone(&counting) as _;
+    let wal_io: Arc<dyn kvist_store::StorageIo> = Arc::new(SimIo::new());
+    let store = KvistStore::open_with_io(
+        Arc::clone(&data_io),
+        Arc::clone(&wal_io),
+        Arc::new(SystemClock),
+        StoreConfig::default(),
+    )
+    .unwrap();
+
+    let mut admin = Session::new(store.clone(), "main");
+    admin
+        .execute_sql(
+            "CREATE TABLE users (id INT PRIMARY KEY, note TEXT);
+             INSERT INTO users SELECT g, 'u' || g FROM generate_series(1, 500) g;
+             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, tenant TEXT, amount INT, pad TEXT);
+             CREATE INDEX orders_uid_idx ON orders (user_id);
+             INSERT INTO orders
+             SELECT g, (g % 500) + 1, CASE WHEN (g / 500) % 2 = 0 THEN 't1' ELSE 't2' END, (g % 10) + 1, repeat('p', 200)
+             FROM generate_series(1, 3000) g;
+             ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE orders FORCE ROW LEVEL SECURITY;
+             CREATE POLICY ord_t1 ON orders FOR SELECT TO app USING (tenant = 't1');
+             CREATE POLICY ord_ins ON orders FOR INSERT WITH CHECK (true);
+             CREATE TABLE audit (id INT PRIMARY KEY);",
+        )
+        .unwrap();
+
+    // 1. Two-session SERIALIZABLE under RLS with disjoint keys: both commit (no false 40001).
+    let mut s1 = Session::new(store.clone(), "main");
+    let mut s2 = Session::new(store.clone(), "main");
+    s1.execute_sql("SET ROLE app; BEGIN ISOLATION LEVEL SERIALIZABLE;")
+        .unwrap();
+    let c1 = fmt_rows(
+        &s1.execute_sql(
+            "SELECT count(*) FROM orders WHERE user_id IN (SELECT id FROM users WHERE id = 2)",
+        )
+        .unwrap(),
+    );
+    assert_eq!(c1, vec![vec!["3"]]);
+    // s2 inserts a row for disjoint user_id = 9999 (even in tenant 't1') and commits.
+    s2.execute_sql("INSERT INTO orders VALUES (99999, 9999, 't1', 5, 'disjoint')")
+        .unwrap();
+    s1.execute_sql("INSERT INTO audit VALUES (1); COMMIT;")
+        .unwrap();
+
+    // Colliding key (user_id = 2) under SERIALIZABLE + RLS must still raise 40001.
+    s1.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE;")
+        .unwrap();
+    s1.execute_sql(
+        "SELECT count(*) FROM orders WHERE user_id IN (SELECT id FROM users WHERE id = 2)",
+    )
+    .unwrap();
+    s2.execute_sql("INSERT INTO orders VALUES (99998, 2, 't1', 5, 'collide')")
+        .unwrap();
+    let err = s1
+        .execute_sql("INSERT INTO audit VALUES (2); COMMIT;")
+        .unwrap_err();
+    assert_eq!(err.sqlstate(), "40001", "expected 40001, got {err:?}");
+    let _ = s1.execute_sql("ROLLBACK");
+
+    store.checkpoint().unwrap();
+    drop(admin);
+    drop(s1);
+    drop(s2);
+    drop(store);
+
+    let measure = |in_tx: bool, sql: &str| -> (u64, Vec<Vec<String>>) {
+        let cold = KvistStore::open_with_io(
+            Arc::clone(&data_io),
+            Arc::clone(&wal_io),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut s = Session::new(cold, "main");
+        s.execute_sql("SET ROLE app").unwrap();
+        // Warm catalog + users table so we measure orders page reads.
+        s.execute_sql("SELECT count(*) FROM users").unwrap();
+        if in_tx {
+            s.execute_sql("BEGIN").unwrap();
+        }
+        let p0 = counting.reads.load(Ordering::SeqCst);
+        let rows = fmt_rows(&s.execute_sql(sql).unwrap());
+        let pages = counting.reads.load(Ordering::SeqCst) - p0;
+        if in_tx {
+            s.execute_sql("COMMIT").unwrap();
+        }
+        (pages, rows)
+    };
+
+    let (full_out, full_r) = measure(false, "SELECT count(pad) FROM orders WHERE user_id + 0 = 2");
+    let (in_out, in_out_r) = measure(
+        false,
+        "SELECT count(*) FROM orders WHERE user_id IN (SELECT id FROM users WHERE id = 2)",
+    );
+    let (in_tx, in_tx_r) = measure(
+        true,
+        "SELECT count(*) FROM orders WHERE user_id IN (SELECT id FROM users WHERE id = 2)",
+    );
+    let (bar_out, bar_out_r) = measure(
+        false,
+        "SELECT count(*) FROM orders WHERE user_id IN (SELECT id FROM users WHERE id = 2) AND 1 / amount >= 0",
+    );
+    let (bar_tx, bar_tx_r) = measure(
+        true,
+        "SELECT count(*) FROM orders WHERE user_id IN (SELECT id FROM users WHERE id = 2) AND 1 / amount >= 0",
+    );
+    let (any_out, any_out_r) = measure(
+        false,
+        "SELECT count(*) FROM orders WHERE user_id = ANY (SELECT id FROM users WHERE id = 2)",
+    );
+    let (any_tx, any_tx_r) = measure(
+        true,
+        "SELECT count(*) FROM orders WHERE user_id = ANY (SELECT id FROM users WHERE id = 2)",
+    );
+    let (unidx_sub_out, unidx_sub_out_r) = measure(
+        false,
+        "SELECT count(*) FROM orders WHERE user_id IN (SELECT id FROM users WHERE note = 'u2')",
+    );
+    let (unidx_sub_tx, unidx_sub_tx_r) = measure(
+        true,
+        "SELECT count(*) FROM orders WHERE user_id IN (SELECT id FROM users WHERE note = 'u2')",
+    );
+
+    for r in [
+        &full_r,
+        &in_out_r,
+        &in_tx_r,
+        &bar_out_r,
+        &bar_tx_r,
+        &any_out_r,
+        &any_tx_r,
+        &unidx_sub_out_r,
+        &unidx_sub_tx_r,
+    ] {
+        assert_eq!(r, &vec![vec!["4".to_string()]]);
+    }
+    assert!(
+        full_out >= 50
+            && in_out * 4 < full_out
+            && in_tx * 4 < full_out
+            && unidx_sub_out * 4 < full_out
+            && unidx_sub_tx * 4 < full_out,
+        "1-key IN agg under RLS should use index outside & inside tx: full={full_out}, in_out={in_out}, in_tx={in_tx}, unidx_sub_out={unidx_sub_out}, unidx_sub_tx={unidx_sub_tx}"
+    );
+    assert!(
+        bar_out * 4 < full_out && bar_tx * 4 < full_out,
+        "1-key IN agg + barrier under RLS should use index: full={full_out}, bar_out={bar_out}, bar_tx={bar_tx}"
+    );
+    let _ = (any_out, any_tx);
+}

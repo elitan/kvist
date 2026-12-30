@@ -9066,6 +9066,9 @@ impl Session {
                 rc.mark_columns(&col_bindings, &mut mask);
                 resolved_checks.push(rc);
             }
+            // Under RLS, leakproof `IN (SELECT ...)` subqueries were already rewritten into
+            // `plan_where` by `split_where_for_rls` and planned by `plan_agg_source` (matching
+            // `scan_table`, which also skips `plan_known_keys` when `rls_active`).
             if rls_pred.is_none() {
                 let is_serializable = (self.tx.as_ref())
                     .is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
@@ -18191,7 +18194,6 @@ fn check_columns(qr: &QueryResult, n: usize) -> SqlResult<()> {
     }
 }
 
-/// What makes two rows equal for `DISTINCT` and set operations.
 #[inline(never)]
 fn eval_set_checks(
     checks: &[known_sets::ResolvedCheck],
@@ -18207,6 +18209,7 @@ fn eval_set_checks(
     Ok(true)
 }
 
+/// What makes two rows equal for `DISTINCT` and set operations.
 fn row_key(row: &[Value]) -> GroupKey {
     GroupKey(row.iter().map(HashableValue::from_value).collect())
 }
