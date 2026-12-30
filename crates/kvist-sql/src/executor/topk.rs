@@ -463,7 +463,7 @@ impl Session {
                         Some(i)
                             if !i.may_repeat_rows(
                                 p.table,
-                                known_columns((low, high), p.table, &i.columns, eq.len()),
+                                known_index_columns((low, high), p.table, i, eq.len()),
                             ) =>
                         {
                             index_width = Some(i.key_len());

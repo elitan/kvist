@@ -1039,7 +1039,10 @@ fn follow_order(
         let nulls_fit = !has_nulls || ob.nulls_first.is_none_or(|first| first != ob.asc);
         // These only work for one range of keys, not again and again inside of groups.
         let is_special = !nulls_fit || is_float(dt);
-        if !slot.is_sortable(schema) || desc.is_some_and(|d| d == ob.asc || is_special) {
+        if !is_sortable(dt)
+            || !slot.is_sortable(schema)
+            || desc.is_some_and(|d| d == ob.asc || is_special)
+        {
             complete = false;
             break;
         }

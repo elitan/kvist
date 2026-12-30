@@ -9,6 +9,7 @@ use super::select::{Bindings, column_of, for_each_child};
 use super::*;
 use crate::key_filter::KeyColumn;
 use crate::key_lookup::{KnownRows, has_one_key, has_one_key_per_value};
+use crate::partial_index::has_entries_for_all;
 use crate::planner::{KeySlot, matches_key_slot};
 use crate::typing::static_type;
 
@@ -487,9 +488,17 @@ impl Session {
                 };
                 let mut ok = true;
                 for c in &uncompiled {
-                    if self.eval_expr_full(c, &env, ctes)?.as_bool()? != Some(true) {
-                        ok = false;
-                        break;
+                    match self.eval_expr_full(c, &env, ctes).and_then(|v| v.as_bool()) {
+                        Ok(Some(true)) => {}
+                        Ok(_) => {
+                            ok = false;
+                            break;
+                        }
+                        Err(e) => {
+                            self.if_retry_may_help(e)?;
+                            // Keep the row so the real join condition decides whether it fails.
+                            break;
+                        }
                     }
                 }
                 if ok {
@@ -539,10 +548,23 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Vec<Expr>> {
+        let raw_right_filter = conjuncts
+            .iter()
+            .copied()
+            .filter(|c| !uses_left(c, left) && !uses_outer_refs(c, names))
+            .fold(None, |acc, c| and(acc, c.clone()));
+        let right_filter = raw_right_filter
+            .as_ref()
+            .map(|c| self.condition_for_indexes((table, qual), c, params));
+        let env = RowEnv::empty(params, &self.branch);
         let expr_slots: Vec<KeySlot> = table
             .indexes
             .iter()
-            .filter(|i| i.method == IndexMethod::BTree && i.is_expression_index())
+            .filter(|i| {
+                i.method == IndexMethod::BTree
+                    && i.is_expression_index()
+                    && has_entries_for_all(i, table, Some(qual), right_filter.as_deref(), &env)
+            })
             .filter_map(|i| KeySlot::of_index(Some(i), table))
             .flatten()
             .filter(|s| matches!(s, KeySlot::Expr { .. }))
@@ -571,23 +593,15 @@ impl Session {
                 Err(e) if e.is_needs_offload() => return Err(e),
                 Err(_) => continue,
             };
-            let Some([(_, left_expr), (_, right_raw)]) =
+            let Some([(_, left_expr), (_, right_expr)]) =
                 equal_sides(&resolved, &[left_names, names])
             else {
                 continue;
             };
-            let mut right_expr = right_raw.clone();
-            if has_user_call(&right_expr) {
-                match self.qualify_functions((table, qual), &mut right_expr) {
-                    Ok(()) => {}
-                    Err(e) if e.is_needs_offload() => return Err(e),
-                    Err(_) => continue,
-                }
-            }
             let Some(slot) = expr_slots
                 .iter()
                 .copied()
-                .find(|&s| matches_key_slot(&right_expr, s, table, Some(qual), false))
+                .find(|&s| matches_key_slot(right_expr, s, table, Some(qual), false))
             else {
                 continue;
             };
@@ -635,12 +649,12 @@ impl Session {
             let pred = match list.len() {
                 0 => Expr::Literal(Value::Bool(false)),
                 1 => Expr::Binary {
-                    left: Box::new(right_expr),
+                    left: Box::new(right_expr.clone()),
                     op: BinaryOp::Eq,
                     right: Box::new(list.into_iter().next().unwrap()),
                 },
                 _ => Expr::InList {
-                    expr: Box::new(right_expr),
+                    expr: Box::new(right_expr.clone()),
                     list,
                     negated: false,
                 },

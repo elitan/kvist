@@ -64,8 +64,8 @@ use crate::old_keys::{
 use crate::parser::{VARIADIC_ARG, argument_value, base_name, call, parse_sql};
 use crate::planner::{
     BoundExpr, ExplainTables, KeyValue, Planning, ScanPlan, extract_col_for_scan,
-    format_explain_query, gives_text_vector, is_const_or_param, known_columns, plan_table_scan,
-    same_index_expr,
+    format_explain_query, gives_text_vector, is_const_or_param, known_index_columns,
+    plan_table_scan, same_index_expr,
 };
 use crate::plpgsql::{Budget, TriggerEvent};
 use crate::range_scan::plan_primary_key_range;
@@ -17535,7 +17535,7 @@ fn run_table_scan(
                 let idx = idx.expect("planned index exists");
                 let may_repeat = idx.may_repeat_rows(
                     schema,
-                    known_columns((&low, &high), schema, &idx.columns, eq.len()),
+                    known_index_columns((&low, &high), schema, idx, eq.len()),
                 );
                 let columns = idx.key_len();
                 if in_table_order {

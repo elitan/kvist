@@ -474,18 +474,30 @@ fn expression_index_search_path_quoted_enum_tx_and_rls() {
          CREATE SCHEMA s2;
          CREATE FUNCTION s1.norm(t TEXT) RETURNS TEXT LANGUAGE SQL IMMUTABLE AS $$ SELECT lower(t) $$;
          CREATE FUNCTION s2.norm(t TEXT) RETURNS TEXT LANGUAGE SQL IMMUTABLE AS $$ SELECT upper(t) $$;
+         CREATE FUNCTION s1.rank_id(i INT) RETURNS INT LANGUAGE SQL IMMUTABLE AS $$ SELECT i * 2 $$;
+         CREATE FUNCTION s2.rank_id(i INT) RETURNS INT LANGUAGE SQL IMMUTABLE AS $$ SELECT i * 3 $$;
          CREATE TABLE q (id INT PRIMARY KEY, \"Email\" TEXT);
          INSERT INTO q SELECT i, 'Mix' || lpad(i::text, 4, '0') FROM generate_series(1, 1000) i;
          SET search_path = s1, public;
-         CREATE INDEX q_s1_norm_idx ON q (norm(\"Email\"));",
+         CREATE INDEX q_s1_norm_idx ON q (norm(\"Email\"));
+         CREATE INDEX q_s1_rank_idx ON q (rank_id(id));",
     )
     .unwrap();
 
-    // Under search_path = s1, public: norm("Email") matches q_s1_norm_idx!
-    let s1_plan = explain(&mut s, "SELECT id FROM q ORDER BY norm(\"Email\") LIMIT 3");
+    // Under search_path = s1, public: norm("Email") IN (...) uses q_s1_norm_idx (equality),
+    // while int-returning rank_id(id) uses q_s1_rank_idx for ORDER BY LIMIT.
+    let s1_in_plan = explain(
+        &mut s,
+        "SELECT id FROM q WHERE norm(\"Email\") IN ('mix0010', 'mix0500') ORDER BY id",
+    );
     assert!(
-        s1_plan.contains("q_s1_norm_idx"),
-        "expected q_s1_norm_idx under s1 search_path, got:\n{s1_plan}"
+        s1_in_plan.contains("q_s1_norm_idx"),
+        "expected q_s1_norm_idx under s1 search_path, got:\n{s1_in_plan}"
+    );
+    let s1_ord_plan = explain(&mut s, "SELECT id FROM q ORDER BY rank_id(id) LIMIT 3");
+    assert!(
+        s1_ord_plan.contains("q_s1_rank_idx"),
+        "expected q_s1_rank_idx under s1 search_path, got:\n{s1_ord_plan}"
     );
     assert_eq!(
         rows_text(
@@ -495,12 +507,20 @@ fn expression_index_search_path_quoted_enum_tx_and_rls() {
         vec![vec!["10".to_string()], vec!["500".to_string()]]
     );
 
-    // Under search_path = s2, public: norm("Email") resolves to s2.norm (upper), NOT s1.norm!
+    // Under search_path = s2, public: norm("Email") / rank_id(id) resolve to s2, NOT s1!
     s.execute_sql("SET search_path = s2, public").unwrap();
-    let s2_plan = explain(&mut s, "SELECT id FROM q ORDER BY norm(\"Email\") LIMIT 3");
+    let s2_in_plan = explain(
+        &mut s,
+        "SELECT id FROM q WHERE norm(\"Email\") IN ('MIX0010', 'MIX0500') ORDER BY id",
+    );
     assert!(
-        !s2_plan.contains("q_s1_norm_idx"),
-        "must NOT use s1.norm index under s2 search_path:\n{s2_plan}"
+        !s2_in_plan.contains("q_s1_norm_idx"),
+        "must NOT use s1.norm index under s2 search_path:\n{s2_in_plan}"
+    );
+    let s2_ord_plan = explain(&mut s, "SELECT id FROM q ORDER BY rank_id(id) LIMIT 3");
+    assert!(
+        !s2_ord_plan.contains("q_s1_rank_idx"),
+        "must NOT use s1.rank_id index under s2 search_path:\n{s2_ord_plan}"
     );
     assert_eq!(
         rows_text(
@@ -652,4 +672,201 @@ fn expression_index_search_path_quoted_enum_tx_and_rls() {
         vec![vec!["11".to_string()], vec!["12".to_string()]]
     );
     s.execute_sql("RESET kvist.as_of_commit").unwrap();
+}
+
+#[test]
+fn expression_index_review_regressions() {
+    let mut s = session();
+
+    // 1. Partial expression index + LEFT JOIN short-circuit must not raise 22P02 when
+    //    the partial index predicate is not implied and left-side flag is false.
+    s.execute_sql(
+        "CREATE TABLE j_a (id INT PRIMARY KEY, flag BOOL, k TEXT);
+         CREATE TABLE j_b (id INT PRIMARY KEY, y INT, s TEXT, valid BOOL);
+         CREATE INDEX j_b_json ON j_b ((s::jsonb->>'k')) WHERE valid;
+         CREATE INDEX j_b_y ON j_b (y);
+         INSERT INTO j_a VALUES (1, false, 'v'), (2, true, 'v');
+         INSERT INTO j_b VALUES (10, 100, 'not_json', false), (11, 100, '{\"k\":\"v\"}', true);
+         INSERT INTO j_b SELECT i, i, '{\"k\":\"x\"}', true FROM generate_series(101, 600) i;",
+    )
+    .unwrap();
+    // Exact repro: j_a.flag = false must produce (1, NULL), never 22P02.
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT j_a.id, j_b.id FROM j_a LEFT JOIN j_b ON j_a.flag AND j_b.y = 100 AND (j_b.s::jsonb->>'k') = j_a.k WHERE j_a.id = 1"
+        ),
+        vec![vec!["1".to_string(), "NULL".to_string()]]
+    );
+    // When j_b.valid IS implied, partial expression index works and finds (2, 11) cleanly.
+    let partial_join = "SELECT j_a.id, j_b.id FROM j_a LEFT JOIN j_b ON j_a.flag AND j_b.valid AND (j_b.s::jsonb->>'k') = j_a.k WHERE j_a.id IN (1, 2) ORDER BY j_a.id, j_b.id";
+    assert_eq!(
+        rows_text(&mut s, partial_join),
+        vec![
+            vec!["1".to_string(), "NULL".to_string()],
+            vec!["2".to_string(), "11".to_string()],
+        ]
+    );
+    assert!(
+        !full_scans(&mut s, partial_join).contains(&"j_b".to_string()),
+        "implied partial expression index must be used in join"
+    );
+
+    // 2. Composite and Spatial columns/expressions must NOT enter OrderedScan.
+    s.execute_sql(
+        "CREATE TYPE cmp_pair AS (a FLOAT8, b NUMERIC);
+         CREATE TABLE cmp_t (id INT PRIMARY KEY, p cmp_pair, g GEOMETRY);
+         CREATE INDEX cmp_t_p ON cmp_t (p);
+         CREATE INDEX cmp_t_p_expr ON cmp_t ((ROW(id::float8, id::numeric)::cmp_pair));
+         CREATE INDEX cmp_t_g ON cmp_t (g);
+         CREATE INDEX cmp_t_g_expr ON cmp_t ((ST_MakePoint(id::float8, 0.0)));
+         INSERT INTO cmp_t VALUES
+           (1, ROW(2.0, 1.0)::cmp_pair, ST_MakePoint(2.0, 0.0)),
+           (2, ROW(1.0, 2.0)::cmp_pair, ST_MakePoint(1.0, 0.0)),
+           (3, ROW(-0.0, 1.0)::cmp_pair, ST_MakePoint(0.0, 0.0));",
+    )
+    .unwrap();
+    for (sql, idx_name) in [
+        ("SELECT id FROM cmp_t ORDER BY p LIMIT 2", "cmp_t_p"),
+        (
+            "SELECT id FROM cmp_t ORDER BY ROW(id::float8, id::numeric)::cmp_pair LIMIT 2",
+            "cmp_t_p_expr",
+        ),
+        ("SELECT id FROM cmp_t ORDER BY g LIMIT 2", "cmp_t_g"),
+        (
+            "SELECT id FROM cmp_t ORDER BY ST_MakePoint(id::float8, 0.0) LIMIT 2",
+            "cmp_t_g_expr",
+        ),
+    ] {
+        let plan = explain(&mut s, sql);
+        assert!(
+            !plan.contains(idx_name),
+            "Composite/Spatial must not enter OrderedScan `{idx_name}` for `{sql}`, got:\n{plan}"
+        );
+    }
+    assert_eq!(
+        rows_text(&mut s, "SELECT id FROM cmp_t ORDER BY p LIMIT 2"),
+        vec![vec!["3".to_string()], vec!["2".to_string()]]
+    );
+
+    // 3. Enum-returning UDF, array subscript `arr[1]`, and composite field `(r).p` must NOT
+    //    use IndexRangeScan or OrderedScan (byte order != enum declaration rank order).
+    s.execute_sql(
+        "CREATE TYPE enum_p AS ENUM ('z_first', 'a_second', 'm_third');
+         CREATE TYPE enum_rec AS (p enum_p, n INT);
+         CREATE FUNCTION enum_of(i INT) RETURNS enum_p LANGUAGE SQL IMMUTABLE AS $$
+           SELECT CASE WHEN i % 3 = 0 THEN 'z_first'::enum_p
+                       WHEN i % 3 = 1 THEN 'a_second'::enum_p
+                       ELSE 'm_third'::enum_p END
+         $$;
+         CREATE TABLE enum_ext (id INT PRIMARY KEY, arr enum_p[], r enum_rec);
+         CREATE INDEX enum_ext_udf_idx ON enum_ext (enum_of(id));
+         CREATE INDEX enum_ext_sub_idx ON enum_ext ((arr[1]));
+         CREATE INDEX enum_ext_fld_idx ON enum_ext (((r).p));
+         INSERT INTO enum_ext
+         SELECT i,
+                ARRAY[enum_of(i)],
+                ROW(enum_of(i), i)::enum_rec
+         FROM generate_series(1, 300) i;",
+    )
+    .unwrap();
+    for (expr, idx_name) in [
+        ("enum_of(id)", "enum_ext_udf_idx"),
+        ("arr[1]", "enum_ext_sub_idx"),
+        ("(r).p", "enum_ext_fld_idx"),
+    ] {
+        let range_sql =
+            format!("SELECT id FROM enum_ext WHERE {expr} > 'z_first'::enum_p ORDER BY id");
+        let range_plan = explain(&mut s, &range_sql);
+        assert!(
+            !range_plan.contains("IndexRangeScan") && !range_plan.contains(idx_name),
+            "Text-typed enum expression `{expr}` must not use IndexRangeScan `{idx_name}`:\n{range_plan}"
+        );
+        let range_got = rows_text(&mut s, &range_sql);
+        assert_eq!(
+            range_got.len(),
+            200,
+            "enum range count mismatch for `{expr}`"
+        );
+        assert_eq!(
+            &range_got[..4],
+            &[
+                vec!["1".to_string()],
+                vec!["2".to_string()],
+                vec!["4".to_string()],
+                vec!["5".to_string()],
+            ],
+            "enum range mismatch for `{expr}`"
+        );
+        let ord_sql = format!("SELECT id FROM enum_ext ORDER BY {expr} ASC, id ASC LIMIT 3");
+        let ord_plan = explain(&mut s, &ord_sql);
+        assert!(
+            !ord_plan.contains(idx_name),
+            "Text-typed enum expression `{expr}` must not use OrderedScan `{idx_name}`:\n{ord_plan}"
+        );
+        // z_first is rank 0 (ids 3, 6, 9), NOT a_second (ids 1, 4, 7)!
+        assert_eq!(
+            rows_text(&mut s, &ord_sql),
+            vec![
+                vec!["3".to_string()],
+                vec!["6".to_string()],
+                vec!["9".to_string()],
+            ],
+            "enum order mismatch for `{expr}`"
+        );
+    }
+
+    // 4. `known_index_columns` (using `known_slot_columns` for expression indexes) must handle
+    //    array-typed expression indexes with `IS NOT NULL` and top-K without miscounting slots.
+    s.execute_sql(
+        "CREATE TABLE arr_expr (id INT PRIMARY KEY, grp INT, f FLOAT8);
+         CREATE INDEX arr_expr_idx ON arr_expr (grp, (ARRAY[f]));
+         INSERT INTO arr_expr SELECT i, i % 20, i::float8 FROM generate_series(1, 500) i;
+         INSERT INTO arr_expr VALUES (501, 1, -0.0), (502, 1, NULL);
+         UPDATE arr_expr SET f = 0.0 WHERE id = 501;",
+    )
+    .unwrap();
+    let arr_range =
+        "SELECT id FROM arr_expr WHERE grp = 1 AND ARRAY[f] IS NOT NULL ORDER BY id DESC LIMIT 3";
+    assert_eq!(
+        rows_text(&mut s, arr_range),
+        rows_text(
+            &mut s,
+            "SELECT id FROM arr_expr WHERE grp = 1 AND COALESCE(ARRAY[f] IS NOT NULL, false) ORDER BY id DESC LIMIT 3"
+        )
+    );
+
+    // 5. `expression_ranges` must use `has_one_key` (not `!is_rounded_constant`) so 0.0/-0.0/NaN
+    //    in leading float slots do not miss equal rows with different key encodings.
+    s.execute_sql(
+        "CREATE TABLE flt_expr (id INT PRIMARY KEY, f FLOAT8, email TEXT);
+         CREATE INDEX flt_expr_idx ON flt_expr (f, lower(email));
+         INSERT INTO flt_expr SELECT i, (i % 50 + 1)::float8, 'U' || lpad(i::text, 4, '0') FROM generate_series(1, 500) i;
+         INSERT INTO flt_expr VALUES
+           (501, 0.0, 'Alpha'),
+           (502, -0.0, 'Beta'),
+           (503, 'NaN'::float8, 'Gamma');",
+    )
+    .unwrap();
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT id FROM flt_expr WHERE f = 0.0 AND lower(email) >= 'a' AND lower(email) < 'z' ORDER BY id"
+        ),
+        vec![vec!["501".to_string()], vec!["502".to_string()]]
+    );
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT id FROM flt_expr WHERE f = -0.0 AND lower(email) >= 'a' AND lower(email) < 'z' ORDER BY id"
+        ),
+        vec![vec!["501".to_string()], vec!["502".to_string()]]
+    );
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT id FROM flt_expr WHERE f = 'NaN'::float8 AND lower(email) >= 'a' AND lower(email) < 'z' ORDER BY id"
+        ),
+        vec![vec!["503".to_string()]]
+    );
 }

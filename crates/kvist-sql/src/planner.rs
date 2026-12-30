@@ -143,6 +143,20 @@ pub(crate) fn known_slot_columns(
     equal + usize::from(is_known)
 }
 
+/// Same as [`known_columns`] for a plain or expression B-Tree index without allocating for plain indexes.
+pub(crate) fn known_index_columns(
+    bounds: (&BoundExpr, &BoundExpr),
+    table: &TableSchema,
+    idx: &IndexSchema,
+    equal: usize,
+) -> usize {
+    if !idx.is_expression_index() {
+        return known_columns(bounds, table, &idx.columns, equal);
+    }
+    KeySlot::of_index(Some(idx), table)
+        .map_or(0, |slots| known_slot_columns(bounds, table, &slots, equal))
+}
+
 /// One key position in a primary key or B-Tree index: either a plain table column or an
 /// immutable expression at `pos` of expression index `index_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -210,7 +224,9 @@ impl KeySlot {
         }
     }
 
-    /// True if byte order of this key slot matches SQL comparison / `ORDER BY` order.
+    /// True if byte order of this key slot matches SQL comparison order for range scans.
+    /// (`OrderedScan` additionally checks `ordered::is_sortable(dt)`, which excludes `Composite`
+    /// and `Spatial`.)
     pub(crate) fn is_sortable(self, schema: &TableSchema) -> bool {
         match self {
             Self::Column(c) => schema.columns.get(c).is_some_and(has_sorted_column_keys),
@@ -226,7 +242,7 @@ impl KeySlot {
                 };
                 has_sorted_keys(ty)
                     && has_entries_of(expr, Some(ty), schema)
-                    && !expr_may_be_enum(expr, schema)
+                    && !expr_may_be_enum(expr, ty, schema)
             }
         }
     }
@@ -253,9 +269,13 @@ impl KeySlot {
     }
 }
 
-/// Conservatively true if `expr` may evaluate to a PostgreSQL enum value (stored as text in keys,
-/// so byte order does not match enum declaration rank order).
-fn expr_may_be_enum(expr: &Expr, schema: &TableSchema) -> bool {
+/// Conservatively true if `expr` (whose storage type is `ty`) may evaluate to a PostgreSQL enum
+/// value (stored as text in keys, so byte order does not match enum declaration rank order).
+fn expr_may_be_enum(expr: &Expr, ty: &DataType, schema: &TableSchema) -> bool {
+    *ty == DataType::Text && expr_may_be_enum_text(expr, schema)
+}
+
+fn expr_may_be_enum_text(expr: &Expr, schema: &TableSchema) -> bool {
     if let Some(name) = extract_col_for_scan(expr, schema, None)
         && let Some(c) = schema.col_index(name)
     {
@@ -268,13 +288,14 @@ fn expr_may_be_enum(expr: &Expr, schema: &TableSchema) -> bool {
             type_name: Some(_),
             ..
         } => true,
-        Expr::Cast { expr, .. } => expr_may_be_enum(expr, schema),
+        Expr::Cast { expr, .. } => expr_may_be_enum_text(expr, schema),
+        Expr::Subscript { .. } | Expr::Field { .. } => true,
         Expr::Function { name, args, .. } => {
             let lower = name.to_ascii_lowercase();
             if matches!(lower.as_str(), "coalesce" | "nullif" | "least" | "greatest") {
-                args.iter().any(|a| expr_may_be_enum(a, schema))
+                args.iter().any(|a| expr_may_be_enum_text(a, schema))
             } else {
-                !is_builtin(name) && args.iter().any(|a| expr_may_be_enum(a, schema))
+                !is_builtin(name)
             }
         }
         Expr::Case {
@@ -282,10 +303,12 @@ fn expr_may_be_enum(expr: &Expr, schema: &TableSchema) -> bool {
             else_expr,
             ..
         } => {
-            when_then.iter().any(|(_, t)| expr_may_be_enum(t, schema))
+            when_then
+                .iter()
+                .any(|(_, t)| expr_may_be_enum_text(t, schema))
                 || else_expr
                     .as_deref()
-                    .is_some_and(|e| expr_may_be_enum(e, schema))
+                    .is_some_and(|e| expr_may_be_enum_text(e, schema))
         }
         _ => false,
     }
@@ -305,11 +328,11 @@ pub(crate) fn matches_key_slot(
     if for_order && crate::executor::enum_call_argument(expr).is_some() {
         return false;
     }
+    if for_order && !slot.is_sortable(schema) {
+        return false;
+    }
     match slot {
         KeySlot::Column(c) => {
-            if for_order && !slot.is_sortable(schema) {
-                return false;
-            }
             extract_col_for_scan(expr, schema, alias).and_then(|n| schema.col_index(n)) == Some(c)
         }
         KeySlot::Expr { index_id, pos } => {
@@ -323,9 +346,6 @@ pub(crate) fn matches_key_slot(
                 return false;
             };
             if !has_entries_of(indexed, Some(ty), schema) {
-                return false;
-            }
-            if for_order && (!has_sorted_keys(ty) || expr_may_be_enum(indexed, schema)) {
                 return false;
             }
             same_index_expr(expr, indexed, schema, alias)

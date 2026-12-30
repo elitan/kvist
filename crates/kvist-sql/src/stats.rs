@@ -290,12 +290,12 @@ impl TableStats {
 
     /// Estimate combined selectivity for a set of key columns constrained by `conditions`
     /// (used by `find_key_lookup` to evaluate `=`, `IS NULL`, `IN (...)`, `= ANY(...)`).
-    pub fn estimate_key_columns_selectivity(
+    pub(crate) fn estimate_key_columns_selectivity(
         &self,
         schema: &TableSchema,
         alias: Option<&str>,
         columns: &[usize],
-        by_column: &std::collections::HashMap<usize, Vec<&Expr>>,
+        by_slot: &std::collections::HashMap<crate::planner::KeySlot, Vec<&Expr>>,
         env: &RowEnv<'_>,
     ) -> Option<f64> {
         if self.row_count == 0 || columns.is_empty() {
@@ -305,7 +305,7 @@ impl TableStats {
         let mut any = false;
         let mut any_zero = false;
         for &col_idx in columns {
-            let conds = by_column.get(&col_idx)?;
+            let conds = by_slot.get(&crate::planner::KeySlot::Column(col_idx))?;
             let mut best_col_sel: Option<f64> = None;
             for &cond in conds {
                 if let Some(s) = self.estimate_single_atom(schema, alias, cond, env) {
