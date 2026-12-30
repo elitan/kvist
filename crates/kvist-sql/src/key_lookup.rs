@@ -71,7 +71,9 @@ pub(crate) fn rough_size(
     end: Option<&[u8]>,
     far: usize,
 ) -> SqlResult<u64> {
-    Ok(view.kv_rough_size(start, end)? + view.kv_pending_writes(start, end, far) as u64)
+    Ok(view
+        .kv_rough_size(start, end)?
+        .saturating_add(view.kv_pending_writes(start, end, far) as u64))
 }
 
 /// A key, and its leading columns whose values are known.
@@ -702,7 +704,7 @@ pub(crate) fn estimate_cost(
         FEW_PENDING_WRITES
     };
     let rows = rough_size(planning.view, start.as_deref(), end.as_deref(), far)?;
-    Ok(rows / rows_per_lookup + 1)
+    Ok((rows / rows_per_lookup).saturating_add(1))
 }
 
 /// Add the parts of `filter` that compare columns with constants.

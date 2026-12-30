@@ -1086,3 +1086,43 @@ fn delete_range_ddl_waits_for_uncommitted_insert_exactly_like_main() {
         }
     });
 }
+
+/// Regression test: after `TRUNCATE` in a transaction, `kv_pending_writes` returns `usize::MAX`
+/// for ranges covered by `DeleteRange`; cost estimation (`rough_size`, `estimate_cost`,
+/// `range_scan::Choice::cost`, `OverlayView::kv_pending_writes`) must saturate instead of
+/// overflowing.
+#[test]
+fn truncate_in_tx_cost_estimation_does_not_overflow() {
+    let (store, _) = new_store();
+    let mut s = Session::new(store.clone(), "main");
+    s.execute_sql(
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT);
+         CREATE INDEX idx_a ON t (a);
+         CREATE INDEX idx_b ON t (b);
+         INSERT INTO t SELECT g, g, g FROM generate_series(1, 200) g;",
+    )
+    .unwrap();
+
+    s.execute_sql("BEGIN; TRUNCATE TABLE t;").unwrap();
+    // Triggers `any_of` -> `estimate_cost(..., count_all = true)` (`far = usize::MAX`) and
+    // `range_scan::Choice::cost(..., usize::MAX)` against the DeleteRange overlay.
+    let r1 = s
+        .execute_sql("SELECT id FROM t WHERE a = 1 OR b = 2")
+        .unwrap();
+    assert!(r1[0].rows.is_empty());
+    let r2 = s
+        .execute_sql("SELECT id FROM t WHERE a >= 1 AND b >= 1")
+        .unwrap();
+    assert!(r2[0].rows.is_empty());
+    let r3 = s
+        .execute_sql("SELECT id FROM t WHERE id = 1 OR a = 1")
+        .unwrap();
+    assert!(r3[0].rows.is_empty());
+    // Also exercise `OverlayView::kv_pending_writes` via DML after `TRUNCATE` in the same tx.
+    s.execute_sql("INSERT INTO t VALUES (1, 10, 20)").unwrap();
+    let r4 = s
+        .execute_sql("DELETE FROM t WHERE a = 10 OR b = 20")
+        .unwrap();
+    assert_eq!(r4[0].command_tag, "DELETE 1");
+    s.execute_sql("COMMIT").unwrap();
+}
