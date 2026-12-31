@@ -11,8 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: insub3, sha: 2020c1f4096940abb3afa38b834cf158253bc25a, with: "" }
-          - { name: exceptset2, sha: c4ca72a9053170071a268d55e3361b61138e5c50, with: "" }
+          - { name: corr2, sha: 587e22ca07fd5b75beafe14d83e09949f2c88f3a, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
