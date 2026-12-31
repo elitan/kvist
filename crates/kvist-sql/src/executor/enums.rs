@@ -1507,6 +1507,23 @@ impl Session {
         Ok(Some(EnumType { of, is_array }))
     }
 
+    /// Resolve an enum or composite cast strictly by `search_path` (unlike [`Self::find_enum`],
+    /// which checks `public` first for stored column metadata).
+    pub(super) fn cast_enum_type(&self, name: &str, is_array: bool) -> SqlResult<Option<EnumType>> {
+        let (schema, base) = match name.split_once('.') {
+            Some((schema, base)) => (Some(schema), base),
+            None => (None, name),
+        };
+        if let Some(ty) = self.lookup_enum(schema, base)? {
+            return Ok(Some(EnumType::of_enum(ty, is_array)));
+        }
+        let Some(ty) = self.find_composite(name)? else {
+            return Ok(None);
+        };
+        let of = self.fields_of(ty)?;
+        Ok(Some(EnumType { of, is_array }))
+    }
+
     fn type_of_cast(&self, name: &str, data_type: &DataType) -> SqlResult<Option<EnumType>> {
         // The name could mean another one by now, depending on the search path.
         match data_type.composite() {

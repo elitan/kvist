@@ -2171,6 +2171,7 @@ impl Session {
         crate::interrupt::before_side_effect("user_function")?;
         let (function, values) = self.bind_call_in(name, function_id, args, env, ctes)?;
         reject_set(&function)?;
+        self.record_udf_call(name);
         match values {
             Some(values) => call(Target::Shared(self), &function, values)?.into_value(),
             None => Ok(Value::Null),
@@ -2214,6 +2215,7 @@ impl Session {
         };
         let width = names.len() - usize::from(with_ordinality);
         let (function, values) = self.bind_call_in(name, None, &args, &env, ctes)?;
+        self.record_udf_call(name);
         let returns_set = function.schema.returns_set();
         let mut rows = match values {
             Some(values) => match call(Target::Shared(self), &function, values)? {
@@ -2545,13 +2547,13 @@ fn call(target: Target<'_>, function: &UserFunction, values: Vec<Value>) -> SqlR
         session.statement.borrow_mut().before = before;
     }
     let result = result?;
-    let outputs: Vec<&FunctionArg> = function
-        .schema
-        .args
-        .iter()
-        .filter(|a| a.is_output())
-        .collect();
-    if !outputs.is_empty() {
+    if function.schema.args.iter().any(|a| a.is_output()) {
+        let outputs: Vec<&FunctionArg> = function
+            .schema
+            .args
+            .iter()
+            .filter(|a| a.is_output())
+            .collect();
         return match result {
             Returned::Value(v) if outputs.len() == 1 => {
                 let v = check_function_type_domain(target.session(), v, &outputs[0].ty)?;
@@ -2886,6 +2888,39 @@ impl Target<'_> {
             Self::Fork(session) => session,
         }
     }
+
+    /// Active time zone for this call, honoring `with_functions_in_utc`, deferred `set_config`
+    /// updates in `pending_settings`, and any live fork.
+    fn effective_time_zone(&self) -> Option<Arc<time_zone::SessionZone>> {
+        let session = self.session();
+        if session.functions_in_utc.get() {
+            return None;
+        }
+        if let Some(zone) = session.pending_time_zone() {
+            return zone;
+        }
+        match self {
+            Self::Fork(session) => session.time_zone(),
+            Self::Shared(session) => session
+                .fork
+                .try_borrow()
+                .ok()
+                .and_then(|fork| fork.as_ref().map(|f| f.live_time_zone()))
+                .unwrap_or_else(|| session.time_zone()),
+        }
+    }
+    /// Sync the thread-local time zone with this target when a fork, deferred `set_config`, or
+    /// `with_functions_in_utc` may have moved it away from the statement's default.
+    #[inline]
+    fn sync_time_zone(&self) {
+        let session = self.session();
+        if session.functions_in_utc.get()
+            || matches!(self, Self::Fork(_))
+            || session.has_dynamic_time_zone()
+        {
+            time_zone::switch_to(self.effective_time_zone());
+        }
+    }
 }
 
 struct Host<'a> {
@@ -2900,12 +2935,18 @@ struct Host<'a> {
     is_volatile: bool,
     /// What the caller sees, if the function can move on to a newer commit.
     callers_snapshot: Option<(Arc<ReadSnapshot>, u64)>,
-    /// Goes back to the time zone of the caller, which `change` can leave.
-    _zone_guard: time_zone::ZoneGuard,
+}
+
+impl Drop for Host<'_> {
+    fn drop(&mut self) {
+        self.target.sync_time_zone();
+    }
 }
 
 impl<'a> Host<'a> {
+    #[cfg_attr(debug_assertions, inline(never))]
     fn start(target: Target<'a>, options: &FunctionOptions) -> SqlResult<Self> {
+        target.sync_time_zone();
         let mut host = Self {
             target,
             settings: Vec::new(),
@@ -2913,26 +2954,33 @@ impl<'a> Host<'a> {
             local_settings: Vec::new(),
             is_volatile: options.volatility == Volatility::Volatile,
             callers_snapshot: None,
-            _zone_guard: time_zone::use_zone(time_zone::current()),
         };
         if host.is_volatile {
             host.callers_snapshot = Some(host.target.session().visible_snapshot()?);
         }
-        for (name, value) in &options.settings {
-            if name == "search_path" && !host.target.session().needs_search_path(value) {
+        if !options.settings.is_empty() {
+            host.apply_option_settings(&options.settings)?;
+        }
+        Ok(host)
+    }
+
+    #[inline(never)]
+    fn apply_option_settings(&mut self, settings: &[(String, String)]) -> SqlResult<()> {
+        for (name, value) in settings {
+            if name == "search_path" && !self.target.session().needs_search_path(value) {
                 continue;
             }
-            let (old, before) = host.change(|fork| {
+            let (old, before) = self.change(|fork| {
                 let tx = fork.own_tx()?;
                 let before = (tx.rollback_settings.len(), tx.local_settings.clone());
                 let old = fork.settings.insert(name.clone(), value.clone());
                 fork.schema_cache.get_mut().1.clear();
                 Ok((old, before))
             })?;
-            (host.rollback_settings_len, host.local_settings) = before;
-            host.settings.push((name.clone(), old));
+            (self.rollback_settings_len, self.local_settings) = before;
+            self.settings.push((name.clone(), old));
         }
-        Ok(host)
+        Ok(())
     }
 
     fn finish<T>(mut self, result: SqlResult<T>) -> SqlResult<T> {
@@ -3028,7 +3076,9 @@ impl<'a> Host<'a> {
         // Variables are converted outside of statements.
         let f = |fork: &mut Session| {
             let result = f(fork);
-            time_zone::switch_to(fork.time_zone());
+            if !fork.functions_in_utc.get() {
+                time_zone::switch_to(fork.live_time_zone());
+            }
             result
         };
         match &mut self.target {
@@ -3062,7 +3112,11 @@ impl<'a> Host<'a> {
         fork: impl FnOnce(&mut Session) -> SqlResult<T>,
     ) -> SqlResult<T> {
         match &self.target {
-            Target::Shared(session) if session.fork.borrow().is_none() => shared(session),
+            Target::Shared(session) if session.fork.borrow().is_none() => {
+                let result = shared(session);
+                self.target.sync_time_zone();
+                result
+            }
             _ => self.change(fork),
         }
     }
@@ -3229,6 +3283,10 @@ impl PlPgSqlHost for Host<'_> {
     fn check_interrupt(&mut self) -> SqlResult<()> {
         self.target.session().interrupt.check()
     }
+
+    fn active_branch(&self) -> &str {
+        &self.target.session().branch
+    }
 }
 
 impl TxState {
@@ -3338,6 +3396,7 @@ impl Session {
         let index_use = self.index_use.take();
         let names_exist = self.names_exist.take();
         let settings_may_change = self.settings_may_change.replace(true);
+        let check_enum_casts = self.check_enum_casts.get();
         let needs_ctid = self.needs_ctid.get();
         let ctid_use = self.set_ctid_use(CtidUse::default());
         let result = f();
@@ -3347,6 +3406,7 @@ impl Session {
         self.index_use.set(index_use);
         self.names_exist.set(names_exist);
         self.settings_may_change.set(settings_may_change);
+        self.check_enum_casts.set(check_enum_casts);
         self.set_ctid_use(ctid_use);
         self.needs_ctid.set(needs_ctid);
         result
@@ -3374,6 +3434,7 @@ impl Session {
             self.eval_expr_full(&expr, &env, &ctes)
         };
         self.apart(params, || {
+            self.check_enum_casts.set(true);
             let settled = self.settled_expr(expr)?;
             self.set_ctid_use(expr_uses_ctid(&settled));
             let res = eval(&settled);
@@ -3601,6 +3662,10 @@ impl Session {
             function_budget: RefCell::new(Some(self.budget())),
             function_may_write: Cell::new(false),
             settings_may_change: Cell::new(true),
+            check_enum_casts: Cell::new(false),
+            udf_inline_guess: RefCell::default(),
+            has_udf_inline_hints: Cell::new(false),
+            udf_guess_active: Cell::new(false),
             rls_query_ids: RefCell::default(),
             functions_in_utc: Cell::new(false),
             stack_start: self.stack_start.clone(),

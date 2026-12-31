@@ -240,6 +240,28 @@ fn eval_subscript(expr: &Expr, index: &Expr, env: &RowEnv<'_>) -> SqlResult<Valu
     })
 }
 
+/// `expr -> key` / `expr ->> key` without cloning a `Value::Jsonb` parameter or column.
+#[inline(never)]
+fn eval_json_get(op: BinaryOp, left: &Expr, right: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
+    let lv = eval_ref(left, env)?;
+    let rv = eval_expr(right, env)?;
+    if lv.is_null() || rv.is_null() {
+        return Ok(Value::Null);
+    }
+    if let Value::Jsonb(j) = &*lv {
+        let found = match &rv {
+            Value::Int64(0 | -1) if json_number::is_scalar(j) => Some(j.clone()),
+            _ => jsonb_get(j, &rv),
+        };
+        return Ok(match found {
+            None => Value::Null,
+            Some(j) if op == BinaryOp::JsonGetText => jsonb_as_text(j),
+            Some(j) => Value::Jsonb(j),
+        });
+    }
+    eval_binary(op, lv.into_owned(), rv)
+}
+
 /// Evaluate a scalar SQL expression (non-subquery, non-aggregate).
 pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
     match expr {
@@ -283,6 +305,10 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
                     (Some(false), Some(false)) => Ok(Value::Bool(false)),
                     _ => Ok(Value::Null),
                 };
+            }
+
+            if matches!(op, BinaryOp::JsonGet | BinaryOp::JsonGetText) {
+                return eval_json_get(*op, left, right, env);
             }
 
             let lv = eval_expr(left, env)?;
