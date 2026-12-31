@@ -9066,12 +9066,38 @@ impl Session {
                 rc.mark_columns(&col_bindings, &mut mask);
                 resolved_checks.push(rc);
             }
-            // Under RLS, leakproof `IN (SELECT ...)` subqueries were already rewritten into
-            // `plan_where` by `split_where_for_rls` and planned by `plan_agg_source` (matching
-            // `scan_table`, which also skips `plan_known_keys` when `rls_active`).
-            if rls_pred.is_none() {
-                let is_serializable = (self.tx.as_ref())
-                    .is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
+            // If any top-level AND conjunct is an empty positive `IN`/`= ANY` subquery and no
+            // preceding conjunct can error (outside SERIALIZABLE/read-tracking so SSI ranges stay
+            // exact), zero outer rows can match: short-circuit to `ScanPlan::NoRows` instead of
+            // scanning the whole table just to reject every row.
+            let is_serializable =
+                (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
+            let empty_in_no_rows = !is_serializable
+                && !self.is_tracking_reads()
+                && resolved_checks.len() == 1
+                && matches!(
+                    &resolved_checks[0],
+                    known_sets::ResolvedCheck::Set {
+                        negated: false,
+                        known,
+                    } if known.found.is_none()
+                        && known.conditions.is_empty()
+                        && known
+                            .keys
+                            .iter()
+                            .all(|(c, _)| matches!(c, Some(CompiledExpr::Col(_))))
+                );
+            if empty_in_no_rows {
+                source = Some(AggSource::Lookup(
+                    ScanPlan::NoRows {
+                        table: schema.name.clone(),
+                    },
+                    Expr::Literal(Value::Bool(false)),
+                ));
+            } else if rls_pred.is_none() {
+                // Under RLS, leakproof `IN (SELECT ...)` subqueries were already rewritten into
+                // `plan_where` by `split_where_for_rls` and planned by `plan_agg_source` (matching
+                // `scan_table`, which also skips `plan_known_keys` when `rls_active`).
                 // Under SERIALIZABLE keep `plan_known_keys` uncapped so narrow key ranges stay
                 // narrow and never widen SSI conflict tracking to the whole table.
                 let found = if is_serializable {
@@ -9624,7 +9650,6 @@ impl Session {
             ..
         } = agg;
         let outer = self.outer();
-        let interrupt = &self.interrupt;
         let empty_env = RowEnv::empty(params, &self.branch);
         let row_env = RowEnv {
             col_names: col_bindings,
@@ -9632,6 +9657,10 @@ impl Session {
             ..empty_env
         };
         let num_cols = schema.columns.len();
+        let set_checks = match where_c {
+            StreamingWhere::SetChecks(checks) => Some(checks.as_slice()),
+            _ => None,
+        };
         let where_holds = |row: &[Value]| -> SqlResult<bool> {
             match where_c {
                 StreamingWhere::None => Ok(true),
@@ -9650,9 +9679,7 @@ impl Session {
                     }
                     Ok(true)
                 }
-                StreamingWhere::SetChecks(checks) => {
-                    eval_set_checks(checks, row, &row_env, interrupt)
-                }
+                StreamingWhere::SetChecks(_) => unreachable!("SetChecks handled separately"),
             }
         };
 
@@ -9698,9 +9725,78 @@ impl Session {
                 }
                 (None, Some(source)) => {
                     let has_agg_filter = agg_filters_c.iter().any(Option::is_some);
-                    // Keep the unfiltered closure identical to the non-FILTER fast path so LLVM
-                    // inlines the hot global aggregation loop with zero extra captures or code size.
-                    let fold_res = if !has_agg_filter {
+                    // Dispatch `StreamingWhere::Compiled` directly so the hot global agg loop
+                    // calls `ce.eval_bool(scratch)` with zero enum dispatch or extra captures.
+                    let fold_res = if let Some(checks) = set_checks {
+                        let interrupt = &self.interrupt;
+                        let agg_filters_ref = agg_filters_c;
+                        self.fold_agg_source(
+                            (agg, source),
+                            params,
+                            || (row_not_loaded(schema.id, num_cols), init_states.clone()),
+                            |(scratch, _)| scratch,
+                            |(scratch, states)| {
+                                if !eval_set_checks(checks, scratch, &row_env, interrupt)? {
+                                    return Ok(());
+                                }
+                                for ((st, ac), fc) in states
+                                    .iter_mut()
+                                    .zip(agg_args_ref.iter())
+                                    .zip(agg_filters_ref.iter())
+                                {
+                                    if let Some(f) = fc
+                                        && !stream::holds(f.0.as_ref(), &f.1, scratch, &row_env)?
+                                    {
+                                        continue;
+                                    }
+                                    match ac {
+                                        None => st.update(&Value::Int64(1))?,
+                                        Some(arg) => {
+                                            if let Some(n) =
+                                                arg.0.as_ref().and_then(|ce| ce.eval_i64(scratch))
+                                            {
+                                                st.update(&Value::Int64(n))?;
+                                            } else {
+                                                let v =
+                                                    join_groups::value_of(arg, scratch, &row_env)?;
+                                                st.update(&v)?;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )
+                    } else if !has_agg_filter && let StreamingWhere::Compiled(ce) = where_c {
+                        self.fold_agg_source(
+                            (agg, source),
+                            params,
+                            || (row_not_loaded(schema.id, num_cols), init_states.clone()),
+                            |(scratch, _)| scratch,
+                            |(scratch, states)| {
+                                if !ce.eval_bool(scratch)? {
+                                    return Ok(());
+                                }
+                                for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
+                                    match ac {
+                                        None => st.update(&Value::Int64(1))?,
+                                        Some(arg) => {
+                                            if let Some(n) =
+                                                arg.0.as_ref().and_then(|ce| ce.eval_i64(scratch))
+                                            {
+                                                st.update(&Value::Int64(n))?;
+                                            } else {
+                                                let v =
+                                                    join_groups::value_of(arg, scratch, &row_env)?;
+                                                st.update(&v)?;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )
+                    } else if !has_agg_filter {
                         self.fold_agg_source(
                             (agg, source),
                             params,
@@ -9865,6 +9961,16 @@ impl Session {
         };
         let tracking = memory::is_tracking_active();
 
+        let interrupt = &self.interrupt;
+        let group_where_holds = |row: &[Value]| -> SqlResult<bool> {
+            match where_c {
+                StreamingWhere::SetChecks(checks) => {
+                    eval_set_checks(checks, row, &row_env, interrupt)
+                }
+                _ => where_holds(row),
+            }
+        };
+
         // Early stop for `SELECT DISTINCT ... LIMIT k [OFFSET o]` without `ORDER BY`: probe the
         // first 4,096 rows sequentially and return as soon as `want` distinct groups are found.
         const DISTINCT_EARLY_MAX_WANT: usize = 256;
@@ -9900,7 +10006,7 @@ impl Session {
                     }
                     acc.read += 1;
                     decoder.decode_into_mask(raw, &agg.mask, max_col, &mut acc.scratch)?;
-                    if !where_holds(&acc.scratch)? {
+                    if !group_where_holds(&acc.scratch)? {
                         return Ok(true);
                     }
                     acc.groups
@@ -9938,7 +10044,6 @@ impl Session {
                 groups: join_groups::Groups,
             }
             if !fixed_parts {
-                let interrupt = &self.interrupt;
                 let groups = match self.fold_agg_source_merged(
                     (agg, source),
                     params,
@@ -9948,7 +10053,7 @@ impl Session {
                     },
                     |acc| &mut acc.scratch,
                     |acc| {
-                        if !where_holds(&acc.scratch)? {
+                        if !group_where_holds(&acc.scratch)? {
                             return Ok(());
                         }
                         let group =
@@ -9977,7 +10082,7 @@ impl Session {
                     },
                     |acc| &mut acc.scratch,
                     |acc| {
-                        if !where_holds(&acc.scratch)? {
+                        if !group_where_holds(&acc.scratch)? {
                             return Ok(());
                         }
                         let group =
@@ -10012,7 +10117,6 @@ impl Session {
                 mem: join_groups::GroupMemory,
             }
             if !fixed_parts {
-                let interrupt = &self.interrupt;
                 match self.fold_agg_source_merged(
                     (agg, source),
                     params,
@@ -10023,7 +10127,7 @@ impl Session {
                     },
                     |acc| &mut acc.scratch,
                     |acc| {
-                        if !where_holds(&acc.scratch)? {
+                        if !group_where_holds(&acc.scratch)? {
                             return Ok(());
                         }
                         let group = acc.groups.find_row_tracked(
@@ -10074,7 +10178,7 @@ impl Session {
                     },
                     |acc| &mut acc.scratch,
                     |acc| {
-                        if !where_holds(&acc.scratch)? {
+                        if !group_where_holds(&acc.scratch)? {
                             return Ok(());
                         }
                         let group = acc.groups.find_row_tracked(
