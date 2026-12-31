@@ -31,9 +31,9 @@ const MAX_FAST_ROWS: usize = 128;
 /// Maximum raw index entries scanned before bailing out to the general executor (guards against
 /// heavy stale-entry accumulation).
 const MAX_INDEX_SCAN_ENTRIES: usize = 256;
-/// Maximum entries buffered in a single `DESC` tie group before bailing out to the general
-/// executor.
-const MAX_TIE_GROUP: usize = 128;
+/// Maximum entries buffered in a single `DESC` tie group before switching to a bounded forward
+/// scan of that tie group's exact key prefix.
+const MAX_TIE_GROUP: usize = 64;
 /// Maximum syntactic items accepted in `IN (...)` or `ARRAY[...]` lists.
 const MAX_IN_LIST_ITEMS: usize = 256;
 /// Inline stack buffer width for decoded/projected `Value` slices.
@@ -1990,9 +1990,11 @@ impl FastMultiPlan {
                 Err(Err(sql_err)) => return Err(sql_err),
             }
         } else {
-            // `DESC` scan with possible ties on `(eq_cols, order_cols)`: hold the current tie
-            // group and flush it in reverse order (= ascending `row_key` order) once the next
-            // distinct `order_bytes` arrives or the scan completes.
+            // `DESC` scan with possible ties on `(eq_cols, order_cols)`: buffer small tie groups
+            // (<= MAX_TIE_GROUP) and reverse on flush; if a tie group exceeds MAX_TIE_GROUP,
+            // switch to a bounded forward scan over `[start_slice][cur_order]` (which is already
+            // in ascending `row_key` order) and, if `eff_limit` is still not reached, resume the
+            // reverse scan strictly before `[start_slice][cur_order]`.
             struct TieGroup {
                 order: SmallBytes,
                 first_rk: SmallBytes,
@@ -2000,6 +2002,13 @@ impl FastMultiPlan {
                 extra_ends: Vec<usize>,
             }
             impl TieGroup {
+                fn clear(&mut self) {
+                    self.order.clear();
+                    self.first_rk.clear();
+                    self.extra_rks.clear();
+                    self.extra_ends.clear();
+                }
+
                 fn flush(
                     &mut self,
                     interrupt: &Interrupt,
@@ -2020,10 +2029,7 @@ impl FastMultiPlan {
                         interrupt.check()?;
                         done = process_rk(self.first_rk.as_slice(), expected)?;
                     }
-                    self.order.clear();
-                    self.first_rk.clear();
-                    self.extra_rks.clear();
-                    self.extra_ends.clear();
+                    self.clear();
                     Ok(done)
                 }
             }
@@ -2035,49 +2041,119 @@ impl FastMultiPlan {
                 extra_ends: Vec::new(),
             };
             let mut limit_reached = false;
+            let mut cur_end_buf: Option<Vec<u8>> = None;
+            let mut stack_rk = [0u8; 64];
+            let mut heap_rk = Vec::new();
 
-            let scan_res = snap.for_each_in_range(
-                (Some(start_slice), end_slice),
-                true,
-                None,
-                |entry_key, _| -> SqlResult<bool> {
-                    session.interrupt.check()?;
-                    scanned += 1;
-                    if scanned > MAX_INDEX_SCAN_ENTRIES {
-                        bailed = true;
-                        return Ok(false);
-                    }
-                    let (order_bytes, row_key) =
-                        split_order_and_row_key(entry_key, order_offset, order_cols.len())?;
-                    if !group.order.is_empty()
-                        && group.order.as_slice() != order_bytes
-                        && group.flush(&session.interrupt, &mut process_rk)?
-                    {
-                        limit_reached = true;
-                        return Ok(false);
-                    }
-                    if group.order.is_empty() {
-                        group.order.set(order_bytes);
-                        group.first_rk.set_prefixed(db_prefix, row_key);
-                    } else {
-                        if 1 + group.extra_ends.len() >= MAX_TIE_GROUP {
+            loop {
+                let mut overflow_tie = false;
+                let rev_end = cur_end_buf.as_deref().or(end_slice);
+                let scan_res = snap.for_each_in_range(
+                    (Some(start_slice), rev_end),
+                    true,
+                    None,
+                    |entry_key, _| -> SqlResult<bool> {
+                        session.interrupt.check()?;
+                        scanned += 1;
+                        if scanned > MAX_INDEX_SCAN_ENTRIES {
                             bailed = true;
                             return Ok(false);
                         }
-                        group.extra_rks.extend_from_slice(db_prefix);
-                        group.extra_rks.extend_from_slice(row_key);
-                        group.extra_ends.push(group.extra_rks.len());
+                        let (order_bytes, row_key) =
+                            split_order_and_row_key(entry_key, order_offset, order_cols.len())?;
+                        if !group.order.is_empty()
+                            && group.order.as_slice() != order_bytes
+                            && group.flush(&session.interrupt, &mut process_rk)?
+                        {
+                            limit_reached = true;
+                            return Ok(false);
+                        }
+                        if group.order.is_empty() {
+                            group.order.set(order_bytes);
+                            group.first_rk.set_prefixed(db_prefix, row_key);
+                        } else {
+                            if 1 + group.extra_ends.len() >= MAX_TIE_GROUP {
+                                overflow_tie = true;
+                                return Ok(false);
+                            }
+                            group.extra_rks.extend_from_slice(db_prefix);
+                            group.extra_rks.extend_from_slice(row_key);
+                            group.extra_ends.push(group.extra_rks.len());
+                        }
+                        Ok(true)
+                    },
+                );
+                match scan_res {
+                    Ok(()) => {}
+                    Err(Ok(store_err)) => return Err(store_err.into()),
+                    Err(Err(sql_err)) => return Err(sql_err),
+                }
+                if bailed || limit_reached {
+                    break;
+                }
+                if !overflow_tie {
+                    if !group.order.is_empty() {
+                        group.flush(&session.interrupt, &mut process_rk)?;
                     }
-                    Ok(true)
-                },
-            );
-            match scan_res {
-                Ok(()) => {}
-                Err(Ok(store_err)) => return Err(store_err.into()),
-                Err(Err(sql_err)) => return Err(sql_err),
-            }
-            if !bailed && !limit_reached && !group.order.is_empty() {
-                group.flush(&session.interrupt, &mut process_rk)?;
+                    break;
+                }
+
+                // Switch this oversized tie group to a bounded forward scan over
+                // `[start_slice][order_bytes] .. next_prefix([start_slice][order_bytes])`.
+                let mut tie_prefix =
+                    Vec::with_capacity(start_slice.len() + group.order.as_slice().len());
+                tie_prefix.extend_from_slice(start_slice);
+                tie_prefix.extend_from_slice(group.order.as_slice());
+                let tie_end = next_prefix(&tie_prefix);
+                let expected_order = &tie_prefix[start_slice.len()..];
+                group.clear();
+
+                let fwd_res = snap.for_each_in_range(
+                    (Some(tie_prefix.as_slice()), tie_end.as_deref()),
+                    false,
+                    None,
+                    |entry_key, _| -> SqlResult<bool> {
+                        session.interrupt.check()?;
+                        scanned += 1;
+                        if scanned > MAX_INDEX_SCAN_ENTRIES {
+                            bailed = true;
+                            return Ok(false);
+                        }
+                        let row_key = entry_key
+                            .get(tie_prefix.len()..)
+                            .filter(|rk| !rk.is_empty())
+                            .ok_or_else(|| SqlError::internal("corrupt index entry"))?;
+                        let phys_rk: &[u8] = if db_prefix.is_empty() {
+                            row_key
+                        } else if db_prefix.len() + row_key.len() <= stack_rk.len() {
+                            let p = db_prefix.len();
+                            stack_rk[..p].copy_from_slice(db_prefix);
+                            stack_rk[p..p + row_key.len()].copy_from_slice(row_key);
+                            &stack_rk[..p + row_key.len()]
+                        } else {
+                            heap_rk.clear();
+                            heap_rk.extend_from_slice(db_prefix);
+                            heap_rk.extend_from_slice(row_key);
+                            &heap_rk
+                        };
+                        if process_rk(phys_rk, expected_order)? {
+                            limit_reached = true;
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    },
+                );
+                match fwd_res {
+                    Ok(()) => {}
+                    Err(Ok(store_err)) => return Err(store_err.into()),
+                    Err(Err(sql_err)) => return Err(sql_err),
+                }
+                if bailed || limit_reached {
+                    break;
+                }
+                // All live rows in this tie group were emitted without reaching `eff_limit`:
+                // continue the reverse scan strictly before `tie_prefix`.
+                cur_end_buf = Some(tie_prefix);
             }
         }
 
@@ -2719,5 +2795,122 @@ mod tests {
             .unwrap();
         assert!(compile_sql(&s, "SELECT id FROM t WHERE email = $1").is_none());
         assert!(compile_sql(&s, "SELECT id FROM t WHERE id IN (1, 2)").is_none());
+    }
+
+    #[test]
+    fn live_order_matches_agrees_with_encode_sort_key() {
+        let samples = vec![
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Int64(i16::MIN as i64),
+            Value::Int64(i16::MAX as i64),
+            Value::Int64(i32::MIN as i64),
+            Value::Int64(i32::MAX as i64),
+            Value::Int64(i64::MIN),
+            Value::Int64(i64::MAX),
+            Value::Int64(-1),
+            Value::Int64(0),
+            Value::Int64(1),
+            Value::Date(i32::MIN), // -infinity
+            Value::Date(i32::MAX), // +infinity
+            Value::Date(-1),
+            Value::Date(0),
+            Value::Date(19_800),
+            Value::Uuid(uuid::Uuid::nil()),
+            Value::Uuid(uuid::Uuid::max()),
+            Value::Uuid(uuid::Uuid::parse_str("12345678-9abc-4def-8123-456789abcdef").unwrap()),
+            Value::Timestamp(i64::MIN), // -infinity
+            Value::Timestamp(i64::MAX), // +infinity
+            Value::Timestamp(-1),
+            Value::Timestamp(0),
+            Value::Timestamp(1_700_000_000_000_000),
+            Value::LocalTimestamp(i64::MIN), // -infinity
+            Value::LocalTimestamp(i64::MAX), // +infinity
+            Value::LocalTimestamp(-1),
+            Value::LocalTimestamp(0),
+            Value::LocalTimestamp(1_700_000_000_000_000),
+            Value::Text(String::new()),
+            Value::Text("alpha".into()),
+            Value::Text("élan\0zero".into()),
+        ];
+        let mut scratch = Vec::new();
+        for v in &samples {
+            let mut expected = Vec::new();
+            encode_sort_key(std::slice::from_ref(v), &mut expected);
+            let row = std::slice::from_ref(v);
+            assert!(
+                live_order_matches(row, &[0], &expected, &mut scratch),
+                "single-col mismatch for {v:?}"
+            );
+            // Flipping any byte must fail to match.
+            let mut wrong = expected.clone();
+            wrong[0] ^= 0x01;
+            assert!(
+                !live_order_matches(row, &[0], &wrong, &mut scratch),
+                "mutated bytes unexpectedly matched {v:?}"
+            );
+        }
+        // Multi-column order_cols agreement.
+        let pair = [Value::Int64(42), Value::Timestamp(i64::MAX)];
+        let mut expected_pair = Vec::new();
+        encode_sort_key(&pair, &mut expected_pair);
+        assert!(live_order_matches(
+            &pair,
+            &[0, 1],
+            &expected_pair,
+            &mut scratch
+        ));
+        let mut wrong_pair = expected_pair.clone();
+        *wrong_pair.last_mut().unwrap() ^= 0x01;
+        assert!(!live_order_matches(
+            &pair,
+            &[0, 1],
+            &wrong_pair,
+            &mut scratch
+        ));
+    }
+
+    #[test]
+    fn oversized_desc_tie_group_stays_on_fast_path_and_is_bounded() {
+        let store = test_store();
+        let mut s = Session::new(store, "main");
+        s.execute_sql(
+            "CREATE TABLE t (id INT8 PRIMARY KEY, u INT4 NOT NULL, d DATE NOT NULL);
+             INSERT INTO t
+               SELECT i, 1, DATE '2025-06-01' FROM generate_series(1, 5000) i;
+             CREATE INDEX t_u_d ON t (u, d);",
+        )
+        .unwrap();
+
+        for (sql, expected_first, expected_last) in [
+            (
+                "SELECT id FROM t WHERE u = $1 ORDER BY d DESC LIMIT 20",
+                1i64,
+                20i64,
+            ),
+            (
+                "SELECT id FROM t WHERE u = $1 ORDER BY d DESC LIMIT 20 OFFSET 100",
+                101i64,
+                120i64,
+            ),
+        ] {
+            let plan = compile_sql(&s, sql).unwrap();
+            let mut ids = Vec::new();
+            let count = plan
+                .run(&mut s, FastParams::Ints(&[Some(1)]), &[], |row| {
+                    let Value::Int64(id) = row[0] else { panic!() };
+                    ids.push(id);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                count,
+                Some(20),
+                "must not bail out on 5,000-row tie group: {sql}"
+            );
+            assert_eq!(ids.first().copied(), Some(expected_first));
+            assert_eq!(ids.last().copied(), Some(expected_last));
+        }
     }
 }
