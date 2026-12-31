@@ -89,6 +89,7 @@ impl Session {
     }
 
     pub(super) fn call_sequence_function(&self, name: &str, args: &[Value]) -> SqlResult<Value> {
+        let _as_of = self.suspend_as_of_snap();
         count_volatile_call();
         let arguments = match name {
             "lastval" => 0..=0,
@@ -170,6 +171,7 @@ impl Session {
 
     /// Fill in the current values in rows of `pg_sequences`, which has those of the last commit.
     pub(super) fn show_last_values(&self, rows: &mut [Vec<Value>]) -> SqlResult<()> {
+        let _as_of = self.suspend_as_of_snap();
         let all = self.with_view(|v| list_sequences(v))?;
         for (row, seq) in rows.iter_mut().zip(&all) {
             let state = self.sequence_state(seq)?;
@@ -185,6 +187,7 @@ impl Session {
 
     /// For `pg_get_serial_sequence`.
     pub(super) fn serial_sequence(&self, table: &str, column: &str) -> SqlResult<Value> {
+        let _as_of = self.suspend_as_of_snap();
         let (schema, name) = parse_object_name(table)?;
         let Some(table) = self.resolve_table_cached(schema.as_deref(), &name)? else {
             // Views have no sequences, but tools also ask for theirs.

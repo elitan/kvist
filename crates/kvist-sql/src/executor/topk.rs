@@ -717,13 +717,9 @@ impl Session {
                 .map_err(stream::scan_error);
         }
 
-        let Some(tx) = &self.tx else {
-            return Err(SqlError::internal("missing snapshot for table scan"));
-        };
-        tx.record_range(range.0, range.1);
-        let before = self.overlay_before();
-        let overlay = before.as_deref().unwrap_or(&tx.overlay);
-        overlay.for_each_in_range(&tx.snapshot, range, shorten, |k, raw| {
+        let source = self.read_source()?;
+        source.record_range(range.0, range.1);
+        source.for_each_in_range(range, shorten, |k, raw| {
             visit(k, raw)?;
             Ok(true)
         })

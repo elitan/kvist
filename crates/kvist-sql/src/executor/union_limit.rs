@@ -646,7 +646,7 @@ impl Session {
     ) -> SqlResult<bool> {
         if !sel.joins.is_empty()
             || sel.from.len() != 1
-            || self.is_as_of_pinned()
+            || self.is_historical_read()
             || !self.transitions.borrow().is_empty()
             || select_has_set_ops_or_aggs(sel)
             || sel

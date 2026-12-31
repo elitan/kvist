@@ -1208,21 +1208,33 @@ mod tests {
         )
         .unwrap();
 
-        // Table-level AS OF stays off split path and returns historical rows & count.
+        // Uniform table-level AS OF hits the split path; mixed now+then stays off it.
         std::thread::sleep(std::time::Duration::from_millis(20));
         let before = exec(&mut s, "SELECT now()")[0][0].to_pg_text();
         std::thread::sleep(std::time::Duration::from_millis(20));
         s.execute_sql("INSERT INTO t SELECT i, 1 FROM generate_series(2501, 2520) i; UPDATE u SET name = 'new' WHERE id = 1;")
             .unwrap();
-        for sql in [
-            format!("SELECT id, count(*) OVER () FROM t AS OF '{before}' ORDER BY id DESC LIMIT 3"),
-            format!(
-                "SELECT t.id, u.name, count(*) OVER () FROM t LEFT JOIN u AS OF '{before}' u ON u.id = t.uid ORDER BY t.id LIMIT 3"
+        for (sql, expect_hit) in [
+            (
+                format!(
+                    "SELECT id, count(*) OVER () FROM t AS OF '{before}' ORDER BY id DESC LIMIT 3"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "SELECT t.id, u.name, count(*) OVER () FROM t LEFT JOIN u AS OF '{before}' u ON u.id = t.uid ORDER BY t.id LIMIT 3"
+                ),
+                false,
             ),
         ] {
             reset_hits();
             let got = s.execute_sql(&sql).unwrap().pop().unwrap();
-            assert_eq!(WINDOW_LIMIT_HITS.get(), (0, 0), "{sql}");
+            if expect_hit {
+                assert_ne!(WINDOW_LIMIT_HITS.get(), (0, 0), "{sql}");
+            } else {
+                assert_eq!(WINDOW_LIMIT_HITS.get(), (0, 0), "{sql}");
+            }
             DISABLE_WINDOW_LIMIT.set(true);
             let want = s.execute_sql(&sql).unwrap().pop().unwrap();
             DISABLE_WINDOW_LIMIT.set(false);

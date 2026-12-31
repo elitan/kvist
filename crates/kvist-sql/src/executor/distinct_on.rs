@@ -84,7 +84,7 @@ impl Session {
         };
         if !(self.in_statement || self.tx.is_some())
             || !self.outer().is_empty()
-            || self.is_as_of_pinned()
+            || self.is_historical_read()
             || self.is_tracking_reads()
             || self.needs_ctid.get()
             || self.read_all_columns.get()

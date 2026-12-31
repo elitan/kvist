@@ -1916,14 +1916,8 @@ impl Session {
             Ok::<_, SqlError>(*read < rows)
         };
         // What a transaction has not committed does not matter here.
-        let committed;
-        let snapshot = match &self.tx {
-            Some(tx) => &*tx.snapshot,
-            None => {
-                committed = self.statement_snapshot()?.0;
-                &*committed
-            }
-        };
+        let source = self.read_source()?;
+        let snapshot = source.snapshot();
         let range = (start.as_deref(), end.as_deref());
         let parts = snapshot
             .parallel_for_each_in_range_with_worker(

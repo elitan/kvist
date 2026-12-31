@@ -794,15 +794,9 @@ impl Session {
                 Ok(true)
             };
 
-            if let Some(tx) = &self.tx {
-                let before = self.overlay_before();
-                let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                overlay.for_each_in_range(&tx.snapshot, range, None, &mut visit)?;
-            } else {
-                let (snap, _) = self.statement_snapshot()?;
-                snap.for_each_in_range(range, false, None, &mut visit)
-                    .map_err(stream::scan_error)?;
-            }
+            let source = self.read_source()?;
+            source.record_range(range.0, range.1);
+            source.for_each_in_range(range, None, &mut visit)?;
 
             total_scanned += batch_scanned;
             #[cfg(test)]
@@ -2329,6 +2323,64 @@ mod tests {
                 }
             }
             assert!(bailed, "expected at least one NeedsOffload bail for: {sql}");
+        }
+    }
+
+    #[test]
+    fn unordered_key_filter_stream_respects_inline_as_of() {
+        let mut s = session(
+            "CREATE TABLE big_a (id INT PRIMARY KEY, k INT NOT NULL, label TEXT NOT NULL);
+             CREATE TABLE big_b (id INT PRIMARY KEY, k INT NOT NULL, active BOOL NOT NULL);
+             CREATE INDEX idx_big_b_k ON big_b (k);
+             INSERT INTO big_a SELECT g, g, 'old_' || g FROM generate_series(1, 3000) g;
+             INSERT INTO big_b SELECT g, g, (g >= 100) FROM generate_series(1, 1000) g;",
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let t1 = s.execute_sql("SELECT now()").unwrap()[0].rows[0][0].to_pg_text();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.execute_sql(
+            "UPDATE big_a SET label = 'new_' || id WHERE id <= 250;
+             UPDATE big_b SET active = false WHERE k <= 120;",
+        )
+        .unwrap();
+
+        let expected: Vec<Vec<Value>> = (100..105)
+            .map(|id| vec![Value::Int64(id), Value::Text(format!("old_{id}"))])
+            .collect();
+        let queries = [
+            format!(
+                "SELECT a.id, a.label FROM big_a AS OF '{t1}' a \
+                 JOIN big_b AS OF '{t1}' b ON b.k = a.k WHERE b.active LIMIT 5"
+            ),
+            format!(
+                "SELECT a.id, a.label FROM big_a AS OF '{t1}' a \
+                 WHERE EXISTS (SELECT 1 FROM big_b AS OF '{t1}' b WHERE b.k = a.k AND b.active) \
+                 LIMIT 5"
+            ),
+        ];
+
+        for in_tx in [false, true] {
+            if in_tx {
+                s.execute_sql(
+                    "BEGIN;
+                     UPDATE big_a SET label = 'uncommitted_' || id WHERE id <= 200;",
+                )
+                .unwrap();
+            }
+            for sql in &queries {
+                TRIES.take();
+                let got = s.execute_sql(sql).unwrap()[0].rows.clone();
+                let tries = TRIES.take();
+                assert!(
+                    tries.joined.len() >= 2,
+                    "expected key-filter stream after 0-hit first try (in_tx={in_tx}): {:?}",
+                    tries.joined
+                );
+                assert_eq!(got, expected, "in_tx={in_tx} sql={sql}");
+            }
+            if in_tx {
+                s.execute_sql("ROLLBACK;").unwrap();
+            }
         }
     }
 }

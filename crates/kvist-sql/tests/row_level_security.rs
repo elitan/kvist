@@ -2791,7 +2791,7 @@ fn rls_time_travel_enforces_current_policies_across_all_query_shapes() {
         );
         run(&mut s, "COMMIT;");
 
-        // 2. Inline `AS OF '<ts>'`.
+        // 2. Inline `AS OF '<ts>'` (mixed on joins, uniform on single-table shapes).
         run(&mut s, &format!("BEGIN; {role_sql}"));
         for (&(name, sql), (_, want)) in shapes.iter().zip(&expected) {
             let sql_as_of = sql
@@ -2800,6 +2800,57 @@ fn rls_time_travel_enforces_current_policies_across_all_query_shapes() {
             let got = rows(&mut s, &sql_as_of);
             assert_eq!(got, *want, "{label} [as_of] {name}: {sql_as_of}");
         }
+        // 3. Uniform inline `AS OF '<ts>'` on all multi-table shapes, view, prepared, stream join.
+        for (&(name, sql), (_, want)) in shapes.iter().zip(&expected) {
+            if !sql.contains("FROM u") && !sql.contains("JOIN u ") {
+                continue;
+            }
+            let sql_uniform = sql
+                .replace("FROM t", &format!("FROM t AS OF '{ts}'"))
+                .replace("JOIN t ", &format!("JOIN t AS OF '{ts}' "))
+                .replace("FROM u", &format!("FROM u AS OF '{ts}'"))
+                .replace("JOIN u ", &format!("JOIN u AS OF '{ts}' "));
+            let got = rows(&mut s, &sql_uniform);
+            assert_eq!(got, *want, "{label} [as_of_uniform] {name}: {sql_uniform}");
+        }
+        if matches!(
+            label,
+            "rls_enabled_later" | "policy_tightened_later" | "force_rls_later_owner"
+        ) {
+            assert_eq!(
+                rows(&mut s, &format!("SELECT count(*) FROM v_t AS OF '{ts}'")),
+                "1250",
+                "{label} [as_of_uniform] view"
+            );
+        }
+        let prep_as_of = parse_one(&format!(
+            "SELECT id, owner FROM t AS OF '{ts}' WHERE id = $1"
+        ))
+        .unwrap();
+        assert_eq!(
+            s.execute_stmt(&prep_as_of, &[Value::Int64(1)])
+                .unwrap()
+                .rows
+                .len(),
+            0,
+            "{label} [as_of_uniform] prepared_by_id hidden"
+        );
+        assert_eq!(
+            s.execute_stmt(&prep_as_of, &[Value::Int64(2)])
+                .unwrap()
+                .rows
+                .len(),
+            1,
+            "{label} [as_of_uniform] prepared_by_id visible"
+        );
+        let stream_join_as_of = stream_join_sql
+            .replace("FROM t", &format!("FROM t AS OF '{ts}'"))
+            .replace("JOIN u ", &format!("JOIN u AS OF '{ts}' "));
+        assert_eq!(
+            count_parts(&mut s, &stream_join_as_of),
+            expected_stream_rows,
+            "{label} [as_of_uniform] stream_join execute_in_parts"
+        );
         run(&mut s, "COMMIT;");
     };
 

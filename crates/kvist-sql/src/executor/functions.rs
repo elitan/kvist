@@ -349,12 +349,10 @@ fn compile(schema: &FunctionSchema) -> SqlResult<Function> {
 
 impl Session {
     pub(super) fn functions(&self) -> SqlResult<Arc<Functions>> {
+        let _as_of = self.suspend_as_of_snap();
         // Live queries have to know that they depend on the functions.
         let version = match self.has_catalog_version() && !self.is_tracking_reads() {
-            true => Some(match &self.tx {
-                Some(tx) => tx.cat_ver,
-                None => self.statement_snapshot()?.1,
-            }),
+            true => Some(self.read_catalog_version()?),
             false => None,
         };
         if let Some((known, functions)) = &*self.functions_cache.borrow()
@@ -2522,14 +2520,12 @@ fn call(target: Target<'_>, function: &UserFunction, values: Vec<Value>) -> SqlR
         count_volatile_call();
     }
     // It sees what the running statement has written so far. Others see what the statement sees.
-    let before = match (&target, is_volatile) {
-        (Target::Shared(session), true) => session.statement.borrow_mut().before.take(),
-        _ => None,
+    // Inline `AS OF` is suspended inside user-defined functions so they read today's data.
+    let shared = match &target {
+        Target::Shared(session) => Some(*session),
+        Target::Fork(_) => None,
     };
-    let shared = match (&target, &before) {
-        (Target::Shared(session), Some(_)) => Some(*session),
-        _ => None,
-    };
+    let _call_guard = super::as_of::CallSuspendGuard::enter(shared, is_volatile);
     // Only the trigger function itself can read its transition tables.
     let transitions = session.transitions.take();
     let mut target = target;
@@ -2543,9 +2539,7 @@ fn call(target: Target<'_>, function: &UserFunction, values: Vec<Value>) -> SqlR
         host.finish(result)
     })();
     target.session().transitions.replace(transitions);
-    if let Some(session) = shared {
-        session.statement.borrow_mut().before = before;
-    }
+    drop(_call_guard);
     let result = result?;
     if function.schema.args.iter().any(|a| a.is_output()) {
         let outputs: Vec<&FunctionArg> = function
@@ -3465,7 +3459,7 @@ impl Session {
             let ctes = self.initial_ctes();
             if is_plain
                 && ctes.is_empty()
-                && !self.is_as_of_pinned()
+                && !self.is_historical_read()
                 && !self.is_tracking_reads()
                 && let Some(result) = self.try_fast_pk_select(q, &params.values)?
             {
@@ -3618,6 +3612,7 @@ impl Session {
             domain_check_depth: Cell::new(self.domain_check_depth.get()),
             directory: self.directory.clone(),
             references_cache: self.references_cache.clone(),
+            head_table_ids: self.head_table_ids.clone(),
             outer_scope: RefCell::default(),
             in_statement: true,
             statement: RefCell::default(),
@@ -3725,6 +3720,7 @@ impl Session {
             self.session_advisory_locks
                 .set(fork.session_advisory_locks.get());
         }
+        self.statement.borrow_mut().head_rls_cache = None;
         self.fork.replace(Some(fork));
     }
 

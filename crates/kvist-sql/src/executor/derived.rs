@@ -1108,7 +1108,7 @@ impl Session {
                 name,
                 as_of: None,
                 ..
-            } => {
+            } if !self.has_as_of_override() => {
                 let schema = schema.as_deref();
                 if is_system_name(schema, name)
                     || schema.is_none() && ctes.contains_key(&name.to_ascii_lowercase())

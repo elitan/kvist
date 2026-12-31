@@ -176,7 +176,7 @@ impl Session {
             !tx.aborted && tx.isolation == IsolationLevel::ReadCommitted && !tx.track_reads
         });
         plain_tx
-            && !self.is_as_of_pinned()
+            && !self.is_historical_read()
             && !self.is_tracking_reads()
             && !self.has_staged_ddl()
             && !(self.tx.is_none() && self.has_unsaved_sequences())
@@ -344,13 +344,10 @@ impl Session {
             if s.is_read_only_tx() {
                 return Err(read_only_error());
             }
-            let cat_ver = match &mut s.tx {
-                Some(tx) => {
-                    tx.used = true;
-                    tx.cat_ver
-                }
-                None => s.statement_snapshot()?.1,
-            };
+            if let Some(tx) = &mut s.tx {
+                tx.used = true;
+            }
+            let cat_ver = s.read_catalog_version()?;
             if cat_ver != table.catalog_ver {
                 return Ok(None);
             }

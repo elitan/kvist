@@ -306,7 +306,7 @@ struct MultiPlanScope {
 impl MultiPlanScope {
     fn capture(session: &Session) -> Option<(u64, Option<u64>)> {
         if session.has_staged_ddl()
-            || session.is_as_of_pinned()
+            || session.is_historical_read()
             || !session.pending_settings.borrow().is_empty()
             || session.fork.borrow().is_some()
         {
@@ -343,7 +343,7 @@ impl MultiPlanScope {
             && session.fork.borrow().is_none()
             && self.role.as_deref() == normalized_role(session)
             && !session.has_staged_ddl()
-            && !session.is_as_of_pinned()
+            && !session.is_historical_read()
     }
 }
 

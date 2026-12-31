@@ -478,6 +478,7 @@ pub(super) enum RlsCommand {
 /// RAII guard tracking active RLS table evaluations to detect infinite recursion (`42P17`).
 pub(super) struct RlsRecursionGuard<'a> {
     session: &'a Session,
+    _as_of: super::as_of::AsOfSnapGuard<'a>,
 }
 
 impl Drop for RlsRecursionGuard<'_> {
@@ -2584,7 +2585,11 @@ impl Session {
             ));
         }
         active.push(table.id);
-        Ok(RlsRecursionGuard { session: self })
+        let _as_of = self.suspend_as_of_snap();
+        Ok(RlsRecursionGuard {
+            session: self,
+            _as_of,
+        })
     }
 
     /// Combined `USING` RLS predicate for `(table, cmd)`, qualified with `qual`.
