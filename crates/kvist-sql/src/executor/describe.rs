@@ -155,7 +155,7 @@ pub(super) struct Describer<'a> {
     /// Flags accumulated across the walk (including nested scopes and expanded views).
     flags: Rc<Cell<VisitFlags>>,
     /// Look for operators that do not fit their operands, too. Needs the types of all parameters.
-    check_types: bool,
+    pub(super) check_types: bool,
     /// Report a catalog column that does not exist, too.
     pub(super) check_catalog: bool,
     /// Only while an error is explained, see `Session::explain_column`.
@@ -432,6 +432,11 @@ impl<'a> Describer<'a> {
     /// Are the columns of some table not known?
     pub(super) fn is_unsure(&self) -> bool {
         self.problems.borrow().unsure
+    }
+
+    /// Did describing this query record an error?
+    pub(super) fn has_problem(&self) -> bool {
+        self.problems.borrow().first.is_some()
     }
 
     /// The columns of a select list, for the tables in `from`.

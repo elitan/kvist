@@ -1166,7 +1166,7 @@ impl OutputPlan {
     }
 }
 
-fn bad_position(clause: &str, n: i64) -> SqlError {
+pub(super) fn bad_position(clause: &str, n: i64) -> SqlError {
     let message = format!("{clause} position {n} is not in select list");
     pg_error("42P10", message)
 }

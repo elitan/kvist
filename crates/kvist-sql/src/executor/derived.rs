@@ -52,7 +52,7 @@ impl<'a> Purity<'a> {
         }
     }
 
-    fn expr(&mut self, e: &Expr) -> SqlResult<bool> {
+    pub(super) fn expr(&mut self, e: &Expr) -> SqlResult<bool> {
         let mut pure = match e {
             Expr::Function { name, .. } => is_pure_call(e, name),
             Expr::Subquery(q)
@@ -558,12 +558,16 @@ impl Renamer<'_> {
 
 impl Session {
     /// Run the query of a view or subquery in `FROM`, without some of the rows that do not meet
-    /// `condition`.
+    /// `condition`. When `limit_hint` is set for a `UNION [ALL]` query and every conjunct of
+    /// `condition` (if any) was pushed into every branch, `order_by` and `limit_hint` are also
+    /// pushed so each branch stays bounded.
     #[inline(never)]
     pub(super) fn exec_derived(
         &self,
         derived: Derived<'_>,
         condition: Option<&Expr>,
+        order_by: &[OrderByExpr],
+        limit_hint: Option<usize>,
         params: &[Value],
         // Those that the query sees
         ctes: &CteMap,
@@ -575,8 +579,17 @@ impl Session {
             let outer = self.outer();
             let reads = OuterReads::default();
             let changed =
-                self.push_conditions(derived, condition, (&outer, &reads), params, ctes)?;
-            if let Some(query) = changed {
+                self.push_conditions_tracked(derived, condition, (&outer, &reads), params, ctes)?;
+            if let Some((mut query, all_pushed)) = changed {
+                if all_pushed
+                    && let Some(cap) = limit_hint
+                    && !self.needs_ctid.get()
+                    && !self.must_record_all_reads()
+                    && matches!(query.body, SetExpr::Union { .. })
+                {
+                    let _ =
+                        self.attach_union_order_limit(derived, &mut query, order_by, cap, ctes)?;
+                }
                 match self.exec_query_with_ctes(&query, params, ctes) {
                     Ok(result) => {
                         reads.chose_rows();
@@ -588,8 +601,82 @@ impl Session {
                 return self
                     .run_as_written(|| self.exec_query_with_ctes(derived.query, params, ctes));
             }
+        } else if condition.is_none()
+            && let Some(cap) = limit_hint
+            && !self.as_written.get()
+            && !self.needs_ctid.get()
+            && !self.must_record_all_reads()
+            && matches!(derived.query.body, SetExpr::Union { .. })
+            && may_filter(derived.query)
+        {
+            let mut query = derived.query.clone();
+            if self.attach_union_order_limit(derived, &mut query, order_by, cap, ctes)? {
+                return self.exec_query_with_ctes(&query, params, ctes);
+            }
         }
         self.exec_query_with_ctes(derived.query, params, ctes)
+    }
+
+    /// Attach outer `order_by` (mapped to 1-based output positions) and `LIMIT cap` onto a derived
+    /// `UNION [ALL]` query. Returns `Ok(true)` when attached, `Ok(false)` to leave it unchanged.
+    fn attach_union_order_limit(
+        &self,
+        derived: Derived<'_>,
+        query: &mut Query,
+        order_by: &[OrderByExpr],
+        cap: usize,
+        ctes: &CteMap,
+    ) -> SqlResult<bool> {
+        let Ok(cap_i64) = i64::try_from(cap) else {
+            return Ok(false);
+        };
+        if !order_by.is_empty() {
+            if cap > super::topk::MAX_TOPK_CAP {
+                return Ok(false);
+            }
+            let describer = Describer::new(self, Some(ctes));
+            let columns = describer.query(derived.query, None);
+            if kvist_store::offload_triggered() {
+                return Err(SqlError::needs_offload());
+            }
+            if describer.is_unsure() || describer.has_problem() {
+                return Ok(false);
+            }
+            let mut names: Vec<String> = columns.into_iter().map(|(n, _)| n).collect();
+            for (name, alias) in names.iter_mut().zip(derived.columns) {
+                name.clone_from(alias);
+            }
+            if has_twice(names.iter().map(String::as_str)) {
+                return Ok(false);
+            }
+            let is_own = |q: &str| {
+                derived
+                    .qualifier
+                    .is_some_and(|own| own.eq_ignore_ascii_case(q))
+            };
+            let mut mapped = Vec::with_capacity(order_by.len());
+            for ob in order_by {
+                let col_name = match &ob.expr {
+                    Expr::Identifier(name) => name.as_str(),
+                    Expr::CompoundIdent(parts) => match &parts[..] {
+                        [q, name] if is_own(q) => name.as_str(),
+                        _ => return Ok(false),
+                    },
+                    _ => return Ok(false),
+                };
+                let Some(idx) = names.iter().position(|n| n.eq_ignore_ascii_case(col_name)) else {
+                    return Ok(false);
+                };
+                mapped.push(OrderByExpr {
+                    expr: Expr::Literal(Value::Int64((idx + 1) as i64)),
+                    asc: ob.asc,
+                    nulls_first: ob.nulls_first,
+                });
+            }
+            query.order_by = mapped;
+        }
+        query.limit = Some(Expr::Literal(Value::Int64(cap_i64)));
+        Ok(true)
     }
 
     /// May a query work whose changed form failed with `e`? Not if the statement was stopped, has to
@@ -615,16 +702,34 @@ impl Session {
         &self,
         derived: Derived<'_>,
         condition: &Expr,
-        (outer, reads): (&'o [OuterRow], &OuterReads<'o>),
+        outer_reads: (&'o [OuterRow], &OuterReads<'o>),
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Option<Query>> {
+        Ok(self
+            .push_conditions_tracked(derived, condition, outer_reads, params, ctes)?
+            .map(|(q, _)| q))
+    }
+
+    /// Like [`Self::push_conditions`], also reporting whether every conjunct in `condition` was
+    /// pushed into every branch of the query.
+    fn push_conditions_tracked<'o>(
+        &self,
+        derived: Derived<'_>,
+        condition: &Expr,
+        (outer, reads): (&'o [OuterRow], &OuterReads<'o>),
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Option<(Query, bool)>> {
         let query = derived.query;
         if !may_filter(query) {
             return Ok(None);
         }
         let describer = Describer::new(self, Some(ctes));
         let columns = describer.query(query, None).into_iter();
+        if kvist_store::offload_triggered() {
+            return Err(SqlError::needs_offload());
+        }
         // Of an unknown type, `push_into_select` makes sure that it is a string.
         let (mut names, types): (Vec<String>, Types) =
             (columns.map(|(name, t)| (name, t.unwrap_or(DataType::Text)))).unzip();
@@ -636,6 +741,7 @@ impl Session {
         }
         let mut conjuncts = Vec::new();
         split_and_conjuncts(condition, &mut conjuncts);
+        let total_conjuncts = conjuncts.len();
         let qualifier = derived.qualifier;
         let bindings: Vec<(Option<String>, String)> = (names.iter())
             .map(|n| (qualifier.map(str::to_string), n.clone()))
@@ -672,7 +778,9 @@ impl Session {
         if pushed.is_empty() || !purity.query(query)? {
             return Ok(None);
         }
-        self.push_into(&describer, query, (&pushed, params))
+        let mut all_pushed = pushed.len() == total_conjuncts;
+        let res = self.push_into(&describer, query, (&pushed, params), &mut all_pushed)?;
+        Ok(res.map(|q| (q, all_pushed)))
     }
 
     /// Replace the columns of a query by their positions, and those of outer queries by their values.
@@ -780,13 +888,15 @@ impl Session {
         describer: &Describer<'_>,
         query: &Query,
         conditions: (&[Expr], &[Value]),
+        all_pushed: &mut bool,
     ) -> SqlResult<Option<Query>> {
         if !may_filter(query) {
+            *all_pushed = false;
             return Ok(None);
         }
         let mut inner = describer.nested();
         inner.add_ctes(&query.with, query.recursive, None);
-        let body = self.push_into_body(&inner, &query.body, conditions)?;
+        let body = self.push_into_body(&inner, &query.body, conditions, all_pushed)?;
         Ok(body.map(|body| Query {
             with: query.with.clone(),
             recursive: query.recursive,
@@ -804,15 +914,19 @@ impl Session {
         describer: &Describer<'_>,
         body: &SetExpr,
         (conditions, params): (&[Expr], &[Value]),
+        all_pushed: &mut bool,
     ) -> SqlResult<Option<SetExpr>> {
         Ok(match body {
             SetExpr::Select(sel) => self
-                .push_into_select(describer, sel, conditions, params)?
+                .push_into_select(describer, sel, conditions, params, all_pushed)?
                 .map(|sel| SetExpr::Select(Box::new(sel))),
             SetExpr::Query(q) => self
-                .push_into(describer, q, (conditions, params))?
+                .push_into(describer, q, (conditions, params), all_pushed)?
                 .map(|q| SetExpr::Query(Box::new(q))),
-            SetExpr::Values(_) => None,
+            SetExpr::Values(_) => {
+                *all_pushed = false;
+                None
+            }
             SetExpr::Union { .. } | SetExpr::Intersect { .. } | SetExpr::Except { .. } => {
                 let mut all = Vec::new();
                 sides(body, &mut all);
@@ -822,6 +936,7 @@ impl Session {
                     (columns.next().into_iter().flatten().map(|(_, t)| t)).collect();
                 for side in columns {
                     if side.len() != types.len() {
+                        *all_pushed = false;
                         return Ok(None);
                     }
                     for (known, (_, t)) in types.iter_mut().zip(side) {
@@ -835,12 +950,16 @@ impl Session {
                     positions_in(c, &mut used);
                     (used.iter()).all(|&i| types.get(i).is_some_and(Option::is_some))
                 };
+                let orig_len = conditions.len();
                 let conditions: Vec<Expr> =
                     conditions.iter().filter(has_same_type).cloned().collect();
+                if conditions.len() < orig_len {
+                    *all_pushed = false;
+                }
                 let types: Types = (types.into_iter())
                     .map(|t| t.unwrap_or(DataType::Text))
                     .collect();
-                self.push_into_sides(describer, body, &types, (&conditions, params))?
+                self.push_into_sides(describer, body, &types, (&conditions, params), all_pushed)?
             }
         })
     }
@@ -852,23 +971,33 @@ impl Session {
         body: &SetExpr,
         types: &Types,
         (conditions, params): (&[Expr], &[Value]),
+        all_pushed: &mut bool,
     ) -> SqlResult<Option<SetExpr>> {
         let (SetExpr::Union { left, right, all }
         | SetExpr::Intersect { left, right, all }
         | SetExpr::Except { left, right, all }) = body
         else {
-            return self.push_into_body(describer, body, (conditions, params));
+            return self.push_into_body(describer, body, (conditions, params), all_pushed);
         };
         // Which of several equal rows is left decides about a condition on it.
         let keeps_all = *all && matches!(body, SetExpr::Union { .. });
         let fits = |c: &&Expr| keeps_all || respects_equality(c, types);
+        let orig_len = conditions.len();
         let conditions: Vec<Expr> = conditions.iter().filter(fits).cloned().collect();
+        if conditions.len() < orig_len {
+            *all_pushed = false;
+        }
         if conditions.is_empty() || self.check_stack().is_err() {
+            *all_pushed = false;
             return Ok(None);
         }
-        let push =
-            |side: &SetExpr| self.push_into_sides(describer, side, types, (&conditions, params));
-        let (new_left, new_right) = (push(left)?, push(right)?);
+        let new_left =
+            self.push_into_sides(describer, left, types, (&conditions, params), all_pushed)?;
+        let new_right =
+            self.push_into_sides(describer, right, types, (&conditions, params), all_pushed)?;
+        if new_left.is_none() || new_right.is_none() {
+            *all_pushed = false;
+        }
         if new_left.is_none() && new_right.is_none() {
             return Ok(None);
         }
@@ -888,16 +1017,19 @@ impl Session {
         sel: &SelectStmt,
         conditions: &[Expr],
         params: &[Value],
+        all_pushed: &mut bool,
     ) -> SqlResult<Option<SelectStmt>> {
         if sel.from.is_empty()
             || !sel.distinct_on.is_empty()
             || !sel.is_plain_group_by()
             || has_other_calls(sel)
         {
+            *all_pushed = false;
             return Ok(None);
         }
         let from = describer.from(&sel.from, &sel.joins, None);
         let Some((_, outputs)) = outputs_of(describer, sel, &from) else {
+            *all_pushed = false;
             return Ok(None);
         };
         let has_aggregates = has_aggregates(sel);
@@ -905,7 +1037,10 @@ impl Session {
             true => match resolve_group_by(sel, &from.0) {
                 Ok(groups) => groups.iter().map(|g| canonical(g, &from.0)).collect(),
                 Err(e) if e.is_needs_offload() => return Err(e),
-                Err(_) => return Ok(None),
+                Err(_) => {
+                    *all_pushed = false;
+                    return Ok(None);
+                }
             },
             false => Vec::new(),
         };
@@ -931,6 +1066,7 @@ impl Session {
                 || !has_no_copies(outputs.len(), &used, |i| is_cheap(&outputs[i].expr))
                 || (has_aggregates || sel.distinct) && !respects_equality(c, &types)
             {
+                *all_pushed = false;
                 continue;
             }
             let mut c = c.clone();
@@ -940,6 +1076,8 @@ impl Session {
             if is_simple || compile_expr(&c, &from.0, params).is_some() {
                 where_clause = and(where_clause, c);
                 found = true;
+            } else {
+                *all_pushed = false;
             }
         }
         Ok(found.then(|| SelectStmt {
