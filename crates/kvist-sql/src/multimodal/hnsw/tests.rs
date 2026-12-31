@@ -3458,3 +3458,267 @@ fn hnsw_batch_seeded_random_dml_5000_stress() {
         run_random_hnsw_parity(10_000 + seed * 37, 110);
     }
 }
+
+#[test]
+fn hnsw_insert_fast_reuses_search_candidates_and_matches_oracle_across_dims() {
+    let interrupt = Interrupt::default();
+    for (dim, base_n, add_n, metric) in [
+        (4usize, 180usize, 20usize, VectorMetric::L2),
+        (128, 120, 10, VectorMetric::Cosine),
+        (768, 40, 4, VectorMetric::InnerProduct),
+        (1536, 30, 3, VectorMetric::L2),
+    ] {
+        let (mut fast_fix, mut rng) = Fixture::with_vectors(metric, base_n, dim);
+        let mut oracle_store = fast_fix.store.clone();
+        fast_fix.store.reads.set(0);
+        oracle_store.reads.set(0);
+        for i in 0..add_n {
+            let v = rng.vector(dim);
+            let k = key(base_n + i);
+            let mut b_fast = WriteBatch::new("main");
+            hnsw_insert(
+                &fast_fix.store,
+                &mut b_fast,
+                INDEX,
+                metric,
+                &k,
+                &v,
+                &interrupt,
+            )
+            .unwrap();
+            fast_fix.store.apply(b_fast);
+
+            let mut b_oracle = WriteBatch::new("main");
+            FORCE_GRAPH_HNSW_INSERT.set(true);
+            let res = hnsw_insert(
+                &oracle_store,
+                &mut b_oracle,
+                INDEX,
+                metric,
+                &k,
+                &v,
+                &interrupt,
+            );
+            FORCE_GRAPH_HNSW_INSERT.set(false);
+            res.unwrap();
+            oracle_store.apply(b_oracle);
+
+            assert_eq!(
+                fast_fix.store.entries, oracle_store.entries,
+                "PREFIX_VEC mismatch dim={dim} metric={metric:?} step={i}"
+            );
+        }
+        // Also verify HnswSearch zero-copy parity against Graph oracle.
+        for q_i in 0..5 {
+            let q = rng.vector(dim);
+            let got = hnsw_search(
+                &fast_fix.store,
+                INDEX.0,
+                INDEX.1,
+                &q,
+                10,
+                metric,
+                &interrupt,
+            )
+            .unwrap();
+            FORCE_GRAPH_HNSW_SEARCH.set(true);
+            let want = hnsw_search(
+                &fast_fix.store,
+                INDEX.0,
+                INDEX.1,
+                &q,
+                10,
+                metric,
+                &interrupt,
+            );
+            FORCE_GRAPH_HNSW_SEARCH.set(false);
+            assert_nearest_eq(&got, &want.unwrap(), &format!("dim={dim} q={q_i}"));
+        }
+    }
+}
+
+#[test]
+fn hnsw_search_and_insert_handle_inline_and_heap_keys_identically() {
+    let interrupt = Interrupt::default();
+    let mut store_fast = Memory::default();
+    let mut store_oracle = Memory::default();
+    let mut rng = Random(0x5eed_cafe_1234_5678);
+    let dim = 16;
+
+    // Mix short keys (<= 22 B, InlineKey::Inline) and long keys (> 22 B, InlineKey::Heap).
+    for i in 0..160usize {
+        let k = if i % 2 == 0 {
+            key(i)
+        } else {
+            format!("long-primary-key-exceeding-22-bytes-{i:06}").into_bytes()
+        };
+        let v = rng.vector(dim);
+        let mut bf = WriteBatch::new("main");
+        hnsw_insert(
+            &store_fast,
+            &mut bf,
+            INDEX,
+            VectorMetric::L2,
+            &k,
+            &v,
+            &interrupt,
+        )
+        .unwrap();
+        store_fast.apply(bf);
+
+        let mut bo = WriteBatch::new("main");
+        FORCE_GRAPH_HNSW_INSERT.set(true);
+        let res = hnsw_insert(
+            &store_oracle,
+            &mut bo,
+            INDEX,
+            VectorMetric::L2,
+            &k,
+            &v,
+            &interrupt,
+        );
+        FORCE_GRAPH_HNSW_INSERT.set(false);
+        res.unwrap();
+        store_oracle.apply(bo);
+    }
+    assert_eq!(store_fast.entries, store_oracle.entries);
+
+    for q_i in 0..10 {
+        let q = rng.vector(dim);
+        let got = hnsw_search(
+            &store_fast,
+            INDEX.0,
+            INDEX.1,
+            &q,
+            10,
+            VectorMetric::L2,
+            &interrupt,
+        )
+        .unwrap();
+        FORCE_GRAPH_HNSW_SEARCH.set(true);
+        let want = hnsw_search(
+            &store_fast,
+            INDEX.0,
+            INDEX.1,
+            &q,
+            10,
+            VectorMetric::L2,
+            &interrupt,
+        );
+        FORCE_GRAPH_HNSW_SEARCH.set(false);
+        assert_nearest_eq(&got, &want.unwrap(), &format!("mixed-keys q={q_i}"));
+    }
+}
+
+#[test]
+fn fast_search_and_insert_reject_corrupt_nodes_through_graph() {
+    // 160 nodes with k = 5 -> ef = 64 < 160, so search traverses the graph instead of `exact()`.
+    let interrupt = Interrupt::default();
+    let dim = 4;
+    let (mut fixture, mut rng) = Fixture::with_vectors(VectorMetric::L2, 160, dim);
+    // Ensure at least two multi-layer nodes exist so a non-entry node has `layers >= 2`.
+    let mut extra_id = 1000usize;
+    let mut multi_count = 0usize;
+    while multi_count < 2 {
+        if level_of(&key(extra_id)) >= 1 {
+            let v = rng.vector(dim);
+            let mut batch = WriteBatch::new("main");
+            fixture.insert(&mut batch, extra_id, v);
+            multi_count += 1;
+        }
+        extra_id += 1;
+    }
+    let prefix = nodes_prefix(INDEX.0, INDEX.1);
+    let ep_id = fixture.entry_point();
+    let mut ep_key = prefix.clone();
+    ep_key.extend(key(ep_id));
+
+    // Pick a non-entry multi-layer node (layers >= 2) so upper-layer truncation is also tested.
+    let (ml_full_key, ml_vec, ml_orig) = fixture
+        .store
+        .entries
+        .iter()
+        .filter(|(k, _)| k.starts_with(&prefix) && **k != ep_key)
+        .find_map(|(k, raw)| {
+            let (vec_bytes, layers, _) = parse_raw_header(raw).ok()?;
+            (layers >= 2).then(|| (k.clone(), decode_le_f32s(vec_bytes), raw.clone()))
+        })
+        .expect("expected a non-entry multi-layer node");
+
+    // Querying for `ml_vec` guarantees `ml_full_key` is kept (distance 0) during graph search
+    // and insert. Every shorter truncation — including trimming the final byte of an upper
+    // layer — must return Err without panicking.
+    for len in 0..ml_orig.len() {
+        let mut bad = fixture.store.clone();
+        bad.entries
+            .insert(ml_full_key.clone(), ml_orig[..len].to_vec());
+        let search_res = hnsw_search(
+            &bad,
+            INDEX.0,
+            INDEX.1,
+            &ml_vec,
+            5,
+            VectorMetric::L2,
+            &interrupt,
+        );
+        assert!(
+            search_res.is_err(),
+            "graph search must reject kept multi-layer node truncated to len={len}/{}",
+            ml_orig.len()
+        );
+        let mut batch = WriteBatch::new("main");
+        let insert_res = hnsw_insert(
+            &bad,
+            &mut batch,
+            INDEX,
+            VectorMetric::L2,
+            &key(999),
+            &ml_vec,
+            &interrupt,
+        );
+        assert!(
+            insert_res.is_err(),
+            "fast insert must reject kept multi-layer node truncated to len={len}/{}",
+            ml_orig.len()
+        );
+    }
+
+    // Pick a layer-0 neighbor of `ml_full_key` (guaranteed to be visited when `ml_full_key` is
+    // expanded). Truncating its header or vector (`0..2 + dim * 4 + 1`) must always return Err
+    // even if the neighbor is not kept.
+    let (_, ml_layers, ml_links) = parse_raw_header(&ml_orig).unwrap();
+    let l0_slice = layer_links_slice(ml_links, ml_layers, 0).unwrap();
+    let mut neighbor_full_key: Option<Vec<u8>> = None;
+    for_each_slice_link(l0_slice, |nb_key| {
+        if neighbor_full_key.is_none() {
+            let mut fk = prefix.clone();
+            fk.extend_from_slice(nb_key);
+            if fk != ep_key && fk != ml_full_key {
+                neighbor_full_key = Some(fk);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let nb_full_key = neighbor_full_key.expect("expected a layer-0 neighbor");
+    let nb_orig = fixture.store.entries[&nb_full_key].clone();
+    let header_and_vec_len = 2 + dim * 4 + 1;
+    for len in 0..header_and_vec_len {
+        let mut bad = fixture.store.clone();
+        bad.entries
+            .insert(nb_full_key.clone(), nb_orig[..len].to_vec());
+        let res = hnsw_search(
+            &bad,
+            INDEX.0,
+            INDEX.1,
+            &ml_vec,
+            5,
+            VectorMetric::L2,
+            &interrupt,
+        );
+        assert!(
+            res.is_err(),
+            "graph search must reject visited neighbor with truncated header/vector len={len}"
+        );
+    }
+}
