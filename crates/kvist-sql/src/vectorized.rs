@@ -1120,17 +1120,15 @@ impl AggState {
         Ok(())
     }
 
+    #[inline]
     pub fn update(&mut self, val: &Value) -> SqlResult<()> {
         match self {
             Self::CountStar(c) => *c += 1,
-            Self::Count { count, distinct } => {
+            Self::Count {
+                count,
+                distinct: None,
+            } => {
                 if !val.is_null() {
-                    if let Some(d) = distinct {
-                        if !d.0.insert(HashableValue::from_value(val)) {
-                            return Ok(());
-                        }
-                        d.1 += value_heap_bytes(val);
-                    }
                     *count += 1;
                 }
             }
@@ -1161,6 +1159,26 @@ impl AggState {
                     add_bits(*op, value, *n);
                 }
             }
+            _ => self.update_cold(val)?,
+        }
+        Ok(())
+    }
+
+    /// Cold/heap-growing aggregate arms kept out-of-line so `AggState::update` stays small and
+    /// inlineable in the hot global streaming loop.
+    #[cold]
+    #[inline(never)]
+    fn update_cold(&mut self, val: &Value) -> SqlResult<()> {
+        match self {
+            Self::Count {
+                count,
+                distinct: Some(d),
+            } => {
+                if !val.is_null() && d.0.insert(HashableValue::from_value(val)) {
+                    d.1 += value_heap_bytes(val);
+                    *count += 1;
+                }
+            }
             Self::Percentile(p) => p.add(val)?,
             Self::Mode(m) => m.add(val),
             Self::ArrayAgg { values, heap_bytes } => {
@@ -1183,6 +1201,7 @@ impl AggState {
                     add_text(text, skip, delim, &val.to_pg_text())?;
                 }
             }
+            _ => unreachable!("handled in AggState::update"),
         }
         Ok(())
     }
