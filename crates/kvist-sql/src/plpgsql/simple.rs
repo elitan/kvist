@@ -168,6 +168,7 @@ fn is_simple_binary_op(op: BinaryOp, in_any_all: bool) -> bool {
         | BinaryOp::ILike
         | BinaryOp::NotLike
         | BinaryOp::NotILike
+        | BinaryOp::StartsWith
         | BinaryOp::RegexMatch
         | BinaryOp::RegexIMatch
         | BinaryOp::RegexNotMatch
