@@ -1855,7 +1855,8 @@ fn read_level_sample(
     let mut entries = 0usize;
     let mut children = Vec::new();
     for pid in sample_positions(level.len(), visit).map(|i| level[i]) {
-        cache.with_page(io, pid, |page| match page.kind() {
+        let page = cache.get_no_promote(io, pid)?;
+        match page.kind() {
             PageKind::Leaf => {
                 let bound = |key: Option<&[u8]>, open: usize| match key {
                     Some(k) => page.leaf_search(k).unwrap_or_else(|i| i),
@@ -1863,19 +1864,526 @@ fn read_level_sample(
                 };
                 let first = bound(start, 0);
                 entries += bound(end, page.entry_count()).saturating_sub(first);
-                Ok(())
             }
             PageKind::Internal => {
                 let first = start.map_or(0, |s| page.internal_find_child(s).0);
                 // The child that `end` falls in may still hold smaller keys.
                 let last = end.map_or(page.entry_count(), |e| page.internal_find_child(e).0);
                 children.extend((first..=last).map(|c| page.internal_child_at(c)));
-                Ok(())
             }
-            other => Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
-        })??;
+            other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
+        }
     }
     Ok((entries, children))
+}
+
+/// Summary returned by [`btree_sample_range`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampleRangeStats {
+    /// Exact entry count in `[start, end)` when `is_exact` is `true`, otherwise an unbiased
+    /// Horvitz-Thompson estimate derived from the sampled B+Tree paths.
+    pub estimated_rows: u64,
+    /// Number of leaf pages visited (all via `get_no_promote`).
+    pub leaves_visited: usize,
+    /// `true` when every leaf in `[start, end)` was visited (small/medium range).
+    pub is_exact: bool,
+}
+
+/// Maximum pages at a single B+Tree level scanned exhaustively by [`btree_sample_range`] (~4 MB of
+/// 4 KB leaf pages, giving exact row counts for tables up to ~40k–60k narrow rows).
+const SAMPLE_EXACT_LEAF_LIMIT: usize = 1024;
+
+/// Maximum independent root-to-leaf probes made by [`btree_sample_range`] on large tables.
+/// Keeps leaf I/O bounded (~8 MB max) while giving ~1,500–2,048 independent uniform row samples
+/// with zero intra-leaf clustering bias.
+const SAMPLE_LARGE_PROBES: usize = 2048;
+
+struct SampleRng(u64);
+
+impl SampleRng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        mix64(self.0)
+    }
+
+    #[inline]
+    fn gen_range(&mut self, bound: u64) -> u64 {
+        debug_assert!(bound > 0);
+        let threshold = bound.wrapping_neg() % bound;
+        loop {
+            let r = self.next_u64();
+            if r >= threshold {
+                return r % bound;
+            }
+        }
+    }
+
+    #[inline]
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+}
+
+/// Exact uniform random `k`-subset of `0..n` without replacement, returned sorted ascending
+/// (Floyd's Algorithm F2, O(k) time).
+fn pick_distinct_sorted_u64(rng: &mut SampleRng, n: u64, k: usize) -> Vec<u64> {
+    let k = (k as u64).min(n) as usize;
+    if k == 0 {
+        return Vec::new();
+    }
+    if k == 1 {
+        return vec![rng.gen_range(n)];
+    }
+    if k <= 32 {
+        let mut picked = Vec::with_capacity(k);
+        for j in (n - k as u64)..n {
+            let t = rng.gen_range(j + 1);
+            if picked.contains(&t) {
+                picked.push(j);
+            } else {
+                picked.push(t);
+            }
+        }
+        picked.sort_unstable();
+        return picked;
+    }
+    let mut set = FxHashSet::with_capacity_and_hasher(k, FxBuildHasher);
+    for j in (n - k as u64)..n {
+        let t = rng.gen_range(j + 1);
+        if !set.insert(t) {
+            set.insert(j);
+        }
+    }
+    let mut picked: Vec<u64> = set.into_iter().collect();
+    picked.sort_unstable();
+    picked
+}
+
+#[inline]
+fn leaf_range_slice(page: &Page, start: Option<&[u8]>, end: Option<&[u8]>) -> (usize, usize) {
+    let bound = |key: Option<&[u8]>, open: usize| match key {
+        Some(k) => page.leaf_search(k).unwrap_or_else(|i| i),
+        None => open,
+    };
+    let first = bound(start, 0);
+    let last = bound(end, page.entry_count());
+    (first, last.saturating_sub(first))
+}
+
+fn emit_leaf_value<E>(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    key: &[u8],
+    value: LeafValueRef<'_>,
+    f: &mut impl FnMut(&[u8], &[u8]) -> std::result::Result<bool, E>,
+) -> std::result::Result<bool, std::result::Result<StoreError, E>> {
+    match value {
+        LeafValueRef::Inline(b) => f(key, b).map_err(Err),
+        LeafValueRef::Overflow {
+            total_len,
+            first_page,
+        } => {
+            let buf = read_chain_with_hint(
+                io,
+                cache,
+                first_page,
+                total_len as usize,
+                PageKind::Overflow,
+                Hit::Once,
+            )
+            .map_err(Ok)?;
+            f(key, &buf).map_err(Err)
+        }
+    }
+}
+
+/// Cached leaf slice retained across Pass 1 -> Pass 2 of [`btree_sample_range`].
+type SampledLeaf = (Arc<Page>, usize, usize);
+type SampleFrontierEntry = (PageId, Option<SampledLeaf>);
+
+/// Scan-resistant, bounded-I/O B+Tree range sampler for `ANALYZE` and background auto-`ANALYZE`.
+///
+/// - Reads **all** internal, leaf, and overflow pages without promoting them in S3-FIFO
+///   (`cache.get_no_promote` + `Hit::Once`), keeping hot OLTP working sets intact.
+/// - For small/medium ranges (`<= SAMPLE_EXACT_LEAF_LIMIT` pages per level), visits every leaf
+///   to return an **exact** row count and selects up to `target_samples` uniform random rows
+///   without reading overflow chains for skipped rows.
+/// - For large ranges, performs independent Olken-style root-to-leaf probes with Horvitz-Thompson
+///   row-count estimation and probability-proportional-to-size (PPS) row acceptance, yielding
+///   unbiased uniform random rows in **strictly ascending key order** (preserving Spearman
+///   `correlation` and avoiding intra-leaf clustering bias on `n_distinct`).
+#[allow(clippy::too_many_arguments)]
+pub fn btree_sample_range<E>(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    target_samples: usize,
+    seed: u64,
+    f: &mut impl FnMut(&[u8], &[u8]) -> std::result::Result<bool, E>,
+) -> std::result::Result<SampleRangeStats, std::result::Result<StoreError, E>> {
+    if root == 0 || matches!((start, end), (Some(s), Some(e)) if s >= e) {
+        return Ok(SampleRangeStats {
+            estimated_rows: 0,
+            leaves_visited: 0,
+            is_exact: true,
+        });
+    }
+
+    // Each frontier entry holds `(pid, Option<(Arc<Page>, first, count)>)` where `Some` means
+    // `pid` was already verified to be a `Leaf` with in-range entries `first..first + count`.
+    // Retaining the `Arc<Page>` across Pass 1 -> Pass 2 avoids re-reading cold leaves from disk
+    // under tight caches when `get_no_promote` evicts Pass 1 pages from S3-FIFO's Small queue.
+    let mut frontier: Vec<SampleFrontierEntry> = vec![(root, None)];
+    let mut seen = FxHashSet::default();
+    let mut leaves_visited = 0usize;
+    let mut height = 0usize;
+
+    loop {
+        check_depth(root, height).map_err(Ok)?;
+        height += 1;
+        let mut next: Vec<SampleFrontierEntry> = Vec::with_capacity(frontier.len());
+        let mut expanded_any = false;
+
+        for (pid, leaf_info) in frontier {
+            if leaf_info.is_some() {
+                next.push((pid, leaf_info));
+                continue;
+            }
+            if !seen.insert(pid) {
+                return Err(Ok(corrupt(pid, "the tree uses this page twice")));
+            }
+            let page = cache.get_no_promote(io, pid).map_err(Ok)?;
+            match page.kind() {
+                PageKind::Leaf => {
+                    leaves_visited += 1;
+                    let (first, count) = leaf_range_slice(&page, start, end);
+                    next.push((pid, Some((page, first, count))));
+                }
+                PageKind::Internal => {
+                    expanded_any = true;
+                    let first = start.map_or(0, |s| page.internal_find_child(s).0);
+                    let last = end.map_or(page.entry_count(), |e| page.internal_find_child(e).0);
+                    if first > last {
+                        return Err(Ok(corrupt(pid, "internal keys out of order")));
+                    }
+                    for c in first..=last {
+                        next.push((page.internal_child_at(c), None));
+                    }
+                }
+                other => {
+                    return Err(Ok(corrupt(pid, format!("unexpected page kind {other:?}"))));
+                }
+            }
+        }
+
+        if !expanded_any {
+            frontier = next;
+            break;
+        }
+        if next.len() > SAMPLE_EXACT_LEAF_LIMIT {
+            return sample_large_level(
+                io,
+                cache,
+                root,
+                next,
+                height,
+                leaves_visited,
+                start,
+                end,
+                target_samples,
+                seed,
+                seen,
+                f,
+            );
+        }
+        frontier = next;
+    }
+
+    // Exact mode: every entry in `frontier` is a leaf in strict ascending key order.
+    let mut exact_total = 0u64;
+    let mut exact_leaves: Vec<(Arc<Page>, usize, usize)> = Vec::with_capacity(frontier.len());
+    for (_, leaf_info) in frontier {
+        let (page, first, count) = leaf_info.unwrap();
+        if count > 0 {
+            exact_total = exact_total.saturating_add(count as u64);
+            exact_leaves.push((page, first, count));
+        }
+    }
+
+    if exact_total == 0 || target_samples == 0 {
+        return Ok(SampleRangeStats {
+            estimated_rows: exact_total,
+            leaves_visited,
+            is_exact: true,
+        });
+    }
+
+    if exact_total <= target_samples as u64 {
+        'all: for (page, first, count) in exact_leaves {
+            for i in first..first + count {
+                let (k, vref) = page.leaf_entry(i);
+                if !emit_leaf_value(io, cache, k, vref, f)? {
+                    break 'all;
+                }
+            }
+        }
+    } else {
+        let mut rng = SampleRng::new(seed);
+        let chosen = pick_distinct_sorted_u64(&mut rng, exact_total, target_samples);
+        let mut base = 0u64;
+        let mut pos = 0usize;
+        'sampled: for (page, first, count) in exact_leaves {
+            let end_idx = base + count as u64;
+            if pos >= chosen.len() {
+                break;
+            }
+            while pos < chosen.len() && chosen[pos] < end_idx {
+                let offset = (chosen[pos] - base) as usize;
+                pos += 1;
+                let (k, vref) = page.leaf_entry(first + offset);
+                if !emit_leaf_value(io, cache, k, vref, f)? {
+                    break 'sampled;
+                }
+            }
+            base = end_idx;
+        }
+    }
+
+    Ok(SampleRangeStats {
+        estimated_rows: exact_total,
+        leaves_visited,
+        is_exact: true,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_large_level<E>(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    nodes: Vec<SampleFrontierEntry>,
+    mut height: usize,
+    mut leaves_visited: usize,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    target_samples: usize,
+    seed: u64,
+    mut seen: FxHashSet<PageId>,
+    f: &mut impl FnMut(&[u8], &[u8]) -> std::result::Result<bool, E>,
+) -> std::result::Result<SampleRangeStats, std::result::Result<StoreError, E>> {
+    struct ProbeGroup {
+        pid: PageId,
+        leaf_info: Option<(Arc<Page>, usize, usize)>,
+        /// Inverse inclusion probability of one probe along this path (`product` of fanouts).
+        weight: f64,
+        /// Number of independent probes coalesced onto this node.
+        draws: usize,
+    }
+
+    let mut rng = SampleRng::new(seed);
+    let m = nodes.len();
+    let num_probes = if target_samples == 0 {
+        256
+    } else {
+        target_samples.min(SAMPLE_LARGE_PROBES)
+    };
+
+    // Draw `num_probes` independent indices in `0..m` with replacement, sort ascending to preserve
+    // exact B+Tree key order, and coalesce duplicate picks so each page is read at most once.
+    let mut picks: Vec<usize> = (0..num_probes)
+        .map(|_| rng.gen_range(m as u64) as usize)
+        .collect();
+    picks.sort_unstable();
+
+    let mut active: Vec<ProbeGroup> = Vec::with_capacity(num_probes);
+    let mut i = 0;
+    while i < picks.len() {
+        let idx = picks[i];
+        let mut cnt = 1;
+        while i + cnt < picks.len() && picks[i + cnt] == idx {
+            cnt += 1;
+        }
+        let (pid, ref leaf_info) = nodes[idx];
+        active.push(ProbeGroup {
+            pid,
+            leaf_info: leaf_info.clone(),
+            weight: m as f64,
+            draws: cnt,
+        });
+        i += cnt;
+    }
+    drop(nodes);
+
+    // Descend all probe groups in lock-step while preserving strict ascending key order.
+    loop {
+        check_depth(root, height).map_err(Ok)?;
+        height += 1;
+        let mut next_active: Vec<ProbeGroup> = Vec::with_capacity(active.len());
+        let mut expanded_any = false;
+
+        for group in active {
+            if group.leaf_info.is_some() {
+                next_active.push(group);
+                continue;
+            }
+            if !seen.insert(group.pid) {
+                return Err(Ok(corrupt(group.pid, "the tree uses this page twice")));
+            }
+            let page = cache.get_no_promote(io, group.pid).map_err(Ok)?;
+            match page.kind() {
+                PageKind::Leaf => {
+                    leaves_visited += 1;
+                    let (first, count) = leaf_range_slice(&page, start, end);
+                    next_active.push(ProbeGroup {
+                        pid: group.pid,
+                        leaf_info: Some((page, first, count)),
+                        weight: group.weight,
+                        draws: group.draws,
+                    });
+                }
+                PageKind::Internal => {
+                    expanded_any = true;
+                    let first = start.map_or(0, |s| page.internal_find_child(s).0);
+                    let last = end.map_or(page.entry_count(), |e| page.internal_find_child(e).0);
+                    if first > last {
+                        return Err(Ok(corrupt(group.pid, "internal keys out of order")));
+                    }
+                    let span = last - first + 1;
+                    let child_weight = group.weight * (span as f64);
+                    if group.draws == 1 {
+                        let pick = first + rng.gen_range(span as u64) as usize;
+                        next_active.push(ProbeGroup {
+                            pid: page.internal_child_at(pick),
+                            leaf_info: None,
+                            weight: child_weight,
+                            draws: 1,
+                        });
+                    } else {
+                        let mut child_picks: Vec<usize> = (0..group.draws)
+                            .map(|_| first + rng.gen_range(span as u64) as usize)
+                            .collect();
+                        child_picks.sort_unstable();
+                        let mut ci = 0;
+                        while ci < child_picks.len() {
+                            let c = child_picks[ci];
+                            let mut ccnt = 1;
+                            while ci + ccnt < child_picks.len() && child_picks[ci + ccnt] == c {
+                                ccnt += 1;
+                            }
+                            next_active.push(ProbeGroup {
+                                pid: page.internal_child_at(c),
+                                leaf_info: None,
+                                weight: child_weight,
+                                draws: ccnt,
+                            });
+                            ci += ccnt;
+                        }
+                    }
+                }
+                other => {
+                    return Err(Ok(corrupt(
+                        group.pid,
+                        format!("unexpected page kind {other:?}"),
+                    )));
+                }
+            }
+        }
+
+        active = next_active;
+        if !expanded_any {
+            break;
+        }
+    }
+
+    // Unbiased Horvitz-Thompson row count estimate across all `num_probes` independent probes.
+    let mut total_mass = 0.0_f64;
+    let mut max_draw_mass = 0.0_f64;
+    let mut any_row = false;
+    for g in &active {
+        let (_, _, count) = g.leaf_info.as_ref().unwrap();
+        if *count > 0 {
+            any_row = true;
+            let dm = g.weight * (*count as f64);
+            total_mass += dm * (g.draws as f64);
+            if dm > max_draw_mass {
+                max_draw_mass = dm;
+            }
+        }
+    }
+    let estimated_rows = if !any_row {
+        0
+    } else {
+        (total_mass / (num_probes as f64)).round().max(1.0) as u64
+    };
+    if !any_row || target_samples == 0 {
+        return Ok(SampleRangeStats {
+            estimated_rows,
+            leaves_visited,
+            is_exact: false,
+        });
+    }
+
+    // Probability-proportional-to-size (PPS) row acceptance ensures every row in the B+Tree has
+    // equal inclusion probability regardless of leaf density, row width, or internal fanout.
+    // When `use_exact_pps` is false, systematic PPS rounding guarantees total selected rows never
+    // overshoot `num_probes <= target_samples`, avoiding right-tail truncation bias.
+    let expected_accepted = total_mass / max_draw_mass;
+    let use_exact_pps = expected_accepted >= (num_probes as f64) * 0.4;
+    let mut sys_acc = rng.next_f64();
+    let mut sys_prev_floor = 0usize;
+    let mut emitted = 0usize;
+
+    'emit: for g in active {
+        let (page, first, count) = g.leaf_info.unwrap();
+        if count == 0 {
+            continue;
+        }
+        let dm = g.weight * (count as f64);
+        let take = if use_exact_pps {
+            let p = dm / max_draw_mass;
+            let mut k = 0usize;
+            for _ in 0..g.draws {
+                if p >= 1.0 || rng.next_f64() < p {
+                    k += 1;
+                }
+            }
+            k.min(count)
+        } else {
+            let expected_k = (num_probes as f64) * (dm * (g.draws as f64)) / total_mass;
+            sys_acc += expected_k;
+            let next_floor = sys_acc.floor() as usize;
+            let delta = next_floor.saturating_sub(sys_prev_floor);
+            sys_prev_floor = next_floor;
+            delta.min(count)
+        };
+        let remaining = target_samples.saturating_sub(emitted);
+        let take = take.min(remaining);
+        if take == 0 {
+            continue;
+        }
+        let slots = pick_distinct_sorted_u64(&mut rng, count as u64, take);
+        for s in slots {
+            let (k, vref) = page.leaf_entry(first + s as usize);
+            let keep_going = emit_leaf_value(io, cache, k, vref, f)?;
+            emitted += 1;
+            if !keep_going || emitted >= target_samples {
+                break 'emit;
+            }
+        }
+    }
+
+    Ok(SampleRangeStats {
+        estimated_rows,
+        leaves_visited,
+        is_exact: false,
+    })
 }
 
 pub fn btree_range(
@@ -5216,5 +5724,194 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn btree_sample_range_small_exact_large_estimate_and_preserves_s3fifo_hot_set() {
+        let io = SimIo::new();
+        let build_cache = PageCache::new(CacheBudget::new(50_000));
+        let mut next_pid = 10u64;
+        let mut free = Vec::new();
+        let mut root = 0u64;
+
+        // 1. Small range (prefix 0x01): 400 narrow entries -> exact mode.
+        // 2. Large range (prefix 0x02): 6,000 wide inline entries (~700B each -> ~1,500+ leaves,
+        //    exceeding SAMPLE_EXACT_LEAF_LIMIT = 1024) -> Olken/Horvitz-Thompson sampled mode.
+        // 3. Hot OLTP working set (prefix 0x03): 60 entries (~20 leaf pages).
+        let mut alloc = PageAlloc::new(&io, &build_cache, &mut next_pid, &mut free, 1);
+        alloc.skip_hashes = true;
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for i in 0..400u32 {
+            let mut k = vec![0x01];
+            k.extend_from_slice(&i.to_be_bytes());
+            entries.push((k, vec![b's'; 32]));
+        }
+        let wide_val = vec![b'w'; 700];
+        for i in 0..6_000u32 {
+            let mut k = vec![0x02];
+            k.extend_from_slice(&i.to_be_bytes());
+            entries.push((k, wide_val.clone()));
+        }
+        for i in 0..40u32 {
+            let mut k = vec![0x03];
+            k.extend_from_slice(&i.to_be_bytes());
+            entries.push((k, vec![b'h'; 700]));
+        }
+        let refs: Vec<(&[u8], &[u8])> = entries
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        root = btree_bulk_put_sorted(&mut alloc, root, &refs).unwrap();
+        alloc.finish_batch(root).unwrap();
+        build_cache
+            .flush_dirty(&io, usize::MAX, |_| Some(usize::MAX))
+            .unwrap();
+
+        // Empty/inverted range (`start >= end`) returns 0 rows immediately.
+        let mut inverted_seen = 0usize;
+        let inverted = btree_sample_range::<Infallible>(
+            &io,
+            &build_cache,
+            root,
+            Some(&[0x03]),
+            Some(&[0x02]),
+            100,
+            42,
+            &mut |_, _| {
+                inverted_seen += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(inverted.is_exact);
+        assert_eq!(inverted.estimated_rows, 0);
+        assert_eq!(inverted_seen, 0);
+
+        // Small range: exact count, ascending key order, honors target_samples.
+        let mut small_keys = Vec::new();
+        let small_stats = btree_sample_range::<Infallible>(
+            &io,
+            &build_cache,
+            root,
+            Some(&[0x01]),
+            Some(&[0x02]),
+            100,
+            42,
+            &mut |k, v| {
+                assert_eq!(v.len(), 32);
+                small_keys.push(k.to_vec());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(small_stats.is_exact);
+        assert_eq!(small_stats.estimated_rows, 400);
+        assert_eq!(small_keys.len(), 100);
+        assert!(small_keys.windows(2).all(|w| w[0] < w[1]));
+
+        // Large range on a tight S3-FIFO PageCache (512 pages): warm the hot working set
+        // (prefix 0x03) and promote it into S3-FIFO Main, then sample the 1,500+ leaf range
+        // repeatedly and verify Main hot pages survive!
+        let tight_cache = PageCache::new(CacheBudget::new(512));
+        let warm_hot = || {
+            let mut got = 0usize;
+            for i in 0..40u32 {
+                let mut k = vec![0x03];
+                k.extend_from_slice(&i.to_be_bytes());
+                let v = btree_get(&io, &tight_cache, root, &k, None)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(v.len(), 700);
+                got += 1;
+            }
+            got
+        };
+        // Multiple passes mark hot pages with freq=MAX_FREQ, then a brief cold scan pushes them
+        // from Small into Main (matching `s3fifo_get_no_promote_keeps_main_working_set_intact`),
+        // and one more pass restores their Main frequency.
+        for _ in 0..3 {
+            assert_eq!(warm_hot(), 40);
+        }
+        let _ = btree_sample_range::<Infallible>(
+            &io,
+            &tight_cache,
+            root,
+            Some(&[0x02]),
+            Some(&[0x03]),
+            500,
+            77,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            assert_eq!(warm_hot(), 40);
+        }
+
+        // Verify hot set is 100% cached before sampling.
+        let (_, misses_before_check, _) = tight_cache.stats();
+        assert_eq!(warm_hot(), 40);
+        assert_eq!(
+            tight_cache.stats().1,
+            misses_before_check,
+            "hot set should be completely resident in cache before sampling"
+        );
+
+        // Run large-table sampling 3 times in a row on the 1,500+ leaf range!
+        for round in 0..3u64 {
+            let mut sampled_ids = Vec::new();
+            let large_stats = btree_sample_range::<Infallible>(
+                &io,
+                &tight_cache,
+                root,
+                Some(&[0x02]),
+                Some(&[0x03]),
+                10_000,
+                100 + round,
+                &mut |k, v| {
+                    assert_eq!(v.len(), 700);
+                    let id = u32::from_be_bytes(k[1..5].try_into().unwrap());
+                    sampled_ids.push(id);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert!(
+                !large_stats.is_exact,
+                "6,000 x 700B rows should exceed SAMPLE_EXACT_LEAF_LIMIT"
+            );
+            assert!(
+                (5_400..=6_600).contains(&large_stats.estimated_rows),
+                "estimated_rows={} out of ±10% tolerance around 6000",
+                large_stats.estimated_rows
+            );
+            assert!(
+                sampled_ids.len() >= 500,
+                "expected well-populated sample, got {}",
+                sampled_ids.len()
+            );
+            assert!(
+                sampled_ids.windows(2).all(|w| w[0] < w[1]),
+                "sampled keys must be in strictly ascending physical order"
+            );
+            assert!(
+                *sampled_ids.first().unwrap() < 600 && *sampled_ids.last().unwrap() > 5_400,
+                "sample must span full key range: first={}, last={}",
+                sampled_ids.first().unwrap(),
+                sampled_ids.last().unwrap()
+            );
+        }
+
+        // Re-access the hot working set: with `get_no_promote`, almost all hot pages survive in
+        // S3-FIFO Main across 3 full large-table sampling passes (whereas a normal promoting scan
+        // would thrash them).
+        let (hits_before, misses_before, _) = tight_cache.stats();
+        assert_eq!(warm_hot(), 40);
+        let (hits_after, misses_after, _) = tight_cache.stats();
+        let hot_hits = hits_after - hits_before;
+        let hot_misses = misses_after - misses_before;
+        assert!(
+            hot_hits * 10 >= (hot_hits + hot_misses) * 9,
+            "btree_sample_range polluted S3-FIFO Main hot set: hot_hits={hot_hits}, hot_misses={hot_misses}"
+        );
     }
 }

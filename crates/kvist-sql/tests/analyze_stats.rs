@@ -11,8 +11,9 @@ use common::*;
 use kvist_sql::catalog::{load_table, table_stats_key};
 use kvist_sql::diff::{DiffOptions, branch_diff, schema_differs};
 use kvist_sql::stats::{
-    DEFAULT_SAMPLE_SIZE, MAX_HISTOGRAM_BOUNDS, TableStats, estimate_eq_selectivity_with_rows,
-    estimate_is_null_selectivity, estimate_range_selectivity_with_rows, load_table_stats,
+    DEFAULT_SAMPLE_SIZE, MAX_HISTOGRAM_BOUNDS, SampledValue, TableStats,
+    estimate_eq_selectivity_with_rows, estimate_is_null_selectivity,
+    estimate_range_selectivity_with_rows, load_table_stats,
 };
 use kvist_sql::{Session, Value};
 use kvist_store::{KvistStore, SimClock, SimIo, StoreConfig};
@@ -1161,5 +1162,204 @@ fn pg_stats_rls_bypass_resistance_joins_views_set_config_as_of_and_read_set() {
     assert!(
         diff.identical && diff.schema.is_empty() && diff.tables.is_empty(),
         "branch_diff must ignore \\x01cat/stat/ keys: {diff:?}"
+    );
+}
+
+#[test]
+fn analyze_wide_columns_computes_accurate_stats_with_bounded_sample_memory() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE blobs (
+            id INT PRIMARY KEY,
+            big_txt TEXT,
+            big_bin BYTEA,
+            big_json JSONB
+         );
+         INSERT INTO blobs
+         SELECT
+            i,
+            CASE WHEN i <= 25 THEN NULL ELSE repeat('x', 4200) || '_' || (i % 15) END,
+            CASE WHEN i <= 50 THEN NULL ELSE decode(repeat('ab', 2100), 'hex') || decode(lpad(to_hex(i % 10), 2, '0'), 'hex') END,
+            CASE WHEN i <= 10 THEN NULL ELSE ('{\"pad\":\"' || repeat('z', 4100) || '\",\"k\":' || (i % 20) || '}')::jsonb END
+         FROM generate_series(1, 100) i;
+         ANALYZE blobs;",
+    );
+
+    let stats = stats_of(&st, "main", "blobs").unwrap();
+    assert_eq!(stats.row_count, 100);
+    assert_eq!(stats.sample_size, 100);
+
+    // TEXT (> 4 KB): 25% NULL, 15 distinct values, avg_width > 4200, empty MCV/histogram.
+    let txt = stats.column("big_txt").unwrap();
+    assert!((txt.null_frac - 0.25).abs() < 1e-5, "{}", txt.null_frac);
+    assert!(txt.avg_width > 4200, "avg_width={}", txt.avg_width);
+    assert!(
+        (txt.effective_n_distinct(stats.row_count) - 15.0).abs() < 1.0,
+        "txt n_distinct={}",
+        txt.n_distinct
+    );
+    assert!(txt.most_common_vals.is_empty());
+    assert!(txt.histogram_bounds.is_empty());
+
+    // BYTEA (> 4 KB): 50% NULL, 10 distinct values, avg_width > 2100, empty MCV/histogram.
+    let bin = stats.column("big_bin").unwrap();
+    assert!((bin.null_frac - 0.50).abs() < 1e-5, "{}", bin.null_frac);
+    assert!(bin.avg_width > 2100, "avg_width={}", bin.avg_width);
+    assert!(
+        (bin.effective_n_distinct(stats.row_count) - 10.0).abs() < 1.0,
+        "bin n_distinct={}",
+        bin.n_distinct
+    );
+    assert!(bin.most_common_vals.is_empty());
+    assert!(bin.histogram_bounds.is_empty());
+
+    // JSONB (> 4 KB): 10% NULL, 20 distinct values, avg_width > 4100, empty MCV/histogram.
+    let js = stats.column("big_json").unwrap();
+    assert!((js.null_frac - 0.10).abs() < 1e-5, "{}", js.null_frac);
+    assert!(js.avg_width > 4100, "avg_width={}", js.avg_width);
+    assert!(
+        (js.effective_n_distinct(stats.row_count) - 20.0).abs() < 1.0,
+        "json n_distinct={}",
+        js.n_distinct
+    );
+    assert!(js.most_common_vals.is_empty());
+    assert!(js.histogram_bounds.is_empty());
+
+    // Directly verify `SampledValue` collapses >1 KB values into compact `Wide` (no heap blob).
+    let mut scratch = Vec::new();
+    let sv = SampledValue::from_value(Value::Text("a".repeat(8192)), &mut scratch);
+    assert!(
+        matches!(sv, SampledValue::Wide { byte_width, .. } if byte_width >= 8192),
+        "expected wide TEXT to collapse to SampledValue::Wide, got {sv:?}"
+    );
+}
+
+#[test]
+fn leaf_sampled_analyze_matches_full_scan_on_clustered_and_skewed_columns() {
+    let st = store();
+    let mut s = sess(&st);
+
+    // 5,000 rows × ~700-byte inline padding => ~1,300+ leaf pages (> SAMPLE_EXACT_LEAF_LIMIT=1024),
+    // exercising the large-table B+Tree leaf-sampling path on:
+    // - `id`: unique ascending PK (correlation = 1.0, n_distinct = -1.0, 64-bound histogram)
+    // - `clustered_grp`: 200 contiguous clusters of 25 consecutive rows (strictly sorted/clustered!)
+    // - `skewed_status`: 50% 'hot', 20% 'warm', 30% unique tail ('tail_' || i)
+    run(
+        &mut s,
+        "CREATE TABLE wide_large (
+            id INT PRIMARY KEY,
+            clustered_grp INT,
+            skewed_status TEXT,
+            pad TEXT
+         );
+         INSERT INTO wide_large
+         SELECT
+            i,
+            (i - 1) / 25,
+            CASE
+                WHEN i % 10 < 5 THEN 'hot'
+                WHEN i % 10 < 7 THEN 'warm'
+                ELSE 'tail_' || i
+            END,
+            repeat('p', 650)
+         FROM generate_series(1, 5000) i;",
+    );
+
+    // 1. Run exact overlay-path ANALYZE inside a transaction (full scan reference baseline).
+    run(&mut s, "BEGIN; ANALYZE wide_large; COMMIT;");
+    let full_stats = stats_of(&st, "main", "wide_large").unwrap();
+    assert_eq!(full_stats.row_count, 5_000);
+
+    // 2. Run autocommit ANALYZE (hits large-table B+Tree leaf-sampled path via `kv_sample_range`).
+    run(&mut s, "ANALYZE wide_large;");
+    let sampled_stats = stats_of(&st, "main", "wide_large").unwrap();
+
+    // Row count estimate within ±10% of true 5,000.
+    assert!(
+        (4_500..=5_500).contains(&sampled_stats.row_count),
+        "leaf-sampled row_count={} far from 5000",
+        sampled_stats.row_count
+    );
+
+    // Unique ordered PK: n_distinct ≈ -1.0, correlation == 1.0, accurate range selectivity.
+    let id_col = sampled_stats.column("id").unwrap();
+    assert!(
+        (id_col.n_distinct - (-1.0)).abs() < 0.05,
+        "id n_distinct={}",
+        id_col.n_distinct
+    );
+    assert!(
+        (id_col.correlation - 1.0).abs() < 1e-4,
+        "id correlation={}",
+        id_col.correlation
+    );
+    assert_eq!(id_col.histogram_bounds.len(), MAX_HISTOGRAM_BOUNDS);
+    let q50_sampled = sampled_stats
+        .estimate_range_selectivity(
+            "id",
+            Bound::Included(&Value::Int64(1250)),
+            Bound::Included(&Value::Int64(3750)),
+        )
+        .unwrap();
+    let q50_full = full_stats
+        .estimate_range_selectivity(
+            "id",
+            Bound::Included(&Value::Int64(1250)),
+            Bound::Included(&Value::Int64(3750)),
+        )
+        .unwrap();
+    assert!(
+        (q50_sampled - q50_full).abs() < 0.05,
+        "q50_sampled={q50_sampled} vs q50_full={q50_full}"
+    );
+
+    // Clustered column (200 contiguous clusters of 25 rows): n_distinct stays close to 200 and
+    // correlation stays 1.0 (no intra-leaf clustering collapse!).
+    let grp_sampled = sampled_stats.column("clustered_grp").unwrap();
+    let grp_full = full_stats.column("clustered_grp").unwrap();
+    let grp_nd_sampled = grp_sampled.effective_n_distinct(sampled_stats.row_count);
+    let grp_nd_full = grp_full.effective_n_distinct(full_stats.row_count);
+    assert!(
+        (grp_nd_sampled - grp_nd_full).abs() / grp_nd_full < 0.15,
+        "clustered n_distinct={grp_nd_sampled} vs full={grp_nd_full}"
+    );
+    assert!(
+        (grp_sampled.correlation - 1.0).abs() < 1e-4,
+        "clustered correlation={}",
+        grp_sampled.correlation
+    );
+
+    // Skewed column: MCVs capture 'hot' (~0.50) and 'warm' (~0.20) accurately, and tail eq
+    // selectivity matches full scan closely.
+    let sk_sampled = sampled_stats.column("skewed_status").unwrap();
+    assert_eq!(
+        sk_sampled.most_common_vals,
+        vec![Value::Text("hot".into()), Value::Text("warm".into())]
+    );
+    assert!(
+        (sk_sampled.most_common_freqs[0] - 0.50).abs() < 0.04,
+        "hot freq={}",
+        sk_sampled.most_common_freqs[0]
+    );
+    assert!(
+        (sk_sampled.most_common_freqs[1] - 0.20).abs() < 0.04,
+        "warm freq={}",
+        sk_sampled.most_common_freqs[1]
+    );
+    let tail_sampled = estimate_eq_selectivity_with_rows(
+        sk_sampled,
+        &Value::Text("tail_999".into()),
+        sampled_stats.row_count,
+    );
+    let tail_full = estimate_eq_selectivity_with_rows(
+        full_stats.column("skewed_status").unwrap(),
+        &Value::Text("tail_999".into()),
+        full_stats.row_count,
+    );
+    assert!(
+        (tail_sampled - tail_full).abs() < 0.001,
+        "tail_sampled={tail_sampled} vs tail_full={tail_full}"
     );
 }

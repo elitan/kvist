@@ -13,13 +13,14 @@ use parking_lot::{Mutex, MutexGuard, ReentrantMutex, RwLock, RwLockReadGuard, Rw
 
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, Difference, Gap, MergeConflict, PageAlloc,
-    ScanWork, SharedPagePool, Shorten, TreeCheck, btree_bulk_put_sorted,
+    SampleRangeStats, ScanWork, SharedPagePool, Shorten, TreeCheck, btree_bulk_put_sorted,
     btree_collect_range_subtrees, btree_contains_key, btree_count_exclusive_pages,
     btree_count_range, btree_delete, btree_diff, btree_estimate_range, btree_flatten_if_high,
     btree_for_each_difference, btree_for_each_range, btree_for_each_range_rev, btree_get,
     btree_get_ascending, btree_get_with, btree_levels_above, btree_put, btree_range_limit,
-    btree_range_rev_limit, btree_read_ahead, btree_rough_range_size, btree_scan_work,
-    btree_split_keys, btree_three_way_merge, collect_reachable_pages, read_meta_blob,
+    btree_range_rev_limit, btree_read_ahead, btree_rough_range_size, btree_sample_range,
+    btree_scan_work, btree_split_keys, btree_three_way_merge, collect_reachable_pages,
+    read_meta_blob,
 };
 use crate::busy_cores::{BusyCore, in_parts, most_threads};
 use crate::cache::{CacheBudget, FxHashMap, FxHashSet, PageCache};
@@ -1644,6 +1645,7 @@ impl StoreCore {
                     BranchInfo {
                         name: name.clone(),
                         head,
+                        created_head: Some(head),
                         created_at_ms: *timestamp_ms,
                         id,
                         catalog: CatalogVersion::default(),
@@ -1856,6 +1858,7 @@ impl StoreCore {
                         BranchInfo {
                             name: target.clone(),
                             head: cid,
+                            created_head: Some(cid),
                             created_at_ms: *timestamp_ms,
                             id,
                             catalog: CatalogVersion::default(),
@@ -3436,6 +3439,27 @@ impl ReadSnapshot {
             self.root_page,
             start,
             end,
+        )
+    }
+
+    /// Scan-resistant B+Tree range sampler using `get_no_promote` (see [`btree_sample_range`]).
+    pub fn sample_range<E>(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        target_samples: usize,
+        seed: u64,
+        mut f: impl FnMut(&[u8], &[u8]) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<SampleRangeStats, std::result::Result<StoreError, E>> {
+        btree_sample_range(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            self.root_page,
+            start,
+            end,
+            target_samples,
+            seed,
+            &mut f,
         )
     }
 

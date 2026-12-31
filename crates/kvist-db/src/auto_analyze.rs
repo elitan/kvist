@@ -21,7 +21,7 @@
 //!   commit time, and ignores concurrent `BranchNotFound` / `TableNotFound` / `ReadOnly` /
 //!   `Fenced` / `MergeConflict` / cancellation errors cleanly.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -44,10 +44,6 @@ pub const AUTO_ANALYZE_ENV_VAR: &str = "KVIST_AUTO_ANALYZE";
 
 /// Internal staging branch prefix used by archive restores (never auto-analyzed).
 const RESTORE_STAGE_PREFIX: &str = "_restore_stage_";
-
-/// Maximum recent non-live commit heads retained in `WorkerTracker::known_heads` to recognize
-/// unmodified CoW forks while keeping memory strictly bounded over long uptime.
-const MAX_KNOWN_HEADS: usize = 4_096;
 
 /// Configuration for [`AutoAnalyzer`].
 #[derive(Debug, Clone)]
@@ -292,10 +288,6 @@ struct DiscoverResult {
 struct WorkerTracker {
     /// Last processed (or baseline) commit head per immutable `branch_id`.
     seen_heads: HashMap<u64, CommitId>,
-    /// Bounded recent commit heads observed at startup or produced by existing branches/our own
-    /// passes, so freshly forked zero-write branches inheriting an existing head are never woken.
-    known_heads: HashSet<CommitId>,
-    known_heads_order: VecDeque<CommitId>,
     /// Per-table cooldown and sampled `rough_range_size` baseline (prevents B+Tree fan-out
     /// estimation noise from causing spurious repeated analyzes).
     table_states: HashMap<TableKey, TableAnalyzeState>,
@@ -308,35 +300,13 @@ impl WorkerTracker {
     fn new(store: &KvistStore) -> Self {
         let mut tracker = Self {
             seen_heads: HashMap::new(),
-            known_heads: HashSet::new(),
-            known_heads_order: VecDeque::new(),
             table_states: HashMap::new(),
             pending_recheck: HashMap::new(),
         };
-        tracker.record_known_head(CommitId(0));
         for branch in store.list_branches() {
             tracker.seen_heads.insert(branch.id, branch.head);
-            tracker.record_known_head(branch.head);
         }
         tracker
-    }
-
-    fn record_known_head(&mut self, cid: CommitId) {
-        if cid == CommitId(0) {
-            self.known_heads.insert(cid);
-            return;
-        }
-        if self.known_heads.insert(cid) {
-            self.known_heads_order.push_back(cid);
-            while self.known_heads_order.len() > MAX_KNOWN_HEADS {
-                if let Some(evicted) = self.known_heads_order.pop_front() {
-                    // Never evict a commit that is currently a live branch head.
-                    if !self.seen_heads.values().any(|&h| h == evicted) {
-                        self.known_heads.remove(&evicted);
-                    }
-                }
-            }
-        }
     }
 
     fn prune_deleted(&mut self, live_ids: &HashSet<u64>) {
@@ -401,54 +371,35 @@ async fn run_worker(
         let live_ids: HashSet<u64> = branches.iter().map(|b| b.id).collect();
         tracker.prune_deleted(&live_ids);
 
-        // Pre-collect heads of already-tracked branches, snapshots, and the lowest `branch.id`
-        // among brand-new branches sharing a head so an unmodified CoW fork (even forked right
-        // after a parent write in the same poll interval, or from a historical snapshot) is
-        // never treated as modified or mutated.
-        let mut existing_heads: HashSet<CommitId> = HashSet::new();
-        let mut min_new_id_for_head: HashMap<CommitId, u64> = HashMap::new();
-        let mut has_new_branch = false;
-        for b in &branches {
-            if tracker.seen_heads.contains_key(&b.id) {
-                existing_heads.insert(b.head);
-            } else {
-                has_new_branch = true;
-                min_new_id_for_head
-                    .entry(b.head)
-                    .and_modify(|min_id| *min_id = (*min_id).min(b.id))
-                    .or_insert(b.id);
-            }
-        }
-        let snapshot_heads: HashSet<CommitId> = if has_new_branch {
-            store
-                .list_snapshots()
-                .into_iter()
-                .map(|s| s.commit)
-                .collect()
-        } else {
-            HashSet::new()
-        };
-
         let now = Instant::now();
         let mut due_branches = Vec::new();
         for branch in branches {
             if branch.name.starts_with(RESTORE_STAGE_PREFIX) {
                 tracker.seen_heads.insert(branch.id, branch.head);
-                tracker.record_known_head(branch.head);
                 continue;
             }
             let head_changed = match tracker.seen_heads.get(&branch.id).copied() {
                 Some(prev) => prev != branch.head,
                 None => {
-                    let is_unmodified_fork = tracker.known_heads.contains(&branch.head)
-                        || existing_heads.contains(&branch.head)
-                        || snapshot_heads.contains(&branch.head)
-                        || min_new_id_for_head
-                            .get(&branch.head)
-                            .is_some_and(|&min_id| branch.id > min_id);
-                    tracker.seen_heads.insert(branch.id, branch.head);
-                    tracker.record_known_head(branch.head);
-                    !is_unmodified_fork
+                    // Decide strictly by commit ID (`created_head`), never timestamps:
+                    // - `Some(orig) if orig == branch.head`: unmodified fork (even from an old
+                    //   historical commit after a restart). Record baseline head in `seen_heads`.
+                    // - `None`: legacy/checkpointed branch without `created_head`; record baseline
+                    //   head in `seen_heads` and wait until a subsequent commit moves `branch.head`.
+                    // - `Some(orig) if orig != branch.head`: brand-new branch already written to
+                    //   in the same poll interval before our first observation. Record `orig` (not
+                    //   `branch.head`) in `seen_heads` so if this pass is deferred or aborted
+                    //   before processing completes, the next tick still sees `orig != branch.head`!
+                    match branch.created_head {
+                        Some(orig) if orig != branch.head => {
+                            tracker.seen_heads.insert(branch.id, orig);
+                            true
+                        }
+                        _ => {
+                            tracker.seen_heads.insert(branch.id, branch.head);
+                            false
+                        }
+                    }
                 }
             };
             let recheck_due = tracker
@@ -526,7 +477,6 @@ async fn process_branch(
 
     if discovered.candidates.is_empty() {
         tracker.seen_heads.insert(branch_id, observed_head);
-        tracker.record_known_head(observed_head);
         match discovered.followup_at {
             Some(at) => {
                 tracker.pending_recheck.insert(branch_id, at);
@@ -737,7 +687,6 @@ async fn process_branch(
                     .fetch_add(committed_ids.len() as u64, Ordering::Relaxed);
                 state.commits_written.fetch_add(1, Ordering::Relaxed);
                 latest_committed_head = Some(commit_id);
-                tracker.record_known_head(commit_id);
             }
             Ok(Ok(None)) => {}
             Ok(Err(err)) => {
@@ -769,8 +718,6 @@ async fn process_branch(
     // poll while ensuring any concurrent user commit landing afterwards still triggers a check.
     let final_head = latest_committed_head.unwrap_or(observed_head);
     tracker.seen_heads.insert(branch_id, final_head);
-    tracker.record_known_head(observed_head);
-    tracker.record_known_head(final_head);
 
     if needs_retry {
         let soon = Instant::now() + config.check_interval;
@@ -1017,11 +964,9 @@ mod tests {
     }
 
     #[test]
-    fn worker_tracker_bounds_known_heads_and_prunes_dropped_tables() {
+    fn worker_tracker_prunes_dropped_tables_and_deleted_branches() {
         let mut tracker = WorkerTracker {
-            seen_heads: HashMap::from([(1, CommitId(10))]),
-            known_heads: HashSet::from([CommitId(0), CommitId(10)]),
-            known_heads_order: VecDeque::from([CommitId(10)]),
+            seen_heads: HashMap::from([(1, CommitId(10)), (2, CommitId(20))]),
             table_states: HashMap::from([
                 (
                     TableKey {
@@ -1049,24 +994,35 @@ mod tests {
                         stats_analyzed_at_ms: 1,
                     },
                 ),
+                (
+                    TableKey {
+                        branch_id: 2,
+                        database: "postgres".into(),
+                        table_id: 1,
+                    },
+                    TableAnalyzeState {
+                        last_analyzed_at: Instant::now(),
+                        post_est_rows: 50,
+                        stats_row_count: 50,
+                        stats_analyzed_at_ms: 1,
+                    },
+                ),
             ]),
-            pending_recheck: HashMap::new(),
+            pending_recheck: HashMap::from([(2, Instant::now())]),
         };
-
-        for cid in 11..(11 + MAX_KNOWN_HEADS as u64 + 500) {
-            tracker.record_known_head(CommitId(cid));
-        }
-        assert!(tracker.known_heads.len() <= MAX_KNOWN_HEADS + 2);
-        assert!(tracker.known_heads.contains(&CommitId(0)));
-        assert!(tracker.known_heads.contains(&CommitId(10)));
 
         let live = HashSet::from([("postgres".to_string(), 1)]);
         tracker.prune_dropped_tables(1, &live);
-        assert_eq!(tracker.table_states.len(), 1);
+        assert_eq!(tracker.table_states.len(), 2);
         assert!(tracker.table_states.contains_key(&TableKey {
             branch_id: 1,
             database: "postgres".into(),
             table_id: 1,
         }));
+
+        tracker.prune_deleted(&HashSet::from([1]));
+        assert_eq!(tracker.seen_heads.len(), 1);
+        assert_eq!(tracker.table_states.len(), 1);
+        assert!(tracker.pending_recheck.is_empty());
     }
 }
