@@ -175,6 +175,24 @@ fn schemas() -> Value {
             ("schema", "SchemaChange[]"),
             ("tables", "TableDiff[]"),
         ]),
+        "SchemaDiffSql": {
+            "type": "object",
+            "properties": {
+                "branch": ty("string"),
+                "base": ty("string"),
+                "branchCommit": ty("int"),
+                "baseCommit": ty("int"),
+                "threeWay": ty("bool"),
+                "identical": ty("bool"),
+                "statements": ty("string[]"),
+                "sql": ty("string"),
+                "warnings": ty("string[]"),
+            },
+            "required": [
+                "branch", "base", "branchCommit", "baseCommit", "threeWay", "identical",
+                "statements", "sql",
+            ],
+        },
         "Change": one_of(&["added", "removed", "modified"]),
         "SchemaChange": object(&[
             ("database", "string"),
@@ -601,6 +619,8 @@ pub fn spec() -> Value {
             .optional_body("CreateSnapshot").created(),
         Op::new("get", "/diff", "getDiff", "Show what a branch changed compared to another branch: definitions as line diffs, and changed rows as counts with a few samples", "read", ty("BranchDiff"))
             .query(&[BASE, ("samples", "int", "Most rows to show of each table, up to 100. Default: 3.")]),
+        Op::new("get", "/diff/sql", "getDiffSql", "Generate runnable PostgreSQL DDL for schema changes compared to another branch (3-way from their common ancestor by default)", "read", ty("SchemaDiffSql"))
+            .query(&[BASE, ("twoWay", "bool", "Compare directly against base head instead of the common ancestor. Default: false.")]),
         Op::new("post", "/query", "queryBranch", "Run SQL on a branch. The `read` role is enough for plain reads", "write", object(&[("result", "QueryResult")]))
             .body("Query"),
         Op::new("get", "/metrics", "getMetrics", "Get database statistics of a branch", "read", ty("Metrics")),

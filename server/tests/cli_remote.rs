@@ -187,12 +187,44 @@ async fn cli_and_mcp_drive_a_remote_server() {
     assert_eq!(by_tool.await.unwrap(), diff);
     let args = ["diff", "agent-1", "--base", "Main", "--samples", "0"];
     assert_eq!(cli.json(&args).await["tables"][0]["samples"], json!([]));
+    // `diff --sql` over CLI and MCP (3-way from merge_base by default).
+    let diff_sql = cli.json(&["diff", "agent-1", "--sql"]).await;
+    assert_eq!(diff_sql["base"], "main");
+    assert_eq!(diff_sql["threeWay"], true);
+    assert_eq!(diff_sql["identical"], false);
+    assert!(diff_sql["sql"].as_str().unwrap().contains("CREATE TABLE t"));
+    assert_eq!(
+        cli.text(&["diff", "agent-1", "--sql", "--base", "Main"])
+            .await,
+        diff_sql["sql"].as_str().unwrap()
+    );
+    let by_tool_sql = cli
+        .tool("branch_diff", json!({ "branch": "agent-1", "sql": true }))
+        .await
+        .unwrap();
+    assert_eq!(by_tool_sql, diff_sql);
     // The same change on `main`, which the reset below brings to the branch.
     let main = cli.json(&["info", "main"]).await;
     let on_main = json!({
         "branchId": main["id"], "sql": change, "confirmProtectedWrite": true,
     });
     let _: Value = rpc.call("explorer.runSql", &on_main).await.unwrap();
+    // Now `main` head also has `t`, so 3-way still emits `CREATE TABLE t` while 2-way is identical.
+    let three_way = cli.json(&["diff", "agent-1", "--sql"]).await;
+    assert_eq!(three_way["threeWay"], true);
+    assert_eq!(three_way["identical"], false);
+    let two_way = cli.json(&["diff", "agent-1", "--sql", "--two-way"]).await;
+    assert_eq!(two_way["threeWay"], false);
+    assert_eq!(two_way["identical"], true);
+    assert_eq!(two_way["statements"], json!([]));
+    let by_tool_two_way = cli
+        .tool(
+            "branch_diff",
+            json!({ "branch": "agent-1", "sql": true, "two_way": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_tool_two_way, two_way);
     cli.fails(&["reset", "agent-1", "--from", "other"], "which is main")
         .await;
     assert_eq!(

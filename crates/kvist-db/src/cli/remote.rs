@@ -240,6 +240,17 @@ impl Remote {
     fn one(&self, name: &str, action: &str) -> String {
         format!("{}/{}{action}", self.all(), encode(&slug(name)))
     }
+
+    fn diff_sql_path(&self, name: &str, base: Option<&str>, two_way: bool) -> String {
+        let base = base.map(|b| format!("base={}", encode(&slug(b))));
+        let two_way = two_way.then(|| "twoWay=true".to_string());
+        let query: Vec<String> = base.into_iter().chain(two_way).collect();
+        if query.is_empty() {
+            self.one(name, "/diff/sql")
+        } else {
+            format!("{}?{}", self.one(name, "/diff/sql"), query.join("&"))
+        }
+    }
 }
 
 impl Backend for Remote {
@@ -354,11 +365,12 @@ impl Backend for Remote {
 
     fn diff_sql(
         &self,
-        _name: &str,
-        _base: Option<&str>,
-        _two_way: bool,
+        name: &str,
+        base: Option<&str>,
+        two_way: bool,
     ) -> Result<SchemaDiffSql, String> {
-        Err("branch diff --sql is currently supported on local kvistdb servers only".into())
+        let path = self.diff_sql_path(name, base, two_way);
+        Ok(self.call("GET", &path, None)?)
     }
 
     fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, PgError> {
@@ -414,6 +426,155 @@ mod tests {
         assert_eq!(
             r.one("Feature/Login", "/reset"),
             "/projects/%2E%2E%2Fx/branches/feature-login/reset"
+        );
+    }
+
+    #[test]
+    fn diff_sql_path_builds_query_and_encodes_names() {
+        let default_proj = Remote::new("http://h", None, None).unwrap();
+        assert_eq!(
+            default_proj.diff_sql_path("Feature/Login", None, false),
+            "/branches/feature-login/diff/sql"
+        );
+        assert_eq!(
+            default_proj.diff_sql_path("Feature/Login", Some("Main"), false),
+            "/branches/feature-login/diff/sql?base=main"
+        );
+        assert_eq!(
+            default_proj.diff_sql_path("Feature/Login", None, true),
+            "/branches/feature-login/diff/sql?twoWay=true"
+        );
+        assert_eq!(
+            default_proj.diff_sql_path("Feature/Login", Some("Dev/1"), true),
+            "/branches/feature-login/diff/sql?base=dev-1&twoWay=true"
+        );
+        assert_eq!(
+            default_proj.diff_sql_path("agent-1", Some("../b?c#d"), true),
+            "/branches/agent-1/diff/sql?base=%2E%2E%2Fb%3Fc%23d&twoWay=true"
+        );
+
+        let scoped_proj = Remote::new("http://h", None, Some("my-app".into())).unwrap();
+        assert_eq!(
+            scoped_proj.diff_sql_path("agent-1", Some("Main"), true),
+            "/projects/my-app/branches/agent-1/diff/sql?base=main&twoWay=true"
+        );
+    }
+
+    #[test]
+    fn diff_sql_calls_endpoint_and_deserializes_schema_diff_sql() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in [
+                (
+                    "200 OK",
+                    json!({
+                        "branch": "feature-1",
+                        "base": "main",
+                        "branchCommit": 12,
+                        "baseCommit": 7,
+                        "threeWay": true,
+                        "identical": false,
+                        "statements": ["CREATE TABLE items (id integer PRIMARY KEY);"],
+                        "sql": "CREATE TABLE items (id integer PRIMARY KEY);"
+                    })
+                    .to_string(),
+                ),
+                (
+                    "200 OK",
+                    json!({
+                        "branch": "feature-1",
+                        "base": "dev-1",
+                        "branchCommit": 12,
+                        "baseCommit": 10,
+                        "threeWay": false,
+                        "identical": true,
+                        "statements": [],
+                        "sql": "",
+                        "warnings": ["schema changes in database 'other' are omitted"]
+                    })
+                    .to_string(),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut auth = None;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth = Some(v.trim().to_string());
+                    }
+                }
+                requests.push((req_line.trim().to_string(), auth));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            }
+            requests
+        });
+
+        let remote = Remote::new(
+            &format!("http://{addr}"),
+            Some("kvist_secret".into()),
+            Some("prod".into()),
+        )
+        .unwrap();
+
+        let first = remote.diff_sql("Feature/1", None, false).unwrap();
+        assert_eq!(first.branch, "feature-1");
+        assert_eq!(first.base, "main");
+        assert_eq!(first.branch_commit, 12);
+        assert_eq!(first.base_commit, 7);
+        assert!(first.three_way);
+        assert!(!first.identical);
+        assert_eq!(
+            first.statements,
+            vec!["CREATE TABLE items (id integer PRIMARY KEY);"]
+        );
+        assert_eq!(first.sql, "CREATE TABLE items (id integer PRIMARY KEY);");
+        assert!(first.warnings.is_empty());
+
+        let second = remote.diff_sql("Feature/1", Some("Dev/1"), true).unwrap();
+        assert_eq!(second.base, "dev-1");
+        assert!(!second.three_way);
+        assert!(second.identical);
+        assert!(second.statements.is_empty());
+        assert_eq!(
+            second.warnings,
+            vec!["schema changes in database 'other' are omitted"]
+        );
+
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests,
+            vec![
+                (
+                    "GET /api/v1/projects/prod/branches/feature-1/diff/sql HTTP/1.1".to_string(),
+                    Some("Bearer kvist_secret".to_string()),
+                ),
+                (
+                    "GET /api/v1/projects/prod/branches/feature-1/diff/sql?base=dev-1&twoWay=true HTTP/1.1"
+                        .to_string(),
+                    Some("Bearer kvist_secret".to_string()),
+                ),
+            ]
         );
     }
 }
