@@ -58,18 +58,18 @@ fn except_and_intersect_streaming_precedence_and_distinct_on() {
              g,
              g % 25,
              CASE WHEN g % 3 = 0 THEN 'admin' ELSE 'user' END
-         FROM generate_series(1, 300) g;
+         FROM generate_series(1, 550) g;
          CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, status TEXT, grp INT);
          INSERT INTO orders SELECT
              g,
-             CASE WHEN g % 50 = 0 THEN NULL ELSE ((g - 1) % 240) + 1 END,
+             CASE WHEN g % 50 = 0 THEN NULL ELSE ((g - 1) % 490) + 1 END,
              CASE WHEN g % 4 = 0 THEN 'refunded' ELSE 'paid' END,
              g % 20
          FROM generate_series(1, 700) g;
          CREATE TABLE comments (id INT PRIMARY KEY, user_id INT);
          INSERT INTO comments SELECT
              g,
-             CASE WHEN g % 60 = 0 THEN NULL ELSE ((g - 1) % 260) + 1 END
+             CASE WHEN g % 60 = 0 THEN NULL ELSE ((g - 1) % 510) + 1 END
          FROM generate_series(1, 600) g;",
     )
     .unwrap();
@@ -79,7 +79,7 @@ fn except_and_intersect_streaming_precedence_and_distinct_on() {
         &mut s,
         "SELECT id FROM users EXCEPT SELECT user_id FROM orders",
     );
-    assert_eq!(rows.len(), 60);
+    assert_eq!(rows.len(), 65);
     assert_eq!(hits.0, 1, "expected both-side streaming hit, got {hits:?}");
 
     // 2. Both-sides parallel streaming INTERSECT with WHERE.
@@ -384,4 +384,214 @@ fn except_intersect_tx_rls_as_of_memory_tracking_and_offload() {
         .unwrap();
     assert_matches_baseline(&mut s, "SELECT id FROM a EXCEPT SELECT a_id FROM b");
     s.execute_sql("SET kvist.as_of_commit = 'latest'").unwrap();
+}
+
+#[test]
+fn except_intersect_rls_and_error_not_lost() {
+    // Regression test for review finding 1: `USING (i4 = 1 AND (1 / div = 1))` on a row with
+    // `(i4 = NULL, div = 0)` MUST raise 22012 rather than short-circuiting to 0 rows.
+    let mut s = Session::new(new_store(), "main");
+    s.execute_sql(
+        "CREATE TABLE rls_small (id INT PRIMARY KEY, i4 INT, div INT);
+         INSERT INTO rls_small VALUES (1, 2, 1), (2, NULL, 0), (3, 2, 1);
+         CREATE TABLE rls_err (id INT PRIMARY KEY, i4 INT, div INT, safe_flag INT);
+         INSERT INTO rls_err SELECT
+             g,
+             CASE WHEN g = 10 THEN NULL ELSE 2 END,
+             CASE WHEN g = 10 THEN 0 ELSE 1 END,
+             CASE WHEN g <= 100 THEN 1 ELSE 0 END
+         FROM generate_series(1, 600) g;
+         CREATE TABLE other_t (id INT PRIMARY KEY, val INT);
+         INSERT INTO other_t SELECT g, g % 50 FROM generate_series(1, 600) g;
+         ALTER TABLE rls_small ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_small ON rls_small FOR ALL TO alice USING (i4 = 1 AND (1 / div = 1));
+         ALTER TABLE rls_err ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_div ON rls_err FOR ALL TO alice USING (i4 = 1 AND (1 / div = 1));
+         SET ROLE alice;",
+    )
+    .unwrap();
+
+    for sql in [
+        // Small RLS table paired with large right side:
+        "SELECT id FROM rls_small EXCEPT SELECT val FROM other_t",
+        "SELECT id FROM rls_small INTERSECT SELECT val FROM other_t",
+        // Large RLS table (both left and right, with and without WHERE):
+        "SELECT id FROM rls_err EXCEPT SELECT val FROM other_t",
+        "SELECT val FROM other_t EXCEPT SELECT id FROM rls_err",
+        "SELECT id FROM rls_err INTERSECT SELECT val FROM other_t",
+        "SELECT val FROM other_t INTERSECT SELECT id FROM rls_err",
+        "SELECT id FROM rls_err WHERE id / 1 > 0 EXCEPT SELECT val FROM other_t",
+        "SELECT val FROM other_t EXCEPT SELECT id FROM rls_err WHERE id / 1 > 0",
+    ] {
+        let fast_err = s
+            .execute_sql(sql)
+            .expect_err(&format!("expected 22012 on {sql}"));
+        assert_eq!(
+            fast_err.sqlstate(),
+            "22012",
+            "expected division-by-zero 22012 on {sql}, got {fast_err:?}"
+        );
+        DISABLE_SET_OP_FAST.set(true);
+        let slow_err = s.execute_sql(sql).unwrap_err();
+        DISABLE_SET_OP_FAST.set(false);
+        assert_eq!(slow_err.sqlstate(), "22012");
+    }
+
+    // Safe AND RLS policy still uses the streaming path and matches baseline.
+    s.execute_sql(
+        "RESET ROLE;
+         DROP POLICY p_div ON rls_err;
+         CREATE POLICY p_safe ON rls_err FOR ALL TO alice USING (safe_flag = 1 AND div > 0);
+         SET ROLE alice;",
+    )
+    .unwrap();
+    let (_, hits) = assert_matches_baseline(
+        &mut s,
+        "SELECT id FROM rls_err EXCEPT SELECT val FROM other_t",
+    );
+    assert_eq!(hits.0, 1, "safe AND RLS policy should still stream");
+}
+
+#[test]
+fn except_intersect_empty_and_tiny_left_avoid_full_right_hash() {
+    // Regression test for review finding 2: empty left stops without hashing right (while keeping
+    // right-side errors and read tracking), and tiny left probes an index on right.
+    let mut s = Session::new(new_store(), "main");
+    s.execute_sql(
+        "CREATE TABLE empty_l (id INT PRIMARY KEY);
+         CREATE TABLE tiny_l (id INT PRIMARY KEY, k INT, tag TEXT);
+         INSERT INTO tiny_l VALUES
+             (1, 5, 't5'), (2, 5, 't5'), (3, 15, 't15'),
+             (4, 9999, 't9999'), (5, 42, 't42');
+         CREATE TABLE tiny_null_l (id INT PRIMARY KEY, k INT);
+         INSERT INTO tiny_null_l VALUES (1, NULL), (2, 5), (3, 9999);
+         CREATE TABLE big_l (id INT PRIMARY KEY, role TEXT);
+         INSERT INTO big_l SELECT g, 'user' FROM generate_series(1, 600) g;
+         CREATE TABLE big_r (id INT PRIMARY KEY, uid INT, tag TEXT, div INT);
+         INSERT INTO big_r SELECT
+             g,
+             ((g - 1) % 200) + 1,
+             't' || (((g - 1) % 200) + 1),
+             CASE WHEN g = 300 THEN 0 ELSE 1 END
+         FROM generate_series(1, 700) g;
+         CREATE INDEX big_r_uid_idx ON big_r (uid);
+         CREATE INDEX big_r_tag_idx ON big_r (tag);",
+    )
+    .unwrap();
+    let big_r_id = s.load_table_cached("big_r").unwrap().unwrap().id;
+
+    // 1. Empty left table stops without full-scanning `big_r`.
+    for sql in [
+        "SELECT id FROM empty_l EXCEPT SELECT uid FROM big_r",
+        "SELECT id FROM empty_l INTERSECT SELECT uid FROM big_r",
+    ] {
+        subquery::READS.set((0, Vec::new()));
+        let (rows, hits) = assert_matches_baseline(&mut s, sql);
+        assert!(rows.is_empty());
+        assert_eq!(hits.1, 1);
+    }
+    subquery::READS.set((0, Vec::new()));
+    let _ = s
+        .execute_sql("SELECT id FROM empty_l EXCEPT SELECT uid FROM big_r")
+        .unwrap();
+    let (idx_rows, full_scans) = subquery::READS.take();
+    assert!(
+        !full_scans.contains(&big_r_id),
+        "empty left must not full-scan big_r"
+    );
+    assert_eq!(idx_rows, 0);
+
+    // 2. Filtered big left table yielding 0 rows stops without full-scanning `big_r`.
+    subquery::READS.set((0, Vec::new()));
+    let res = s
+        .execute_sql("SELECT id FROM big_l WHERE role = 'nobody' EXCEPT SELECT uid FROM big_r")
+        .unwrap();
+    assert!(res.last().unwrap().rows.is_empty());
+    let (_, full_scans) = subquery::READS.take();
+    assert!(
+        !full_scans.contains(&big_r_id),
+        "empty filtered left must not full-scan big_r"
+    );
+
+    // 3. Empty left MUST still surface runtime errors in right's WHERE filter.
+    for sql in [
+        "SELECT id FROM empty_l EXCEPT SELECT uid FROM big_r WHERE 1 / div = 1",
+        "SELECT id FROM big_l WHERE role = 'nobody' EXCEPT SELECT uid FROM big_r WHERE 1 / div = 1",
+    ] {
+        let err = s.execute_sql(sql).unwrap_err();
+        assert_eq!(
+            err.sqlstate(),
+            "22012",
+            "empty left must preserve right-side filter error on {sql}, got {err:?}"
+        );
+    }
+
+    // 4. Tiny left probes `big_r_uid_idx` / `big_r_tag_idx` without full-scanning `big_r`.
+    for sql in [
+        "SELECT k FROM tiny_l EXCEPT SELECT uid FROM big_r",
+        "SELECT k FROM tiny_l INTERSECT SELECT uid FROM big_r",
+        "SELECT tag FROM tiny_l EXCEPT SELECT tag FROM big_r",
+        "SELECT tag FROM tiny_l INTERSECT SELECT tag FROM big_r",
+        "SELECT k FROM tiny_null_l EXCEPT SELECT uid FROM big_r",
+        "SELECT k FROM tiny_null_l INTERSECT SELECT uid FROM big_r",
+    ] {
+        assert_matches_baseline(&mut s, sql);
+    }
+    subquery::READS.set((0, Vec::new()));
+    let _ = s
+        .execute_sql("SELECT k FROM tiny_l EXCEPT SELECT uid FROM big_r")
+        .unwrap();
+    let (idx_rows, full_scans) = subquery::READS.take();
+    assert!(
+        !full_scans.contains(&big_r_id),
+        "tiny left + right index must not full-scan big_r"
+    );
+    assert_eq!(idx_rows, 4, "4 distinct left keys should do 4 index probes");
+
+    // Same-transaction writes on indexed `big_r` remain visible to tiny-left index probe.
+    s.execute_sql(
+        "BEGIN;
+         INSERT INTO big_r VALUES (9001, 9999, 't9999', 1);
+         DELETE FROM big_r WHERE uid = 42;",
+    )
+    .unwrap();
+    assert_matches_baseline(&mut s, "SELECT k FROM tiny_l EXCEPT SELECT uid FROM big_r");
+    assert_matches_baseline(
+        &mut s,
+        "SELECT k FROM tiny_l INTERSECT SELECT uid FROM big_r",
+    );
+    s.execute_sql("ROLLBACK").unwrap();
+}
+
+#[test]
+fn except_intersect_int32_to_int64_widening_reserves_before_allocating() {
+    // Regression test for review finding 3: widening `Int32s` -> `Int64s` reserves work_mem
+    // BEFORE allocating the widened hash set and returns `used_bytes()` to 0 on OOM and success.
+    let global = Arc::new(GlobalMemoryBudget::new(64 * 1024 * 1024));
+    let mut s = Session::new(new_store(), "main").with_memory_budget(Arc::clone(&global));
+    s.execute_sql(
+        "CREATE TABLE wl (id INT PRIMARY KEY, v INT8);
+         INSERT INTO wl SELECT g, g::int8 FROM generate_series(1, 600) g;
+         CREATE TABLE wr (id INT PRIMARY KEY, v INT8);
+         INSERT INTO wr SELECT
+             g,
+             CASE WHEN g = 8000 THEN 5000000000::int8 ELSE g::int8 END
+         FROM generate_series(1, 8000) g;",
+    )
+    .unwrap();
+
+    // Tight `work_mem = 64kB`: fits small Int32s tables initially, must fail with 53200 when
+    // widening/growing beyond budget, leaving 0 leaked bytes.
+    s.execute_sql("SET work_mem = '64kB'").unwrap();
+    let oom = s
+        .execute_sql("SELECT v FROM wl EXCEPT SELECT v FROM wr")
+        .unwrap_err();
+    assert_eq!(oom.sqlstate(), "53200", "expected 53200 OOM, got {oom:?}");
+    assert_eq!(global.used_bytes(), 0);
+
+    // With sufficient work_mem, widening succeeds, matches baseline, and returns used_bytes to 0.
+    s.execute_sql("RESET work_mem").unwrap();
+    assert_matches_baseline(&mut s, "SELECT v FROM wl EXCEPT SELECT v FROM wr");
+    assert_matches_baseline(&mut s, "SELECT v FROM wl INTERSECT SELECT v FROM wr");
+    assert_eq!(global.used_bytes(), 0);
 }

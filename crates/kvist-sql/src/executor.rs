@@ -12985,7 +12985,9 @@ impl Session {
         let mut types = column_types(tbl);
         let rls_pred = self.rls_using_predicate(tbl, qual, rls::RlsCommand::Select)?;
         let rls_active = rls_pred.is_some();
-        let rls_needs_eval = rls_pred.as_ref().is_some_and(rls::rls_needs_eval_row);
+        let rls_needs_eval = rls_pred
+            .as_ref()
+            .is_some_and(|p| rls::rls_needs_eval_row(p) || rls::rls_and_may_lose_error(p));
         // Fast short-circuit for default-deny (`false`) when RLS is active with no permissive policy.
         if matches!(rls_pred, Some(Expr::Literal(Value::Bool(false)))) {
             if let Some(asked) = asked {
