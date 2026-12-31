@@ -144,6 +144,31 @@ async fn rest_api_enforces_bearer_keys_and_manages_branches() {
         .unwrap();
     assert_eq!(diff_resp.status(), StatusCode::OK);
 
+    let diff_sql_unauth = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/branches/pr-99/diff/sql?project=prod")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diff_sql_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let diff_sql_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/branches/pr-99/diff/sql?project=prod")
+                .header("authorization", format!("Bearer {}", key.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diff_sql_resp.status(), StatusCode::OK);
+
     let wrong_project = router
         .clone()
         .oneshot(

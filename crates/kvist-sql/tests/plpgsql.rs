@@ -1949,6 +1949,115 @@ fn a_cancelled_statement_stops() {
     assert_eq!(db.log, ["begin", "rollback"]);
 }
 
+#[test]
+fn cancel_in_non_simple_expr_loops_beats_max_steps() {
+    let limits = Limits {
+        max_steps: 1_000,
+        ..Limits::default()
+    };
+    for code in [
+        "DECLARE t timestamptz; i int := 0; BEGIN LOOP t := clock_timestamp(); i := i + 1; END LOOP; END",
+        "DECLARE r double precision; i int := 0; BEGIN LOOP r := random(); i := i + 1; END LOOP; END",
+        "DECLARE s text; i int := 0; BEGIN LOOP s := current_setting('timezone'); i := i + 1; END LOOP; END",
+    ] {
+        let mut db = Db::new("");
+        db.cancel_at = Some(1);
+        let budget = Budget::new(limits);
+        let f = parse_do_block(code).unwrap();
+        let e = f.call(&mut db, vec![], &budget).unwrap_err();
+        assert_eq!(
+            e.sqlstate(),
+            "57014",
+            "expected user cancel (57014), not max_steps (54000), for: {code} (got: {e})"
+        );
+    }
+}
+
+#[test]
+fn nested_calls_cannot_exceed_max_steps() {
+    struct NestedHost {
+        inner: Arc<Function>,
+        budget: Budget,
+    }
+    impl PlPgSqlHost for NestedHost {
+        fn eval(&mut self, _: &Expr, _: &Params) -> SqlResult<Value> {
+            Ok(Value::Null)
+        }
+        fn execute(
+            &mut self,
+            _: &Statement,
+            _: &Params,
+            _: Option<usize>,
+        ) -> SqlResult<QueryResult> {
+            let inner = self.inner.clone();
+            let budget = self.budget.clone();
+            inner.call(self, vec![], &budget)?;
+            Ok(QueryResult::empty(""))
+        }
+        fn call_procedure(
+            &mut self,
+            _: &kvist_sql::ast::CallStmt,
+            _: &Params,
+        ) -> SqlResult<Vec<(Option<usize>, Value)>> {
+            let inner = self.inner.clone();
+            let budget = self.budget.clone();
+            inner.call(self, vec![], &budget)?;
+            Ok(vec![])
+        }
+        fn table_columns(
+            &mut self,
+            _: Option<&str>,
+            _: &str,
+        ) -> SqlResult<Option<Arc<[ColumnInfo]>>> {
+            Ok(None)
+        }
+        fn begin_subtransaction(&mut self) -> SqlResult<()> {
+            Ok(())
+        }
+        fn commit_subtransaction(&mut self) -> SqlResult<()> {
+            Ok(())
+        }
+        fn rollback_subtransaction(&mut self) -> SqlResult<()> {
+            Ok(())
+        }
+        fn notice(&mut self, _: Notice) {}
+        fn check_interrupt(&mut self) -> SqlResult<()> {
+            Ok(())
+        }
+    }
+
+    // Inner uses 85 steps: 1 (call) + 1 (FOR) + 41 * 2 (iter + NULL) + 1 (exit) = 85.
+    let inner = Arc::new(parse_do_block("BEGIN FOR j IN 1..41 LOOP NULL; END LOOP; END").unwrap());
+    let limits = Limits {
+        max_steps: 100,
+        ..Limits::default()
+    };
+
+    for outer_code in [
+        "DECLARE s int := 0; BEGIN PERFORM inner(); FOR i IN 1..15 LOOP s := s + i; END LOOP; END",
+        "DECLARE s int := 0; BEGIN EXECUTE 'SELECT inner()'; FOR i IN 1..15 LOOP s := s + i; END LOOP; END",
+        "DECLARE s int := 0; BEGIN CALL inner_p(); FOR i IN 1..15 LOOP s := s + i; END LOOP; END",
+    ] {
+        let budget = Budget::new(limits);
+        let mut host = NestedHost {
+            inner: inner.clone(),
+            budget: budget.clone(),
+        };
+        let outer = parse_do_block(outer_code).unwrap();
+        let e = outer.call(&mut host, vec![], &budget).unwrap_err();
+        assert_eq!(
+            e.sqlstate(),
+            "54000",
+            "outer + inner must not exceed max_steps=100 for: {outer_code}"
+        );
+        assert!(
+            budget.steps() <= 101,
+            "stopped right at 101, got {}",
+            budget.steps()
+        );
+    }
+}
+
 /// Calls the function again for every command, and fails with an error of its choice.
 struct Recursive {
     function: Arc<Function>,
@@ -2079,6 +2188,49 @@ fn simple_statements_need_no_sql() {
     let mut db = Db::new("");
     db.run_do("DECLARE a int := 1; b int; r record; BEGIN b := a; IF FOUND THEN NULL; END IF; END");
     assert_eq!(db.executed, 0);
+}
+
+/// Simple scalar expressions evaluate directly without calling `PlPgSqlHost::eval`, while
+/// volatile, session, and subquery expressions still go through the host.
+#[test]
+fn simple_expressions_skip_host_eval() {
+    let mut db = Db::new("");
+    let out = db.run_do(
+        "DECLARE
+             s bigint := 0;
+             i int := 0;
+             buf text := '';
+             j jsonb := '{\"a\":{\"b\":\"ok\"}}'::jsonb;
+             arr int[] := ARRAY[10, 20, 30];
+             ts timestamptz;
+         BEGIN
+             FOR k IN 1..20 LOOP
+                 s := s + k;
+                 s := s + arr[(k % 3) + 1];
+             END LOOP;
+             WHILE i < 10 LOOP
+                 IF i % 2 = 0 THEN buf := buf || 'x'; END IF;
+                 i := i + 1;
+             END LOOP;
+             ts := now();
+             RAISE NOTICE '%|%|%|%', s, buf, j->'a'->>'b', ts IS NOT NULL;
+         END",
+    );
+    assert_eq!(out, "620|xxxxx|ok|t");
+    assert_eq!(db.executed, 0, "simple expressions must not invoke host");
+
+    // Non-simple expressions (volatile, session, subquery) MUST still invoke host.
+    let mut db2 = Db::new("");
+    db2.run_do("DECLARE x double precision; BEGIN x := random(); END");
+    assert_eq!(db2.executed, 1);
+
+    let mut db3 = Db::new("");
+    db3.run_do("DECLARE x text; BEGIN x := current_setting('timezone'); END");
+    assert_eq!(db3.executed, 1);
+
+    let mut db4 = Db::new("");
+    db4.run_do("DECLARE x int; BEGIN x := (SELECT 1); END");
+    assert_eq!(db4.executed, 1);
 }
 
 #[test]

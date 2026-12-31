@@ -48,12 +48,14 @@ use crate::memory::{
 #[cfg(test)]
 use crate::multimodal::record_hnsw_batch_spill;
 use crate::multimodal::{
-    HnswBatch, HnswBuilder, HnswSearch, VectorMetric, add_fts_changes_from, fts_bm25_search,
-    fts_delete_doc, fts_docs_of_totals, fts_index_prefix, fts_insert_doc, gin_delete_doc,
-    gin_delete_lexemes, gin_entry_row_key, gin_index_prefix, gin_insert_doc, gin_insert_lexemes,
-    gin_search_contains, gin_search_trigrams, gin_search_tsquery, hnsw_delete,
-    hnsw_force_graph_insert, hnsw_force_row_by_row, hnsw_index_prefix, hnsw_insert,
-    hnsw_search_width, trigram_keys,
+    GinCursor, HnswBatch, HnswBuilder, HnswSearch, VectorMetric, add_fts_changes_from,
+    fts_bm25_search, fts_delete_doc, fts_docs_of_totals, fts_index_prefix, fts_insert_doc,
+    gin_delete_doc, gin_delete_lexemes, gin_entry_row_key, gin_index_prefix, gin_insert_doc,
+    gin_insert_lexemes, gin_search_contains_ranked_with_interrupt,
+    gin_search_contains_small_tokens, gin_search_contains_small_with_interrupt,
+    gin_search_contains_with_interrupt, gin_search_trigrams,
+    gin_search_tsquery_with_estimates_with_interrupt, hnsw_delete, hnsw_force_graph_insert,
+    hnsw_force_row_by_row, hnsw_index_prefix, hnsw_insert, hnsw_search_width, trigram_keys,
 };
 use crate::numeric::PgNumeric;
 use crate::old_keys::{
@@ -1365,6 +1367,13 @@ pub struct Session {
     function_may_write: Cell<bool>,
     /// True unless `check_statement` proved this statement cannot change session settings.
     settings_may_change: Cell<bool>,
+    /// Validate enum/composite cast values inside `eval_apart` without adding per-row catalog
+    /// lookups to plain SQL queries (which already run `with_enum_order`).
+    check_enum_casts: Cell<bool>,
+    /// Per-session heuristic predicting whether a query mentioning a user function will call it.
+    udf_inline_guess: RefCell<UdfInlineGuess>,
+    has_udf_inline_hints: Cell<bool>,
+    udf_guess_active: Cell<bool>,
     /// Stable per-statement `QueryId` per `(policy_query_id, table_alias)` so distinct aliases
     /// never collide in `subqueries` while repeated checks of the same alias reuse entries.
     rls_query_ids: RefCell<HashMap<(QueryId, String), QueryId>>,
@@ -1391,15 +1400,73 @@ struct PendingLocks {
     rows: Option<(Arc<ReadSnapshot>, BTreeSet<Vec<u8>>)>,
 }
 
+const MAX_UDF_INLINE_HINTS: usize = 16;
+
+/// Per-session guess of which user functions were actually called by the last query that
+/// mentioned them. A wrong guess only affects inline vs offload routing, never query results.
+#[derive(Default)]
+struct UdfInlineGuess {
+    bloom: u128,
+    offload: Vec<String>,
+    predicted: Vec<String>,
+    called: Vec<String>,
+}
+
+impl UdfInlineGuess {
+    #[inline]
+    fn bloom_mask(name: &str) -> u128 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in name.bytes() {
+            h = (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3);
+        }
+        (1u128 << (h & 127)) | (1u128 << ((h >> 7) & 127))
+    }
+
+    #[inline]
+    fn contains(&self, name: &str) -> bool {
+        let mask = Self::bloom_mask(name);
+        (self.bloom & mask) == mask && self.offload.iter().any(|s| s.eq_ignore_ascii_case(name))
+    }
+
+    fn finish_statement(&mut self, predicted: Vec<String>) -> bool {
+        let mut rebuild = false;
+        for name in predicted {
+            if !self.called.iter().any(|c| c == &name)
+                && let Some(pos) = self.offload.iter().position(|s| s == &name)
+            {
+                self.offload.remove(pos);
+                rebuild = true;
+            }
+        }
+        for name in self.called.drain(..) {
+            if !self.offload.iter().any(|s| s == &name) {
+                if self.offload.len() >= MAX_UDF_INLINE_HINTS {
+                    self.offload.remove(0);
+                    rebuild = true;
+                }
+                if !rebuild {
+                    self.bloom |= Self::bloom_mask(&name);
+                }
+                self.offload.push(name);
+            }
+        }
+        if rebuild {
+            self.bloom = self.offload.iter().fold(0, |b, n| b | Self::bloom_mask(n));
+        }
+        !self.offload.is_empty()
+    }
+}
+
 /// Bounded AST complexity checker rejecting queries whose planning or expression evaluation
 /// could exceed the inline Tokio-worker budget (large join graphs, huge `IN` lists, large literal
 /// payloads, or giant expression trees).
-struct InlineAstBudget {
+struct InlineAstBudget<'a> {
     tables_left: usize,
     nodes_left: usize,
+    udf_hints: Option<(&'a UdfInlineGuess, &'a mut Vec<String>)>,
 }
 
-impl InlineAstBudget {
+impl InlineAstBudget<'_> {
     const MAX_IN_LIST: usize = 64;
     const MAX_VALUES_ROWS: usize = 64;
     const MAX_LITERAL_BYTES: usize = 32 * 1024;
@@ -1547,6 +1614,14 @@ impl InlineAstBudget {
             return false;
         }
         match expr {
+            Expr::Function { name, .. } => {
+                if let Some((guess, matched)) = &mut self.udf_hints
+                    && guess.contains(name)
+                    && !matched.iter().any(|s| s.eq_ignore_ascii_case(name))
+                {
+                    matched.push(name.to_ascii_lowercase());
+                }
+            }
             Expr::InList { list, .. } if list.len() > Self::MAX_IN_LIST => return false,
             Expr::Literal(Value::Text(s)) if s.len() > Self::MAX_LITERAL_BYTES => return false,
             Expr::Literal(Value::Bytea(b)) if b.len() > Self::MAX_LITERAL_BYTES => return false,
@@ -1991,6 +2066,10 @@ impl Session {
             function_budget: RefCell::default(),
             function_may_write: Cell::new(false),
             settings_may_change: Cell::new(true),
+            check_enum_casts: Cell::new(false),
+            udf_inline_guess: RefCell::default(),
+            has_udf_inline_hints: Cell::new(false),
+            udf_guess_active: Cell::new(false),
             rls_query_ids: RefCell::default(),
             functions_in_utc: Cell::new(false),
             stack_start: Cell::new(0),
@@ -2009,7 +2088,43 @@ impl Session {
     /// AST nodes / > 32 KB literals) are attempted inline; every side-effect or blocking site also
     /// enforces a runtime `NeedsOffload` barrier as defense-in-depth.
     pub fn can_try_inline(&self, stmt: &Statement) -> bool {
-        !(self.tx.is_none() && self.has_unsaved_sequences()) && Self::stmt_can_try_inline(stmt)
+        if self.udf_guess_active.replace(false) {
+            let mut g = self.udf_inline_guess.borrow_mut();
+            g.predicted.clear();
+            g.called.clear();
+        }
+        if self.tx.is_none() && self.has_unsaved_sequences() {
+            return false;
+        }
+        if !self.has_udf_inline_hints.get() {
+            return Self::stmt_can_try_inline(stmt);
+        }
+        let Statement::Query(q) = stmt else {
+            return false;
+        };
+        let mut matched = Vec::new();
+        let ok = InlineAstBudget {
+            tables_left: 4,
+            nodes_left: 256,
+            udf_hints: Some((&self.udf_inline_guess.borrow(), &mut matched)),
+        }
+        .check_query(q);
+        if ok && !matched.is_empty() {
+            self.udf_inline_guess.borrow_mut().predicted = matched;
+            self.udf_guess_active.set(true);
+            return false;
+        }
+        ok
+    }
+
+    pub(super) fn record_udf_call(&self, name: &str) {
+        if !self.is_fork {
+            let mut g = self.udf_inline_guess.borrow_mut();
+            if !g.called.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+                g.called.push(name.to_ascii_lowercase());
+            }
+            self.udf_guess_active.set(true);
+        }
     }
 
     /// Stateless AST eligibility check for inline worker execution (also cacheable on
@@ -2021,6 +2136,7 @@ impl Session {
         let mut budget = InlineAstBudget {
             tables_left: 4,
             nodes_left: 256,
+            udf_hints: None,
         };
         budget.check_query(q)
     }
@@ -3384,6 +3500,13 @@ impl Session {
     /// Run one statement: fresh snapshot, automatic retry after lost races, and transaction abort
     /// on error. `f` must not have side effects before its final `commit_or_stage`.
     fn run_statement<T>(&mut self, mut f: impl FnMut(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
+        let predicted_udfs = if !self.is_fork && self.udf_guess_active.replace(false) {
+            let g = self.udf_inline_guess.get_mut();
+            g.called.clear();
+            std::mem::take(&mut g.predicted)
+        } else {
+            Vec::new()
+        };
         self.check_transaction_timeout()?;
         self.check_not_aborted()?;
         let enforced_work_mem = self.enforced_work_mem_bytes()?;
@@ -3436,6 +3559,9 @@ impl Session {
             if attempt > 1 {
                 self.undo_statement(staged, saved_constraints.as_ref());
                 self.forget_notices(notices);
+                if self.udf_guess_active.replace(false) {
+                    self.udf_inline_guess.get_mut().called.clear();
+                }
             }
             self.function_budget.take();
             self.fork.take();
@@ -3549,6 +3675,16 @@ impl Session {
             return res;
         }
         self.interrupt.finish();
+        if !inline_attempt
+            && !self.is_fork
+            && (!predicted_udfs.is_empty() || self.udf_guess_active.replace(false))
+        {
+            let has_hints = self
+                .udf_inline_guess
+                .get_mut()
+                .finish_statement(predicted_udfs);
+            self.has_udf_inline_hints.set(has_hints);
+        }
         if let Some(tx) = &mut self.tx {
             tx.inline_added_read_keys.get_mut().clear();
         }
@@ -9739,13 +9875,10 @@ impl Session {
         let size = rough_size(&view, from, to, FEW_PENDING_WRITES)?;
         let planning = planning((size / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS));
         let lookup = plan_table_scan(&planning, table, alias, Some(filter), &[], None)?;
-        // Leave GIN / trigram index scans to the general path so aggregates keep using them.
-        if matches!(
-            lookup,
-            ScanPlan::GinTrigramScan { .. }
-                | ScanPlan::GinJsonbScan { .. }
-                | ScanPlan::GinTextScan { .. }
-        ) {
+        // Leave GIN / trigram index scans to the general path unless the GIN plan is selective
+        // enough to fold directly in AggSource::Lookup (avoiding a second full plan_table_scan in
+        // scan_table!).
+        if matches!(lookup, ScanPlan::GinTrigramScan { .. }) {
             return Ok(None);
         }
         let is_cheap = || {
@@ -9756,6 +9889,16 @@ impl Session {
             ScanPlan::KeyLookup(_) | ScanPlan::NoRows { .. } => true,
             ScanPlan::PkLookup { .. } | ScanPlan::IndexScan { .. } | ScanPlan::AnyOf(_) => {
                 is_cheap()
+            }
+            ScanPlan::GinJsonbScan { est: Some(_), .. }
+            | ScanPlan::GinTextScan { est: Some(_), .. } => {
+                if !is_cheap() {
+                    return Ok(None);
+                }
+                true
+            }
+            ScanPlan::GinJsonbScan { est: None, .. } | ScanPlan::GinTextScan { est: None, .. } => {
+                return Ok(None);
             }
             // The estimate does not know how many keys of older versions there are.
             ScanPlan::IndexRangeScan {
@@ -12214,6 +12357,211 @@ impl Session {
         }
     }
 
+    /// Stream GIN JSONB or FTS postings in small batches and stop as soon as `limit` rows pass
+    /// `where_clause` (only used when there is no `ORDER BY` and no post-barrier RLS split).
+    #[allow(clippy::too_many_arguments)]
+    fn scan_gin_limit(
+        &self,
+        plan: &ScanPlan,
+        view: &dyn KvView,
+        schema: &TableSchema,
+        names: &[(Option<String>, String)],
+        types: &[DataType],
+        where_clause: Option<&Expr>,
+        limit: usize,
+        params: &[Value],
+        outer: &[OuterRow],
+        ctes: &CteMap,
+        barrier_prefix: usize,
+    ) -> SqlResult<Option<ordered::Walked>> {
+        if limit == 0 {
+            return Ok(Some(ordered::Walked {
+                rows: Vec::new(),
+                seen: 0,
+                full_scan: false,
+            }));
+        }
+        // When planning already pre-fetched all candidate keys for a rare token (<= FEW_LOOKUPS)
+        // or skipped cost-based streaming on a small table (`est: None`), let the standard
+        // `run_table_scan` + `filter_rows` path handle it directly without cursor setup overhead.
+        if matches!(
+            plan,
+            ScanPlan::GinJsonbScan {
+                prefetched_keys: Some(_),
+                ..
+            } | ScanPlan::GinJsonbScan { est: None, .. }
+                | ScanPlan::GinTextScan {
+                    prefetched_keys: Some(_),
+                    ..
+                }
+                | ScanPlan::GinTextScan { est: None, .. }
+        ) {
+            return Ok(None);
+        }
+        let eval_env = RowEnv::empty(params, &self.branch);
+        let page_hint = limit.clamp(16, 64);
+        let exact_postings = match plan {
+            ScanPlan::GinJsonbScan { est, .. } | ScanPlan::GinTextScan { est, .. } => {
+                est.is_none_or(|e| e.exact_postings)
+            }
+            _ => false,
+        };
+        let mut cursor = match plan {
+            ScanPlan::GinJsonbScan {
+                index_id,
+                needle_expr,
+                ranked_tokens,
+                ..
+            } => {
+                if !ranked_tokens.is_empty() {
+                    GinCursor::for_contains_ranked(schema.id, *index_id, ranked_tokens, page_hint)
+                } else {
+                    let needle_val =
+                        eval_expr(needle_expr, &eval_env)?.cast_to(&DataType::Jsonb)?;
+                    let Value::Jsonb(needle_json) = needle_val else {
+                        return Ok(Some(ordered::Walked {
+                            rows: Vec::new(),
+                            seen: 0,
+                            full_scan: false,
+                        }));
+                    };
+                    let Some(c) = GinCursor::for_contains(
+                        view,
+                        schema.id,
+                        *index_id,
+                        &needle_json,
+                        page_hint,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    c
+                }
+            }
+            ScanPlan::GinTextScan {
+                index_id,
+                query_expr,
+                term_estimates,
+                ..
+            } => {
+                let Value::TsQuery(query) =
+                    eval_expr(query_expr, &eval_env)?.cast_to(&DataType::TsQuery)?
+                else {
+                    return Ok(Some(ordered::Walked {
+                        rows: Vec::new(),
+                        seen: 0,
+                        full_scan: false,
+                    }));
+                };
+                let ests = (!term_estimates.is_empty()).then_some(term_estimates.as_slice());
+                let Some(c) = GinCursor::for_tsquery_with_estimates(
+                    view, schema.id, *index_id, &query, ests, page_hint,
+                )?
+                else {
+                    return Ok(None);
+                };
+                c
+            }
+            _ => return Ok(None),
+        };
+
+        let mut conjuncts = Vec::new();
+        if let Some(wc) = where_clause {
+            split_and_conjuncts(wc, &mut conjuncts);
+        }
+        let conditions = self.compile_conditions_guarded(conjuncts, names, params, barrier_prefix);
+        let mut mask = if exact_postings {
+            // Exact GIN postings almost always pass `WHERE`, so decode each row once instead of
+            // partial-decoding the JSONB/text column and decoding the whole row again on acceptance.
+            None
+        } else {
+            Some(vec![false; names.len()])
+        };
+        for (compiled, _) in &conditions {
+            mask = mask.zip(compiled.as_ref()).map(|(mut mask, c)| {
+                c.mark_cols(&mut mask);
+                mask
+            });
+        }
+        if mask.as_ref().is_some_and(|m| m.iter().all(|&b| b)) {
+            mask = None;
+        }
+        let max_col = mask
+            .as_ref()
+            .map_or(0, |m| m.iter().rposition(|&b| b).map_or(0, |i| i + 1));
+
+        let rows_dec = RowDecoder::new(schema);
+        let mut row_buf = row_not_loaded(schema.id, names.len());
+        let mut out = Vec::with_capacity(limit.min(64));
+        let mut scan_mem = MemoryReservation::new();
+        let mut batch = Vec::new();
+        let mut ahead = ReadAhead::default();
+        let mut seen = 0usize;
+        let mut batch_size = limit.clamp(1, 64);
+
+        loop {
+            self.interrupt.check()?;
+            batch.clear();
+            let want = batch_size.max(limit.saturating_sub(out.len()).min(256));
+            let has_more = cursor.next_batch(view, want, &self.interrupt, &mut batch)?;
+            let matched_before = out.len();
+            for i in 0..batch.len() {
+                self.interrupt.tick()?;
+                ahead.before(view, batch[i..].iter().map(Vec::as_slice));
+                let Some(raw) = view.kv_get(&batch[i])? else {
+                    continue;
+                };
+                seen += 1;
+                let accepted = if conditions.is_empty() {
+                    rows_dec.decode(&raw)?
+                } else {
+                    if let Some(m) = &mask {
+                        rows_dec.decode_into_mask(&raw, m, max_col, &mut row_buf)?;
+                    } else {
+                        row_buf = rows_dec.decode(&raw)?;
+                    }
+                    let row_env = RowEnv {
+                        col_names: names,
+                        values: &row_buf,
+                        types,
+                        params,
+                        active_branch: &self.branch,
+                        outer,
+                    };
+                    if !self.all_true(&conditions, &row_env, ctes)? {
+                        continue;
+                    }
+                    if mask.is_some() {
+                        rows_dec.decode(&raw)?
+                    } else {
+                        std::mem::take(&mut row_buf)
+                    }
+                };
+                let rk = std::mem::take(&mut batch[i]);
+                scan_mem.try_grow_with(|| rk.len() + estimate_row_bytes(&accepted))?;
+                out.push((rk, accepted));
+                if out.len() >= limit {
+                    return Ok(Some(ordered::Walked {
+                        rows: out,
+                        seen,
+                        full_scan: false,
+                    }));
+                }
+            }
+            if !has_more {
+                break;
+            }
+            if out.len() == matched_before {
+                batch_size = batch_size.saturating_mul(2).min(256);
+            }
+        }
+        Ok(Some(ordered::Walked {
+            rows: out,
+            seen,
+            full_scan: false,
+        }))
+    }
+
     /// With a primary key, `ctid` is the position in a full scan. If the query uses it, the scan must
     /// return all rows in the order of their keys, or else the same row would have several.
     fn has_positional_ctid(&self, table: &TableSchema, name: &str) -> bool {
@@ -12576,6 +12924,35 @@ impl Session {
                     ordered::run(self, scan, row_view, tbl, alias, wc, params, barrier_prefix)
                 })?,
             _ => None,
+        };
+        let walked = if walked.is_none()
+            && first_part.is_none()
+            && few.is_none()
+            && !barrier_split
+            && !rls_needs_eval
+            && !tracks_reads
+            && order_by.is_empty()
+            && mode == ScanMode::Any
+            && let Some(cap) = limit
+            && matches!(
+                &base,
+                ScanPlan::GinJsonbScan { .. } | ScanPlan::GinTextScan { .. }
+            ) {
+            self.scan_gin_limit(
+                &base,
+                row_view,
+                tbl,
+                &names,
+                &types,
+                wc,
+                cap,
+                params,
+                &outer,
+                ctes,
+                barrier_prefix,
+            )?
+        } else {
+            walked
         };
         let mut where_done = walked.is_some();
         let mut rls_checked_by_matching = false;
@@ -13599,6 +13976,295 @@ impl Session {
         }
     }
 
+    #[inline(never)]
+    fn eval_session_function(
+        &self,
+        name: &str,
+        args: &[Expr],
+        env: &RowEnv<'_>,
+        ctes: &CteMap,
+    ) -> SqlResult<Value> {
+        let lname = name.to_ascii_lowercase();
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(self.eval_expr_full(a, env, ctes)?);
+        }
+        match lname.as_str() {
+            "pg_get_indexdef" => {
+                let oid = vals
+                    .first()
+                    .and_then(|v| v.as_i64().ok().flatten())
+                    .unwrap_or(0);
+                let colno = vals
+                    .get(1)
+                    .and_then(|v| v.as_i64().ok().flatten())
+                    .filter(|&n| n > 0)
+                    .map(|n| n as usize);
+                let def = self.with_catalog(|c, v| c.indexdef(v, oid, colno))?;
+                Ok(def.map(Value::Text).unwrap_or(Value::Null))
+            }
+            "pg_get_serial_sequence" => {
+                let tbl = match vals.first() {
+                    Some(v) if !v.is_null() => v.to_pg_text(),
+                    _ => return Ok(Value::Null),
+                };
+                let col = match vals.get(1) {
+                    Some(v) if !v.is_null() => v.to_pg_text(),
+                    _ => return Ok(Value::Null),
+                };
+                self.serial_sequence(&tbl, &col)
+            }
+            "pg_get_constraintdef" => {
+                let oid = vals
+                    .first()
+                    .and_then(|v| v.as_i64().ok().flatten())
+                    .unwrap_or(0);
+                let def = self.with_catalog(|c, v| c.constraintdef(v, oid))?;
+                Ok(def.map(Value::Text).unwrap_or(Value::Null))
+            }
+            "pg_get_viewdef" => self.viewdef(vals.first()),
+            "format_type" => {
+                let toid = vals
+                    .first()
+                    .and_then(|v| v.as_i64().ok().flatten())
+                    .unwrap_or(25) as i32;
+                let typmod = vals
+                    .get(1)
+                    .and_then(|v| v.as_i64().ok().flatten())
+                    .unwrap_or(-1) as i32;
+                if let Some(name) = self.format_domain_oid(toid.into())? {
+                    return Ok(Value::Text(name));
+                }
+                if let Some(ty) = self.composite_with_oid(toid.into())? {
+                    return Ok(Value::Text(ty.pg_display_name()));
+                }
+                self.with_catalog(|c, v| Ok(Value::Text(format_pg_type(toid, typmod, c.enums(v)?))))
+            }
+            "current_database" => Ok(Value::Text(self.database.clone())),
+            "current_user" | "current_role" => {
+                if !self.settings_are_fixed() {
+                    count_volatile_call();
+                }
+                Ok(Value::Text(self.current_role()))
+            }
+            "session_user" => Ok(Value::Text("postgres".into())),
+            "current_schema" => {
+                if !self.settings_are_fixed() {
+                    count_volatile_call();
+                }
+                Ok(Value::Text(self.default_create_schema()))
+            }
+            "current_schemas" => {
+                if !self.settings_are_fixed() {
+                    count_volatile_call();
+                }
+                let inc_implicit = vals
+                    .first()
+                    .and_then(|v| v.as_bool().ok().flatten())
+                    .unwrap_or(false);
+                let mut list: Vec<Value> =
+                    self.search_path().into_iter().map(Value::Text).collect();
+                if inc_implicit {
+                    list.insert(0, Value::Text("pg_catalog".into()));
+                }
+                Ok(Value::Array(list))
+            }
+            "current_setting" => {
+                if !self.settings_are_fixed() {
+                    count_volatile_call();
+                }
+                self.eval_current_setting(&vals)
+            }
+            "pg_is_in_recovery" => {
+                if !vals.is_empty() {
+                    return Err(crate::extensions::undefined_function(
+                        "pg_is_in_recovery",
+                        &vals,
+                    ));
+                }
+                count_volatile_call();
+                Ok(Value::Bool(self.store.is_in_recovery()))
+            }
+            "set_config" => {
+                interrupt::before_side_effect("set_config")?;
+                count_volatile_call();
+                let Some(key_v) = vals.first().filter(|v| !v.is_null()) else {
+                    return Ok(Value::Null);
+                };
+                let key = key_v.to_pg_text().to_ascii_lowercase();
+                let raw_opt = match vals.get(1) {
+                    Some(v) if !v.is_null() => Some(v.to_pg_text()),
+                    _ => None,
+                };
+                let is_local = vals
+                    .get(2)
+                    .and_then(|v| v.as_bool().ok().flatten())
+                    .unwrap_or(false);
+                if key == "kvist.as_of_commit" {
+                    self.ensure_tx_can_move("kvist.as_of_commit")?;
+                }
+                if key == "transaction_read_only" {
+                    let desired = match raw_opt.as_deref() {
+                        Some(raw) => parse_bool_setting(raw.trim().trim_matches('\''))?,
+                        None => self.default_read_only(),
+                    };
+                    if !desired && self.store.is_in_recovery() {
+                        return Err(SqlError::Pg {
+                            code: "25006",
+                            message: "cannot set transaction read-write mode during recovery"
+                                .into(),
+                        });
+                    }
+                    let canonical = if desired || self.is_read_only_tx() {
+                        "on"
+                    } else {
+                        "off"
+                    };
+                    self.pending_settings.borrow_mut().push((
+                        key,
+                        Some(canonical.to_string()),
+                        is_local,
+                    ));
+                    return Ok(Value::Text(canonical.into()));
+                }
+                // Checked before any changes of the statement are committed.
+                let raw_opt = match raw_opt {
+                    Some(raw) => Some(self.checked_setting(&key, &raw)?),
+                    None => self.initial_setting(&key),
+                };
+                let returned = if is_capped_timeout(&key) {
+                    self.effective_timeout_display(&key, raw_opt.as_deref())
+                } else if key == "work_mem" {
+                    self.effective_work_mem_display(raw_opt.as_deref())
+                } else {
+                    raw_opt.clone().unwrap_or_default()
+                };
+                if raw_opt.is_some() && key.contains('.') && !key.starts_with("kvist.") {
+                    self.known_custom_settings.borrow_mut().insert(key.clone());
+                }
+                self.pending_settings
+                    .borrow_mut()
+                    .push((key, raw_opt, is_local));
+                Ok(Value::Text(returned))
+            }
+            "pg_get_functiondef"
+            | "pg_get_function_arguments"
+            | "pg_get_function_identity_arguments"
+            | "pg_get_function_result" => self.function_text(&lname, vals.first()),
+            "pg_get_triggerdef" => self.trigger_text(&vals),
+            "pg_trigger_depth" => Ok(Value::Int64(self.trigger_depth.get())),
+            "pg_sleep" => self.sleep(&vals),
+            "pg_notify" => self.eval_pg_notify(&vals),
+            "pg_basetype" => self.eval_pg_basetype(&vals),
+            "pg_relation_is_updatable" => self.eval_pg_relation_is_updatable(&vals),
+            "set_limit" => {
+                interrupt::before_side_effect("set_limit")?;
+                let [limit] = &vals[..] else {
+                    return Err(crate::extensions::undefined_function(&lname, &vals));
+                };
+                let Value::Float64(limit) = limit.cast_to(&DataType::Float4)? else {
+                    return Ok(Value::Null);
+                };
+                let value = trgm::set_limit(limit)?;
+                let key = trgm::SIMILARITY_THRESHOLD.to_string();
+                (self.pending_settings.borrow_mut()).push((key, Some(value), false));
+                Ok(trgm::show_limit())
+            }
+            "pg_advisory_unlock_all" => {
+                interrupt::before_side_effect("pg_advisory_unlock_all")?;
+                self.changed_session_locks.set(true);
+                self.session_advisory_locks.set(0);
+                count_volatile_call();
+                self.store.advisory_unlock_all(self.lock_owner);
+                Ok(Value::Text(String::new()))
+            }
+            "pg_advisory_unlock"
+            | "pg_advisory_lock"
+            | "pg_advisory_xact_lock"
+            | "pg_try_advisory_lock"
+            | "pg_try_advisory_xact_lock" => {
+                interrupt::before_side_effect("pg_advisory_lock")?;
+                count_volatile_call();
+                let Some(key) = self.advisory_key(&vals)? else {
+                    return Ok(Value::Null);
+                };
+                let name = name.to_ascii_lowercase();
+                let for_tx = name.contains("_xact_");
+                let owner = self.lock_owner;
+                if !for_tx {
+                    self.changed_session_locks.set(true);
+                }
+                Ok(match name.as_str() {
+                    "pg_advisory_unlock" => {
+                        let unlocked = self.store.advisory_unlock(&key, owner);
+                        if unlocked {
+                            self.session_advisory_locks
+                                .set(self.session_advisory_locks.get().saturating_sub(1));
+                        }
+                        Value::Bool(unlocked)
+                    }
+                    "pg_advisory_lock" | "pg_advisory_xact_lock" => {
+                        self.locker().lock_advisory(&key, for_tx)?;
+                        if for_tx {
+                            if let Some(tx) = &self.tx {
+                                tx.has_xact_advisory_locks.set(true);
+                            }
+                        } else {
+                            self.session_advisory_locks
+                                .set(self.session_advisory_locks.get().saturating_add(1));
+                        }
+                        Value::Text(String::new())
+                    }
+                    _ => {
+                        let acquired = self.store.try_advisory_lock(&key, owner, for_tx);
+                        if acquired {
+                            if for_tx {
+                                if let Some(tx) = &self.tx {
+                                    tx.has_xact_advisory_locks.set(true);
+                                }
+                            } else {
+                                self.session_advisory_locks
+                                    .set(self.session_advisory_locks.get().saturating_add(1));
+                            }
+                        }
+                        Value::Bool(acquired)
+                    }
+                })
+            }
+            _ => Err(SqlError::internal(format!(
+                "unhandled session function: {lname}"
+            ))),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_cast_full(
+        &self,
+        v: Value,
+        data_type: &DataType,
+        numeric_precision: Option<u16>,
+        numeric_scale: Option<u16>,
+        type_name: Option<&str>,
+    ) -> SqlResult<Value> {
+        if let Some(name) = type_name
+            && let Some(domain) = self.find_domain_in_search_path(name)?
+        {
+            let is_array = matches!(data_type, DataType::Array(_))
+                && !matches!(domain.base_type, DataType::Array(_));
+            return self.check_domain_value(v, &domain, is_array);
+        }
+        let v = crate::eval::eval_cast(v, data_type, numeric_precision, numeric_scale)?;
+        if self.check_enum_casts.get()
+            && let Some(name) = type_name
+        {
+            let is_array = matches!(data_type, DataType::Array(_));
+            if let Some(enum_ty) = self.cast_enum_type(name, is_array)? {
+                enum_ty.check(&v)?;
+            }
+        }
+        Ok(v)
+    }
+
     fn eval_expr_full(&self, expr: &Expr, env: &RowEnv<'_>, ctes: &CteMap) -> SqlResult<Value> {
         match expr {
             Expr::Subquery(sq) => {
@@ -13893,262 +14559,7 @@ impl Session {
                         | "pg_relation_is_updatable"
                 ) =>
             {
-                let lname = name.to_ascii_lowercase();
-                let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    vals.push(self.eval_expr_full(a, env, ctes)?);
-                }
-                match lname.as_str() {
-                    "pg_get_indexdef" => {
-                        let oid = vals
-                            .first()
-                            .and_then(|v| v.as_i64().ok().flatten())
-                            .unwrap_or(0);
-                        let colno = vals
-                            .get(1)
-                            .and_then(|v| v.as_i64().ok().flatten())
-                            .filter(|&n| n > 0)
-                            .map(|n| n as usize);
-                        let def = self.with_catalog(|c, v| c.indexdef(v, oid, colno))?;
-                        Ok(def.map(Value::Text).unwrap_or(Value::Null))
-                    }
-                    "pg_get_serial_sequence" => {
-                        let tbl = match vals.first() {
-                            Some(v) if !v.is_null() => v.to_pg_text(),
-                            _ => return Ok(Value::Null),
-                        };
-                        let col = match vals.get(1) {
-                            Some(v) if !v.is_null() => v.to_pg_text(),
-                            _ => return Ok(Value::Null),
-                        };
-                        self.serial_sequence(&tbl, &col)
-                    }
-                    "pg_get_constraintdef" => {
-                        let oid = vals
-                            .first()
-                            .and_then(|v| v.as_i64().ok().flatten())
-                            .unwrap_or(0);
-                        let def = self.with_catalog(|c, v| c.constraintdef(v, oid))?;
-                        Ok(def.map(Value::Text).unwrap_or(Value::Null))
-                    }
-                    "pg_get_viewdef" => self.viewdef(vals.first()),
-                    "format_type" => {
-                        let toid = vals
-                            .first()
-                            .and_then(|v| v.as_i64().ok().flatten())
-                            .unwrap_or(25) as i32;
-                        let typmod = vals
-                            .get(1)
-                            .and_then(|v| v.as_i64().ok().flatten())
-                            .unwrap_or(-1) as i32;
-                        if let Some(name) = self.format_domain_oid(toid.into())? {
-                            return Ok(Value::Text(name));
-                        }
-                        if let Some(ty) = self.composite_with_oid(toid.into())? {
-                            return Ok(Value::Text(ty.pg_display_name()));
-                        }
-                        self.with_catalog(|c, v| {
-                            Ok(Value::Text(format_pg_type(toid, typmod, c.enums(v)?)))
-                        })
-                    }
-                    "current_database" => Ok(Value::Text(self.database.clone())),
-                    "current_user" | "current_role" => {
-                        if !self.settings_are_fixed() {
-                            count_volatile_call();
-                        }
-                        Ok(Value::Text(self.current_role()))
-                    }
-                    "session_user" => Ok(Value::Text("postgres".into())),
-                    "current_schema" => {
-                        if !self.settings_are_fixed() {
-                            count_volatile_call();
-                        }
-                        Ok(Value::Text(self.default_create_schema()))
-                    }
-                    "current_schemas" => {
-                        if !self.settings_are_fixed() {
-                            count_volatile_call();
-                        }
-                        let inc_implicit = vals
-                            .first()
-                            .and_then(|v| v.as_bool().ok().flatten())
-                            .unwrap_or(false);
-                        let mut list: Vec<Value> =
-                            self.search_path().into_iter().map(Value::Text).collect();
-                        if inc_implicit {
-                            list.insert(0, Value::Text("pg_catalog".into()));
-                        }
-                        Ok(Value::Array(list))
-                    }
-                    "current_setting" => {
-                        if !self.settings_are_fixed() {
-                            count_volatile_call();
-                        }
-                        self.eval_current_setting(&vals)
-                    }
-                    "pg_is_in_recovery" => {
-                        if !vals.is_empty() {
-                            return Err(crate::extensions::undefined_function(
-                                "pg_is_in_recovery",
-                                &vals,
-                            ));
-                        }
-                        count_volatile_call();
-                        Ok(Value::Bool(self.store.is_in_recovery()))
-                    }
-                    "set_config" => {
-                        interrupt::before_side_effect("set_config")?;
-                        count_volatile_call();
-                        let Some(key_v) = vals.first().filter(|v| !v.is_null()) else {
-                            return Ok(Value::Null);
-                        };
-                        let key = key_v.to_pg_text().to_ascii_lowercase();
-                        let raw_opt = match vals.get(1) {
-                            Some(v) if !v.is_null() => Some(v.to_pg_text()),
-                            _ => None,
-                        };
-                        let is_local = vals
-                            .get(2)
-                            .and_then(|v| v.as_bool().ok().flatten())
-                            .unwrap_or(false);
-                        if key == "kvist.as_of_commit" {
-                            self.ensure_tx_can_move("kvist.as_of_commit")?;
-                        }
-                        if key == "transaction_read_only" {
-                            let desired = match raw_opt.as_deref() {
-                                Some(raw) => parse_bool_setting(raw.trim().trim_matches('\''))?,
-                                None => self.default_read_only(),
-                            };
-                            if !desired && self.store.is_in_recovery() {
-                                return Err(SqlError::Pg {
-                                    code: "25006",
-                                    message:
-                                        "cannot set transaction read-write mode during recovery"
-                                            .into(),
-                                });
-                            }
-                            let canonical = if desired || self.is_read_only_tx() {
-                                "on"
-                            } else {
-                                "off"
-                            };
-                            self.pending_settings.borrow_mut().push((
-                                key,
-                                Some(canonical.to_string()),
-                                is_local,
-                            ));
-                            return Ok(Value::Text(canonical.into()));
-                        }
-                        // Checked before any changes of the statement are committed.
-                        let raw_opt = match raw_opt {
-                            Some(raw) => Some(self.checked_setting(&key, &raw)?),
-                            None => self.initial_setting(&key),
-                        };
-                        let returned = if is_capped_timeout(&key) {
-                            self.effective_timeout_display(&key, raw_opt.as_deref())
-                        } else if key == "work_mem" {
-                            self.effective_work_mem_display(raw_opt.as_deref())
-                        } else {
-                            raw_opt.clone().unwrap_or_default()
-                        };
-                        if raw_opt.is_some() && key.contains('.') && !key.starts_with("kvist.") {
-                            self.known_custom_settings.borrow_mut().insert(key.clone());
-                        }
-                        self.pending_settings
-                            .borrow_mut()
-                            .push((key, raw_opt, is_local));
-                        Ok(Value::Text(returned))
-                    }
-
-                    "pg_get_functiondef"
-                    | "pg_get_function_arguments"
-                    | "pg_get_function_identity_arguments"
-                    | "pg_get_function_result" => self.function_text(&lname, vals.first()),
-                    "pg_get_triggerdef" => self.trigger_text(&vals),
-                    "pg_trigger_depth" => Ok(Value::Int64(self.trigger_depth.get())),
-                    "pg_sleep" => self.sleep(&vals),
-                    "pg_notify" => self.eval_pg_notify(&vals),
-                    "pg_basetype" => self.eval_pg_basetype(&vals),
-                    "pg_relation_is_updatable" => self.eval_pg_relation_is_updatable(&vals),
-                    "set_limit" => {
-                        interrupt::before_side_effect("set_limit")?;
-                        let [limit] = &vals[..] else {
-                            return Err(crate::extensions::undefined_function(&lname, &vals));
-                        };
-                        let Value::Float64(limit) = limit.cast_to(&DataType::Float4)? else {
-                            return Ok(Value::Null);
-                        };
-                        let value = trgm::set_limit(limit)?;
-                        let key = trgm::SIMILARITY_THRESHOLD.to_string();
-                        (self.pending_settings.borrow_mut()).push((key, Some(value), false));
-                        Ok(trgm::show_limit())
-                    }
-                    "pg_advisory_unlock_all" => {
-                        interrupt::before_side_effect("pg_advisory_unlock_all")?;
-                        self.changed_session_locks.set(true);
-                        self.session_advisory_locks.set(0);
-                        count_volatile_call();
-                        self.store.advisory_unlock_all(self.lock_owner);
-                        Ok(Value::Text(String::new()))
-                    }
-                    "pg_advisory_unlock"
-                    | "pg_advisory_lock"
-                    | "pg_advisory_xact_lock"
-                    | "pg_try_advisory_lock"
-                    | "pg_try_advisory_xact_lock" => {
-                        interrupt::before_side_effect("pg_advisory_lock")?;
-                        count_volatile_call();
-                        let Some(key) = self.advisory_key(&vals)? else {
-                            return Ok(Value::Null);
-                        };
-                        let name = name.to_ascii_lowercase();
-                        let for_tx = name.contains("_xact_");
-                        let owner = self.lock_owner;
-                        if !for_tx {
-                            self.changed_session_locks.set(true);
-                        }
-                        Ok(match name.as_str() {
-                            "pg_advisory_unlock" => {
-                                let unlocked = self.store.advisory_unlock(&key, owner);
-                                if unlocked {
-                                    self.session_advisory_locks
-                                        .set(self.session_advisory_locks.get().saturating_sub(1));
-                                }
-                                Value::Bool(unlocked)
-                            }
-                            "pg_advisory_lock" | "pg_advisory_xact_lock" => {
-                                self.locker().lock_advisory(&key, for_tx)?;
-                                if for_tx {
-                                    if let Some(tx) = &self.tx {
-                                        tx.has_xact_advisory_locks.set(true);
-                                    }
-                                } else {
-                                    self.session_advisory_locks
-                                        .set(self.session_advisory_locks.get().saturating_add(1));
-                                }
-                                Value::Text(String::new())
-                            }
-                            _ => {
-                                let acquired = self.store.try_advisory_lock(&key, owner, for_tx);
-                                if acquired {
-                                    if for_tx {
-                                        if let Some(tx) = &self.tx {
-                                            tx.has_xact_advisory_locks.set(true);
-                                        }
-                                    } else {
-                                        self.session_advisory_locks.set(
-                                            self.session_advisory_locks.get().saturating_add(1),
-                                        );
-                                    }
-                                }
-                                Value::Bool(acquired)
-                            }
-                        })
-                    }
-                    _ => Err(SqlError::internal(format!(
-                        "unhandled session function: {lname}"
-                    ))),
-                }
+                self.eval_session_function(name, args, env, ctes)
             }
             Expr::Function { name, args, .. }
                 if name.eq_ignore_ascii_case("coalesce") && args.iter().any(contains_subquery) =>
@@ -14271,14 +14682,13 @@ impl Session {
                 ..
             } if type_name.is_some() || contains_subquery(expr) => {
                 let v = self.eval_expr_full(expr, env, ctes)?;
-                if let Some(name) = type_name
-                    && let Some(domain) = self.find_domain_in_search_path(name)?
-                {
-                    let is_array = matches!(data_type, DataType::Array(_))
-                        && !matches!(domain.base_type, DataType::Array(_));
-                    return self.check_domain_value(v, &domain, is_array);
-                }
-                crate::eval::eval_cast(v, data_type, *numeric_precision, *numeric_scale)
+                self.eval_cast_full(
+                    v,
+                    data_type,
+                    *numeric_precision,
+                    *numeric_scale,
+                    type_name.as_deref(),
+                )
             }
             Expr::InList {
                 expr,
@@ -16611,34 +17021,93 @@ fn run_table_scan(
         ScanPlan::GinJsonbScan {
             index_id,
             needle_expr,
+            est,
+            ranked_tokens,
+            prefetched_keys,
             ..
         } => {
-            let needle_val = eval_expr(&needle_expr, &env)?.cast_to(&DataType::Jsonb)?;
-            let Value::Jsonb(needle_json) = needle_val else {
-                return Ok(Vec::new());
-            };
-            if let Some(row_keys) = gin_search_contains(view, schema.id, index_id, &needle_json)? {
+            if let Some(row_keys) = prefetched_keys {
+                read_rows(view, &rows, row_keys, interrupt)
+            } else if est.is_none() {
+                let row_keys = if !ranked_tokens.is_empty() {
+                    Some(gin_search_contains_small_tokens(
+                        view,
+                        schema.id,
+                        index_id,
+                        &ranked_tokens,
+                        interrupt,
+                    )?)
+                } else {
+                    let needle_val = eval_expr(&needle_expr, &env)?.cast_to(&DataType::Jsonb)?;
+                    let Value::Jsonb(needle_json) = needle_val else {
+                        return Ok(Vec::new());
+                    };
+                    gin_search_contains_small_with_interrupt(
+                        view,
+                        schema.id,
+                        index_id,
+                        &needle_json,
+                        interrupt,
+                    )?
+                };
+                if let Some(row_keys) = row_keys {
+                    read_rows(view, &rows, row_keys, interrupt)
+                } else {
+                    *was_full_scan = true;
+                    all_rows(view, schema, interrupt)
+                }
+            } else if !ranked_tokens.is_empty() {
+                let row_keys = gin_search_contains_ranked_with_interrupt(
+                    view,
+                    schema.id,
+                    index_id,
+                    &ranked_tokens,
+                    interrupt,
+                )?;
                 read_rows(view, &rows, row_keys, interrupt)
             } else {
-                *was_full_scan = true;
-                all_rows(view, schema, interrupt)
+                let needle_val = eval_expr(&needle_expr, &env)?.cast_to(&DataType::Jsonb)?;
+                let Value::Jsonb(needle_json) = needle_val else {
+                    return Ok(Vec::new());
+                };
+                if let Some(row_keys) = gin_search_contains_with_interrupt(
+                    view,
+                    schema.id,
+                    index_id,
+                    &needle_json,
+                    interrupt,
+                )? {
+                    read_rows(view, &rows, row_keys, interrupt)
+                } else {
+                    *was_full_scan = true;
+                    all_rows(view, schema, interrupt)
+                }
             }
         }
         ScanPlan::GinTextScan {
             index_id,
             query_expr,
+            term_estimates,
+            prefetched_keys,
             ..
         } => {
-            let Value::TsQuery(query) =
-                eval_expr(&query_expr, &env)?.cast_to(&DataType::TsQuery)?
-            else {
-                return Ok(Vec::new());
-            };
-            match gin_search_tsquery(view, schema.id, index_id, &query)? {
-                Some(row_keys) => read_rows(view, &rows, row_keys, interrupt),
-                None => {
-                    *was_full_scan = true;
-                    all_rows(view, schema, interrupt)
+            if let Some(row_keys) = prefetched_keys {
+                read_rows(view, &rows, row_keys, interrupt)
+            } else {
+                let Value::TsQuery(query) =
+                    eval_expr(&query_expr, &env)?.cast_to(&DataType::TsQuery)?
+                else {
+                    return Ok(Vec::new());
+                };
+                let ests = (!term_estimates.is_empty()).then_some(term_estimates.as_slice());
+                match gin_search_tsquery_with_estimates_with_interrupt(
+                    view, schema.id, index_id, &query, ests, interrupt,
+                )? {
+                    Some(row_keys) => read_rows(view, &rows, row_keys, interrupt),
+                    None => {
+                        *was_full_scan = true;
+                        all_rows(view, schema, interrupt)
+                    }
                 }
             }
         }
@@ -19019,7 +19488,7 @@ pub(crate) fn is_ordered_set(name: &str) -> bool {
 }
 
 /// Functions that need the session, so `eval_expr` does not know them.
-fn is_session_function(name: &str) -> bool {
+pub(crate) fn is_session_function(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "__kvist_regclass"

@@ -6,6 +6,7 @@
 //! Because every GIN posting list, BM25 term, and HNSW edge lives in `kvist-store`,
 //! all JSONB, BM25, and HNSW indexes branch, time-travel, and diff in <2 µs!
 
+mod gin;
 mod hnsw;
 
 use std::cmp::Ordering;
@@ -16,6 +17,7 @@ use kvist_store::wal::KvOp;
 use kvist_store::{PagesAhead, WriteBatch, next_prefix};
 use serde::{Deserialize, Serialize};
 
+pub use gin::*;
 pub use hnsw::*;
 
 use crate::ast::BinaryOp;
@@ -24,7 +26,7 @@ use crate::error::{SqlError, SqlResult};
 use crate::format::cmp_jsonb;
 use crate::json_number;
 use crate::trgm::{self, Trigram};
-use crate::tsearch::{self, TsQuery, TsVector};
+use crate::tsearch::{TsQuery, TsVector};
 use crate::types::Value;
 
 pub const PREFIX_GIN: u8 = 0x06;
@@ -204,9 +206,16 @@ pub fn gin_delete_doc(
 
 /// Every form that a token can have in an index: this version cuts long ones off.
 fn stored_gin_tokens(token: &str) -> Vec<String> {
-    let mut out = vec![indexed_part(token).to_string()];
-    let old = std::iter::once(token.to_string()).chain(old_gin_tokens(token));
-    out.extend(old.filter(|t| *t != out[0]).collect::<Vec<_>>());
+    let head = indexed_part(token);
+    let mut out = vec![head.to_string()];
+    if head.len() != token.len() {
+        out.push(token.to_string());
+    }
+    for old in old_gin_tokens(token) {
+        if old != out[0] && !out[1..].contains(&old) {
+            out.push(old);
+        }
+    }
     out
 }
 
@@ -217,39 +226,13 @@ pub fn gin_search_contains<V: KvView + ?Sized>(
     index_id: u32,
     needle: &serde_json::Value,
 ) -> SqlResult<Option<Vec<Vec<u8>>>> {
-    let mut tokens = Vec::new();
-    extract_gin_tokens(needle, "", &mut tokens);
-    tokens.sort();
-    tokens.dedup();
-    // A bare scalar can also be an item of an array, which has another token.
-    if tokens.is_empty() || json_number::is_scalar(needle) {
-        return Ok(None);
-    }
-
-    let mut intersection: Option<HashSet<Vec<u8>>> = None;
-    for tok in tokens {
-        let mut set = HashSet::new();
-        for tok in stored_gin_tokens(&tok) {
-            let pref = gin_token_prefix(table_id, index_id, &tok);
-            if pref.len() > MAX_KEY_LEN {
-                continue;
-            }
-            let keys = view.kv_scan_prefix(&pref)?.into_iter().map(|(k, _)| k);
-            set.extend(
-                keys.filter_map(|k| Some(k[pref.len()..].to_vec()).filter(|k| !k.is_empty())),
-            );
-        }
-        intersection = Some(match intersection {
-            None => set,
-            Some(prev) => prev.intersection(&set).cloned().collect(),
-        });
-        if intersection.as_ref().is_some_and(|s| s.is_empty()) {
-            return Ok(Some(Vec::new()));
-        }
-    }
-    let mut out: Vec<Vec<u8>> = intersection.unwrap_or_default().into_iter().collect();
-    out.sort();
-    Ok(Some(out))
+    gin_search_contains_with_interrupt(
+        view,
+        table_id,
+        index_id,
+        needle,
+        &crate::interrupt::Interrupt::default(),
+    )
 }
 
 /// Longest part of a word or JSON token that index keys hold. Those that only differ after it share
@@ -297,71 +280,13 @@ pub fn gin_search_tsquery<V: KvView + ?Sized>(
     index_id: u32,
     query: &TsQuery,
 ) -> SqlResult<Option<Vec<Vec<u8>>>> {
-    let Some(root) = query.root() else {
-        return Ok(Some(Vec::new()));
-    };
-    let prefix = gin_index_prefix(table_id, index_id);
-    let candidates = tsquery_candidates(view, &prefix, root)?;
-    Ok(candidates.map(|keys| keys.into_iter().collect()))
-}
-
-fn tsquery_candidates<V: KvView + ?Sized>(
-    view: &V,
-    index_prefix: &[u8],
-    node: &tsearch::Node,
-) -> SqlResult<Option<BTreeSet<Vec<u8>>>> {
-    let all_of = |nodes: &mut dyn Iterator<Item = &tsearch::Node>| -> SqlResult<_> {
-        let mut found: Option<BTreeSet<Vec<u8>>> = None;
-        for node in nodes {
-            if let Some(keys) = tsquery_candidates(view, index_prefix, node)? {
-                found = Some(match found {
-                    None => keys,
-                    Some(found) => found.intersection(&keys).cloned().collect(),
-                });
-                if found.as_ref().is_some_and(BTreeSet::is_empty) {
-                    break;
-                }
-            }
-        }
-        Ok(found)
-    };
-    match node {
-        tsearch::Node::Term(term) => {
-            let mut prefix = [index_prefix, indexed_part(&term.word).as_bytes()].concat();
-            if !term.prefix {
-                prefix.push(0x00);
-            }
-            // The row key follows the zero byte that ends the word.
-            let row_key = |key: &[u8]| {
-                let word = &key[index_prefix.len()..];
-                let end = word.iter().position(|b| *b == 0x00)?;
-                Some(word[end + 1..].to_vec())
-            };
-            let postings = view.kv_scan_prefix(&prefix)?;
-            Ok(Some(
-                postings
-                    .iter()
-                    .filter_map(|(key, _)| row_key(key))
-                    .collect(),
-            ))
-        }
-        tsearch::Node::Not(_) => Ok(None),
-        tsearch::Node::And(nodes) => all_of(&mut nodes.iter()),
-        tsearch::Node::Phrase(first, rest) => {
-            // `!a <-> b` still needs `b`.
-            all_of(&mut std::iter::once(&**first).chain(rest.iter().map(|(_, node)| node)))
-        }
-        tsearch::Node::Or(nodes) => {
-            let mut found = BTreeSet::new();
-            for node in nodes {
-                match tsquery_candidates(view, index_prefix, node)? {
-                    Some(keys) => found.extend(keys),
-                    None => return Ok(None),
-                }
-            }
-            Ok(Some(found))
-        }
-    }
+    gin_search_tsquery_with_interrupt(
+        view,
+        table_id,
+        index_id,
+        query,
+        &crate::interrupt::Interrupt::default(),
+    )
 }
 
 /// What rows need to have in a trigram index to match a condition.
