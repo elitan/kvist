@@ -34,8 +34,8 @@ use crate::key_lookup::{
     is_rounded,
 };
 use crate::multimodal::{
-    GIN_COST_MIN_TABLE_ROWS, GinContainsPlan, GinCost, GinEstimate, GinTextPlan,
-    TsQueryTermEstimate, VectorMetric, gin_estimate_contains_ranked, gin_estimate_tsquery_ranked,
+    GinContainsPlan, GinCost, GinEstimate, GinTextPlan, TsQueryTermEstimate, VectorMetric,
+    gin_estimate_contains_ranked, gin_estimate_tsquery_ranked,
 };
 use crate::partial_index::{has_entries_for_all, lists_all};
 use crate::range_scan::cheapest_scan;
@@ -719,7 +719,7 @@ fn plan_by_rules_inner(
         alias,
         where_clause,
         order_by,
-        &gin_preds,
+        gin_preds,
     )? {
         return Ok(plan);
     }
@@ -1793,11 +1793,10 @@ fn plan_gin_scan(
         return Ok(Some(make_unknown_plan(&raw[0])));
     };
 
-    let stats_rows = planning.table_stats(schema.id)?.map(|s| s.row_count);
-    // Small tables with cached stats (< 2,000 rows) and a single GIN candidate without `ORDER BY`
-    // skip all `kv_rough_size` planning probes completely (`est: None`), matching pre-PR overhead
-    // (0 B-tree planning probes) while still streaming `LIMIT` in `scan_gin_limit`.
-    if raw.len() == 1
+    // Decide "small" and `table_rows` strictly from live B-tree state (never from cached
+    // `TableStats`, which can be stale at `row_count = 0` after `TRUNCATE` + bulk reload or
+    // `< 2,000` after a table or branch grows without `ANALYZE`).
+    let allow_small_shortcut = raw.len() == 1
         && order_by.is_empty()
         && !matches!(
             where_clause,
@@ -1805,15 +1804,8 @@ fn plan_gin_scan(
                 op: BinaryOp::And,
                 ..
             })
-        )
-        && stats_rows.is_some_and(|r| r < GIN_COST_MIN_TABLE_ROWS)
-        && planning.view.kv_pending_writes(None, None, 1) == 0
-    {
-        return Ok(Some(make_unknown_plan(&raw[0])));
-    }
-
-    let cached_table_rows =
-        Cell::new(stats_rows.filter(|_| planning.view.kv_pending_writes(None, None, 1) == 0));
+        );
+    let cached_table_rows: Cell<Option<u64>> = Cell::new(None);
     let mut table_rows_fn = || -> SqlResult<u64> {
         if let Some(rows) = cached_table_rows.get() {
             return Ok(rows);
@@ -1865,6 +1857,7 @@ fn plan_gin_scan(
                             idx.id,
                             &j,
                             &mut table_rows_fn,
+                            allow_small_shortcut,
                             crate::key_lookup::FEW_PENDING_WRITES,
                         )?;
                         (estimate, ranked_tokens, Vec::new(), prefetched_keys)
@@ -1900,6 +1893,7 @@ fn plan_gin_scan(
                             idx.id,
                             &q,
                             &mut table_rows_fn,
+                            allow_small_shortcut,
                             crate::key_lookup::FEW_PENDING_WRITES,
                         )?;
                         (estimate, Vec::new(), term_estimates, prefetched_keys)
@@ -1908,6 +1902,16 @@ fn plan_gin_scan(
                 }
             }
         };
+        if matches!(est, GinEstimate::SmallTable) {
+            return Ok(Some(match cand {
+                RawGin::Jsonb(idx, needle_expr) => {
+                    make_jsonb_plan(idx, needle_expr, None, ranked_tokens, None)
+                }
+                RawGin::Text(idx, query_expr) => {
+                    make_text_plan(idx, query_expr, None, Vec::new(), None)
+                }
+            }));
+        }
         let build_plan = |cost: GinCost| match cand {
             RawGin::Jsonb(idx, needle_expr) => {
                 make_jsonb_plan(idx, needle_expr, Some(cost), ranked_tokens, prefetched_keys)
@@ -1917,10 +1921,10 @@ fn plan_gin_scan(
             }
         };
         match est {
+            GinEstimate::SmallTable => unreachable!("handled above"),
             GinEstimate::FullScan => {
-                // Report full-table cost so `cheapest_scan` replaces non-narrowing GIN predicates
-                // (`{}`, `[]`, `!term`) with `SeqScan` or selective B-Tree indexes on real tables,
-                // while tiny tables (<= FEW_LOOKUPS) keep existing plan behavior.
+                // Report live full-table cost so `cheapest_scan` replaces non-narrowing GIN
+                // predicates (`{}`, `[]`, `!term`) with `SeqScan` or selective B-Tree indexes.
                 let rows = table_rows_fn()?;
                 let full = GinCost {
                     table_rows: rows,

@@ -58,6 +58,9 @@ pub struct GinCost {
 pub enum GinEstimate {
     /// Known empty result (e.g. NULL needle or empty `tsquery`).
     Empty,
+    /// Table is live-probed below [`GIN_COST_MIN_TABLE_ROWS`]; skip per-token `kv_rough_size`
+    /// probes and execute on the direct non-streaming GIN path.
+    SmallTable,
     /// GIN can narrow the scan with this estimated cost.
     Indexed(GinCost),
     /// GIN cannot narrow the scan (e.g. `{}`, `[]`, top-level scalar, `!term`).
@@ -211,13 +214,17 @@ fn combine_and_estimates(token_counts: &[u64], table_rows: u64, exact_postings: 
 /// Estimate the selectivity and lookup-equivalent cost of `col @> needle` using `kv_rough_size`,
 /// returning tokens ranked rarest-first so execution can reuse the estimates without re-querying.
 /// For a single rare token (`<= FEW_LOOKUPS`), pre-fetches the posting list directly so execution
-/// does zero extra B-tree descents.
+/// does zero extra B-tree descents. When `allow_small_shortcut` is true and live `table_rows` is
+/// below [`GIN_COST_MIN_TABLE_ROWS`], returns [`GinEstimate::SmallTable`] with the extracted tokens
+/// and skips per-token `kv_rough_size` probes.
+#[allow(clippy::too_many_arguments)]
 pub fn gin_estimate_contains_ranked<V: KvView + ?Sized>(
     view: &V,
     table_id: u32,
     index_id: u32,
     needle: &serde_json::Value,
     table_rows: &mut dyn FnMut() -> SqlResult<u64>,
+    allow_small_shortcut: bool,
     far: usize,
 ) -> SqlResult<GinContainsPlan> {
     let mut tokens = Vec::new();
@@ -225,6 +232,13 @@ pub fn gin_estimate_contains_ranked<V: KvView + ?Sized>(
     tokens.sort();
     tokens.dedup();
     if tokens.is_empty() || json_number::is_scalar(needle) {
+        if allow_small_shortcut && table_rows()? < GIN_COST_MIN_TABLE_ROWS {
+            return Ok(GinContainsPlan {
+                estimate: GinEstimate::SmallTable,
+                ranked_tokens: Vec::new(),
+                prefetched_keys: None,
+            });
+        }
         return Ok(GinContainsPlan {
             estimate: GinEstimate::FullScan,
             ranked_tokens: Vec::new(),
@@ -258,6 +272,16 @@ pub fn gin_estimate_contains_ranked<V: KvView + ?Sized>(
                 prefetched_keys: Some(keys),
             });
         }
+        if allow_small_shortcut {
+            let rows = table_rows()?;
+            if rows < GIN_COST_MIN_TABLE_ROWS {
+                return Ok(GinContainsPlan {
+                    estimate: GinEstimate::SmallTable,
+                    ranked_tokens: vec![(0, tok)],
+                    prefetched_keys: None,
+                });
+            }
+        }
         let count = json_token_rough_size(view, table_id, index_id, &tok, far)?;
         let rows = if count <= crate::key_lookup::FEW_LOOKUPS {
             count
@@ -277,6 +301,13 @@ pub fn gin_estimate_contains_ranked<V: KvView + ?Sized>(
         });
     }
     let rows = table_rows()?;
+    if allow_small_shortcut && rows < GIN_COST_MIN_TABLE_ROWS {
+        return Ok(GinContainsPlan {
+            estimate: GinEstimate::SmallTable,
+            ranked_tokens: tokens.into_iter().map(|tok| (0, tok)).collect(),
+            prefetched_keys: None,
+        });
+    }
     let mut ranked = Vec::with_capacity(tokens.len());
     let mut counts = Vec::with_capacity(tokens.len());
     for tok in tokens {
@@ -302,7 +333,10 @@ pub fn gin_estimate_contains<V: KvView + ?Sized>(
     far: usize,
 ) -> SqlResult<GinEstimate> {
     let mut rows = || Ok(table_rows);
-    Ok(gin_estimate_contains_ranked(view, table_id, index_id, needle, &mut rows, far)?.estimate)
+    Ok(
+        gin_estimate_contains_ranked(view, table_id, index_id, needle, &mut rows, false, far)?
+            .estimate,
+    )
 }
 
 fn tsquery_term_prefix(index_prefix: &[u8], term: &tsearch::Term) -> Vec<u8> {
@@ -439,13 +473,16 @@ fn estimate_tsquery_node<V: KvView + ?Sized>(
 /// Estimate the selectivity and lookup-equivalent cost of `tsv @@ query` using `kv_rough_size`,
 /// returning per-term estimates so execution does not re-probe `kv_rough_size`.
 /// For a single rare exact term (`<= FEW_LOOKUPS`), pre-fetches the posting list directly so
-/// execution does zero extra B-tree descents.
+/// execution does zero extra B-tree descents. When `allow_small_shortcut` is true and live
+/// `table_rows` is below [`GIN_COST_MIN_TABLE_ROWS`], returns [`GinEstimate::SmallTable`].
+#[allow(clippy::too_many_arguments)]
 pub fn gin_estimate_tsquery_ranked<V: KvView + ?Sized>(
     view: &V,
     table_id: u32,
     index_id: u32,
     query: &TsQuery,
     table_rows: &mut dyn FnMut() -> SqlResult<u64>,
+    allow_small_shortcut: bool,
     far: usize,
 ) -> SqlResult<GinTextPlan> {
     let Some(root) = query.root() else {
@@ -476,6 +513,13 @@ pub fn gin_estimate_tsquery_ranked<V: KvView + ?Sized>(
                 prefetched_keys: Some(keys),
             });
         }
+        if allow_small_shortcut && table_rows()? < GIN_COST_MIN_TABLE_ROWS {
+            return Ok(GinTextPlan {
+                estimate: GinEstimate::SmallTable,
+                term_estimates: Vec::new(),
+                prefetched_keys: None,
+            });
+        }
         let end = next_prefix(&prefix);
         let size = view_rough_size(view, Some(&prefix), end.as_deref(), far)?;
         let rows = if size <= crate::key_lookup::FEW_LOOKUPS {
@@ -496,6 +540,13 @@ pub fn gin_estimate_tsquery_ranked<V: KvView + ?Sized>(
         });
     }
     let rows = table_rows()?;
+    if allow_small_shortcut && rows < GIN_COST_MIN_TABLE_ROWS {
+        return Ok(GinTextPlan {
+            estimate: GinEstimate::SmallTable,
+            term_estimates: Vec::new(),
+            prefetched_keys: None,
+        });
+    }
     let mut term_estimates = Vec::new();
     let est =
         match estimate_tsquery_node(view, &index_prefix, root, rows, far, &mut term_estimates)? {
@@ -519,7 +570,10 @@ pub fn gin_estimate_tsquery<V: KvView + ?Sized>(
     far: usize,
 ) -> SqlResult<GinEstimate> {
     let mut rows = || Ok(table_rows);
-    Ok(gin_estimate_tsquery_ranked(view, table_id, index_id, query, &mut rows, far)?.estimate)
+    Ok(
+        gin_estimate_tsquery_ranked(view, table_id, index_id, query, &mut rows, false, far)?
+            .estimate,
+    )
 }
 
 // ============================================================================
@@ -1320,40 +1374,6 @@ impl GinCursor {
         )))
     }
 
-    /// Build a streaming cursor for `col @> needle` on a small table without calling
-    /// `kv_rough_size`: each token's full posting list fits in a single `MAX_POSTING_PAGE` read,
-    /// so leapfrog intersection resolves in memory in one B-tree scan per token.
-    pub fn for_contains_small(
-        table_id: u32,
-        index_id: u32,
-        needle: &serde_json::Value,
-    ) -> Option<Self> {
-        let mut tokens = Vec::new();
-        extract_gin_tokens(needle, "", &mut tokens);
-        tokens.sort();
-        tokens.dedup();
-        if tokens.is_empty() || json_number::is_scalar(needle) {
-            return None;
-        }
-        if tokens.len() == 1 {
-            let stream = json_token_stream(table_id, index_id, &tokens[0], MAX_POSTING_PAGE);
-            return Some(Self {
-                stream,
-                started: false,
-                done: false,
-            });
-        }
-        let streams = tokens
-            .iter()
-            .map(|tok| json_token_stream(table_id, index_id, tok, MAX_POSTING_PAGE))
-            .collect();
-        Some(Self {
-            stream: PostingStream::Intersect(IntersectStream::new(streams)),
-            started: false,
-            done: false,
-        })
-    }
-
     /// Build a streaming cursor for `tsv @@ query`, optionally reusing per-term `kv_rough_size`
     /// estimates captured during planning.
     pub fn for_tsquery_with_estimates<V: KvView + ?Sized>(
@@ -1506,6 +1526,121 @@ impl GinCursor {
             }
         }
     }
+}
+
+/// Scan all postings for one JSONB token via `kv_scan_prefix`, returning sorted deduplicated
+/// `row_key`s without `HashSet` hashing or cursor state (used on small tables `< 2,000` rows).
+fn scan_small_json_token<V: KvView + ?Sized>(
+    view: &V,
+    table_id: u32,
+    index_id: u32,
+    token: &str,
+    interrupt: &Interrupt,
+    mem: &mut MemoryReservation,
+) -> SqlResult<Vec<Vec<u8>>> {
+    let forms = stored_gin_tokens(token);
+    let mut out = Vec::new();
+    let mut non_empty_forms = 0usize;
+    for tok in forms {
+        let pref = gin_token_prefix(table_id, index_id, &tok);
+        if pref.len() > MAX_KEY_LEN {
+            continue;
+        }
+        let entries = view.kv_scan_prefix(&pref)?;
+        if entries.is_empty() {
+            continue;
+        }
+        non_empty_forms += 1;
+        let pref_len = pref.len();
+        out.reserve(entries.len());
+        let mut batch_bytes = 0usize;
+        for (k, _) in entries {
+            interrupt.tick()?;
+            let rk = &k[pref_len..];
+            if !rk.is_empty() {
+                batch_bytes += rk.len() + 24;
+                out.push(rk.to_vec());
+            }
+        }
+        if batch_bytes > 0 {
+            mem.try_grow_with(|| batch_bytes)?;
+        }
+    }
+    if non_empty_forms > 1 {
+        out.sort_unstable();
+        out.dedup();
+    }
+    Ok(out)
+}
+
+/// Two-pointer intersection of two sorted deduplicated `row_key` slices.
+fn intersect_sorted_keys(mut a: Vec<Vec<u8>>, b: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out = Vec::with_capacity(a.len().min(b.len()));
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].as_slice().cmp(b[j].as_slice()) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                out.push(std::mem::take(&mut a[i]));
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Direct non-streaming GIN JSONB lookup on small tables using tokens already extracted at plan
+/// time: one `kv_scan_prefix` per stored form and linear sorted merge intersection.
+pub fn gin_search_contains_small_tokens<V: KvView + ?Sized>(
+    view: &V,
+    table_id: u32,
+    index_id: u32,
+    tokens: &[(u64, String)],
+    interrupt: &Interrupt,
+) -> SqlResult<Vec<Vec<u8>>> {
+    let mut acc_mem: Option<MemoryReservation> = None;
+    let mut acc: Option<Vec<Vec<u8>>> = None;
+    for (_, tok) in tokens {
+        let mut tok_mem = MemoryReservation::new();
+        let keys = scan_small_json_token(view, table_id, index_id, tok, interrupt, &mut tok_mem)?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        acc = Some(match acc {
+            None => {
+                acc_mem = Some(tok_mem);
+                keys
+            }
+            Some(prev) => intersect_sorted_keys(prev, &keys),
+        });
+        if acc.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+    }
+    drop(acc_mem);
+    Ok(acc.unwrap_or_default())
+}
+
+/// Direct non-streaming GIN JSONB lookup when tokens were not pre-extracted at plan time (e.g.
+/// small-table or unbound-parameter fallback).
+pub fn gin_search_contains_small_with_interrupt<V: KvView + ?Sized>(
+    view: &V,
+    table_id: u32,
+    index_id: u32,
+    needle: &serde_json::Value,
+    interrupt: &Interrupt,
+) -> SqlResult<Option<Vec<Vec<u8>>>> {
+    let mut tokens = Vec::new();
+    extract_gin_tokens(needle, "", &mut tokens);
+    tokens.sort();
+    tokens.dedup();
+    if tokens.is_empty() || json_number::is_scalar(needle) {
+        return Ok(None);
+    }
+    let pairs: Vec<(u64, String)> = tokens.into_iter().map(|t| (0, t)).collect();
+    gin_search_contains_small_tokens(view, table_id, index_id, &pairs, interrupt).map(Some)
 }
 
 /// Accelerated GIN index lookup for `meta @> needle` using tokens already ranked rarest-first at

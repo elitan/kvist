@@ -1083,3 +1083,244 @@ fn gin_plan_never_reused_across_params_correlated_lateral_and_plpgsql_loop() {
         ]
     );
 }
+
+#[test]
+fn gin_ignores_stale_stats_after_truncate_reload_growth_and_branch_growth() {
+    let store = test_store();
+    let mut s = Session::new(store.clone(), "main");
+
+    // 1. ANALYZE -> TRUNCATE (persists stale row_count = 0) -> committed bulk INSERT (3,000 rows).
+    s.execute_sql(
+        "CREATE TABLE st (id INT PRIMARY KEY, created_at INT NOT NULL, user_id INT NOT NULL, payload JSONB NOT NULL);
+         INSERT INTO st VALUES (1, 1, 1, '{\"common\":\"yes\"}');
+         CREATE INDEX idx_st_created ON st (created_at, id);
+         CREATE INDEX idx_st_uid ON st (user_id);
+         CREATE INDEX idx_st_payload ON st USING gin (payload);
+         ANALYZE st;
+         TRUNCATE st;",
+    )
+    .unwrap();
+
+    // Confirm TRUNCATE persisted stale row_count = 0.
+    let snap0 = store.read_branch("main").unwrap();
+    let tbl0 = load_table(&snap0, "st").unwrap().unwrap();
+    assert_eq!(
+        kvist_sql::stats::load_table_stats(&snap0, tbl0.id)
+            .unwrap()
+            .map(|st| st.row_count),
+        Some(0)
+    );
+
+    // Reload 3,000 rows without ANALYZE: ~1,500 have common="yes", only 2 also have rare="hit".
+    s.execute_sql(
+        "INSERT INTO st
+         SELECT i, i, i,
+                CASE WHEN i IN (1500, 2900) THEN '{\"common\":\"yes\",\"rare\":\"hit\"}'::jsonb
+                     WHEN i % 2 = 0 THEN '{\"common\":\"yes\"}'::jsonb
+                     ELSE '{\"common\":\"no\"}'::jsonb
+                END
+         FROM generate_series(1, 3000) AS i;",
+    )
+    .unwrap();
+
+    // Non-narrowing `{}` and common token must NOT take the <2000 shortcut or AggSource::Lookup,
+    // and must NOT use cost = 0 to beat a selective B-tree range or ORDER BY index.
+    let exp_empty = explain(&mut s, "SELECT count(*) FROM st WHERE payload @> '{}'");
+    assert!(
+        exp_empty.contains("SeqScan"),
+        "TRUNCATE+reload count(*) @> '{{}}' should SeqScan, got: {exp_empty}"
+    );
+    let exp_common = explain(
+        &mut s,
+        "SELECT count(*) FROM st WHERE payload @> '{\"common\":\"yes\"}'",
+    );
+    assert!(
+        exp_common.contains("SeqScan"),
+        "TRUNCATE+reload count(*) common should SeqScan, got: {exp_common}"
+    );
+    let exp_btree = explain(
+        &mut s,
+        "SELECT id FROM st WHERE payload @> '{}' AND user_id BETWEEN 10 AND 15",
+    );
+    assert!(
+        exp_btree.contains("idx_st_uid"),
+        "TRUNCATE+reload B-tree range must beat GIN FullScan, got: {exp_btree}"
+    );
+    let exp_ord = explain(
+        &mut s,
+        "SELECT id FROM st WHERE payload @> '{\"common\":\"yes\"}' ORDER BY created_at DESC, id DESC LIMIT 10",
+    );
+    assert!(
+        exp_ord.contains("idx_st_created"),
+        "TRUNCATE+reload ORDER BY index must beat common GIN, got: {exp_ord}"
+    );
+
+    // Two-token needle with LIMIT must rank rarest-first (2 postings vs 1,500), not unranked.
+    let snap1 = store.read_branch("main").unwrap();
+    let tbl1 = load_table(&snap1, "st").unwrap().unwrap();
+    let idx1 = tbl1
+        .indexes
+        .iter()
+        .find(|i| i.name == "idx_st_payload")
+        .unwrap()
+        .id;
+    let counting = CountingView {
+        inner: &snap1,
+        entries_read: Cell::new(0),
+    };
+    let needle = serde_json::json!({"common": "yes", "rare": "hit"});
+    let keys = gin_search_contains(&counting, tbl1.id, idx1, &needle)
+        .unwrap()
+        .unwrap();
+    assert_eq!(keys.len(), 2);
+    assert!(
+        counting.entries_read.get() < 50,
+        "TRUNCATE+reload 2-token needle must start with rare token, read {}",
+        counting.entries_read.get()
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT id FROM st WHERE payload @> '{\"common\":\"yes\",\"rare\":\"hit\"}' ORDER BY id LIMIT 10"
+        ),
+        vec![vec!["1500"], vec!["2900"]]
+    );
+    assert_eq!(
+        query_rows(&mut s, "SELECT count(*) FROM st WHERE payload @> '{}'"),
+        vec![vec!["3000"]]
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT count(*) FROM st WHERE payload @> '{\"common\":\"yes\"}'"
+        ),
+        vec![vec!["1500"]]
+    );
+
+    // 2. Table analyzed at 100 rows, then grows to 100,000 rows without ANALYZE.
+    s.execute_sql(
+        "CREATE TABLE grown (id INT PRIMARY KEY, created_at INT NOT NULL, payload JSONB NOT NULL);
+         INSERT INTO grown
+         SELECT i, i, CASE WHEN i % 2 = 0 THEN '{\"common\":\"yes\"}'::jsonb ELSE '{\"common\":\"no\"}'::jsonb END
+         FROM generate_series(1, 100) AS i;
+         CREATE INDEX idx_grown_created ON grown (created_at, id);
+         CREATE INDEX idx_grown_payload ON grown USING gin (payload);
+         ANALYZE grown;",
+    )
+    .unwrap();
+    for start in (101..=100_000).step_by(20_000) {
+        let end = (start + 19_999).min(100_000);
+        s.execute_sql(&format!(
+            "INSERT INTO grown
+             SELECT i, i,
+                    CASE WHEN i IN (50000, 99998) THEN '{{\"common\":\"yes\",\"rare\":\"hit\"}}'::jsonb
+                         WHEN i % 2 = 0 THEN '{{\"common\":\"yes\"}}'::jsonb
+                         ELSE '{{\"common\":\"no\"}}'::jsonb
+                    END
+             FROM generate_series({start}, {end}) AS i;"
+        ))
+        .unwrap();
+    }
+    let exp_grown_empty = explain(&mut s, "SELECT count(*) FROM grown WHERE payload @> '{}'");
+    assert!(
+        exp_grown_empty.contains("SeqScan"),
+        "100->100k grown table count(*) @> '{{}}' should SeqScan, got: {exp_grown_empty}"
+    );
+    let exp_grown_common = explain(
+        &mut s,
+        "SELECT count(*) FROM grown WHERE payload @> '{\"common\":\"yes\"}'",
+    );
+    assert!(
+        exp_grown_common.contains("SeqScan"),
+        "100->100k grown table count(*) common should SeqScan, got: {exp_grown_common}"
+    );
+    let exp_grown_ord = explain(
+        &mut s,
+        "SELECT id FROM grown WHERE payload @> '{\"common\":\"yes\"}' ORDER BY created_at DESC, id DESC LIMIT 10",
+    );
+    assert!(
+        exp_grown_ord.contains("idx_grown_created"),
+        "100->100k grown table ORDER BY must use order index, got: {exp_grown_ord}"
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT id FROM grown WHERE payload @> '{\"common\":\"yes\",\"rare\":\"hit\"}' LIMIT 10"
+        ),
+        vec![vec!["50000"], vec!["99998"]]
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT count(*) FROM grown WHERE payload @> '{\"common\":\"yes\"}'"
+        ),
+        vec![vec!["50000"]]
+    );
+
+    // 3. Branch forked at 100 rows (with ANALYZE) that grows past 2,000 rows without ANALYZE.
+    s.execute_sql(
+        "CREATE TABLE br (id INT PRIMARY KEY, created_at INT NOT NULL, payload JSONB NOT NULL);
+         INSERT INTO br
+         SELECT i, i, CASE WHEN i % 2 = 0 THEN '{\"common\":\"yes\"}'::jsonb ELSE '{\"common\":\"no\"}'::jsonb END
+         FROM generate_series(1, 100) AS i;
+         CREATE INDEX idx_br_created ON br (created_at, id);
+         CREATE INDEX idx_br_payload ON br USING gin (payload);
+         ANALYZE br;",
+    )
+    .unwrap();
+    store.create_branch("gin_grown_branch", "main").unwrap();
+    let mut sb = Session::new(store.clone(), "gin_grown_branch");
+    sb.execute_sql(
+        "INSERT INTO br
+         SELECT i, i,
+                CASE WHEN i IN (1500, 3000) THEN '{\"common\":\"yes\",\"rare\":\"hit\"}'::jsonb
+                     WHEN i % 2 = 0 THEN '{\"common\":\"yes\"}'::jsonb
+                     ELSE '{\"common\":\"no\"}'::jsonb
+                END
+         FROM generate_series(101, 3100) AS i;",
+    )
+    .unwrap();
+    let exp_br_empty = explain(&mut sb, "SELECT count(*) FROM br WHERE payload @> '{}'");
+    assert!(
+        exp_br_empty.contains("SeqScan"),
+        "grown branch count(*) @> '{{}}' should SeqScan, got: {exp_br_empty}"
+    );
+    let exp_br_common = explain(
+        &mut sb,
+        "SELECT count(*) FROM br WHERE payload @> '{\"common\":\"yes\"}'",
+    );
+    assert!(
+        exp_br_common.contains("SeqScan"),
+        "grown branch count(*) common should SeqScan, got: {exp_br_common}"
+    );
+    let exp_br_ord = explain(
+        &mut sb,
+        "SELECT id FROM br WHERE payload @> '{\"common\":\"yes\"}' ORDER BY created_at DESC, id DESC LIMIT 10",
+    );
+    assert!(
+        exp_br_ord.contains("idx_br_created"),
+        "grown branch ORDER BY must use order index, got: {exp_br_ord}"
+    );
+    assert_eq!(
+        query_rows(
+            &mut sb,
+            "SELECT id FROM br WHERE payload @> '{\"common\":\"yes\",\"rare\":\"hit\"}' LIMIT 10"
+        ),
+        vec![vec!["1500"], vec!["3000"]]
+    );
+    assert_eq!(
+        query_rows(
+            &mut sb,
+            "SELECT count(*) FROM br WHERE payload @> '{\"common\":\"yes\"}'"
+        ),
+        vec![vec!["1550"]]
+    );
+    // Parent branch still has 100 rows and exact results.
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT count(*) FROM br WHERE payload @> '{\"common\":\"yes\"}'"
+        ),
+        vec![vec!["50"]]
+    );
+}

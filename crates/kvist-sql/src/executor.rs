@@ -52,6 +52,7 @@ use crate::multimodal::{
     fts_bm25_search, fts_delete_doc, fts_docs_of_totals, fts_index_prefix, fts_insert_doc,
     gin_delete_doc, gin_delete_lexemes, gin_entry_row_key, gin_index_prefix, gin_insert_doc,
     gin_insert_lexemes, gin_search_contains_ranked_with_interrupt,
+    gin_search_contains_small_tokens, gin_search_contains_small_with_interrupt,
     gin_search_contains_with_interrupt, gin_search_trigrams,
     gin_search_tsquery_with_estimates_with_interrupt, hnsw_delete, hnsw_force_graph_insert,
     hnsw_force_row_by_row, hnsw_index_prefix, hnsw_insert, hnsw_search_width, trigram_keys,
@@ -9613,11 +9614,15 @@ impl Session {
             ScanPlan::PkLookup { .. } | ScanPlan::IndexScan { .. } | ScanPlan::AnyOf(_) => {
                 is_cheap()
             }
-            ScanPlan::GinJsonbScan { .. } | ScanPlan::GinTextScan { .. } => {
+            ScanPlan::GinJsonbScan { est: Some(_), .. }
+            | ScanPlan::GinTextScan { est: Some(_), .. } => {
                 if !is_cheap() {
                     return Ok(None);
                 }
                 true
+            }
+            ScanPlan::GinJsonbScan { est: None, .. } | ScanPlan::GinTextScan { est: None, .. } => {
+                return Ok(None);
             }
             // The estimate does not know how many keys of older versions there are.
             ScanPlan::IndexRangeScan {
@@ -11981,18 +11986,20 @@ impl Session {
                 full_scan: false,
             }));
         }
-        // When planning already pre-fetched all candidate keys for a rare token (<= FEW_LOOKUPS),
-        // let the standard `run_table_scan` + `filter_rows` path consume them directly without
-        // cursor setup overhead.
+        // When planning already pre-fetched all candidate keys for a rare token (<= FEW_LOOKUPS)
+        // or skipped cost-based streaming on a small table (`est: None`), let the standard
+        // `run_table_scan` + `filter_rows` path handle it directly without cursor setup overhead.
         if matches!(
             plan,
             ScanPlan::GinJsonbScan {
                 prefetched_keys: Some(_),
                 ..
-            } | ScanPlan::GinTextScan {
-                prefetched_keys: Some(_),
-                ..
-            }
+            } | ScanPlan::GinJsonbScan { est: None, .. }
+                | ScanPlan::GinTextScan {
+                    prefetched_keys: Some(_),
+                    ..
+                }
+                | ScanPlan::GinTextScan { est: None, .. }
         ) {
             return Ok(None);
         }
@@ -12008,7 +12015,6 @@ impl Session {
             ScanPlan::GinJsonbScan {
                 index_id,
                 needle_expr,
-                est,
                 ranked_tokens,
                 ..
             } => {
@@ -12024,18 +12030,14 @@ impl Session {
                             full_scan: false,
                         }));
                     };
-                    let opt = if est.is_none() {
-                        GinCursor::for_contains_small(schema.id, *index_id, &needle_json)
-                    } else {
-                        GinCursor::for_contains(
-                            view,
-                            schema.id,
-                            *index_id,
-                            &needle_json,
-                            page_hint,
-                        )?
-                    };
-                    let Some(c) = opt else {
+                    let Some(c) = GinCursor::for_contains(
+                        view,
+                        schema.id,
+                        *index_id,
+                        &needle_json,
+                        page_hint,
+                    )?
+                    else {
                         return Ok(None);
                     };
                     c
@@ -16478,6 +16480,34 @@ fn run_table_scan(
         } => {
             if let Some(row_keys) = prefetched_keys {
                 read_rows(view, &rows, row_keys, interrupt)
+            } else if est.is_none() {
+                let row_keys = if !ranked_tokens.is_empty() {
+                    Some(gin_search_contains_small_tokens(
+                        view,
+                        schema.id,
+                        index_id,
+                        &ranked_tokens,
+                        interrupt,
+                    )?)
+                } else {
+                    let needle_val = eval_expr(&needle_expr, &env)?.cast_to(&DataType::Jsonb)?;
+                    let Value::Jsonb(needle_json) = needle_val else {
+                        return Ok(Vec::new());
+                    };
+                    gin_search_contains_small_with_interrupt(
+                        view,
+                        schema.id,
+                        index_id,
+                        &needle_json,
+                        interrupt,
+                    )?
+                };
+                if let Some(row_keys) = row_keys {
+                    read_rows(view, &rows, row_keys, interrupt)
+                } else {
+                    *was_full_scan = true;
+                    all_rows(view, schema, interrupt)
+                }
             } else if !ranked_tokens.is_empty() {
                 let row_keys = gin_search_contains_ranked_with_interrupt(
                     view,
@@ -16492,21 +16522,13 @@ fn run_table_scan(
                 let Value::Jsonb(needle_json) = needle_val else {
                     return Ok(Vec::new());
                 };
-                let row_keys = if est.is_none() {
-                    match GinCursor::for_contains_small(schema.id, index_id, &needle_json) {
-                        Some(cur) => Some(cur.collect_all(view, interrupt)?),
-                        None => None,
-                    }
-                } else {
-                    gin_search_contains_with_interrupt(
-                        view,
-                        schema.id,
-                        index_id,
-                        &needle_json,
-                        interrupt,
-                    )?
-                };
-                if let Some(row_keys) = row_keys {
+                if let Some(row_keys) = gin_search_contains_with_interrupt(
+                    view,
+                    schema.id,
+                    index_id,
+                    &needle_json,
+                    interrupt,
+                )? {
                     read_rows(view, &rows, row_keys, interrupt)
                 } else {
                     *was_full_scan = true;

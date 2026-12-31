@@ -206,9 +206,16 @@ pub fn gin_delete_doc(
 
 /// Every form that a token can have in an index: this version cuts long ones off.
 fn stored_gin_tokens(token: &str) -> Vec<String> {
-    let mut out = vec![indexed_part(token).to_string()];
-    let old = std::iter::once(token.to_string()).chain(old_gin_tokens(token));
-    out.extend(old.filter(|t| *t != out[0]).collect::<Vec<_>>());
+    let head = indexed_part(token);
+    let mut out = vec![head.to_string()];
+    if head.len() != token.len() {
+        out.push(token.to_string());
+    }
+    for old in old_gin_tokens(token) {
+        if old != out[0] && !out[1..].contains(&old) {
+            out.push(old);
+        }
+    }
     out
 }
 
