@@ -27,24 +27,18 @@ type ParsedDataType = (
     Option<u32>,
 );
 
-/// The statements of a script, which can't have parameters.
+/// The statements of a script, which can't have parameters (except inside `PREPARE`).
 pub fn parse_sql(sql: &str) -> SqlResult<Vec<Statement>> {
     let tokens = tokenize(sql)?;
-    let param = tokens.iter().find_map(|t| match t {
-        Token::Param(n) => Some(*n),
-        _ => None,
-    });
-    let stmts = parse_tokens(tokens, true)?;
-    match param {
-        None => Ok(stmts),
-        Some(n) => Err(SqlError::Pg {
-            code: "42P02",
-            message: format!("there is no parameter ${n}"),
-        }),
-    }
+    parse_tokens(sql, tokens, true, true)
 }
 
-fn parse_tokens(tokens: Vec<Token>, settle: bool) -> SqlResult<Vec<Statement>> {
+fn parse_tokens(
+    sql: &str,
+    tokens: Vec<Token>,
+    settle: bool,
+    reject_params: bool,
+) -> SqlResult<Vec<Statement>> {
     let mut p = Parser {
         tokens,
         pos: 0,
@@ -58,13 +52,24 @@ fn parse_tokens(tokens: Vec<Token>, settle: bool) -> SqlResult<Vec<Statement>> {
         has_open_names: false,
     };
     let mut stmts = Vec::new();
+    let mut disallowed_param: Option<usize> = None;
     while !p.at_eof() {
         while p.eat(&Token::Semi) {}
         if p.at_eof() {
             break;
         }
+        let start_pos = p.pos;
         p.has_open_names = false;
         let mut stmt = p.parse_statement()?;
+        let end_pos = p.pos;
+        if let Statement::Prepare(prep) = &mut stmt {
+            prep.sql = crate::lexer::slice_token_range(sql, start_pos, end_pos).to_string();
+        } else if reject_params && disallowed_param.is_none() {
+            disallowed_param = p.tokens[start_pos..end_pos].iter().find_map(|t| match t {
+                Token::Param(n) => Some(*n),
+                _ => None,
+            });
+        }
         if settle && p.has_open_names {
             settle_certain(&mut stmt);
         }
@@ -73,7 +78,13 @@ fn parse_tokens(tokens: Vec<Token>, settle: bool) -> SqlResult<Vec<Statement>> {
             p.expect(&Token::Semi)?;
         }
     }
-    Ok(stmts)
+    match disallowed_param {
+        None => Ok(stmts),
+        Some(n) => Err(SqlError::Pg {
+            code: "42P02",
+            message: format!("there is no parameter ${n}"),
+        }),
+    }
 }
 
 /// Settle the names in `stmt` once and not each time that it runs, if that does not take the tables.
@@ -101,7 +112,7 @@ pub(crate) fn parse_unsettled(sql: &str) -> SqlResult<Statement> {
 }
 
 fn parse_single(sql: &str, settle: bool) -> SqlResult<Statement> {
-    let mut stmts = parse_tokens(tokenize(sql)?, settle)?;
+    let mut stmts = parse_tokens(sql, tokenize(sql)?, settle, false)?;
     match stmts.len() {
         0 => Ok(Statement::Empty),
         1 => Ok(stmts.remove(0)),
@@ -1920,17 +1931,36 @@ impl Parser {
             self.next();
             return Ok(Statement::ResetAll);
         }
+        if self.eat_kw("PREPARE") {
+            return self.parse_prepare();
+        }
+        if self.eat_kw("EXECUTE") {
+            return self.parse_execute();
+        }
         if self.eat_kw("DEALLOCATE") {
             let _ = self.eat_kw("PREPARE");
             return Ok(Statement::Deallocate(match self.eat_kw("ALL") {
                 true => None,
-                false => Some(self.parse_ident()?),
+                false => {
+                    let name = self.parse_ident()?;
+                    if name.is_empty() {
+                        return Err(SqlError::syntax(
+                            "zero-length delimited identifier at or near \"\\\"\\\"\"",
+                        ));
+                    }
+                    Some(name)
+                }
             }));
         }
         if self.is_kw("DISCARD") && self.is_kw_at(1, "ALL") {
             self.next();
             self.next();
             return Ok(Statement::DiscardAll);
+        }
+        if self.is_kw("DISCARD") && self.is_kw_at(1, "PLANS") {
+            self.next();
+            self.next();
+            return Ok(Statement::DiscardPlans);
         }
         // Gracefully ignore harmless Postgres session/metadata commands
         if self.eat_kw("DISCARD")
@@ -1950,6 +1980,80 @@ impl Parser {
             "unexpected token at start of statement: {:?}",
             self.peek()
         )))
+    }
+
+    fn parse_prepare(&mut self) -> SqlResult<Statement> {
+        let name = self.parse_ident()?;
+        if name.is_empty() {
+            return Err(SqlError::syntax(
+                "zero-length delimited identifier at or near \"\\\"\\\"\"",
+            ));
+        }
+        let mut param_types = Vec::new();
+        if self.eat(&Token::LParen) {
+            loop {
+                let (
+                    data_type,
+                    is_serial,
+                    numeric_precision,
+                    numeric_scale,
+                    type_name,
+                    char_max_length,
+                ) = self.parse_data_type_detailed()?;
+                param_types.push(PreparedParamType {
+                    data_type,
+                    is_serial,
+                    numeric_precision,
+                    numeric_scale,
+                    type_name,
+                    char_max_length,
+                });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+        }
+        self.expect_kw("AS")?;
+        let stmt = self.parse_statement()?;
+        if !matches!(
+            stmt,
+            Statement::Query(_)
+                | Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Merge(_)
+        ) {
+            return Err(SqlError::syntax(
+                "PREPARE only supports SELECT, INSERT, UPDATE, DELETE, VALUES, and MERGE statements",
+            ));
+        }
+        Ok(Statement::Prepare(Box::new(PrepareStmt {
+            name,
+            param_types,
+            stmt,
+            sql: String::new(),
+        })))
+    }
+
+    fn parse_execute(&mut self) -> SqlResult<Statement> {
+        let name = self.parse_ident()?;
+        if name.is_empty() {
+            return Err(SqlError::syntax(
+                "zero-length delimited identifier at or near \"\\\"\\\"\"",
+            ));
+        }
+        let mut args = Vec::new();
+        if self.eat(&Token::LParen) {
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+        }
+        Ok(Statement::Execute { name, args })
     }
 
     fn parse_with_clauses(&mut self) -> SqlResult<(Vec<Cte>, bool)> {

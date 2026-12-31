@@ -101,6 +101,15 @@ impl StatementCheckCache {
         }
     }
 
+    /// Drop any cached check entry so the next execution re-validates (`DISCARD PLANS`).
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.entry.lock() {
+            *guard = None;
+        }
+        self.state
+            .store(CACHE_ARMED, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     pub fn hits(&self) -> usize {
         self.hits.load(std::sync::atomic::Ordering::Relaxed)
@@ -1193,6 +1202,7 @@ impl<'a> Describer<'a> {
             }
             Statement::Show { name } => text(name),
             Statement::Explain { .. } => text("QUERY PLAN"),
+            Statement::Execute { name, .. } => self.session.describe_execute(name),
             Statement::Call(call) => {
                 let types = self.call_types(call);
                 self.session.describe_call(call, &types)

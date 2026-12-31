@@ -5033,20 +5033,105 @@ impl Connection {
                     self.drop_portals_since(self.savepoints[at].1);
                 }
             }
-            Statement::Deallocate(Some(name)) => {
-                if !self.prepared.contains_key(name) {
-                    return Err(undefined_statement(name).into());
-                }
-                self.forget_statement(name);
-            }
+            Statement::Deallocate(Some(name)) => self.forget_statement(name),
             Statement::Deallocate(None) => self.forget_all_statements(),
             Statement::DiscardAll => {
                 self.forget_all_statements();
                 self.drop_portals();
             }
-            _ => {}
+            Statement::DiscardPlans => {
+                self.discard_prepared_plans();
+            }
+            _ => {
+                // Keep `self.prepared` pruned if a function / DO / CALL deallocated named statements.
+                self.prune_removed_statements();
+            }
         }
         Ok(())
+    }
+
+    /// Remove any named wire entry that `Session` no longer holds (e.g. after `DEALLOCATE` in `DO`/`CALL`).
+    fn prune_removed_statements(&mut self) {
+        let session = &self.session;
+        let before = self.prepared.len();
+        self.prepared
+            .retain(|name, _| name.is_empty() || session.has_prepared_statement(name));
+        if self.prepared.len() != before
+            && self
+                .last_stmt
+                .as_ref()
+                .is_some_and(|(n, _)| !n.is_empty() && !self.prepared.contains_key(n))
+        {
+            self.last_stmt = None;
+        }
+    }
+
+    /// Clear cached plans on wire `PreparedStmt` entries (`DISCARD PLANS`).
+    fn discard_prepared_plans(&mut self) {
+        for ps in self.prepared.values() {
+            ps.check_cache.clear();
+        }
+        self.last_stmt = None;
+        let keys: Vec<String> = self.prepared.keys().cloned().collect();
+        for key in keys {
+            if let Some(old) = self.prepared.get(&key) {
+                let source = Arc::clone(&old.source);
+                let fresh = Arc::new(PreparedStmt {
+                    source,
+                    fast_plan: None,
+                    cols: old.cols.clone(),
+                    describe: None,
+                    demotable_read: old.demotable_read,
+                    check_cache: StatementCheckCache::new(),
+                    was_heavy: AtomicBool::new(false),
+                    consecutive_work_bails: AtomicU8::new(0),
+                    skip_inline_runs: AtomicU8::new(0),
+                    last_param_bucket: AtomicU8::new(0),
+                });
+                self.prepared.insert(key, fresh);
+            }
+        }
+    }
+
+    /// Ensure a SQL-level `PREPARE` statement is mirrored into `prepared` for inline wire
+    /// `Bind`/`Describe`. Returns `Some(true)` if present, `Some(false)` if absent, or `None` if
+    /// the inline guard triggered offload.
+    fn ensure_wire_prepared_inline(
+        session: &Session,
+        prepared: &mut HashMap<String, Arc<PreparedStmt>>,
+        name: &str,
+    ) -> Option<bool> {
+        if prepared.contains_key(name) {
+            return Some(true);
+        }
+        if name.is_empty() {
+            return Some(false);
+        }
+        let Some((stmt, param_types)) = session.prepared_statement_for_wire(name) else {
+            return Some(false);
+        };
+        let param_oids = param_types
+            .iter()
+            .map(|t| t.as_ref().unwrap_or(&DataType::Text).pg_oid())
+            .collect();
+        let inline_eligible = Session::stmt_can_try_inline(&stmt);
+        let source = Arc::new(Prepared {
+            stmt,
+            tracked: None,
+            param_oids,
+            param_types,
+            named: true,
+            inline_eligible,
+        });
+        let guard = kvist_store::enter_inline_guard();
+        let ps = PreparedStmt::new(session, source);
+        let triggered = guard.offload_triggered();
+        drop(guard);
+        if triggered {
+            return None;
+        }
+        prepared.insert(name.to_string(), Arc::new(ps));
+        Some(true)
     }
 
     /// Position of the newest savepoint with this name.
@@ -5365,8 +5450,11 @@ impl Connection {
             };
             let name = peek.text()?;
             let is_empty = name.is_empty();
-            let exists = !is_empty && self.prepared.contains_key(name);
-            let count = self.named_prepared_count();
+            let exists = !is_empty
+                && (self.prepared.contains_key(name) || self.session.has_prepared_statement(name));
+            let count = self
+                .named_prepared_count()
+                .max(self.session.prepared_statement_count());
             if is_empty {
                 self.forget_statement("");
             }
@@ -5432,6 +5520,22 @@ impl Connection {
         {
             src.tracked = Some(tracked);
         }
+        if !name.is_empty() {
+            let sql = {
+                let mut msg = Fields {
+                    buf: &self.link.read_buf[body],
+                };
+                let _ = msg.text();
+                msg.text().unwrap_or_default().to_string()
+            };
+            self.session.register_wire_prepared(
+                name.clone(),
+                sql,
+                ps.stmt.clone(),
+                ps.param_types.clone(),
+                &ps.cols,
+            );
+        }
         let ps = Arc::new(ps);
         self.prepared.insert(name.clone(), Arc::clone(&ps));
         self.last_stmt = Some((name, ps));
@@ -5459,6 +5563,13 @@ impl Connection {
             Err(e) => return Some(Err(e)),
         };
         if self.last_stmt.as_ref().is_none_or(|(last, _)| last != name) {
+            if !self.prepared.contains_key(name) {
+                match Self::ensure_wire_prepared_inline(&self.session, &mut self.prepared, name) {
+                    Some(true) => {}
+                    Some(false) => return Some(Err(undefined_statement(name))),
+                    None => return None,
+                }
+            }
             let Some(ps) = self.prepared.get(name) else {
                 return Some(Err(undefined_statement(name)));
             };
@@ -5538,27 +5649,59 @@ impl Connection {
     #[cold]
     async fn bind_offloaded(&mut self, body: Range<usize>) -> SqlResult<()> {
         let (portal_is_empty, ps, reused_portal, name_cl) = {
-            let mut msg = Fields {
-                buf: &self.link.read_buf[body.clone()],
+            let (portal_name, name_owned) = {
+                let mut msg = Fields {
+                    buf: &self.link.read_buf[body.clone()],
+                };
+                (msg.text()?.to_string(), msg.text()?.to_string())
             };
-            let portal_name = msg.text()?;
-            let name = msg.text()?;
             let portal_is_empty = portal_name.is_empty();
             let ps = if let Some((last, ps)) = &self.last_stmt
-                && last == name
+                && last == &name_owned
             {
                 Arc::clone(ps)
-            } else {
-                let ps = self
-                    .prepared
-                    .get(name)
-                    .ok_or_else(|| undefined_statement(name))?;
+            } else if let Some(ps) = self.prepared.get(&name_owned) {
                 let ps = Arc::clone(ps);
-                self.last_stmt = Some((name.to_string(), Arc::clone(&ps)));
+                self.last_stmt = Some((name_owned.clone(), Arc::clone(&ps)));
                 ps
+            } else if self.session.has_prepared_statement(&name_owned) {
+                self.reset_inline_burst();
+                let session = self.session.take();
+                let n = name_owned.clone();
+                let (session, built) = OffloadPool::global()
+                    .run_normal(move || {
+                        let built =
+                            session
+                                .prepared_statement_for_wire(&n)
+                                .map(|(stmt, param_types)| {
+                                    let param_oids = param_types
+                                        .iter()
+                                        .map(|t| t.as_ref().unwrap_or(&DataType::Text).pg_oid())
+                                        .collect();
+                                    let inline_eligible = Session::stmt_can_try_inline(&stmt);
+                                    let source = Arc::new(Prepared {
+                                        stmt,
+                                        tracked: None,
+                                        param_oids,
+                                        param_types,
+                                        named: true,
+                                        inline_eligible,
+                                    });
+                                    Arc::new(PreparedStmt::new(&session, source))
+                                });
+                        (session, built)
+                    })
+                    .await;
+                self.session.put(session);
+                let ps = built.ok_or_else(|| undefined_statement(&name_owned))?;
+                self.prepared.insert(name_owned.clone(), Arc::clone(&ps));
+                self.last_stmt = Some((name_owned.clone(), Arc::clone(&ps)));
+                ps
+            } else {
+                return Err(undefined_statement(&name_owned));
             };
             if !portal_is_empty {
-                if !self.portals.contains_key(portal_name)
+                if !self.portals.contains_key(&portal_name)
                     && self.portals.len() >= MAX_PORTALS_PER_CONN
                 {
                     let err = SqlError::Pg {
@@ -5568,7 +5711,7 @@ impl Connection {
                     self.link.tracker.bind_failed(ps.tracked.as_ref(), &err);
                     return Err(err);
                 }
-                if self.portals.contains_key(portal_name) {
+                if self.portals.contains_key(&portal_name) {
                     let err = SqlError::Pg {
                         code: "42P03",
                         message: format!("cursor \"{portal_name}\" already exists"),
@@ -5582,7 +5725,7 @@ impl Connection {
             } else {
                 None
             };
-            (portal_is_empty, ps, existing_portal, name.to_string())
+            (portal_is_empty, ps, existing_portal, name_owned)
         };
         self.reset_inline_burst();
         let frame = self.link.read_buf[body.clone()].to_vec();
@@ -5648,6 +5791,49 @@ impl Connection {
             (kind, name_len)
         };
         let name_range = (body.start + 1)..(body.start + 1 + name_len);
+        if kind == b'S' {
+            let name_owned = std::str::from_utf8(&self.link.read_buf[name_range.clone()])
+                .expect("validated UTF-8 describe name")
+                .to_string();
+            if !self.prepared.contains_key(&name_owned)
+                && self.session.has_prepared_statement(&name_owned)
+                && Self::ensure_wire_prepared_inline(&self.session, &mut self.prepared, &name_owned)
+                    .is_none()
+            {
+                self.reset_inline_burst();
+                let session = self.session.take();
+                let (session, built) = OffloadPool::global()
+                    .run_normal(move || {
+                        let built = session.prepared_statement_for_wire(&name_owned).map(
+                            |(stmt, param_types)| {
+                                let param_oids = param_types
+                                    .iter()
+                                    .map(|t| t.as_ref().unwrap_or(&DataType::Text).pg_oid())
+                                    .collect();
+                                let inline_eligible = Session::stmt_can_try_inline(&stmt);
+                                let source = Arc::new(Prepared {
+                                    stmt,
+                                    tracked: None,
+                                    param_oids,
+                                    param_types,
+                                    named: true,
+                                    inline_eligible,
+                                });
+                                Arc::new(PreparedStmt::new(&session, source))
+                            },
+                        );
+                        (session, built)
+                    })
+                    .await;
+                self.session.put(session);
+                if let Some(ps) = built {
+                    let key = std::str::from_utf8(&self.link.read_buf[name_range.clone()])
+                        .expect("validated UTF-8 describe name")
+                        .to_string();
+                    self.prepared.insert(key, ps);
+                }
+            }
+        }
         let out_len = self.link.out.len();
         let inline_res = {
             let name = std::str::from_utf8(&self.link.read_buf[name_range.clone()])
@@ -5744,6 +5930,9 @@ impl Connection {
             (true, name) => {
                 let name = name.to_string();
                 self.forget_statement(&name);
+                if !name.is_empty() {
+                    self.session.unregister_prepared(&name);
+                }
             }
             (false, "") => self.unnamed_portal = None,
             (false, name) => {

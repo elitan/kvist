@@ -365,6 +365,7 @@ impl Session {
             });
         }
         self.reset_settings()?;
+        self.clear_prepared_statements();
         self.store.advisory_unlock_all(self.lock_owner);
         self.session_advisory_locks.set(0);
         self.add_channel_action(ChannelAction::Unlisten(None))?;

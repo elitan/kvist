@@ -2961,6 +2961,22 @@ pub(crate) fn resolve_virtual_table(
                     rows,
                 }));
             }
+            "pg_prepared_statements" => {
+                let cols = vec![
+                    col("name", DataType::Text),
+                    col("statement", DataType::Text),
+                    col("prepare_time", DataType::Timestamptz),
+                    col("parameter_types", DataType::Array(Box::new(DataType::Text))),
+                    col("result_types", DataType::Array(Box::new(DataType::Text))),
+                    col("from_sql", DataType::Bool),
+                    col("generic_plans", DataType::Int8),
+                    col("custom_plans", DataType::Int8),
+                ];
+                return Ok(Some(VirtualTable {
+                    columns: cols,
+                    rows: Vec::new(),
+                }));
+            }
             "pg_indexes" => {
                 let cols = vec![
                     col("schemaname", DataType::Text),

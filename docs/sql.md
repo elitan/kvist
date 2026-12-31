@@ -48,8 +48,7 @@ CREATE EXTENSION hstore;
 -- Roles: every connection to a branch logs in as postgres (use SET ROLE with row-level security)
 CREATE ROLE app;
 
--- Statements. Prepared statements and cursors of drivers work, as they use the protocol
-PREPARE one AS SELECT 1;
+-- Statements. Cursors of drivers work via the protocol
 DECLARE c CURSOR WITH HOLD FOR SELECT 1;
 COPY users TO STDOUT WITH (FORMAT binary);
 COPY users FROM STDIN WITH (ON_ERROR ignore);
