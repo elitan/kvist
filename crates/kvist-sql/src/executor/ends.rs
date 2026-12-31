@@ -78,21 +78,25 @@ impl Session {
             table: table.name.clone(),
             limit_pushdown: None,
         };
-        let walks: Option<Vec<_>> = (aggregates.iter())
-            .map(|aggregate| {
-                let (column, at, last) = wanted_end(aggregate, table, alias)?;
-                let order = [OrderByExpr {
-                    expr: column.clone(),
-                    asc: !last,
-                    nulls_first: Some(false),
-                }];
-                let walk = plan_ordered_scan(None, table, alias, filter, &order, Some(1), &all)?;
-                Some((walk, at))
-            })
-            .collect();
-        let Some(walks) = walks.filter(|w| !w.is_empty()) else {
+        let mut walks = Vec::new();
+        for aggregate in aggregates {
+            let Some((column, at, last)) = wanted_end(aggregate, table, alias) else {
+                return Ok(None);
+            };
+            let order = [OrderByExpr {
+                expr: column.clone(),
+                asc: !last,
+                nulls_first: Some(false),
+            }];
+            let Some(walk) = plan_ordered_scan(None, table, alias, filter, &order, Some(1), &all)?
+            else {
+                return Ok(None);
+            };
+            walks.push((walk, at));
+        }
+        if walks.is_empty() {
             return Ok(None);
-        };
+        }
         // Another index may find the few rows that meet the `WHERE`. Then only a walk that finds its
         // row at once is better.
         let max_waste = match source {
@@ -103,8 +107,17 @@ impl Session {
             }
             _ => 0,
         };
-        let covers = |filter| (walks.iter()).all(|(walk, _)| walk.covers(filter, table, alias));
-        if max_waste == 0 && !filter.is_none_or(covers) {
+        let empty_env = RowEnv::empty(&[], "");
+        let mut all_covered = true;
+        if let Some(f) = filter {
+            for (walk, _) in &walks {
+                if !walk.covers(f, table, alias, &empty_env)? {
+                    all_covered = false;
+                    break;
+                }
+            }
+        }
+        if max_waste == 0 && !all_covered {
             return Ok(None);
         }
         let walks = (walks.into_iter())

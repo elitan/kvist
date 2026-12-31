@@ -659,6 +659,9 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             let hit = sql_like(&lv.as_pg_text(), &rv.as_pg_text(), ignore_case)?;
             Ok(Value::Bool(hit != negated))
         }
+        BinaryOp::StartsWith => Ok(Value::Bool(
+            lv.as_pg_text().starts_with(rv.as_pg_text().as_ref()),
+        )),
         BinaryOp::RegexMatch
         | BinaryOp::RegexIMatch
         | BinaryOp::RegexNotMatch

@@ -25,8 +25,8 @@ use crate::compiled::split_and_conjuncts;
 use crate::error::SqlResult;
 use crate::eval::{RowEnv, eval_expr};
 use crate::executor::{
-    AnyOf, OrderedScan, and, contains_volatile, explain_hints, find_any_of, for_each_child,
-    is_never_true, key_bound, on_one_table, only_needs_row, plan_ordered_scan,
+    AnyOf, and, contains_volatile, explain_hints, find_any_of, for_each_child, is_never_true,
+    key_bound, on_one_table, only_needs_row, plan_ordered_scan,
 };
 use crate::interrupt::Interrupt;
 use crate::key_lookup::{
@@ -49,8 +49,12 @@ pub enum BoundExpr {
     Unbounded,
     Inclusive(Expr),
     Exclusive(Expr),
+    /// Exclusive upper bound for text values starting with this prefix (`encode_text_sort_prefix` + `next_prefix`).
+    PrefixEnd(String),
     /// Any value. The keys of NULLs come after those.
     NotNull,
+    /// Empty range (e.g. `LIKE NULL` or `starts_with(col, NULL)`).
+    Empty,
     /// All of these hold. Which one leaves the fewest keys is known once they are computed.
     All(Vec<BoundExpr>),
 }
@@ -66,10 +70,28 @@ impl BoundExpr {
     /// What to compare with, and whether equal values are allowed.
     pub(crate) fn parts(&self) -> Vec<(&Expr, bool)> {
         match self {
-            Self::Unbounded | Self::NotNull => Vec::new(),
+            Self::Unbounded | Self::NotNull | Self::PrefixEnd(_) | Self::Empty => Vec::new(),
             Self::Inclusive(e) => vec![(e, true)],
             Self::Exclusive(e) => vec![(e, false)],
             Self::All(bounds) => bounds.iter().flat_map(Self::parts).collect(),
+        }
+    }
+
+    /// Text prefixes whose exclusive upper bounds apply here.
+    pub(crate) fn prefix_ends(&self) -> Vec<&str> {
+        match self {
+            Self::PrefixEnd(p) => vec![p.as_str()],
+            Self::All(bounds) => bounds.iter().flat_map(Self::prefix_ends).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// True if any part of this bound makes the range empty.
+    pub(crate) fn has_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::All(bounds) => bounds.iter().any(Self::has_empty),
+            _ => false,
         }
     }
 
@@ -348,16 +370,20 @@ pub(crate) fn plan_one_way(
             table: schema.name.clone(),
         });
     }
+    let found = where_clause
+        .map(|w| Predicates::of(w, schema, alias, planning.env))
+        .transpose()?;
     let mut plan = plan_by_rules_inner(
         Some(planning),
         planning.env,
         schema,
         alias,
         where_clause,
+        found.as_ref(),
         order_by,
         limit_hint,
     )?;
-    if let Some(filter) = where_clause {
+    if let (Some(filter), Some(found)) = (where_clause, found.as_ref()) {
         let walk = plan_ordered_scan(
             Some(planning),
             schema,
@@ -366,14 +392,16 @@ pub(crate) fn plan_one_way(
             order_by,
             limit_hint,
             &plan,
-        );
-        let ends_at_limit = |w: &OrderedScan| w.ends_at_limit(filter, schema, alias);
-        if walk.as_ref().is_some_and(ends_at_limit) && !planning.view.tracks_reads() {
+        )?;
+        if let Some(w) = walk.as_ref()
+            && !planning.view.tracks_reads()
+            && w.ends_at_limit(filter, schema, alias, planning.env)?
+        {
             return Ok(plan);
         }
         let walk = walk.as_ref();
         plan = cheapest_scan(
-            planning, schema, alias, filter, order_by, limit_hint, plan, walk,
+            planning, schema, alias, filter, found, order_by, limit_hint, plan, walk,
         )?;
     }
     Ok(match (&plan, where_clause) {
@@ -393,6 +421,7 @@ pub(crate) fn plan_one_way(
 fn primary_key_range(
     schema: &TableSchema,
     range_preds: &[(&str, BinaryOp, &Expr)],
+    prefix_preds: &[(&str, PrefixBound)],
 ) -> Option<ScanPlan> {
     let &[pk] = schema.primary_key.as_slice() else {
         return None;
@@ -401,7 +430,7 @@ fn primary_key_range(
     if !schema.has_pk_row_key() || !has_sorted_column_keys(pk) {
         return None;
     }
-    let (low, high) = build_range_bounds(&pk.name, range_preds, &[])?;
+    let (low, high) = build_range_bounds(&pk.name, range_preds, prefix_preds, &[])?;
     Some(ScanPlan::IndexRangeScan {
         table: schema.name.clone(),
         index: None,
@@ -450,45 +479,76 @@ fn plan_by_rules(
     order_by: &[OrderByExpr],
     limit_hint: Option<usize>,
 ) -> ScanPlan {
-    plan_by_rules_inner(None, env, schema, alias, where_clause, order_by, limit_hint)
-        .expect("rule-only planning is infallible")
+    plan_by_rules_inner(
+        None,
+        env,
+        schema,
+        alias,
+        where_clause,
+        None,
+        order_by,
+        limit_hint,
+    )
+    .expect("rule-only planning is infallible")
 }
 
 /// Choose a single-table scan plan, consulting cached `\x01cat/stat/` statistics when available
 /// (and falling back 100% to existing rule-based behavior when unanalyzed).
+#[allow(clippy::too_many_arguments)]
 fn plan_by_rules_inner(
     planning: Option<&Planning<'_>>,
     env: &RowEnv<'_>,
     schema: &TableSchema,
     alias: Option<&str>,
     where_clause: Option<&Expr>,
+    precomputed: Option<&Predicates<'_>>,
     order_by: &[OrderByExpr],
     limit_hint: Option<usize>,
 ) -> SqlResult<ScanPlan> {
-    let mut found = Predicates::default();
-    if let Some(w) = where_clause {
-        found.add(w, schema, alias);
-    }
-    // Whether an index finds few NULLs or few values is not known here.
-    let Predicates {
-        eq: mut eq_preds,
-        range: mut range_preds,
-        gin: gin_preds,
-        null: null_preds,
-        not_null: not_null_preds,
-    } = found;
-    // All values that round to the same float are equal to it. They are next to each other.
-    eq_preds.retain(|&(column, constant)| {
-        let column_type = schema
-            .col_index(column)
-            .map(|i| &schema.columns[i].data_type);
-        let is_one = !column_type.is_some_and(|t| is_rounded_constant(constant, t, env));
-        if !is_one {
-            range_preds.push((column, BinaryOp::Gte, constant));
-            range_preds.push((column, BinaryOp::Lte, constant));
+    let owned_found;
+    let found = match precomputed {
+        Some(f) => f,
+        None => {
+            let mut f = Predicates::default();
+            if let Some(w) = where_clause {
+                f.add(w, schema, alias, env)?;
+            }
+            owned_found = f;
+            &owned_found
         }
-        is_one
+    };
+    // Whether an index finds few NULLs or few values is not known here.
+    // All values that round to the same float are equal to it. They are next to each other.
+    let has_rounded = found.eq.iter().any(|&(column, constant)| {
+        schema
+            .col_index(column)
+            .is_some_and(|i| is_rounded_constant(constant, &schema.columns[i].data_type, env))
     });
+    let (eq_preds, range_preds) = if has_rounded {
+        let mut eq = Vec::with_capacity(found.eq.len());
+        let mut range = found.range.clone();
+        for &(column, constant) in &found.eq {
+            let rounded = schema
+                .col_index(column)
+                .is_some_and(|i| is_rounded_constant(constant, &schema.columns[i].data_type, env));
+            if rounded {
+                range.push((column, BinaryOp::Gte, constant));
+                range.push((column, BinaryOp::Lte, constant));
+            } else {
+                eq.push((column, constant));
+            }
+        }
+        (std::borrow::Cow::Owned(eq), std::borrow::Cow::Owned(range))
+    } else {
+        (
+            std::borrow::Cow::Borrowed(&found.eq[..]),
+            std::borrow::Cow::Borrowed(&found.range[..]),
+        )
+    };
+    let prefix_preds = &found.prefix;
+    let gin_preds = &found.gin;
+    let null_preds = &found.null;
+    let not_null_preds = &found.not_null;
 
     // 1. Primary Key single-column equality lookup (O(log N) fastest path — zero stats overhead!)
     if schema.has_pk_row_key() && schema.primary_key.len() == 1 {
@@ -562,7 +622,10 @@ fn plan_by_rules_inner(
     let mut suppressed_skewed_btree = false;
     let mut deferred_range_pick: Option<DeferredRange> = None;
     if let (Some(planning), Some(filter)) = (planning, where_clause)
-        && (!eq_preds.is_empty() || !range_preds.is_empty() || !not_null_preds.is_empty())
+        && (!eq_preds.is_empty()
+            || !range_preds.is_empty()
+            || !prefix_preds.is_empty()
+            || !not_null_preds.is_empty())
     {
         match plan_btree_with_stats(
             planning,
@@ -571,8 +634,9 @@ fn plan_by_rules_inner(
             filter,
             &eq_preds,
             &range_preds,
-            &null_preds,
-            &not_null_preds,
+            prefix_preds,
+            null_preds,
+            not_null_preds,
             order_by,
             limit_hint,
         )? {
@@ -674,7 +738,7 @@ fn plan_by_rules_inner(
     if let Some(pick) = deferred_range_pick {
         match pick {
             DeferredRange::Pk => {
-                if let Some(plan) = primary_key_range(schema, &range_preds) {
+                if let Some(plan) = primary_key_range(schema, &range_preds, prefix_preds) {
                     return Ok(plan);
                 }
             }
@@ -683,7 +747,7 @@ fn plan_by_rules_inner(
                 let cidx = idx.columns[0];
                 let idx_col = &schema.columns[cidx].name;
                 if let Some((low, high)) =
-                    build_range_bounds(idx_col, &range_preds, &not_null_preds)
+                    build_range_bounds(idx_col, &range_preds, prefix_preds, not_null_preds)
                 {
                     return Ok(ScanPlan::IndexRangeScan {
                         table: schema.name.clone(),
@@ -698,7 +762,9 @@ fn plan_by_rules_inner(
             }
         }
     }
-    if !suppressed_skewed_btree && let Some(plan) = primary_key_range(schema, &range_preds) {
+    if !suppressed_skewed_btree
+        && let Some(plan) = primary_key_range(schema, &range_preds, prefix_preds)
+    {
         return Ok(plan);
     }
 
@@ -710,7 +776,9 @@ fn plan_by_rules_inner(
                 && has_sorted_column_keys(&schema.columns[cidx])
             {
                 let idx_col = &schema.columns[cidx].name;
-                if let Some((low, high)) = build_range_bounds(idx_col, &range_preds, &[]) {
+                if let Some((low, high)) =
+                    build_range_bounds(idx_col, &range_preds, prefix_preds, &[])
+                {
                     return Ok(ScanPlan::IndexRangeScan {
                         table: schema.name.clone(),
                         index: Some((idx.name.clone(), idx.id, cidx)),
@@ -723,6 +791,15 @@ fn plan_by_rules_inner(
                 }
             }
         }
+    }
+
+    // 7a. Expression B-Tree prefix range scan (e.g. `lower(email) LIKE 'user500%'`).
+    if let Some(w) = where_clause
+        && let Some((_, plan)) = expression_prefix_ranges(schema, alias, w, env)?
+            .into_iter()
+            .find(|(idx, _)| idx.where_clause.is_none())
+    {
+        return Ok(plan);
     }
 
     // 7b. CoW GIN trigram lookup
@@ -807,6 +884,7 @@ fn plan_btree_with_stats<'a>(
     filter: &Expr,
     eq_preds: &[(&str, &'a Expr)],
     range_preds: &[(&str, BinaryOp, &'a Expr)],
+    prefix_preds: &[(&str, PrefixBound)],
     null_preds: &[&str],
     not_null_preds: &[&str],
     order_by: &[OrderByExpr],
@@ -818,10 +896,16 @@ fn plan_btree_with_stats<'a>(
         let mut possible = usize::from(
             schema.has_pk_row_key()
                 && schema.primary_key.len() == 1
-                && !range_preds.is_empty()
-                && range_preds.iter().any(|(c, _, _)| {
-                    c.eq_ignore_ascii_case(&schema.columns[schema.primary_key[0]].name)
-                }),
+                && (!range_preds.is_empty() || !prefix_preds.is_empty())
+                && {
+                    let pk_name = &schema.columns[schema.primary_key[0]].name;
+                    range_preds
+                        .iter()
+                        .any(|(c, _, _)| c.eq_ignore_ascii_case(pk_name))
+                        || prefix_preds
+                            .iter()
+                            .any(|(c, _)| c.eq_ignore_ascii_case(pk_name))
+                },
         );
         for idx in &schema.indexes {
             if idx.is_expression_index() || idx.columns.is_empty() {
@@ -832,6 +916,9 @@ fn plan_btree_with_stats<'a>(
                 || range_preds
                     .iter()
                     .any(|(c, _, _)| c.eq_ignore_ascii_case(first))
+                || prefix_preds
+                    .iter()
+                    .any(|(c, _)| c.eq_ignore_ascii_case(first))
                 || not_null_preds.iter().any(|c| c.eq_ignore_ascii_case(first))
             {
                 possible += 1;
@@ -853,7 +940,7 @@ fn plan_btree_with_stats<'a>(
     if stats.row_count == 0 {
         return Ok(StatsBtreeChoice::Fallback);
     }
-    Ok(choose_btree_plan_with_stats(
+    choose_btree_plan_with_stats(
         planning,
         &stats,
         schema,
@@ -861,11 +948,12 @@ fn plan_btree_with_stats<'a>(
         filter,
         eq_preds,
         range_preds,
+        prefix_preds,
         null_preds,
         not_null_preds,
         order_by,
         limit_hint,
-    ))
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -877,11 +965,12 @@ fn choose_btree_plan_with_stats<'a>(
     filter: &Expr,
     eq_preds: &[(&str, &'a Expr)],
     range_preds: &[(&str, BinaryOp, &'a Expr)],
+    prefix_preds: &[(&str, PrefixBound)],
     null_preds: &[&str],
     not_null_preds: &[&str],
     order_by: &[OrderByExpr],
     limit_hint: Option<usize>,
-) -> StatsBtreeChoice<'a> {
+) -> SqlResult<StatsBtreeChoice<'a>> {
     let env = planning.env;
     let rows = stats.row_count as f64;
     let mut best: Option<StatsCandidate<'a>> = None;
@@ -894,12 +983,12 @@ fn choose_btree_plan_with_stats<'a>(
     };
 
     // Candidate A: Primary Key B-Tree Range Scan (sequential row scan, 4x cheaper per row!).
-    if !range_preds.is_empty()
+    if (!range_preds.is_empty() || !prefix_preds.is_empty())
         && let &[pk_idx] = schema.primary_key.as_slice()
         && schema.has_pk_row_key()
         && has_sorted_column_keys(&schema.columns[pk_idx])
         && let Some((low, high)) =
-            build_range_bounds(&schema.columns[pk_idx].name, range_preds, &[])
+            build_range_bounds(&schema.columns[pk_idx].name, range_preds, prefix_preds, &[])
     {
         if let Some(sel) = stats.estimate_bound_selectivity(schema, pk_idx, &low, &high, env) {
             consider(StatsCandidate {
@@ -935,7 +1024,7 @@ fn choose_btree_plan_with_stats<'a>(
             .find(|(c, _)| c.eq_ignore_ascii_case(first_name))
         {
             if idx.finds_one_row() {
-                return StatsBtreeChoice::PickEq(idx_pos, val_expr);
+                return Ok(StatsBtreeChoice::PickEq(idx_pos, val_expr));
             }
             // Score all matched leading equality/null columns (plus range on next column).
             let mut sel = 1.0f64;
@@ -970,10 +1059,12 @@ fn choose_btree_plan_with_stats<'a>(
                     matched += 1;
                     all_eq_nonnull = false;
                 } else {
-                    if (!range_preds.is_empty() || !not_null_preds.is_empty())
+                    if (!range_preds.is_empty()
+                        || !prefix_preds.is_empty()
+                        || !not_null_preds.is_empty())
                         && has_sorted_column_keys(&schema.columns[cidx])
                         && let Some((lo, hi)) =
-                            build_range_bounds(cname, range_preds, not_null_preds)
+                            build_range_bounds(cname, range_preds, prefix_preds, not_null_preds)
                         && let Some(s) =
                             stats.estimate_bound_selectivity(schema, cidx, &lo, &hi, env)
                     {
@@ -1018,9 +1109,10 @@ fn choose_btree_plan_with_stats<'a>(
         }
 
         // 2. Range or `IS NOT NULL` on leading column.
-        if (!range_preds.is_empty() || !not_null_preds.is_empty())
+        if (!range_preds.is_empty() || !prefix_preds.is_empty() || !not_null_preds.is_empty())
             && has_sorted_column_keys(&schema.columns[first_col])
-            && let Some((low, high)) = build_range_bounds(first_name, range_preds, not_null_preds)
+            && let Some((low, high)) =
+                build_range_bounds(first_name, range_preds, prefix_preds, not_null_preds)
         {
             let is_only_not_null =
                 matches!(low, BoundExpr::Unbounded) && matches!(high, BoundExpr::NotNull);
@@ -1049,10 +1141,10 @@ fn choose_btree_plan_with_stats<'a>(
     }
 
     let Some(best) = best else {
-        return StatsBtreeChoice::Fallback;
+        return Ok(StatsBtreeChoice::Fallback);
     };
     if missing_stats {
-        return StatsBtreeChoice::Fallback;
+        return Ok(StatsBtreeChoice::Fallback);
     }
 
     // Skewed Index-vs-SeqScan cutoff for non-LIMIT queries on non-partial secondary indexes.
@@ -1082,22 +1174,26 @@ fn choose_btree_plan_with_stats<'a>(
                 CandidateKind::SecRange(idx_pos) => {
                     let idx = &schema.indexes[idx_pos];
                     let cidx = idx.columns[0];
-                    build_range_bounds(&schema.columns[cidx].name, range_preds, not_null_preds).map(
-                        |(low, high)| ScanPlan::IndexRangeScan {
-                            table: schema.name.clone(),
-                            index: Some((idx.name.clone(), idx.id, cidx)),
-                            eq: Vec::new(),
-                            low,
-                            high,
-                            in_table_order: false,
-                            limit_pushdown: None,
-                        },
+                    build_range_bounds(
+                        &schema.columns[cidx].name,
+                        range_preds,
+                        prefix_preds,
+                        not_null_preds,
                     )
+                    .map(|(low, high)| ScanPlan::IndexRangeScan {
+                        table: schema.name.clone(),
+                        index: Some((idx.name.clone(), idx.id, cidx)),
+                        eq: Vec::new(),
+                        low,
+                        high,
+                        in_table_order: false,
+                        limit_pushdown: None,
+                    })
                 }
                 CandidateKind::PkRange => None,
             };
-            plan.is_some_and(|p| {
-                plan_ordered_scan(
+            match plan {
+                Some(p) => plan_ordered_scan(
                     Some(planning),
                     schema,
                     alias,
@@ -1105,25 +1201,67 @@ fn choose_btree_plan_with_stats<'a>(
                     order_by,
                     Some(usize::MAX),
                     &p,
-                )
-                .is_some_and(|w| w.is_within_base() && w.is_in_order())
-            })
+                )?
+                .is_some_and(|w| w.is_within_base() && w.is_in_order()),
+                None => false,
+            }
         };
         if !keeps_order {
-            return StatsBtreeChoice::PreferSeqScan;
+            return Ok(StatsBtreeChoice::PreferSeqScan);
         }
     }
 
-    match best.kind {
+    Ok(match best.kind {
         CandidateKind::PkRange => StatsBtreeChoice::PickPkRange,
         CandidateKind::SecEq(idx_pos, val_expr) => StatsBtreeChoice::PickEq(idx_pos, val_expr),
         CandidateKind::SecRange(idx_pos) => StatsBtreeChoice::PickSecRange(idx_pos),
+    })
+}
+
+/// Prefix bound extracted from a `LIKE`, `ILIKE`, `starts_with`, or `^@` predicate.
+#[derive(Debug, Clone)]
+pub(crate) enum PrefixBound {
+    /// Text prefix bound on a byte-ordered text key.
+    Prefix {
+        text: String,
+        exact: bool,
+        /// True iff every row in the B-Tree key range satisfies the original predicate.
+        covered: bool,
+    },
+    /// Pattern evaluated to `NULL`, so the predicate matches no rows.
+    Empty,
+}
+
+impl PrefixBound {
+    fn add_to(&self, low: &mut BoundExpr, high: &mut BoundExpr) {
+        match self {
+            Self::Empty => {
+                low.add(BoundExpr::Empty);
+                high.add(BoundExpr::Empty);
+            }
+            Self::Prefix {
+                text, exact: true, ..
+            } => {
+                let lit = Expr::Literal(Value::Text(text.clone()));
+                low.add(BoundExpr::Inclusive(lit.clone()));
+                high.add(BoundExpr::Inclusive(lit));
+            }
+            Self::Prefix {
+                text, exact: false, ..
+            } => {
+                low.add(BoundExpr::Inclusive(Expr::Literal(Value::Text(
+                    text.clone(),
+                ))));
+                high.add(BoundExpr::PrefixEnd(text.clone()));
+            }
+        }
     }
 }
 
 pub(crate) fn build_range_bounds(
     col: &str,
     range_preds: &[(&str, BinaryOp, &Expr)],
+    prefix_preds: &[(&str, PrefixBound)],
     not_null: &[&str],
 ) -> Option<(BoundExpr, BoundExpr)> {
     let mut low = BoundExpr::Unbounded;
@@ -1142,10 +1280,112 @@ pub(crate) fn build_range_bounds(
             _ => {}
         }
     }
+    for (c, pb) in prefix_preds {
+        if !c.eq_ignore_ascii_case(col) {
+            continue;
+        }
+        found = true;
+        pb.add_to(&mut low, &mut high);
+    }
     if !found && not_null.iter().any(|c| c.eq_ignore_ascii_case(col)) {
         (found, high) = (true, BoundExpr::NotNull);
     }
     if found { Some((low, high)) } else { None }
+}
+
+/// True if `expr` is a constant/param or `__kvist_like_escape(const_or_param, const_or_param)`.
+fn is_like_pattern_expr(expr: &Expr) -> bool {
+    if is_const_or_param(expr) {
+        return true;
+    }
+    matches!(
+        expr,
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+            over: None,
+            filter: None,
+            order_by,
+            ..
+        } if order_by.is_empty()
+            && name == "__kvist_like_escape"
+            && args.len() == 2
+            && args.iter().all(is_const_or_param)
+    )
+}
+
+/// Extract a text prefix bound and its target expression from `LIKE`, `ILIKE`, `starts_with`, or `^@`.
+///
+/// Propagates `NeedsOffload` unchanged; other evaluation errors fall back to `Ok(None)` so they
+/// stay on the row-evaluation path (preserving RLS barrier order).
+pub(crate) fn eval_prefix_pred<'a>(
+    expr: &'a Expr,
+    env: &RowEnv<'_>,
+) -> SqlResult<Option<(&'a Expr, PrefixBound)>> {
+    match expr {
+        Expr::Binary {
+            left,
+            op: op @ (BinaryOp::Like | BinaryOp::ILike),
+            right,
+        } if is_like_pattern_expr(right) => {
+            let val = match eval_expr(right, env) {
+                Ok(v) => v,
+                Err(e) if e.is_needs_offload() => return Err(e),
+                Err(_) => return Ok(None),
+            };
+            match val {
+                Value::Null => Ok(Some((left, PrefixBound::Empty))),
+                Value::Text(pat) => {
+                    let Some(lp) = crate::like::extract_like_prefix(&pat, *op == BinaryOp::ILike)
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Some((
+                        left,
+                        PrefixBound::Prefix {
+                            text: lp.prefix,
+                            exact: lp.is_exact,
+                            covered: lp.is_exact || lp.is_prefix_only,
+                        },
+                    )))
+                }
+                _ => Ok(None),
+            }
+        }
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+            over: None,
+            filter: None,
+            order_by,
+            ..
+        } if order_by.is_empty()
+            && name.eq_ignore_ascii_case("starts_with")
+            && args.len() == 2
+            && is_const_or_param(&args[1]) =>
+        {
+            let val = match eval_expr(&args[1], env) {
+                Ok(v) => v,
+                Err(e) if e.is_needs_offload() => return Err(e),
+                Err(_) => return Ok(None),
+            };
+            match val {
+                Value::Null => Ok(Some((&args[0], PrefixBound::Empty))),
+                Value::Text(p) if !p.is_empty() => Ok(Some((
+                    &args[0],
+                    PrefixBound::Prefix {
+                        text: p,
+                        exact: false,
+                        covered: true,
+                    },
+                ))),
+                _ => Ok(None),
+            }
+        }
+        _ => Ok(None),
+    }
 }
 
 /// What a condition tells about the columns of a table: everything that has to hold for a row.
@@ -1155,6 +1395,8 @@ pub(crate) struct Predicates<'a> {
     pub eq: Vec<(&'a str, &'a Expr)>,
     /// Comparisons with a constant on the right.
     pub range: Vec<(&'a str, BinaryOp, &'a Expr)>,
+    /// `LIKE`, `ILIKE`, `starts_with` / `^@` text prefix bounds.
+    pub prefix: Vec<(&'a str, PrefixBound)>,
     /// `@>` with a constant.
     pub gin: Vec<(&'a str, &'a Expr)>,
     /// `IS NULL`
@@ -1164,21 +1406,51 @@ pub(crate) struct Predicates<'a> {
 }
 
 impl<'a> Predicates<'a> {
-    pub fn of(expr: &'a Expr, schema: &TableSchema, alias: Option<&str>) -> Self {
+    pub fn of(
+        expr: &'a Expr,
+        schema: &TableSchema,
+        alias: Option<&str>,
+        env: &RowEnv<'_>,
+    ) -> SqlResult<Self> {
         let mut found = Self::default();
-        found.add(expr, schema, alias);
+        found.add(expr, schema, alias, env)?;
+        Ok(found)
+    }
+
+    /// Collect `eq`, `range`, `gin`, `null`, and `not_null` without evaluating prefix patterns.
+    pub fn of_without_prefixes(expr: &'a Expr, schema: &TableSchema, alias: Option<&str>) -> Self {
+        let mut found = Self::default();
+        found
+            .add_inner(expr, schema, alias, None)
+            .expect("infallible without env");
         found
     }
 
-    pub fn add(&mut self, expr: &'a Expr, schema: &TableSchema, alias: Option<&str>) {
+    pub fn add(
+        &mut self,
+        expr: &'a Expr,
+        schema: &TableSchema,
+        alias: Option<&str>,
+        env: &RowEnv<'_>,
+    ) -> SqlResult<()> {
+        self.add_inner(expr, schema, alias, Some(env))
+    }
+
+    fn add_inner(
+        &mut self,
+        expr: &'a Expr,
+        schema: &TableSchema,
+        alias: Option<&str>,
+        env: Option<&RowEnv<'_>>,
+    ) -> SqlResult<()> {
         match expr {
             Expr::Binary {
                 left,
                 op: BinaryOp::And,
                 right,
             } => {
-                self.add(left, schema, alias);
-                self.add(right, schema, alias);
+                self.add_inner(left, schema, alias, env)?;
+                self.add_inner(right, schema, alias, env)?;
             }
             Expr::Binary {
                 left,
@@ -1253,8 +1525,19 @@ impl<'a> Predicates<'a> {
                     tests.push(c);
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(env) = env
+                    && let Some((target, bound)) = eval_prefix_pred(expr, env)?
+                    && let Some(c) = extract_col_for_scan(target, schema, alias)
+                    && let Some(ci) = schema.col_index(c)
+                    && schema.columns[ci].data_type == DataType::Text
+                    && schema.columns[ci].type_display.is_none()
+                {
+                    self.prefix.push((c, bound));
+                }
+            }
         }
+        Ok(())
     }
 
     /// What `column` has to be, if that is one value or NULL.
@@ -1471,6 +1754,99 @@ pub(crate) fn expression_lookups<'a>(
             (idx, plan)
         })
     })
+}
+
+/// Expression B-Tree indexes whose leading (or post-equality) text key matches a `LIKE` /
+/// `ILIKE` / `starts_with` / `^@` prefix predicate in `filter`.
+pub(crate) fn expression_prefix_ranges<'a>(
+    schema: &'a TableSchema,
+    alias: Option<&str>,
+    filter: &'a Expr,
+    env: &RowEnv<'_>,
+) -> SqlResult<Vec<(&'a IndexSchema, ScanPlan)>> {
+    if !schema
+        .indexes
+        .iter()
+        .any(|i| i.method == IndexMethod::BTree && i.is_expression_index())
+    {
+        return Ok(Vec::new());
+    }
+    let mut conjuncts = Vec::new();
+    split_and_conjuncts(filter, &mut conjuncts);
+    let mut prefix_preds: Vec<(&Expr, PrefixBound)> = Vec::new();
+    for c in conjuncts {
+        if let Some((target, bound)) = eval_prefix_pred(c, env)?
+            && crate::executor::enum_call_argument(target).is_none()
+        {
+            prefix_preds.push((target, bound));
+        }
+    }
+    if prefix_preds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let is_enum_col = |e: &Expr| {
+        extract_col_for_scan(e, schema, None)
+            .and_then(|n| schema.col_index(n))
+            .is_some_and(|c| {
+                schema.columns[c].data_type == DataType::Text
+                    && schema.columns[c].type_display.is_some()
+            })
+    };
+    let mut out = Vec::new();
+    for idx in &schema.indexes {
+        if !idx.is_expression_index() || !has_entries_for_all(idx, schema, alias, Some(filter), env)
+        {
+            continue;
+        }
+        let mut eq = Vec::new();
+        for pos in 0..idx.key_len() {
+            let Some(key_type) = idx.key_type(schema, pos) else {
+                break;
+            };
+            let Some(val_expr) = find_expression_key(filter, idx, pos, schema, alias) else {
+                break;
+            };
+            if !has_one_key_per_value(key_type) || is_rounded_constant(val_expr, key_type, env) {
+                break;
+            }
+            let label = extract_col_for_scan(&idx.expressions[pos], schema, None)
+                .and_then(|n| schema.col_index(n))
+                .map(|c| schema.columns[c].name.clone())
+                .unwrap_or_else(|| crate::catalog::format_expr_sql(&idx.expressions[pos]));
+            eq.push((label, KeyValue::Equal(val_expr.clone())));
+        }
+        let pos = eq.len();
+        if pos >= idx.key_len()
+            || idx.key_type(schema, pos) != Some(&DataType::Text)
+            || is_enum_col(&idx.expressions[pos])
+        {
+            continue;
+        }
+        let mut low = BoundExpr::Unbounded;
+        let mut high = BoundExpr::Unbounded;
+        let mut matched = false;
+        for (target, pb) in &prefix_preds {
+            if is_index_key(target, idx, pos, schema, alias) {
+                pb.add_to(&mut low, &mut high);
+                matched = true;
+            }
+        }
+        if matched {
+            out.push((
+                idx,
+                ScanPlan::IndexRangeScan {
+                    table: schema.name.clone(),
+                    index: Some((idx.name.clone(), idx.id, pos)),
+                    eq,
+                    low,
+                    high,
+                    in_table_order: false,
+                    limit_pushdown: None,
+                },
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// A condition that must hold for `expr` to be true and that trigrams help to check: the operator,
@@ -1923,7 +2299,7 @@ fn format_explain_select(
                         &order_by,
                         lim_hint,
                         &base,
-                    )
+                    )?
                     .map_or_else(|| base.describe(), |scan| scan.describe());
                     if as_of.is_none()
                         && !matches!(base, ScanPlan::NoRows { .. })

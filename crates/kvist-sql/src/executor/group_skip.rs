@@ -155,6 +155,9 @@ impl GroupSkipPlan {
         let end = next_prefix(&prefix);
 
         if self.has_range() {
+            if self.low.has_empty() || self.high.has_empty() {
+                return Some(Vec::new());
+            }
             let (mut lo, mut hi) = (prefix.clone(), nulls);
             let (low, high) = (self.low.parts(), self.high.parts());
             let low = low.into_iter().map(|b| (b, true));
@@ -173,6 +176,12 @@ impl GroupSkipPlan {
                 } else {
                     hi = hi.min(k);
                 }
+            }
+            for text_prefix in self.high.prefix_ends() {
+                let mut k = prefix.clone();
+                crate::types::encode_text_sort_prefix(text_prefix, &mut k);
+                k = next_prefix(&k)?;
+                hi = hi.min(k);
             }
             return Some(match lo < hi {
                 true => vec![(lo, Some(hi))],
@@ -205,11 +214,11 @@ fn plan_group_skip(
     planning: &Planning<'_>,
     spec: &GroupSkipSpec<'_>,
     base: &ScanPlan,
-) -> Option<GroupSkipPlan> {
+) -> SqlResult<Option<GroupSkipPlan>> {
     let schema = spec.table;
     let mut found = Predicates::default();
     if let Some(wc) = spec.where_clause {
-        found.add(wc, schema, spec.alias);
+        found.add(wc, schema, spec.alias, planning.env)?;
     }
 
     let base_index_id = match base {
@@ -223,7 +232,9 @@ fn plan_group_skip(
     // Resolve all inner ORDER BY expressions to plain table columns.
     let mut inner_obs = Vec::with_capacity(spec.order_by.len());
     for ob in spec.order_by {
-        let c = table_col(&ob.expr, schema, spec.alias)?;
+        let Some(c) = table_col(&ob.expr, schema, spec.alias) else {
+            return Ok(None);
+        };
         inner_obs.push((c, ob.asc, ob.nulls_first));
     }
 
@@ -255,7 +266,9 @@ fn plan_group_skip(
             .collect();
         let (low, high) = key
             .get(eq.len())
-            .and_then(|&c| build_range_bounds(col_name(c), &found.range, &found.not_null))
+            .and_then(|&c| {
+                build_range_bounds(col_name(c), &found.range, &found.prefix, &found.not_null)
+            })
             .unwrap_or((BoundExpr::Unbounded, BoundExpr::Unbounded));
 
         // Skip indexes that can repeat rows for the same table entry.
@@ -437,7 +450,7 @@ fn plan_group_skip(
             best = Some(cand);
         }
     }
-    best
+    Ok(best)
 }
 
 /// Decodes and filters rows for the group-skip walker, decoding only filter columns first.
@@ -1181,7 +1194,7 @@ fn run_with_base<'a>(
     planning: &Planning<'_>,
     base: &ScanPlan,
 ) -> SqlResult<Option<GroupSkipResult>> {
-    let Some(plan) = plan_group_skip(planning, &spec, base) else {
+    let Some(plan) = plan_group_skip(planning, &spec, base)? else {
         return Ok(None);
     };
     // If `plan_table_scan` chose a different index/lookup (e.g. `WHERE user_id = $1` or

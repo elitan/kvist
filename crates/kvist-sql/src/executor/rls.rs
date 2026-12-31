@@ -980,7 +980,8 @@ fn is_safe_columnless_expr(expr: &Expr, params: &[Value], settings_fixed: bool) 
                 | BinaryOp::StrictWordSimilar
                 | BinaryOp::HasStrictSimilarWord
                 | BinaryOp::NetWithinEq
-                | BinaryOp::NetContainsEq => false,
+                | BinaryOp::NetContainsEq
+                | BinaryOp::StartsWith => false,
             };
             op_ok
                 && is_safe_columnless_expr(left, params, settings_fixed)
@@ -1549,7 +1550,8 @@ fn rewrite_leakproof_predicate(ctx: &RlsSplitCtx<'_>, expr: &Expr) -> SqlResult<
             | BinaryOp::StrictWordSimilar
             | BinaryOp::HasStrictSimilarWord
             | BinaryOp::NetWithinEq
-            | BinaryOp::NetContainsEq => Ok(None),
+            | BinaryOp::NetContainsEq
+            | BinaryOp::StartsWith => Ok(None),
         },
         Expr::IsNull {
             expr: inner,
@@ -1677,7 +1679,8 @@ fn rewrite_leakproof_predicate(ctx: &RlsSplitCtx<'_>, expr: &Expr) -> SqlResult<
                 | BinaryOp::StrictWordSimilar
                 | BinaryOp::HasStrictSimilarWord
                 | BinaryOp::NetWithinEq
-                | BinaryOp::NetContainsEq => false,
+                | BinaryOp::NetContainsEq
+                | BinaryOp::StartsWith => false,
             };
             if !op_ok {
                 return Ok(None);
