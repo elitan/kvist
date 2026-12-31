@@ -11,7 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: corr2, sha: 587e22ca07fd5b75beafe14d83e09949f2c88f3a, with: "" }
+          - { name: main75, sha: 04ebae35ebc4304d303620b9eb8d6519b069b16a, with: "" }
+          - { name: plpg3, sha: 58a429b169a7a52e0a215cfc1915d4992487bc6c, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
