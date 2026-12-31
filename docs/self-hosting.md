@@ -170,6 +170,7 @@ curl -X POST http://localhost:3000/api/v1/branches \
 | `GET` | `/api/v1/branches/{slug}/logs` | Latest slow and failed queries |
 | `GET` `POST` | `/api/v1/branches/{slug}/snapshots` | List or take snapshots |
 | `GET` | `/api/v1/branches/{slug}/diff` | Changed definitions and rows against the parent, or `?base=` |
+| `GET` | `/api/v1/branches/{slug}/diff/sql` | Runnable PostgreSQL DDL for schema changes against the parent, or `?base=` (`?twoWay=true` for 2-way) |
 | `POST` | `/api/v1/branches/{slug}/query` | Run SQL |
 | `GET` | `/api/v1/branches/{slug}/metrics` | Storage and activity of the branch, with its sessions |
 | `GET` | `/api/v1/branches/{slug}/roles` | List roles |

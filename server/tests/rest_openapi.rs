@@ -358,6 +358,65 @@ async fn branch_lifecycle_through_both_url_forms() {
         .await;
     assert_eq!(same["identical"], true);
 
+    // SQL diff (3-way default vs 2-way) across both URL forms.
+    // Diverge `main` after `dev-1` forked so 3-way omits `main`-only changes while 2-way includes them.
+    s.call(
+        "POST",
+        &format!("{main}/query"),
+        k,
+        sql("CREATE TABLE main_only (id INT PRIMARY KEY)"),
+        OK,
+    )
+    .await;
+    for path in [
+        format!("{nested}/diff/sql"),
+        "/branches/dev-1/diff/sql".into(),
+        format!("{nested}/diff/sql?twoWay=false"),
+    ] {
+        let sql_diff = s.call("GET", &path, k, None, OK).await;
+        assert_eq!(
+            (
+                &sql_diff["base"],
+                &sql_diff["threeWay"],
+                &sql_diff["identical"]
+            ),
+            (&json!("main"), &json!(true), &json!(false)),
+            "{path}"
+        );
+        let ddl = sql_diff["sql"].as_str().unwrap();
+        assert!(ddl.contains("ADD COLUMN w"), "{path}: {ddl}");
+        assert!(!ddl.contains("main_only"), "{path}: {ddl}");
+    }
+    for path in [
+        format!("{nested}/diff/sql?twoWay=true"),
+        "/branches/dev-1/diff/sql?project=alpha&twoWay=true".into(),
+    ] {
+        let sql_diff = s.call("GET", &path, k, None, OK).await;
+        assert_eq!(
+            (
+                &sql_diff["base"],
+                &sql_diff["threeWay"],
+                &sql_diff["identical"]
+            ),
+            (&json!("main"), &json!(false), &json!(false)),
+            "{path}"
+        );
+        let ddl = sql_diff["sql"].as_str().unwrap();
+        assert!(ddl.contains("ADD COLUMN w"), "{path}: {ddl}");
+        assert!(ddl.contains("DROP TABLE"), "{path}: {ddl}");
+        assert!(ddl.contains("main_only"), "{path}: {ddl}");
+    }
+    for (query, status) in [("base=x", NOT_FOUND), ("twoWay=nope", BAD_REQUEST)] {
+        let path = format!("{nested}/diff/sql?{query}");
+        s.call("GET", &path, k, None, status).await;
+    }
+    let same_sql = s
+        .call("GET", "/branches/dev-1/diff/sql?base=dev-1", k, None, OK)
+        .await;
+    assert_eq!(same_sql["identical"], true);
+    assert_eq!(same_sql["statements"], json!([]));
+    assert_eq!(same_sql["sql"], "");
+
     s.call("POST", &format!("{nested}/reset"), k, None, OK)
         .await;
     s.call("POST", &format!("{nested}/rotate-password"), k, None, OK)
@@ -514,7 +573,7 @@ async fn roles_limit_what_a_key_can_do() {
     assert_eq!(two["result"]["rows"], json!([["2", "3"]]));
     s.call("POST", &query, r, sql("SELECT 1; SHOW server_version"), OK)
         .await;
-    for action in ["snapshots", "diff", "metrics"] {
+    for action in ["snapshots", "diff", "diff/sql", "metrics"] {
         s.call("GET", &format!("{dev}/{action}"), r, None, OK).await;
     }
 
@@ -566,11 +625,13 @@ async fn project_scope_is_enforced() {
             ("DELETE", format!("/projects/{project}")),
             ("GET", format!("/projects/{project}/branches")),
             ("GET", format!("/projects/{project}/branches/main")),
+            ("GET", format!("/projects/{project}/branches/main/diff/sql")),
             ("GET", format!("/branches?project={project}")),
             (
                 "GET",
                 format!("/branches/main/connection?project={project}"),
             ),
+            ("GET", format!("/branches/main/diff/sql?project={project}")),
             ("DELETE", format!("/branches/main?project={project}")),
         ] {
             s.call(method, &path, k, None, FORBIDDEN).await;
@@ -669,6 +730,7 @@ async fn branch_prefix_is_enforced() {
             ("GET", "/snapshots", None),
             ("POST", "/snapshots", None),
             ("GET", "/diff", None),
+            ("GET", "/diff/sql", None),
             ("POST", "/query", sql("SELECT 1")),
             ("GET", "/metrics", None),
             ("GET", "/logs", None),
@@ -683,10 +745,13 @@ async fn branch_prefix_is_enforced() {
     // Reading from main is allowed.
     let one = "/branches/agent-1";
     s.call("GET", &format!("{one}/diff"), k, None, OK).await;
+    s.call("GET", &format!("{one}/diff/sql"), k, None, OK).await;
     s.call("POST", &format!("{one}/reset"), k, None, OK).await;
     for base in ["other", "nope"] {
         let path = format!("{one}/diff?base={base}");
         s.call("GET", &path, k, None, FORBIDDEN).await;
+        let sql_path = format!("{one}/diff/sql?base={base}");
+        s.call("GET", &sql_path, k, None, FORBIDDEN).await;
     }
     // A child of a branch outside the scope can not be reset or compared to it by default, and does
     // not tell its name.
@@ -709,6 +774,8 @@ async fn branch_prefix_is_enforced() {
     s.call("POST", &format!("{child}/reset"), k, None, FORBIDDEN)
         .await;
     s.call("GET", &format!("{child}/diff"), k, None, FORBIDDEN)
+        .await;
+    s.call("GET", &format!("{child}/diff/sql"), k, None, FORBIDDEN)
         .await;
 
     s.call("DELETE", "/projects/alpha", k, None, FORBIDDEN)
