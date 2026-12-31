@@ -3103,6 +3103,63 @@ impl Session {
         stays
     }
 
+    /// Zero-allocation, zero-`Arc::clone` lookup of a plain table's cached analyzed row count from
+    /// `schema_cache` + `stats_cache`. Returns `None` if unanalyzed, inside a transaction, or not
+    /// cached (so the caller falls back to `plain_table` + `rough_rows`).
+    fn fast_table_row_count(&self, tf: &TableFactor, ctes: &CteMap) -> Option<u64> {
+        if self.tx.is_some() || self.is_as_of_pinned() {
+            return None;
+        }
+        let TableFactor::Table {
+            schema: None,
+            name,
+            as_of: None,
+            ..
+        } = tf
+        else {
+            return None;
+        };
+        if name.bytes().any(|b| b.is_ascii_uppercase())
+            || is_system_name(None, name)
+            || ctes.contains_key(name)
+        {
+            return None;
+        }
+        let (ver, needs_pin) = {
+            let st = self.statement.borrow();
+            if let Some((_, v)) = st.snapshot {
+                (v, false)
+            } else if let Some(v) = st.cat_ver {
+                (v, false)
+            } else {
+                (self.catalog_version(), self.in_statement)
+            }
+        };
+        if ver == NO_CATALOG_VERSION {
+            return None;
+        }
+        let sc = self.schema_cache.borrow();
+        if sc.0 != ver {
+            return None;
+        }
+        let table = sc.1.get(name)?;
+        let stc = self.stats_cache.borrow();
+        if stc.0 != ver {
+            return None;
+        }
+        let pos = stc.1.binary_search_by_key(&table.id, |&(id, _)| id).ok()?;
+        let row_count = stc.1[pos].1.as_deref().map(|s| s.row_count)?;
+        drop(stc);
+        drop(sc);
+        if row_count == 0 {
+            return None;
+        }
+        if needs_pin {
+            self.statement.borrow_mut().cat_ver = Some(ver);
+        }
+        Some(row_count)
+    }
+
     #[inline(never)]
     fn load_table_stats_cached_slow(&self, table_id: u32) -> SqlResult<Option<Arc<TableStats>>> {
         if let Some(tx) = &self.tx {
@@ -8394,14 +8451,18 @@ impl Session {
                 {
                     return Ok(found);
                 }
-                let is_sorted =
+                let (is_sorted, prefetched) =
                     match self.first_rows_of_join(sel, params, ctes, order_by, limit_hint)? {
                         Tried::Done(columns, rows) => return Ok((columns, rows)),
-                        Tried::Not { is_sorted } => is_sorted,
+                        Tried::Not {
+                            is_sorted,
+                            prefetched,
+                        } => (is_sorted, prefetched),
                     };
                 let first = FirstTable {
                     is_sorted: is_sorted || in_order,
                     rows: None,
+                    prefetched,
                 };
                 self.exec_select(sel, params, ctes, order_by, limit_hint, offer, first)
             }
@@ -9936,8 +9997,11 @@ impl Session {
             return Ok(found);
         }
 
-        // Cost-based inner-join ordering when persisted TableStats are cached.
-        let reordered = if !sel.joins.is_empty() && first.rows.is_none() && !first.is_sorted {
+        let reordered = if !sel.joins.is_empty()
+            && first.rows.is_none()
+            && !first.is_sorted
+            && first.prefetched.is_none()
+        {
             self.reorder_inner_joins(sel, params, ctes)?
         } else {
             None
@@ -9997,6 +10061,16 @@ impl Session {
                 Some(early) => self.read_catalog_tables(early, used, ctes)?,
                 None => ReadBefore::default(),
             };
+            let mut prefetched_key_filter = None;
+            if let Some(prefetched) = first.prefetched {
+                for ci in prefetched.checked {
+                    if ci < used_conjuncts.len() {
+                        used_conjuncts[ci] = true;
+                    }
+                }
+                read.extend(prefetched.tables);
+                prefetched_key_filter = prefetched.key_filter;
+            }
             if let Some(first) = first.rows {
                 read.insert(0, first.rows);
             } else if let Some(early) = &early
@@ -10004,7 +10078,14 @@ impl Session {
                 // With a primary key, `ctid` is the position in a full scan.
                 && !self.needs_ctid.get()
             {
-                self.read_filtered_first(early, used, &mut used_conjuncts, &mut read, ctes)?;
+                self.read_filtered_first(
+                    early,
+                    used,
+                    &mut used_conjuncts,
+                    &mut read,
+                    prefetched_key_filter,
+                    ctes,
+                )?;
             }
             let (mut names, mut types, mut cur_rows) = if let Some(first) = read.take(0) {
                 first
@@ -11901,15 +11982,15 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<EarlyFilter<'a>> {
         let start = names.len() - width;
-        let conditions = early.on_last(names, width, used);
+        let conditions = early.on_last_indexed(names, width, used);
         let (names, types) = (&names[start..], &types[start..]);
         let mut filter = EarlyFilter::default();
-        for c in conditions {
+        for (i, c) in conditions {
             // An invalid condition is reported when `WHERE` runs. The types of outer columns are
             // only known before their values are filled in.
             match self.resolve_condition(c, "WHERE", names, types, ctes) {
                 Ok(c) => {
-                    filter.add(early, &c, names);
+                    filter.add_indexed(early, &c, names, (i < used.len()).then_some(i));
                 }
                 Err(e) if e.is_needs_offload() => return Err(e),
                 Err(_) => {}
@@ -11944,13 +12025,14 @@ impl Session {
         let (mut names, mut types) = (Vec::new(), Vec::new());
         let mut starts = Vec::new();
         let mut filters = Vec::new();
+        let mut checked = Vec::new();
         for (table_names, table_types, rows) in &mut tables {
             starts.push(names.len());
             let width = table_names.len();
             names.append(table_names);
             types.append(table_types);
             let filter = self.early_filter(early, (&names, &types), width, used, ctes)?;
-            filter.keep_own(rows, &self.interrupt)?;
+            filter.keep_own_checked(rows, &self.interrupt, &mut checked)?;
             filters.push(filter);
         }
         // If a table has no rows anyway, it does not matter what outer values leave out.
@@ -11958,11 +12040,18 @@ impl Session {
             if tables.iter().any(|t| t.2.is_empty()) {
                 filter.outer_reads.not_used();
             } else {
-                filter.keep_by_outer(&mut tables[i].2, &self.interrupt)?;
+                filter.keep_by_outer_checked(
+                    &mut tables[i].2,
+                    &self.interrupt,
+                    Some(&mut checked),
+                )?;
             }
         }
         if tables.iter().any(|t| t.2.is_empty()) {
             return Ok((names, types, Vec::new()));
+        }
+        for i in checked {
+            used[i] = true;
         }
         // (table, column in it) of both sides
         let place = |column: usize| {
@@ -14940,9 +15029,17 @@ impl Session {
                         let Some(condition) = combined else {
                             return Ok(None);
                         };
-                        let resolved = self
-                            .resolve_condition(&condition, "WHERE", &names, &types, &CteMap::new())
-                            .ok();
+                        let resolved = match self.resolve_condition(
+                            &condition,
+                            "WHERE",
+                            &names,
+                            &types,
+                            &CteMap::new(),
+                        ) {
+                            Ok(r) => Some(r),
+                            Err(e) if e.is_needs_offload() => return Err(e),
+                            Err(_) => None,
+                        };
                         let condition = resolved.as_deref().unwrap_or(&condition);
                         let known = self.with_view(|view| {
                             let stats_lookup = self.stats_lookup();
@@ -14963,7 +15060,11 @@ impl Session {
                             let ctes = CteMap::new();
                             self.with_known_values(&planning, target, condition, &ctes, false)
                         });
-                        let known = known.ok().flatten();
+                        let known = match known {
+                            Ok(k) => k,
+                            Err(e) if e.is_needs_offload() => return Err(e),
+                            Err(_) => None,
+                        };
                         has_known.set(has_known.get() || known.is_some());
                         let condition = known.as_ref().unwrap_or(condition);
                         Ok(Some(
@@ -14973,29 +15074,36 @@ impl Session {
                     },
                     aggregate: &|sel| {
                         // Not if it would fail.
-                        let agg = self.plan_streaming_agg(sel, params, &CteMap::new(), false);
-                        Ok(
-                            (agg.ok().flatten()).and_then(|agg| match (agg.ends, agg.source) {
-                                (Some(ends), _) => Some(ends.describe()),
-                                (_, Some(AggSource::IndexCount(ic))) => Some(ic.description),
-                                (
-                                    _,
-                                    Some(AggSource::Scan(plan, _) | AggSource::Lookup(plan, _)),
-                                ) => Some(plan.describe()),
-                                (None, None) => None,
-                            }),
-                        )
+                        let agg = match self.plan_streaming_agg(sel, params, &CteMap::new(), false)
+                        {
+                            Ok(a) => a,
+                            Err(e) if e.is_needs_offload() => return Err(e),
+                            Err(_) => None,
+                        };
+                        Ok(agg.and_then(|agg| match (agg.ends, agg.source) {
+                            (Some(ends), _) => Some(ends.describe()),
+                            (_, Some(AggSource::IndexCount(ic))) => Some(ic.description),
+                            (_, Some(AggSource::Scan(plan, _) | AggSource::Lookup(plan, _))) => {
+                                Some(plan.describe())
+                            }
+                            (None, None) => None,
+                        }))
                     },
-                    first_of_join: &|sel, order_by, limit| {
-                        let desc = self.explain_ordered_join(sel, params, order_by, limit);
-                        Ok(desc.ok().flatten())
+                    first_of_join: &|sel, order_by, limit| match self
+                        .explain_ordered_join(sel, params, order_by, limit)
+                    {
+                        Ok(desc) => Ok(desc),
+                        Err(e) if e.is_needs_offload() => Err(e),
+                        Err(_) => Ok(None),
                     },
                     merge: &|sel, order_by, limit| {
                         self.explain_merged(sel, params, order_by, limit)
                     },
                     inside: &|sel| {
                         let query = self.query_inside(sel, params)?;
-                        Ok(query.map(|q| self.explained_joins(&q, params).into_owned()))
+                        query
+                            .map(|q| self.explained_joins(&q, params).map(Cow::into_owned))
+                            .transpose()
                     },
                     depth: Cell::new(0),
                 };
@@ -15010,8 +15118,8 @@ impl Session {
                         known_rows: &[],
                         stats: Some(&stats_lookup),
                     };
-                    let mut lines =
-                        format_explain_query(&self.explained_joins(q, params), &tables, &planning)?;
+                    let explained = self.explained_joins(q, params)?;
+                    let mut lines = format_explain_query(&explained, &tables, &planning)?;
                     if has_known.get() {
                         lines.push("Subquery (runs first, for a key or a bound)".into());
                     }

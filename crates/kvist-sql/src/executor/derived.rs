@@ -769,6 +769,9 @@ impl Session {
             }
             None => None,
         };
+        if kvist_store::offload_triggered() {
+            return Err(SqlError::needs_offload());
+        }
         Ok(Some(changed.unwrap_or_else(|| query.into_owned())))
     }
 
@@ -1254,16 +1257,21 @@ impl Session {
         let none = CteMap::new();
         let ctes = if joined.views > 0 { &none } else { ctes };
         let (sel, order_by) = (&joined.sel, &joined.order_by);
-        let is_sorted = match self.first_rows_of_join(sel, params, ctes, order_by, limit)? {
-            Tried::Done(columns, rows) => return Ok(Some((columns, rows))),
-            Tried::Not { is_sorted } => is_sorted,
-        };
+        let (is_sorted, prefetched) =
+            match self.first_rows_of_join(sel, params, ctes, order_by, limit)? {
+                Tried::Done(columns, rows) => return Ok(Some((columns, rows))),
+                Tried::Not {
+                    is_sorted,
+                    prefetched,
+                } => (is_sorted, prefetched),
+            };
         if !is_sorted {
             return Ok(None);
         }
         let first = FirstTable {
             is_sorted,
             rows: None,
+            prefetched,
         };
         self.exec_select(sel, params, ctes, order_by, limit, None, first)
             .map(Some)
@@ -1283,10 +1291,18 @@ impl Session {
             Some(m) => (&m.sel, &m.order_by[..], m.views),
             None => (sel, order_by, 0),
         };
-        let joined = self.merge_joins(last, limit, &ctes)?.filter(|j| {
-            let plan = self.explain_ordered_join(&j.sel, params, &j.order_by, limit);
-            matches!(plan, Ok(Some(_)))
-        });
+        let joined = match self.merge_joins(last, limit, &ctes)? {
+            Some(j) => match self.explain_ordered_join(&j.sel, params, &j.order_by, limit) {
+                Ok(Some(_)) => Some(j),
+                Ok(None) => None,
+                Err(e) if e.is_needs_offload() => return Err(e),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        if kvist_store::offload_triggered() {
+            return Err(SqlError::needs_offload());
+        }
         Ok(joined.or(merged).map(|m| (m.sel, m.order_by)))
     }
 

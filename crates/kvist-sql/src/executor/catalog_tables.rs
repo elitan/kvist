@@ -96,6 +96,10 @@ impl ReadBefore {
     pub fn insert(&mut self, place: usize, table: Relation) {
         self.0.insert(place, table);
     }
+
+    pub fn extend(&mut self, other: ReadBefore) {
+        self.0.extend(other.0);
+    }
 }
 
 /// A catalog table in `FROM`.

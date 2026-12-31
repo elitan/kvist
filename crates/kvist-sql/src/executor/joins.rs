@@ -448,7 +448,17 @@ impl EarlyWhere<'_> {
         width: usize,
         used: &[bool],
     ) -> impl Iterator<Item = &Expr> {
-        let is_on_last = move |c: &&Expr| {
+        self.on_last_indexed(names, width, used).map(|(_, c)| c)
+    }
+
+    /// Like [`Self::on_last`], with each condition's index in [`Self::all`].
+    pub fn on_last_indexed(
+        &self,
+        names: &Bindings,
+        width: usize,
+        used: &[bool],
+    ) -> impl Iterator<Item = (usize, &Expr)> {
+        let is_on_last = move |&(_, c): &(usize, &Expr)| {
             let reads = OuterReads::default();
             let compiled = self.compile(c, names, &reads);
             // This only looks at the names.
@@ -460,8 +470,9 @@ impl EarlyWhere<'_> {
             })
         };
         (self.all().zip(used.iter().chain(std::iter::repeat(&false))))
-            .filter(|(_, used)| !**used)
-            .map(|(c, _)| c)
+            .enumerate()
+            .filter(|(_, (_, used))| !**used)
+            .map(|(i, (c, _))| (i, c))
             .filter(is_on_last)
     }
 }
@@ -469,24 +480,36 @@ impl EarlyWhere<'_> {
 /// Conditions on one table.
 #[derive(Default)]
 pub(super) struct EarlyFilter<'a> {
-    own: Vec<CompiledExpr>,
+    own: Vec<(CompiledExpr, Option<usize>)>,
     /// Those with outer values in them.
-    by_outer: Vec<CompiledExpr>,
+    by_outer: Vec<(CompiledExpr, Option<usize>)>,
     pub outer_reads: OuterReads<'a>,
 }
 
 impl<'a> EarlyFilter<'a> {
     /// Returns whether it can be checked early.
     pub fn add(&mut self, early: &'a EarlyWhere<'_>, condition: &Expr, names: &Bindings) -> bool {
+        self.add_indexed(early, condition, names, None)
+    }
+
+    /// Like [`Self::add`], remembering `index` (in `EarlyWhere::conjuncts`) so callers can mark
+    /// conditions that ran without error as already checked.
+    pub fn add_indexed(
+        &mut self,
+        early: &'a EarlyWhere<'_>,
+        condition: &Expr,
+        names: &Bindings,
+        index: Option<usize>,
+    ) -> bool {
         let reads = OuterReads::default();
         match early.compile(condition, names, &reads) {
             None => {
                 reads.not_used();
                 return false;
             }
-            Some(c) if reads.is_empty() => self.own.push(c),
+            Some(c) if reads.is_empty() => self.own.push((c, index)),
             Some(c) => {
-                self.by_outer.push(c);
+                self.by_outer.push((c, index));
                 self.outer_reads.add(reads);
             }
         }
@@ -495,31 +518,55 @@ impl<'a> EarlyFilter<'a> {
 
     /// Drop the rows that fail without any outer value.
     pub fn keep_own(&self, rows: &mut Vec<Row>, interrupt: &Interrupt) -> SqlResult<()> {
-        keep_rows(rows, &self.own, interrupt)
+        keep_rows_checked(rows, &self.own, interrupt, None)
+    }
+
+    /// Like [`Self::keep_own`], recording each indexed condition that succeeded on every kept row.
+    pub fn keep_own_checked(
+        &self,
+        rows: &mut Vec<Row>,
+        interrupt: &Interrupt,
+        checked: &mut Vec<usize>,
+    ) -> SqlResult<()> {
+        keep_rows_checked(rows, &self.own, interrupt, Some(checked))
     }
 
     /// Of the rows that are left, drop those that fail because of outer values.
     pub fn keep_by_outer(self, rows: &mut Vec<Row>, interrupt: &Interrupt) -> SqlResult<()> {
+        self.keep_by_outer_checked(rows, interrupt, None)
+    }
+
+    /// Like [`Self::keep_by_outer`], recording each indexed condition that succeeded on every kept
+    /// row.
+    pub fn keep_by_outer_checked(
+        self,
+        rows: &mut Vec<Row>,
+        interrupt: &Interrupt,
+        checked: Option<&mut Vec<usize>>,
+    ) -> SqlResult<()> {
         if rows.is_empty() {
             self.outer_reads.not_used();
             return Ok(());
         }
-        keep_rows(rows, &self.by_outer, interrupt)?;
+        keep_rows_checked(rows, &self.by_outer, interrupt, checked)?;
         self.outer_reads.chose_rows();
         Ok(())
     }
 }
 
-/// Drop the rows that do not meet `preds`.
-pub(super) fn keep_rows(
+/// Drop the rows that do not meet `preds`. When `checked` is `Some`, records each predicate's
+/// conjunct index that evaluated without error on every row (so `WHERE` need not re-run it).
+fn keep_rows_checked(
     rows: &mut Vec<Row>,
-    preds: &[CompiledExpr],
+    preds: &[(CompiledExpr, Option<usize>)],
     interrupt: &Interrupt,
+    checked: Option<&mut Vec<usize>>,
 ) -> SqlResult<()> {
     if preds.is_empty() {
         return Ok(());
     }
     let mut res = Ok(());
+    let mut had_err = checked.as_ref().map(|_| vec![false; preds.len()]);
     rows.retain(|row| {
         if res.is_ok() {
             res = interrupt.tick();
@@ -527,28 +574,34 @@ pub(super) fn keep_rows(
         if res.is_err() {
             return true;
         }
-        match may_pass(preds, row) {
-            Ok(keep) => keep,
-            Err(e) => {
-                res = Err(e);
-                true
+        for (i, (p, _)) in preds.iter().enumerate() {
+            match p.eval_bool(row) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(e) if e.is_needs_offload() => {
+                    res = Err(e);
+                    return true;
+                }
+                Err(_) => {
+                    if let Some(errs) = &mut had_err {
+                        errs[i] = true;
+                    } else {
+                        return true;
+                    }
+                }
             }
         }
+        true
     });
-    res
-}
-
-/// `false` if `WHERE` is sure to leave out `row`.
-fn may_pass(preds: &[CompiledExpr], row: &[Value]) -> SqlResult<bool> {
-    for p in preds {
-        match p.eval_bool(row) {
-            Ok(true) => {}
-            Ok(false) => return Ok(false),
-            Err(e) if e.is_needs_offload() => return Err(e),
-            Err(_) => return Ok(true),
+    res?;
+    if let (Some(checked), Some(had_err)) = (checked, had_err) {
+        for ((_, index), err) in preds.iter().zip(had_err) {
+            if !err && let Some(index) = *index {
+                checked.push(index);
+            }
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// A cast of a constant, which has the same value for every row.
