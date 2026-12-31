@@ -17,7 +17,7 @@ use kvist_db::{
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 const ADMIN_TOKEN: &str = "metrics-e2e-admin-secret-token";
@@ -433,6 +433,7 @@ async fn ha_metrics_covers_primary_standby_degraded_s3_wal_and_stopped() {
     let m_a = parse_and_validate_prometheus(&body_a, &[ADMIN_TOKEN, REPL_SECRET]);
     assert_eq!(m_a.samples["kvistdb_up"], 1.0);
     assert_eq!(m_a.samples["kvistdb_ha_enabled"], 1.0);
+    assert_eq!(m_a.samples["kvistdb_ha_role{role=\"starting\"}"], 0.0);
     assert_eq!(m_a.samples["kvistdb_ha_role{role=\"primary\"}"], 1.0);
     assert_eq!(m_a.samples["kvistdb_ha_role{role=\"standby\"}"], 0.0);
     assert_eq!(m_a.samples["kvistdb_ha_role{role=\"fenced\"}"], 0.0);
@@ -443,8 +444,8 @@ async fn ha_metrics_covers_primary_standby_degraded_s3_wal_and_stopped() {
     assert!(m_a.samples["kvistdb_ha_lease_remaining_seconds"] > 0.0);
     assert!(m_a.samples["kvistdb_ha_local_lsn"] >= last_lsn as f64);
     assert!(m_a.samples["kvistdb_ha_standby_caught_up_lsn"] >= last_lsn as f64);
-    assert_eq!(m_a.samples["kvistdb_ha_standby_lag_bytes"], 0.0);
-    assert_eq!(m_a.samples["kvistdb_ha_s3_wal_lag_bytes"], 0.0);
+    assert_eq!(m_a.samples["kvistdb_ha_standby_lag_lsn"], 0.0);
+    assert_eq!(m_a.samples["kvistdb_ha_s3_wal_lag_lsn"], 0.0);
     assert_eq!(m_a.samples["kvistdb_branches_total"], 1.0);
 
     // 2. Standby steady-state metrics.
@@ -452,6 +453,7 @@ async fn ha_metrics_covers_primary_standby_degraded_s3_wal_and_stopped() {
     assert!(hdr_b.starts_with("HTTP/1.1 200 OK\r\n"), "{hdr_b}");
     let m_b = parse_and_validate_prometheus(&body_b, &[ADMIN_TOKEN, REPL_SECRET]);
     assert_eq!(m_b.samples["kvistdb_ha_enabled"], 1.0);
+    assert_eq!(m_b.samples["kvistdb_ha_role{role=\"starting\"}"], 0.0);
     assert_eq!(m_b.samples["kvistdb_ha_role{role=\"primary\"}"], 0.0);
     assert_eq!(m_b.samples["kvistdb_ha_role{role=\"standby\"}"], 1.0);
     assert_eq!(m_b.samples["kvistdb_ha_role{role=\"fenced\"}"], 0.0);
@@ -460,7 +462,7 @@ async fn ha_metrics_covers_primary_standby_degraded_s3_wal_and_stopped() {
     assert_eq!(m_b.samples["kvistdb_ha_in_recovery"], 1.0);
     assert_eq!(m_b.samples["kvistdb_ha_lease_remaining_seconds"], 0.0);
     assert!(m_b.samples["kvistdb_ha_local_lsn"] >= last_lsn as f64);
-    assert_eq!(m_b.samples["kvistdb_ha_standby_lag_bytes"], 0.0);
+    assert_eq!(m_b.samples["kvistdb_ha_standby_lag_lsn"], 0.0);
     assert_eq!(m_b.samples["kvistdb_branches_total"], 1.0);
 
     // 3. Stop standby and write on primary to enter degraded s3-wal-fallback mode.
@@ -484,8 +486,8 @@ async fn ha_metrics_covers_primary_standby_degraded_s3_wal_and_stopped() {
     assert_eq!(m_a_deg.samples["kvistdb_ha_degraded_s3_wal"], 1.0);
     assert!(m_a_deg.samples["kvistdb_ha_term"] >= 2.0);
     assert!(m_a_deg.samples["kvistdb_ha_s3_wal_durable_lsn"] >= degraded_lsn as f64);
-    assert_eq!(m_a_deg.samples["kvistdb_ha_s3_wal_lag_bytes"], 0.0);
-    assert!(m_a_deg.samples["kvistdb_ha_standby_lag_bytes"] >= 1.0);
+    assert_eq!(m_a_deg.samples["kvistdb_ha_s3_wal_lag_lsn"], 0.0);
+    assert!(m_a_deg.samples["kvistdb_ha_standby_lag_lsn"] >= 1.0);
 
     let _ = stop_tx.send(true);
     task_a.await.unwrap();
@@ -495,27 +497,26 @@ async fn ha_metrics_covers_primary_standby_degraded_s3_wal_and_stopped() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kvistdb_binary_http_listen_serves_wired_prometheus_metrics() {
-    let dir = TempDir::new().unwrap();
-    // Pick an ephemeral free port for --http-listen.
-    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_addr = probe.local_addr().unwrap();
-    drop(probe);
+    use std::io::{BufRead, BufReader};
 
-    let child = Command::new(BIN)
+    let dir = TempDir::new().unwrap();
+    let mut child = Command::new(BIN)
         .args([
             "--data-dir",
             dir.path().to_str().unwrap(),
             "--listen",
             "127.0.0.1:0",
             "--http-listen",
-            &http_addr.to_string(),
+            "127.0.0.1:0",
             "--no-password",
         ])
         .env("KVIST_ADMIN_TOKEN", ADMIN_TOKEN)
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn kvistdb");
+
+    let stdout = child.stdout.take().expect("stdout piped");
 
     struct KillOnDrop(std::process::Child);
     impl Drop for KillOnDrop {
@@ -526,16 +527,30 @@ async fn kvistdb_binary_http_listen_serves_wired_prometheus_metrics() {
     }
     let _guard = KillOnDrop(child);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let (headers, body) = loop {
-        match TcpStream::connect(http_addr).await {
-            Ok(_) => break http_request(http_addr, "GET", "/metrics").await,
-            Err(_) if Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+    // Drain stdout until the child exits so subsequent `println!` calls in `kvistdb` never hit EPIPE.
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        let mut addr_tx = Some(addr_tx);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            if addr_tx.is_some()
+                && let Some(rest) = line.split("http://").nth(1)
+                && let Some(addr_str) = rest.strip_suffix("/healthz")
+                && let Ok(parsed) = addr_str.parse::<SocketAddr>()
+                && let Some(tx) = addr_tx.take()
+            {
+                let _ = tx.send(parsed);
             }
-            Err(e) => panic!("kvistdb --http-listen failed to bind {http_addr}: {e}"),
         }
-    };
+    });
+
+    let http_addr = tokio::time::timeout(Duration::from_secs(10), addr_rx)
+        .await
+        .expect("timed out waiting for kvistdb --http-listen address")
+        .expect("kvistdb exited before printing HTTP health endpoint address");
+
+    let (headers, body) = http_request(http_addr, "GET", "/metrics").await;
 
     assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
     assert!(

@@ -461,7 +461,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-async fn dispatch(req: ParsedRequest, state: &ServerState) -> HttpResponse {
+async fn dispatch(req: ParsedRequest, state: &Arc<ServerState>) -> HttpResponse {
     let ha = state.ha.as_deref();
     let admin_token = state.admin_token.as_deref();
     match req.path.as_str() {
@@ -469,8 +469,23 @@ async fn dispatch(req: ParsedRequest, state: &ServerState) -> HttpResponse {
             if req.method != "GET" {
                 return HttpResponse::error(405, "Method Not Allowed", "use GET /metrics");
             }
-            let body = render_prometheus_metrics(state);
-            HttpResponse::text(200, "OK", PROMETHEUS_CONTENT_TYPE, body)
+            let state = Arc::clone(state);
+            match tokio::time::timeout(
+                REQUEST_TIMEOUT,
+                tokio::task::spawn_blocking(move || render_prometheus_metrics(&state)),
+            )
+            .await
+            {
+                Ok(Ok(body)) => HttpResponse::text(200, "OK", PROMETHEUS_CONTENT_TYPE, body),
+                Ok(Err(_)) => HttpResponse::error(
+                    500,
+                    "Internal Server Error",
+                    "metrics snapshot task failed",
+                ),
+                Err(_) => {
+                    HttpResponse::error(503, "Service Unavailable", "timed out collecting metrics")
+                }
+            }
         }
         "/healthz" => {
             if req.method != "GET" {
@@ -662,9 +677,12 @@ async fn dispatch(req: ParsedRequest, state: &ServerState) -> HttpResponse {
 }
 
 fn is_internal_branch(name: &str) -> bool {
-    INTERNAL_BRANCH_PREFIXES
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    let trimmed = name.trim();
+    INTERNAL_BRANCH_PREFIXES.iter().any(|prefix| {
+        trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
 }
 
 fn finite_non_negative(value: f64) -> f64 {
@@ -701,7 +719,7 @@ fn render_prometheus_metrics(state: &ServerState) -> String {
     let _ = writeln!(out, "# TYPE kvistdb_ha_enabled gauge");
     let _ = writeln!(out, "kvistdb_ha_enabled {}", u8::from(state.ha.is_some()));
 
-    // 2. HA coordinator metrics (sourced from non-blocking HaStatus snapshot)
+    // 2. HA coordinator metrics (run on blocking pool because HaCoordinator::status reads current_lsn)
     if let Some(coord) = state.ha.as_deref() {
         let st = coord.status();
         let _ = writeln!(
@@ -710,6 +728,7 @@ fn render_prometheus_metrics(state: &ServerState) -> String {
         );
         let _ = writeln!(out, "# TYPE kvistdb_ha_role gauge");
         for (label, role) in [
+            ("starting", HaRole::Starting),
             ("primary", HaRole::Primary),
             ("standby", HaRole::Standby),
             ("fenced", HaRole::Fenced),
@@ -784,10 +803,10 @@ fn render_prometheus_metrics(state: &ServerState) -> String {
         };
         let _ = writeln!(
             out,
-            "# HELP kvistdb_ha_standby_lag_bytes Unacknowledged WAL LSN lag between primary local_lsn and standby_caught_up_lsn."
+            "# HELP kvistdb_ha_standby_lag_lsn Unacknowledged WAL record LSN lag between primary local_lsn and standby_caught_up_lsn."
         );
-        let _ = writeln!(out, "# TYPE kvistdb_ha_standby_lag_bytes gauge");
-        let _ = writeln!(out, "kvistdb_ha_standby_lag_bytes {standby_lag}");
+        let _ = writeln!(out, "# TYPE kvistdb_ha_standby_lag_lsn gauge");
+        let _ = writeln!(out, "kvistdb_ha_standby_lag_lsn {standby_lag}");
 
         let _ = writeln!(
             out,
@@ -807,13 +826,13 @@ fn render_prometheus_metrics(state: &ServerState) -> String {
         };
         let _ = writeln!(
             out,
-            "# HELP kvistdb_ha_s3_wal_lag_bytes Unuploaded WAL LSN lag between primary local_lsn and s3_wal_durable_lsn while s3-wal-fallback is active."
+            "# HELP kvistdb_ha_s3_wal_lag_lsn Unuploaded WAL record LSN lag between primary local_lsn and s3_wal_durable_lsn while s3-wal-fallback is active."
         );
-        let _ = writeln!(out, "# TYPE kvistdb_ha_s3_wal_lag_bytes gauge");
-        let _ = writeln!(out, "kvistdb_ha_s3_wal_lag_bytes {s3_wal_lag}");
+        let _ = writeln!(out, "# TYPE kvistdb_ha_s3_wal_lag_lsn gauge");
+        let _ = writeln!(out, "kvistdb_ha_s3_wal_lag_lsn {s3_wal_lag}");
     }
 
-    // 3. Store metrics (dag.read() + lock-free atomics only; never acquires write_state)
+    // 3. Store metrics (dag.read() + lock-free atomics only)
     let transient_store = if state.store.is_some() {
         None
     } else {
@@ -1147,6 +1166,7 @@ mod tests {
         store.create_branch("feature-1", "main").unwrap();
         store.create_branch("_restore_stage_tmp", "main").unwrap();
         store.create_branch("__kvist_mask_tmp", "main").unwrap();
+        store.create_branch("__KVIST_MASK_UPPER", "main").unwrap();
         store.create_snapshot("snap-1", "main").unwrap();
 
         let admission = Arc::new(QueryAdmission::default());
@@ -1211,6 +1231,16 @@ mod tests {
             body.contains("kvistdb_query_memory_limit_bytes 67108864\n"),
             "{body}"
         );
+
+        // 1b. Query strings on /metrics are tolerated.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /metrics?foo=bar HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut qresp = String::new();
+        s.read_to_string(&mut qresp).await.unwrap();
+        assert!(qresp.starts_with("HTTP/1.1 200 OK\r\n"), "{qresp}");
+        assert!(qresp.contains("kvistdb_up 1\n"), "{qresp}");
 
         // 2. Non-GET methods on /metrics return 405 Method Not Allowed.
         for method in ["POST", "PUT", "DELETE"] {
