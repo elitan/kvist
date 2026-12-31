@@ -14,12 +14,12 @@ use parking_lot::{Mutex, MutexGuard, ReentrantMutex, RwLock, RwLockReadGuard, Rw
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, Difference, Gap, MergeConflict, PageAlloc,
     ScanWork, SharedPagePool, Shorten, TreeCheck, btree_bulk_put_sorted,
-    btree_collect_range_subtrees, btree_count_exclusive_pages, btree_delete, btree_diff,
-    btree_estimate_range, btree_flatten_if_high, btree_for_each_difference, btree_for_each_range,
-    btree_for_each_range_rev, btree_get, btree_get_ascending, btree_get_with, btree_levels_above,
-    btree_put, btree_range_limit, btree_range_rev_limit, btree_read_ahead, btree_rough_range_size,
-    btree_scan_work, btree_split_keys, btree_three_way_merge, collect_reachable_pages,
-    read_meta_blob,
+    btree_collect_range_subtrees, btree_contains_key, btree_count_exclusive_pages,
+    btree_count_range, btree_delete, btree_diff, btree_estimate_range, btree_flatten_if_high,
+    btree_for_each_difference, btree_for_each_range, btree_for_each_range_rev, btree_get,
+    btree_get_ascending, btree_get_with, btree_levels_above, btree_put, btree_range_limit,
+    btree_range_rev_limit, btree_read_ahead, btree_rough_range_size, btree_scan_work,
+    btree_split_keys, btree_three_way_merge, collect_reachable_pages, read_meta_blob,
 };
 use crate::busy_cores::{BusyCore, in_parts, most_threads};
 use crate::cache::{CacheBudget, FxHashMap, FxHashSet, PageCache};
@@ -3282,6 +3282,33 @@ impl ReadSnapshot {
             self.root_page,
             key,
             Some(shorten),
+        )
+    }
+
+    /// True if `key` exists in this snapshot, without reading its value or overflow pages.
+    pub fn contains_key(&self, key: &[u8]) -> Result<bool> {
+        btree_contains_key(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            self.root_page,
+            key,
+        )
+    }
+
+    /// Exact number of keys in `[start, end)`, counted from leaf entry counts without reading
+    /// values or overflow pages.
+    pub fn count_in_range<E>(
+        &self,
+        (start, end): (Option<&[u8]>, Option<&[u8]>),
+        mut tick: impl FnMut() -> std::result::Result<(), E>,
+    ) -> std::result::Result<u64, std::result::Result<StoreError, E>> {
+        btree_count_range(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            self.root_page,
+            start,
+            end,
+            &mut tick,
         )
     }
 

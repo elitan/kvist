@@ -26,7 +26,10 @@ fn updates_write_only_what_they_change() {
         &mut s,
         "CREATE TABLE t (id INT PRIMARY KEY, a INT UNIQUE, b INT, c TEXT);
          CREATE INDEX t_b ON t (b);
-         INSERT INTO t SELECT g, g, 0, 'x' FROM generate_series(1, 2000) g;",
+         INSERT INTO t SELECT g, g, 0, 'x' FROM generate_series(1, 2000) g;
+         CREATE TABLE other (id INT PRIMARY KEY, v INT);
+         CREATE INDEX other_v ON other (v);
+         INSERT INTO other SELECT g, g * 10 FROM generate_series(1, 10) g;",
     );
     let events = events(&st);
     // SQL, and the number of keys per row that it changes.
@@ -39,7 +42,6 @@ fn updates_write_only_what_they_change() {
             1,
         ),
         ("BEGIN; UPDATE t SET b = b + 1; ROLLBACK", 0),
-        ("DELETE FROM t", 3),
     ];
     for (sql, per_row) in cases {
         run(&mut s, sql);
@@ -51,6 +53,41 @@ fn updates_write_only_what_they_change() {
             .sum();
         assert_eq!(keys, per_row * 2000, "{sql}");
     }
+    // Unqualified DELETE FROM t uses O(height) DeleteRange across table + 2 indexes.
+    // `CommitEvent.deleted_ranges` merges adjacent ranges (`KeyRange::merge`), so the two
+    // contiguous index prefixes coalesce into 1 range alongside the row prefix (2 ranges total),
+    // touching nothing outside `t`.
+    let snap_before = st.read_branch("main").unwrap();
+    let before_all = snap_before.range(None, None).unwrap();
+    run(&mut s, "DELETE FROM t");
+    let drained: Vec<_> = events.lock().unwrap().drain(..).collect();
+    let written: usize = drained.iter().map(|e| e.written_keys.len()).sum();
+    let ranges: Vec<kvist_store::KeyRange> = drained
+        .iter()
+        .flat_map(|e| e.deleted_ranges.iter().cloned())
+        .collect();
+    assert_eq!(written, 0, "DELETE FROM t should emit DeleteRange ops");
+    assert_eq!(
+        ranges.len(),
+        2,
+        "DELETE FROM t should emit 2 merged deleted_ranges (rows + coalesced index prefixes)"
+    );
+    let snap_after = st.read_branch("main").unwrap();
+    let after_all = snap_after.range(None, None).unwrap();
+    // Every key removed from the store must fall inside one of the 3 deleted ranges, and every
+    // key outside `t` (catalog + `other` rows & index) must remain untouched.
+    assert_eq!(before_all.len() - after_all.len(), 3 * 2000);
+    for (k, v) in &after_all {
+        assert!(
+            !ranges.iter().any(|r| r.contains(k)),
+            "surviving key fell inside a deleted range"
+        );
+        assert!(
+            before_all.iter().any(|(bk, bv)| bk == k && bv == v),
+            "unexpected key modified outside t"
+        );
+    }
+    assert_eq!(q(&mut s, "SELECT count(*), sum(v) FROM other"), "10|550");
 }
 
 /// The snapshot of a transaction may move on after its writes.

@@ -1443,6 +1443,116 @@ fn btree_visit_range<E>(
     }
 }
 
+/// Count the exact number of keys in `[start, end)` by summing leaf entry counts without reading
+/// any values or overflow pages. Calls `tick` once per leaf page so timeouts and cancels stay
+/// responsive.
+pub fn btree_count_range<E>(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    tick: &mut impl FnMut() -> std::result::Result<(), E>,
+) -> std::result::Result<u64, std::result::Result<StoreError, E>> {
+    if root == 0 {
+        return Ok(0);
+    }
+    if let (Some(s), Some(e)) = (start, end)
+        && s >= e
+    {
+        return Ok(0);
+    }
+    let mut count = 0u64;
+    let mut order = LeafOrder::default();
+    let mut stack: Vec<(Arc<Page>, usize)> = Vec::with_capacity(8);
+    let mut pid = root;
+    loop {
+        check_depth(pid, stack.len()).map_err(Ok)?;
+        let page = cache.get_no_promote(io, pid).map_err(Ok)?;
+        match page.kind() {
+            PageKind::Leaf => {
+                tick().map_err(Err)?;
+                order.check(pid, &page).map_err(Ok)?;
+                let n = page.entry_count();
+                if n > 0 {
+                    let lo = match start {
+                        Some(s) if page.leaf_key(0) < s => match page.leaf_search(s) {
+                            Ok(i) | Err(i) => i,
+                        },
+                        _ => 0,
+                    };
+                    if let Some(e) = end
+                        && page.leaf_key(n - 1) >= e
+                    {
+                        let hi = match page.leaf_search(e) {
+                            Ok(i) | Err(i) => i,
+                        };
+                        count += hi.saturating_sub(lo) as u64;
+                        return Ok(count);
+                    }
+                    count += (n - lo) as u64;
+                }
+            }
+            PageKind::Internal => {
+                let first = start.map_or(0, |s| page.internal_find_child(s).0);
+                stack.push((page, first));
+            }
+            other => {
+                return Err(Ok(corrupt(pid, format!("unexpected page kind {other:?}"))));
+            }
+        }
+        pid = loop {
+            let Some((page, next)) = stack.last_mut() else {
+                return Ok(count);
+            };
+            let i = *next;
+            if i > page.entry_count() {
+                stack.pop();
+                continue;
+            }
+            if i > 0
+                && let Some(e) = end
+                && page.internal_key(i - 1) >= e
+            {
+                return Ok(count);
+            }
+            *next += 1;
+            break page.internal_child_at(i);
+        };
+    }
+}
+
+/// Lock-free point existence check in a CoW B+Tree rooted at `root` without reading overflow
+/// values.
+pub fn btree_contains_key(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    mut root: PageId,
+    key: &[u8],
+) -> Result<bool> {
+    if root == 0 {
+        return Ok(false);
+    }
+    for height in 0.. {
+        check_depth(root, height)?;
+        let page = cache.get_no_promote(io, root)?;
+        match page.kind() {
+            PageKind::Leaf => return Ok(page.leaf_search(key).is_ok()),
+            PageKind::Internal => {
+                let (_, child) = page.internal_find_child(key);
+                root = child;
+            }
+            other => {
+                return Err(StoreError::CorruptPage {
+                    page_id: root,
+                    reason: format!("unexpected page kind {other:?} in B+Tree"),
+                });
+            }
+        }
+    }
+    unreachable!()
+}
+
 /// Lock-free parallel-safe point lookup in a CoW B+Tree rooted at `root`.
 pub fn btree_get(
     io: &dyn StorageIo,

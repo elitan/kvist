@@ -3579,6 +3579,7 @@ impl Session {
             makes_set: Cell::default(),
             first_rows_read: Cell::default(),
             read_all_columns: self.read_all_columns.clone(),
+            skip_delete_all_range: Cell::new(false),
             changed_session_locks: Cell::new(false),
             session_advisory_locks: self.session_advisory_locks.clone(),
             #[cfg(test)]

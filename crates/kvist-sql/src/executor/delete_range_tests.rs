@@ -1126,3 +1126,1159 @@ fn truncate_in_tx_cost_estimation_does_not_overflow() {
     assert_eq!(r4[0].command_tag, "DELETE 1");
     s.execute_sql("COMMIT").unwrap();
 }
+
+/// Whole-table `DELETE FROM t` (`DeleteRange` fast path for > `MAX_LOCKS` rows):
+/// verify exact `"DELETE n"` counts, secondary/GIN/partial/unique indexes, keyless tables,
+/// UTF-8/NULL/overflow values, sequences staying advanced, stats preserved, non-default DB
+/// isolation, and byte-for-byte oracle parity with per-key deletes.
+#[test]
+fn delete_all_range_basic_counts_indexes_sequences_and_oracle_parity() {
+    let run_all = |per_key: bool| -> Vec<String> {
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                FORCE_PER_KEY_DELETE_RANGE.set(self.0);
+            }
+        }
+        let _g = Guard(FORCE_PER_KEY_DELETE_RANGE.replace(per_key));
+
+        let (store, _) = new_store();
+        let mut s = Session::new(store.clone(), "main");
+        let mut out = Vec::new();
+        let exec = |out: &mut Vec<String>, sess: &mut Session, sql: &str| {
+            out.push(fmt_res(&sess.execute_sql(sql)));
+        };
+
+        // 1. Primary key + B-Tree + UNIQUE + partial + GIN indexes + SERIAL + NULLs + UTF-8 + overflow.
+        exec(
+            &mut out,
+            &mut s,
+            "CREATE TABLE t (
+                id SERIAL PRIMARY KEY,
+                u INT UNIQUE,
+                a INT,
+                label TEXT,
+                meta JSONB
+             );
+             CREATE INDEX idx_a ON t (a);
+             CREATE INDEX idx_partial ON t (a) WHERE a > 500;
+             CREATE INDEX idx_gin ON t USING gin (meta);",
+        );
+        // Empty table (0 rows)
+        exec(&mut out, &mut s, "DELETE FROM t");
+        // Small table (<= MAX_LOCKS)
+        exec(
+            &mut out,
+            &mut s,
+            "INSERT INTO t (u, a, label, meta)
+             SELECT i, i, 'åäö-' || i, jsonb_build_object('k', i)
+             FROM generate_series(1, 20) i",
+        );
+        exec(&mut out, &mut s, "DELETE FROM t");
+        // Large table (> MAX_LOCKS = 1000), including NULLs and >4KB overflow values.
+        exec(
+            &mut out,
+            &mut s,
+            "INSERT INTO t (u, a, label, meta)
+             SELECT
+               CASE WHEN i % 10 = 0 THEN NULL ELSE i END,
+               CASE WHEN i % 7 = 0 THEN NULL ELSE i END,
+               CASE WHEN i % 300 = 0 THEN repeat('é', 2500) ELSE 'row-' || i END,
+               jsonb_build_object('tag', CASE WHEN i % 2 = 0 THEN 'even' ELSE 'odd' END)
+             FROM generate_series(1, 1250) i",
+        );
+        exec(&mut out, &mut s, "ANALYZE t");
+        exec(&mut out, &mut s, "DELETE FROM t");
+        exec(&mut out, &mut s, "SELECT count(*) FROM t");
+        // Secondary, partial, and GIN indexes must all be empty after DeleteRange.
+        exec(&mut out, &mut s, "SELECT count(*) FROM t WHERE a = 600");
+        exec(&mut out, &mut s, "SELECT count(*) FROM t WHERE a > 500");
+        exec(
+            &mut out,
+            &mut s,
+            "SELECT count(*) FROM t WHERE meta @> '{\"tag\":\"even\"}'",
+        );
+        // Sequence stays advanced (unlike TRUNCATE ... RESTART IDENTITY); re-inserting reuses no old ID.
+        exec(
+            &mut out,
+            &mut s,
+            "INSERT INTO t (u, a, label, meta) VALUES (1, 1, 'after', '{\"tag\":\"after\"}') RETURNING id, u",
+        );
+        // Stats row was not deleted by DELETE (unlike TRUNCATE).
+        let schema = s.require_table(None, "t").unwrap();
+        let has_stats = s
+            .with_view(|v| crate::stats::load_table_stats(v, schema.id))
+            .unwrap()
+            .is_some();
+        out.push(format!("has_stats={has_stats}"));
+
+        // 2. Keyless table (> MAX_LOCKS rows).
+        exec(
+            &mut out,
+            &mut s,
+            "CREATE TABLE keyless (a INT, b TEXT);
+             CREATE INDEX keyless_a ON keyless (a);
+             INSERT INTO keyless SELECT i, 'v' || i FROM generate_series(1, 1100) i;",
+        );
+        exec(&mut out, &mut s, "DELETE FROM keyless");
+        exec(&mut out, &mut s, "SELECT count(*) FROM keyless");
+        exec(
+            &mut out,
+            &mut s,
+            "SELECT count(*) FROM keyless WHERE a = 500",
+        );
+
+        // 3. Non-default database isolation: deleting all rows in db2 leaves main's table intact.
+        exec(
+            &mut out,
+            &mut s,
+            "CREATE TABLE keep_me (id INT PRIMARY KEY);
+             INSERT INTO keep_me SELECT i FROM generate_series(1, 1100) i;
+             CREATE DATABASE other_db;",
+        );
+        let mut s_other = Session::new_for_database(store.clone(), "main", "other_db");
+        exec(
+            &mut out,
+            &mut s_other,
+            "CREATE TABLE keep_me (id INT PRIMARY KEY);
+             INSERT INTO keep_me SELECT i FROM generate_series(1, 1100) i;",
+        );
+        exec(&mut out, &mut s_other, "DELETE FROM keep_me");
+        exec(&mut out, &mut s_other, "SELECT count(*) FROM keep_me");
+        exec(&mut out, &mut s, "SELECT count(*) FROM keep_me");
+
+        out
+    };
+
+    let dr = run_all(false);
+    let pk = run_all(true);
+    assert_eq!(dr, pk, "DeleteRange diverged from per-key oracle");
+    assert!(dr.iter().any(|s| s == "OK[DELETE 1250]:"));
+    assert!(dr.iter().any(|s| s == "OK[DELETE 1100]:"));
+    assert!(dr.iter().any(|s| s == "has_stats=true"));
+}
+
+/// Core semantic difference between `DELETE FROM t` and `TRUNCATE`:
+/// concurrently inserted rows after the snapshot MUST survive in READ COMMITTED and
+/// REPEATABLE READ, while concurrent UPDATE/DELETE of existing rows and SERIALIZABLE
+/// conflicts MUST raise `40001` identically to per-key deletes.
+#[test]
+fn delete_all_range_concurrent_insert_survives_and_conflicts_match_per_key() {
+    let run_scenario = |per_key: bool| -> Vec<String> {
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                FORCE_PER_KEY_DELETE_RANGE.set(self.0);
+            }
+        }
+        let _g = Guard(FORCE_PER_KEY_DELETE_RANGE.replace(per_key));
+        let mut log = Vec::new();
+
+        // A. Explicit READ COMMITTED: concurrent INSERT after DELETE is visible to later
+        //    statements in the same tx, can be updated/queried via indexes, and survives COMMIT.
+        {
+            let (store, _) = new_store();
+            let mut s1 = Session::new(store.clone(), "main");
+            let mut s2 = Session::new(store.clone(), "main");
+            let mut s3 = Session::new(store.clone(), "main");
+            s1.execute_sql(
+                "CREATE TABLE t (id INT PRIMARY KEY, a INT, meta JSONB);
+                 CREATE INDEX idx_a ON t (a);
+                 CREATE INDEX idx_meta ON t USING gin (meta);
+                 INSERT INTO t SELECT i, i, jsonb_build_object('k', i)
+                   FROM generate_series(1, 1100) i;",
+            )
+            .unwrap();
+
+            s1.execute_sql("BEGIN").unwrap();
+            log.push(fmt_res(&s1.execute_sql("DELETE FROM t")));
+
+            // s2 commits a new row after s1's DELETE, and s3 updates that brand-new row.
+            s2.execute_sql("INSERT INTO t VALUES (9999, 9999, '{\"tag\":\"new\"}')")
+                .unwrap();
+            s3.execute_sql("UPDATE t SET a = 7777 WHERE id = 9999")
+                .unwrap();
+
+            // s1's next statement in READ COMMITTED MUST see s2/s3's surviving row via both table
+            // scan and secondary/GIN indexes!
+            log.push(fmt_res(&s1.execute_sql("SELECT count(*) FROM t")));
+            log.push(fmt_res(
+                &s1.execute_sql("SELECT id, a FROM t WHERE a = 7777"),
+            ));
+            log.push(fmt_res(&s1.execute_sql(
+                "SELECT id FROM t WHERE meta @> '{\"tag\":\"new\"}'",
+            )));
+
+            // Savepoint + second DELETE + ROLLBACK TO sp must restore visibility of 9999.
+            s1.execute_sql("SAVEPOINT sp").unwrap();
+            log.push(fmt_res(&s1.execute_sql("DELETE FROM t")));
+            log.push(fmt_res(&s1.execute_sql("SELECT count(*) FROM t")));
+            s1.execute_sql("ROLLBACK TO sp").unwrap();
+            log.push(fmt_res(&s1.execute_sql("SELECT count(*) FROM t")));
+
+            // s1 inserts its own row and updates the surviving row, then commits.
+            s1.execute_sql("INSERT INTO t VALUES (10000, 10000, '{\"tag\":\"own\"}')")
+                .unwrap();
+            log.push(fmt_res(
+                &s1.execute_sql("UPDATE t SET a = 8888 WHERE id = 9999"),
+            ));
+            log.push(fmt_res(&s1.execute_sql("COMMIT")));
+
+            // Verify final table and index contents.
+            log.push(fmt_res(&s2.execute_sql("SELECT id, a FROM t ORDER BY id")));
+            log.push(fmt_res(&s2.execute_sql("SELECT id FROM t WHERE a = 8888")));
+            log.push(fmt_res(&s2.execute_sql("SELECT id FROM t WHERE a = 7777")));
+            log.push(fmt_res(&s2.execute_sql("SELECT id FROM t WHERE a = 9999")));
+            log.push(fmt_res(&s2.execute_sql(
+                "SELECT id FROM t WHERE meta @> '{\"tag\":\"new\"}'",
+            )));
+        }
+
+        // B. Explicit REPEATABLE READ: concurrent INSERT before DELETE (after snapshot) and after
+        //    DELETE (before COMMIT) both survive and COMMIT succeeds!
+        {
+            let (store, _) = new_store();
+            let mut s1 = Session::new(store.clone(), "main");
+            let mut s2 = Session::new(store.clone(), "main");
+            s1.execute_sql(
+                "CREATE TABLE t (id INT PRIMARY KEY, a INT UNIQUE);
+                 INSERT INTO t SELECT i, i FROM generate_series(1, 1100) i;",
+            )
+            .unwrap();
+
+            s1.execute_sql("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                .unwrap();
+            log.push(fmt_res(&s1.execute_sql("SELECT count(*) FROM t")));
+
+            // Row inserted after s1's snapshot, before DELETE.
+            s2.execute_sql("INSERT INTO t VALUES (9001, 9001)").unwrap();
+            log.push(fmt_res(&s1.execute_sql("DELETE FROM t")));
+            // Row inserted after DELETE, before COMMIT.
+            s2.execute_sql("INSERT INTO t VALUES (9002, 9002)").unwrap();
+            // s1 also inserts a non-conflicting row.
+            s1.execute_sql("INSERT INTO t VALUES (9003, 9003)").unwrap();
+            log.push(fmt_res(&s1.execute_sql("COMMIT")));
+
+            log.push(fmt_res(&s2.execute_sql("SELECT id, a FROM t ORDER BY id")));
+            log.push(fmt_res(&s2.execute_sql("SELECT id FROM t WHERE a = 9001")));
+            log.push(fmt_res(&s2.execute_sql("SELECT id FROM t WHERE a = 9002")));
+            log.push(fmt_res(&s2.execute_sql("SELECT id FROM t WHERE a = 9003")));
+        }
+
+        // C. Explicit REPEATABLE READ: concurrent INSERT + conflicting subsequent INSERT in s1
+        //    MUST fail with 40001 (both PK and UNIQUE conflict).
+        for second_insert in [
+            "INSERT INTO t VALUES (9001, 8000)",
+            "INSERT INTO t VALUES (8000, 9001)",
+        ] {
+            let (store, _) = new_store();
+            let mut s1 = Session::new(store.clone(), "main");
+            let mut s2 = Session::new(store.clone(), "main");
+            s1.execute_sql(
+                "CREATE TABLE t (id INT PRIMARY KEY, a INT UNIQUE);
+                 INSERT INTO t SELECT i, i FROM generate_series(1, 1100) i;",
+            )
+            .unwrap();
+            s1.execute_sql("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM t;")
+                .unwrap();
+            s2.execute_sql("INSERT INTO t VALUES (9001, 9001)").unwrap();
+            s1.execute_sql("DELETE FROM t").unwrap();
+            s1.execute_sql(second_insert).unwrap();
+            log.push(fmt_res(&s1.execute_sql("COMMIT")));
+        }
+
+        // D. REPEATABLE READ: concurrent UPDATE or DELETE of an existing row MUST fail with 40001.
+        for concurrent_op in [
+            "UPDATE t SET a = -1 WHERE id = 500",
+            "DELETE FROM t WHERE id = 500",
+        ] {
+            let (store, _) = new_store();
+            let mut s1 = Session::new(store.clone(), "main");
+            let mut s2 = Session::new(store.clone(), "main");
+            s1.execute_sql(
+                "CREATE TABLE t (id INT PRIMARY KEY, a INT);
+                 INSERT INTO t SELECT i, i FROM generate_series(1, 1100) i;",
+            )
+            .unwrap();
+            s1.execute_sql("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM t;")
+                .unwrap();
+            s2.execute_sql(concurrent_op).unwrap();
+            s1.execute_sql("DELETE FROM t").unwrap();
+            log.push(fmt_res(&s1.execute_sql("COMMIT")));
+            log.push(fmt_res(&s2.execute_sql("SELECT count(*) FROM t")));
+        }
+
+        // E. SERIALIZABLE: concurrent INSERT MUST fail with 40001 (SSI predicate conflict).
+        {
+            let (store, _) = new_store();
+            let mut s1 = Session::new(store.clone(), "main");
+            let mut s2 = Session::new(store.clone(), "main");
+            s1.execute_sql(
+                "CREATE TABLE t (id INT PRIMARY KEY, a INT);
+                 INSERT INTO t SELECT i, i FROM generate_series(1, 1100) i;",
+            )
+            .unwrap();
+            s1.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE; DELETE FROM t;")
+                .unwrap();
+            s2.execute_sql("INSERT INTO t VALUES (9999, 9999)").unwrap();
+            log.push(fmt_res(&s1.execute_sql("COMMIT")));
+            log.push(fmt_res(&s2.execute_sql("SELECT count(*) FROM t")));
+        }
+
+        // F. READ COMMITTED: concurrent UPDATE of existing row before COMMIT fails with 40001
+        //    (same as bulk per-key write > MAX_LOCKS).
+        {
+            let (store, _) = new_store();
+            let mut s1 = Session::new(store.clone(), "main");
+            let mut s2 = Session::new(store.clone(), "main");
+            s1.execute_sql(
+                "CREATE TABLE t (id INT PRIMARY KEY, a INT);
+                 INSERT INTO t SELECT i, i FROM generate_series(1, 1100) i;",
+            )
+            .unwrap();
+            s1.execute_sql("BEGIN; DELETE FROM t;").unwrap();
+            s2.execute_sql("UPDATE t SET a = -1 WHERE id = 500")
+                .unwrap();
+            log.push(fmt_res(&s1.execute_sql("COMMIT")));
+            log.push(fmt_res(&s2.execute_sql("SELECT count(*) FROM t")));
+        }
+
+        log
+    };
+
+    let dr = run_scenario(false);
+    let pk = run_scenario(true);
+    assert_eq!(
+        dr, pk,
+        "DeleteRange concurrency diverged from per-key oracle"
+    );
+}
+
+/// Own writes earlier in a transaction, overlays, savepoint rollback, FOR UPDATE locks,
+/// uncommitted concurrent INSERTs, foreign keys (empty child, concurrent child insert, non-empty
+/// child, self-FK, new FK), triggers, RLS, RETURNING, HNSW/BM25, CTEs, branch diff/merge,
+/// AS OF time-travel, and reactive invalidations.
+#[test]
+fn delete_all_range_overlays_savepoints_fks_triggers_rls_and_branching() {
+    // 1. Own writes before DELETE + savepoint rollback + nested savepoints (oracle parity).
+    let run_tx_overlay = |per_key: bool| -> Vec<String> {
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                FORCE_PER_KEY_DELETE_RANGE.set(self.0);
+            }
+        }
+        let _g = Guard(FORCE_PER_KEY_DELETE_RANGE.replace(per_key));
+        let (store, _) = new_store();
+        let mut s = Session::new(store, "main");
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT);
+             CREATE INDEX idx_a ON t (a);
+             INSERT INTO t SELECT i, i FROM generate_series(1, 1100) i;",
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        for sql in [
+            "BEGIN",
+            "INSERT INTO t VALUES (2001, 2001), (2002, 2002)",
+            "UPDATE t SET a = 7777 WHERE id = 10",
+            "DELETE FROM t WHERE id = 20",
+            "SAVEPOINT sp1",
+            "DELETE FROM t",
+            "SELECT count(*) FROM t",
+            "INSERT INTO t VALUES (3001, 3001)",
+            "SAVEPOINT sp2",
+            "DELETE FROM t",
+            "SELECT count(*) FROM t",
+            "ROLLBACK TO sp2",
+            "SELECT id, a FROM t ORDER BY id",
+            "ROLLBACK TO sp1",
+            "SELECT count(*) FROM t",
+            "SELECT a FROM t WHERE id = 10",
+            "SELECT count(*) FROM t WHERE id = 20",
+            "SELECT count(*) FROM t WHERE id IN (2001, 2002)",
+            "DELETE FROM t",
+            "COMMIT",
+            "SELECT count(*) FROM t",
+        ] {
+            out.push(fmt_res(&s.execute_sql(sql)));
+        }
+        out
+    };
+    let dr = run_tx_overlay(false);
+    let pk = run_tx_overlay(true);
+    assert_eq!(dr, pk);
+    assert!(dr.iter().any(|s| s == "OK[DELETE 1101]:"));
+
+    // 2. FOR UPDATE held by another session blocks DELETE FROM t; uncommitted INSERT does not.
+    {
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(kvist_store::SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut s1 = Session::new(store.clone(), "main");
+        let mut s2 = Session::new(store.clone(), "main");
+        s1.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT);
+             INSERT INTO t SELECT i, i FROM generate_series(1, 1100) i;",
+        )
+        .unwrap();
+
+        // FOR UPDATE on existing row -> DELETE FROM t waits and times out with 55P03.
+        s1.execute_sql("BEGIN; SELECT * FROM t WHERE id = 500 FOR UPDATE;")
+            .unwrap();
+        s2.execute_sql("SET lock_timeout = '50ms'").unwrap();
+        let err = s2.execute_sql("DELETE FROM t").unwrap_err();
+        assert_eq!(err.sqlstate(), "55P03");
+        s1.execute_sql("ROLLBACK").unwrap();
+
+        // Uncommitted INSERT of a new row -> DELETE FROM t does NOT wait; new row survives!
+        s1.execute_sql("BEGIN; INSERT INTO t VALUES (9999, 9999);")
+            .unwrap();
+        s2.execute_sql("SET lock_timeout = '2s'").unwrap();
+        let res = s2.execute_sql("DELETE FROM t").unwrap();
+        assert_eq!(res[0].command_tag, "DELETE 1100");
+        s1.execute_sql("COMMIT").unwrap();
+        let rows = s2.execute_sql("SELECT id FROM t").unwrap();
+        assert_eq!(rows[0].rows, vec![vec![Value::Int64(9999)]]);
+    }
+
+    // 3. Foreign keys: empty child table (fast path + concurrent non-NULL insert conflict + NULL ok),
+    //    new FK conflict, non-empty child, self-referential FK.
+    {
+        let (store, _) = new_store();
+        let mut s1 = Session::new(store.clone(), "main");
+        let mut s2 = Session::new(store.clone(), "main");
+        s1.execute_sql(
+            "CREATE TABLE p (id INT PRIMARY KEY);
+             CREATE TABLE c (id INT PRIMARY KEY, p_id INT REFERENCES p);
+             INSERT INTO p SELECT i FROM generate_series(1, 1100) i;",
+        )
+        .unwrap();
+
+        // Concurrent non-NULL child insert into empty child table -> 40001 on parent COMMIT.
+        s1.execute_sql("BEGIN; DELETE FROM p;").unwrap();
+        s2.execute_sql("INSERT INTO c VALUES (1, 500)").unwrap();
+        let err = s1.execute_sql("COMMIT").unwrap_err();
+        assert_eq!(err.sqlstate(), "40001");
+        s2.execute_sql("DELETE FROM c").unwrap();
+
+        // Concurrent NULL child insert into empty child table -> parent COMMIT succeeds!
+        s1.execute_sql("BEGIN; DELETE FROM p;").unwrap();
+        s2.execute_sql("INSERT INTO c VALUES (1, NULL)").unwrap();
+        s1.execute_sql("COMMIT").unwrap();
+        assert_eq!(
+            s2.execute_sql("SELECT count(*) FROM p").unwrap()[0].rows[0][0],
+            Value::Int64(0)
+        );
+
+        // Concurrent CREATE TABLE adding a new FK to p -> 40001 on parent COMMIT.
+        s2.execute_sql("INSERT INTO p SELECT i FROM generate_series(1, 1100) i;")
+            .unwrap();
+        s1.execute_sql("BEGIN; DELETE FROM p;").unwrap();
+        s2.execute_sql("CREATE TABLE c2 (p_id INT REFERENCES p); INSERT INTO c2 VALUES (1);")
+            .unwrap();
+        let err = s1.execute_sql("COMMIT").unwrap_err();
+        assert_eq!(err.sqlstate(), "40001");
+
+        // Non-empty child table raises 23503.
+        let err = s2.execute_sql("DELETE FROM p").unwrap_err();
+        assert_eq!(err.sqlstate(), "23503");
+
+        // Self-referential FK falls back cleanly.
+        s2.execute_sql(
+            "CREATE TABLE self_ref (id INT PRIMARY KEY, parent_id INT REFERENCES self_ref);
+             INSERT INTO self_ref SELECT i, CASE WHEN i = 1 THEN NULL ELSE i - 1 END
+               FROM generate_series(1, 1100) i;",
+        )
+        .unwrap();
+        let res = s2.execute_sql("DELETE FROM self_ref").unwrap();
+        assert_eq!(res[0].command_tag, "DELETE 1100");
+    }
+
+    // 4. Triggers (AFTER statement, BEFORE statement, row trigger, transition table), RLS,
+    //    RETURNING, BM25/HNSW fallback, and data-modifying CTE.
+    {
+        let (store, _) = new_store();
+        let mut s = Session::new(store, "main");
+        s.execute_sql(
+            "CREATE TABLE log (msg TEXT);
+             CREATE FUNCTION note_del() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               INSERT INTO log VALUES (TG_WHEN || ' ' || TG_LEVEL);
+               RETURN NULL;
+             END $$;
+             CREATE TABLE t_after (id INT PRIMARY KEY);
+             CREATE TRIGGER tr_after AFTER DELETE ON t_after FOR EACH STATEMENT EXECUTE FUNCTION note_del();
+             INSERT INTO t_after SELECT i FROM generate_series(1, 1100) i;",
+        )
+        .unwrap();
+        let res = s.execute_sql("DELETE FROM t_after").unwrap();
+        assert_eq!(res[0].command_tag, "DELETE 1100");
+        // Empty table still fires AFTER statement trigger.
+        let res = s.execute_sql("DELETE FROM t_after").unwrap();
+        assert_eq!(res[0].command_tag, "DELETE 0");
+        assert_eq!(
+            s.execute_sql("SELECT count(*) FROM log").unwrap()[0].rows[0][0],
+            Value::Int64(2)
+        );
+
+        // Data-modifying CTE must not delete its own newly inserted row.
+        s.execute_sql(
+            "CREATE TABLE t_cte (id INT PRIMARY KEY);
+             INSERT INTO t_cte SELECT i FROM generate_series(1, 1100) i;",
+        )
+        .unwrap();
+        let res = s
+            .execute_sql(
+                "WITH ins AS (INSERT INTO t_cte VALUES (9999) RETURNING id) DELETE FROM t_cte",
+            )
+            .unwrap();
+        assert_eq!(res[0].command_tag, "DELETE 1100");
+        assert_eq!(
+            s.execute_sql("SELECT id FROM t_cte").unwrap()[0].rows,
+            vec![vec![Value::Int64(9999)]]
+        );
+
+        // RLS enforced deletes only visible rows.
+        s.execute_sql(
+            "CREATE TABLE t_rls (id INT PRIMARY KEY, owner TEXT);
+             INSERT INTO t_rls SELECT i, CASE WHEN i <= 600 THEN 'alice' ELSE 'bob' END
+               FROM generate_series(1, 1200) i;
+             ALTER TABLE t_rls ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE t_rls FORCE ROW LEVEL SECURITY;
+             CREATE POLICY p_sel ON t_rls FOR SELECT USING (true);
+             CREATE POLICY p_alice ON t_rls FOR DELETE USING (owner = 'alice');",
+        )
+        .unwrap();
+        let res = s.execute_sql("DELETE FROM t_rls").unwrap();
+        assert_eq!(res[0].command_tag, "DELETE 600");
+        assert_eq!(
+            s.execute_sql("SELECT count(*) FROM t_rls").unwrap()[0].rows[0][0],
+            Value::Int64(600)
+        );
+
+        // BM25 table falls back cleanly and stays usable.
+        s.execute_sql(
+            "CREATE TABLE t_fts (id INT PRIMARY KEY, body TEXT);
+             CREATE INDEX idx_fts ON t_fts USING bm25 (body);
+             INSERT INTO t_fts SELECT i, 'hello world ' || i FROM generate_series(1, 1100) i;",
+        )
+        .unwrap();
+        let res = s.execute_sql("DELETE FROM t_fts").unwrap();
+        assert_eq!(res[0].command_tag, "DELETE 1100");
+        s.execute_sql("INSERT INTO t_fts VALUES (1, 'fresh doc')")
+            .unwrap();
+        assert_eq!(
+            s.execute_sql("SELECT count(*) FROM t_fts").unwrap()[0].rows[0][0],
+            Value::Int64(1)
+        );
+    }
+
+    // 5. Branch diff, merge, AS OF time-travel, and reactive ReadSet invalidation.
+    {
+        let (store, clock) = new_store();
+        let invalidated: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_cb = Arc::clone(&invalidated);
+        store.on_commit_event_with_store(move |st, ev| {
+            log_cb.lock().unwrap().push(st.reactive().match_commit(ev));
+        });
+
+        let mut s = Session::new(store.clone(), "main");
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT);
+             CREATE INDEX idx_a ON t (a);
+             CREATE TABLE other (id INT PRIMARY KEY);
+             INSERT INTO t SELECT i, i FROM generate_series(1, 1100) i;
+             INSERT INTO other VALUES (1);",
+        )
+        .unwrap();
+        let before_cid = store.branch_head("main").unwrap();
+        clock.advance(5_000);
+
+        // Register reactive subscriptions on `t` and `other`.
+        s.execute_sql("SET kvist.track_reads = on; SELECT count(*) FROM t;")
+            .unwrap();
+        s.execute_sql("SELECT kvist_register_read_set('sub_t')")
+            .unwrap();
+        s.execute_sql("SELECT count(*) FROM other").unwrap();
+        s.execute_sql("SELECT kvist_register_read_set('sub_other')")
+            .unwrap();
+        s.execute_sql("SET kvist.track_reads = off").unwrap();
+        invalidated.lock().unwrap().clear();
+
+        // Fork `dev` before DELETE.
+        store.create_branch("dev", "main").unwrap();
+        let res = s.execute_sql("DELETE FROM t").unwrap();
+        assert_eq!(res[0].command_tag, "DELETE 1100");
+
+        // Reactive invalidation hit `sub_t` and did NOT leak to `sub_other`.
+        let hits: Vec<String> = invalidated
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        assert!(hits.iter().any(|h| h == "sub_t"), "hits={hits:?}");
+        assert!(!hits.iter().any(|h| h == "sub_other"), "hits={hits:?}");
+
+        // AS OF before DELETE still sees all 1100 rows.
+        s.execute_sql(&format!("SET kvist.as_of_commit = '{}'", before_cid.0))
+            .unwrap();
+        let as_of = s.execute_sql("SELECT count(*) FROM t").unwrap();
+        assert_eq!(as_of[0].rows[0][0], Value::Int64(1100));
+        s.execute_sql("RESET kvist.as_of_commit").unwrap();
+
+        // Branch diff between `dev` (1100 rows) and `main` (0 rows) shows all 1100 removed rows.
+        let diff = branch_diff(&store, "dev", "main", DiffOptions::default()).unwrap();
+        let t_diff = diff
+            .tables
+            .iter()
+            .find(|td| td.name == "t")
+            .expect("expected table t in branch_diff");
+        assert_eq!(t_diff.removed, 1100);
+        assert_eq!(t_diff.added, 0);
+
+        // Merge conflict when `dev` updated a row that `main` deleted via DeleteRange.
+        let mut s_dev = Session::new(store.clone(), "dev");
+        s_dev
+            .execute_sql("UPDATE t SET a = -1 WHERE id = 500")
+            .unwrap();
+        let (_, _, conflicts) = store.preview_merge("main", "dev").unwrap();
+        assert!(
+            !conflicts.is_empty(),
+            "expected merge conflict on row 500 updated on dev and deleted on main"
+        );
+    }
+}
+
+/// Cold-cache `DELETE FROM t` on a Tokio inline worker must propagate `NeedsOffload` unchanged.
+#[test]
+fn delete_all_range_propagates_needs_offload_on_cold_cache() {
+    let store = KvistStore::open_with_io(
+        Arc::new(SimIo::new()),
+        Arc::new(SimIo::new()),
+        Arc::new(SimClock::new(10_000)),
+        StoreConfig {
+            cache_pages: Some(4),
+            background_checkpoints: false,
+            ..StoreConfig::default()
+        },
+    )
+    .unwrap();
+    let mut s = Session::new(store.clone(), "main");
+    s.execute_sql(
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT);
+         INSERT INTO t SELECT i, i FROM generate_series(1, 1100) i;",
+    )
+    .unwrap();
+    store.checkpoint().unwrap();
+
+    let err = {
+        let _guard = kvist_store::enter_inline_guard();
+        s.execute_sql("DELETE FROM t")
+    }
+    .expect_err("cold-cache DeleteRange count/write must offload");
+    assert!(err.is_needs_offload(), "expected NeedsOffload, got {err:?}");
+
+    // Retrying off-worker succeeds cleanly with exact count.
+    let res = s.execute_sql("DELETE FROM t").unwrap();
+    assert_eq!(res[0].command_tag, "DELETE 1100");
+    assert_eq!(
+        s.execute_sql("SELECT count(*) FROM t").unwrap()[0].rows[0][0],
+        Value::Int64(0)
+    );
+}
+
+/// Tests:
+/// 1. Autocommit `DELETE FROM t` with `<= cap` concurrent inserts hole-punches without reporting
+///    survivors as changed in `CommitEvent`.
+/// 2. Autocommit `DELETE FROM t` with `> cap` concurrent inserts aborts under `_branch_guard` and
+///    retries ONCE on the per-key path without client error, leaving survivors untouched.
+/// 3. Non-autocommit contexts (`BEGIN`, implicit multi-statement tx, `DO`, function, trigger, CTE)
+///    stay on the per-key path (so `fast_read` and `DO .. EXCEPTION` see concurrent survivors).
+/// 4. Small/empty `DELETE` with FK child does not track child under `SERIALIZABLE` (no false 40001),
+///    and concurrent `ALTER TABLE child` during autocommit `DELETE` retries cleanly (no XX000).
+#[test]
+fn delete_all_range_autocommit_fallback_guards_and_fk_checks() {
+    use crate::commit::MAX_HOLE_PUNCH_SURVIVORS_OVERRIDE;
+
+    struct ResetHooks;
+    impl Drop for ResetHooks {
+        fn drop(&mut self) {
+            ON_BEFORE_AUTOCOMMIT_STAGE.with(|h| h.borrow_mut().take());
+            DELETE_ALL_RANGE_MIN_ROWS.set(None);
+            MAX_HOLE_PUNCH_SURVIVORS_OVERRIDE.set(None);
+            FORCE_PER_KEY_DELETE_RANGE.set(false);
+        }
+    }
+    let _reset = ResetHooks;
+
+    // 1 & 2: <= cap hole-punch vs > cap single fallback to per-key.
+    for (num_inserts, expect_range_commit) in [(3usize, true), (10usize, false)] {
+        DELETE_ALL_RANGE_MIN_ROWS.set(Some(4));
+        MAX_HOLE_PUNCH_SURVIVORS_OVERRIDE.set(Some(8)); // 3 rows * 2 keys = 6 <= 8; 10 rows * 2 = 20 > 8
+
+        let (store, _) = new_store();
+        let events: Arc<Mutex<Vec<kvist_store::CommitEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_cb = Arc::clone(&events);
+        store.on_commit_event(move |ev| ev_cb.lock().unwrap().push(ev.clone()));
+
+        let mut s1 = Session::new(store.clone(), "main");
+        let mut s2 = Session::new(store.clone(), "main");
+        s1.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT);
+             CREATE INDEX idx_a ON t (a);
+             INSERT INTO t SELECT g, g FROM generate_series(1, 20) g;",
+        )
+        .unwrap();
+
+        let attempts = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let attempts_cb = Arc::clone(&attempts);
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_cb = Arc::clone(&fired);
+        let store_cb = store.clone();
+        let ev_clear = Arc::clone(&events);
+
+        ON_BEFORE_AUTOCOMMIT_STAGE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |has_range| {
+                attempts_cb.lock().unwrap().push(has_range);
+                if !fired_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let mut c = Session::new(store_cb.clone(), "main");
+                    for i in 1..=num_inserts {
+                        let id = 1000 + i;
+                        c.execute_sql(&format!("INSERT INTO t VALUES ({id}, {id})"))
+                            .unwrap();
+                    }
+                    // Clear concurrent inserts' CommitEvents so only the DELETE's event remains.
+                    ev_clear.lock().unwrap().clear();
+                }
+            }));
+        });
+
+        let res = s1.execute_sql("DELETE FROM t").unwrap();
+        ON_BEFORE_AUTOCOMMIT_STAGE.with(|h| h.borrow_mut().take());
+
+        let seen_attempts = attempts.lock().unwrap().clone();
+        if expect_range_commit {
+            assert_eq!(seen_attempts, vec![true], "expected 1 hole-punch attempt");
+            assert_eq!(res[0].command_tag, "DELETE 20");
+        } else {
+            assert_eq!(
+                seen_attempts,
+                vec![true, false],
+                "expected 1 aborted range attempt followed by 1 per-key fallback"
+            );
+            // Retry on fresh snapshot sees the 20 + 10 rows and deletes all 30 on per-key path.
+            assert_eq!(res[0].command_tag, format!("DELETE {}", 20 + num_inserts));
+        }
+
+        // Verify surviving rows & index parity, and zero survivor keys in DELETE's CommitEvent.
+        let del_ev = events.lock().unwrap().pop().expect("DELETE commit event");
+        if expect_range_commit {
+            assert!(!del_ev.deleted_ranges.is_empty());
+            assert!(del_ev.written_keys.is_empty());
+            let rows = s2.execute_sql("SELECT id, a FROM t ORDER BY id").unwrap();
+            assert_eq!(rows[0].rows.len(), num_inserts);
+            let snap = store.read_branch("main").unwrap();
+            let schema = s2.require_table(None, "t").unwrap();
+            let rp = row_prefix(schema.id);
+            let rp_end = next_prefix(&rp);
+            for (k, _) in snap.range(Some(&rp), rp_end.as_deref()).unwrap() {
+                assert!(
+                    !del_ev.written_keys.contains(&k),
+                    "survivor key reported in written_keys"
+                );
+                assert!(
+                    !del_ev.deleted_ranges.iter().any(|r| r.contains(&k)),
+                    "survivor key covered by deleted_ranges"
+                );
+            }
+            for i in 1..=num_inserts {
+                let id = 1000 + i;
+                let idx_rows = s2
+                    .execute_sql(&format!("SELECT id FROM t WHERE a = {id}"))
+                    .unwrap();
+                assert_eq!(idx_rows[0].rows, vec![vec![Value::Int64(id as i64)]]);
+            }
+        } else {
+            assert!(del_ev.deleted_ranges.is_empty());
+            assert_eq!(
+                s2.execute_sql("SELECT count(*) FROM t").unwrap()[0].rows[0][0],
+                Value::Int64(0)
+            );
+        }
+    }
+
+    // 3: Non-autocommit contexts skip range path so `fast_read` and `DO .. EXCEPTION` see
+    //    concurrently inserted rows in READ COMMITTED without overlay bugs.
+    {
+        DELETE_ALL_RANGE_MIN_ROWS.set(Some(4));
+        let (store, _) = new_store();
+        let mut s1 = Session::new(store.clone(), "main");
+        let mut s2 = Session::new(store.clone(), "main");
+        s1.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT);
+             INSERT INTO t SELECT g, g FROM generate_series(1, 20) g;",
+        )
+        .unwrap();
+
+        // Explicit tx: fast_read MUST see concurrent insert after DELETE FROM t.
+        s1.execute_sql("BEGIN; DELETE FROM t;").unwrap();
+        s2.execute_sql("INSERT INTO t VALUES (999, 999)").unwrap();
+        assert!(s1.allows_fast_path());
+        let schema = s1.require_table(None, "t").unwrap();
+        let k999 = encode_row_key(schema.id, &[Value::Int64(999)]);
+        let cat_ver = s1.catalog_version();
+        let got = s1.fast_read(&k999, cat_ver, |b| b.to_vec()).unwrap();
+        assert!(
+            matches!(got, Some(Some(_))),
+            "fast_read after explicit-tx DELETE must see concurrent insert 999"
+        );
+        // DO .. EXCEPTION block inside the same RC tx must also see 999.
+        s1.execute_sql(
+            "DO $$ DECLARE n INT; BEGIN
+               BEGIN
+                 PERFORM 1 / 0;
+               EXCEPTION WHEN division_by_zero THEN
+                 SELECT count(*) INTO n FROM t WHERE id = 999;
+                 IF n <> 1 THEN RAISE EXCEPTION 'lost survivor: %', n; END IF;
+               END;
+             END $$;",
+        )
+        .unwrap();
+        s1.execute_sql("COMMIT").unwrap();
+        assert_eq!(
+            s2.execute_sql("SELECT id FROM t").unwrap()[0].rows,
+            vec![vec![Value::Int64(999)]]
+        );
+
+        // Implicit multi-statement transaction (`begin_implicit`) must skip range path.
+        s1.execute_sql("INSERT INTO t SELECT g, g FROM generate_series(1, 20) g;")
+            .unwrap();
+        let evs: Arc<Mutex<Vec<kvist_store::CommitEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_cb = Arc::clone(&evs);
+        store.on_commit_event(move |ev| ev_cb.lock().unwrap().push(ev.clone()));
+        s1.begin_implicit().unwrap();
+        s1.execute_sql("DELETE FROM t").unwrap();
+        s1.execute_sql("COMMIT").unwrap();
+        let ev = evs.lock().unwrap().pop().unwrap();
+        assert!(
+            ev.deleted_ranges.is_empty(),
+            "begin_implicit DELETE must stay on per-key path"
+        );
+    }
+
+    // 4: Finding #5 — empty/small DELETE does not read child table for range fast-path checks
+    //    (matching per-key SERIALIZABLE semantics), and concurrent `ALTER TABLE child` during
+    //    autocommit range DELETE retries cleanly (no XX000).
+    {
+        DELETE_ALL_RANGE_MIN_ROWS.set(Some(10));
+        let (store, _) = new_store();
+        let mut s1 = Session::new(store.clone(), "main");
+        let mut s2 = Session::new(store.clone(), "main");
+        s1.execute_sql(
+            "CREATE TABLE p (id INT PRIMARY KEY);
+             CREATE TABLE c (id INT PRIMARY KEY, p_id INT REFERENCES p);
+             CREATE INDEX c_p_id ON c (p_id);",
+        )
+        .unwrap();
+
+        // Empty table under SERIALIZABLE: concurrent insert into `c` must NOT cause false 40001.
+        s1.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE; DELETE FROM p;")
+            .unwrap();
+        s2.execute_sql("INSERT INTO c VALUES (1, NULL)").unwrap();
+        s1.execute_sql("COMMIT").unwrap();
+        s2.execute_sql("DELETE FROM c").unwrap();
+
+        // Small table (5 <= 10) with indexed child under SERIALIZABLE: concurrent NULL insert
+        // into `c` must NOT cause false 40001.
+        s1.execute_sql("INSERT INTO p SELECT g FROM generate_series(1, 5) g;")
+            .unwrap();
+        s1.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE; DELETE FROM p;")
+            .unwrap();
+        s2.execute_sql("INSERT INTO c VALUES (1, NULL)").unwrap();
+        s1.execute_sql("COMMIT").unwrap();
+        s2.execute_sql("DELETE FROM c").unwrap();
+
+        // Large table (> 10) autocommit DELETE with concurrent `ALTER TABLE c` -> retries cleanly.
+        s1.execute_sql("INSERT INTO p SELECT g FROM generate_series(1, 20) g;")
+            .unwrap();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_cb = Arc::clone(&fired);
+        let store_cb = store.clone();
+        ON_BEFORE_AUTOCOMMIT_STAGE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |_| {
+                if !fired_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let mut c = Session::new(store_cb.clone(), "main");
+                    c.execute_sql("ALTER TABLE c ADD COLUMN extra TEXT DEFAULT 'x'")
+                        .unwrap();
+                    c.execute_sql("INSERT INTO c (id, p_id) VALUES (1, NULL)")
+                        .unwrap();
+                }
+            }));
+        });
+        let res = s1.execute_sql("DELETE FROM p").unwrap();
+        ON_BEFORE_AUTOCOMMIT_STAGE.with(|h| h.borrow_mut().take());
+        assert_eq!(res[0].command_tag, "DELETE 20");
+        assert_eq!(
+            s2.execute_sql("SELECT count(*) FROM p").unwrap()[0].rows[0][0],
+            Value::Int64(0)
+        );
+    }
+}
+
+/// Seeded random schedule oracle test: runs concurrent inserts (0, <= cap hole-punch, > cap
+/// fallback), updates, deletes, FK child writes, and child DDL between snapshot and commit of
+/// autocommit `DELETE FROM t`, verifying bit-for-bit parity with `FORCE_PER_KEY_DELETE_RANGE`,
+/// index = table consistency, and zero surviving keys reported in `CommitEvent`.
+///
+/// Raise `SEEDS` for deep fuzzing.
+#[test]
+fn delete_all_range_seeded_random_schedules() {
+    use crate::commit::MAX_HOLE_PUNCH_SURVIVORS_OVERRIDE;
+
+    struct ResetHooks;
+    impl Drop for ResetHooks {
+        fn drop(&mut self) {
+            ON_BEFORE_AUTOCOMMIT_STAGE.with(|h| h.borrow_mut().take());
+            DELETE_ALL_RANGE_MIN_ROWS.set(None);
+            MAX_HOLE_PUNCH_SURVIVORS_OVERRIDE.set(None);
+            FORCE_PER_KEY_DELETE_RANGE.set(false);
+        }
+    }
+    let _reset = ResetHooks;
+
+    const SEEDS: u64 = 100;
+
+    #[derive(Clone)]
+    enum ConcurrentOp {
+        Insert(i64),
+        UpdateBase(i64, i64),
+        DeleteBase(i64),
+        UpdateNew(i64, i64),
+        DeleteNew(i64),
+        InsertChildNull(i64),
+        InsertChildRef(i64, i64),
+        AlterChildAddCol(usize),
+    }
+
+    let run_one = |seed: u64, per_key: bool| -> (String, Vec<String>, bool) {
+        FORCE_PER_KEY_DELETE_RANGE.set(per_key);
+        DELETE_ALL_RANGE_MIN_ROWS.set(Some(4));
+        MAX_HOLE_PUNCH_SURVIVORS_OVERRIDE.set(Some(8));
+
+        let mut rng = StdRng::seed_from_u64(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1E7_E411);
+        let base_rows = rng.random_range(8i64..=18);
+        let num_ops = rng.random_range(0usize..=10);
+        let mut ops = Vec::with_capacity(num_ops);
+        let mut inserted: Vec<i64> = Vec::new();
+        let mut next_id = 1000i64;
+        let mut child_id = 1i64;
+        let mut alter_seq = 0usize;
+        for _ in 0..num_ops {
+            match rng.random_range(0..12) {
+                0..=5 => {
+                    let id = next_id;
+                    next_id += 1;
+                    inserted.push(id);
+                    ops.push(ConcurrentOp::Insert(id));
+                }
+                6 => {
+                    let id = rng.random_range(1..=base_rows);
+                    ops.push(ConcurrentOp::UpdateBase(id, rng.random_range(100..900)));
+                }
+                7 => {
+                    let id = rng.random_range(1..=base_rows);
+                    ops.push(ConcurrentOp::DeleteBase(id));
+                }
+                8 if !inserted.is_empty() => {
+                    let id = inserted[rng.random_range(0..inserted.len())];
+                    ops.push(ConcurrentOp::UpdateNew(id, rng.random_range(100..900)));
+                }
+                9 if !inserted.is_empty() => {
+                    let idx = rng.random_range(0..inserted.len());
+                    let id = inserted.remove(idx);
+                    ops.push(ConcurrentOp::DeleteNew(id));
+                }
+                10 => {
+                    let cid = child_id;
+                    child_id += 1;
+                    if rng.random_bool(0.75) {
+                        ops.push(ConcurrentOp::InsertChildNull(cid));
+                    } else {
+                        ops.push(ConcurrentOp::InsertChildRef(
+                            cid,
+                            rng.random_range(1..=base_rows),
+                        ));
+                    }
+                }
+                _ => {
+                    alter_seq += 1;
+                    ops.push(ConcurrentOp::AlterChildAddCol(alter_seq));
+                }
+            }
+        }
+
+        let (store, _) = new_store();
+        let events: Arc<Mutex<Vec<kvist_store::CommitEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_cb = Arc::clone(&events);
+        store.on_commit_event(move |ev| ev_cb.lock().unwrap().push(ev.clone()));
+
+        let mut s1 = Session::new(store.clone(), "main");
+        let mut s2 = Session::new(store.clone(), "main");
+        s1.execute_sql(&format!(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT UNIQUE, b INT, meta JSONB);
+             CREATE INDEX idx_b ON t (b);
+             CREATE INDEX idx_meta ON t USING gin (meta);
+             CREATE TABLE c (id INT PRIMARY KEY, t_id INT REFERENCES t);
+             INSERT INTO t SELECT g, g, g % 5, jsonb_build_object('k', g % 3)
+               FROM generate_series(1, {base_rows}) g;"
+        ))
+        .unwrap();
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_cb = Arc::clone(&fired);
+        let store_cb = store.clone();
+        let ev_clear = Arc::clone(&events);
+        let ops_cb = ops.clone();
+        ON_BEFORE_AUTOCOMMIT_STAGE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |_| {
+                if !fired_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let mut c = Session::new(store_cb.clone(), "main");
+                    for op in &ops_cb {
+                        let sql = match op {
+                            ConcurrentOp::Insert(id) => format!(
+                                "INSERT INTO t VALUES ({id}, {id}, {}, '{{\"k\":{}}}')",
+                                id % 5,
+                                id % 3
+                            ),
+                            ConcurrentOp::UpdateBase(id, v) | ConcurrentOp::UpdateNew(id, v) => {
+                                format!("UPDATE t SET b = {v} WHERE id = {id}")
+                            }
+                            ConcurrentOp::DeleteBase(id) | ConcurrentOp::DeleteNew(id) => {
+                                format!("DELETE FROM t WHERE id = {id}")
+                            }
+                            ConcurrentOp::InsertChildNull(cid) => {
+                                format!("INSERT INTO c (id, t_id) VALUES ({cid}, NULL)")
+                            }
+                            ConcurrentOp::InsertChildRef(cid, tid) => {
+                                format!("INSERT INTO c (id, t_id) VALUES ({cid}, {tid})")
+                            }
+                            ConcurrentOp::AlterChildAddCol(n) => {
+                                format!("ALTER TABLE c ADD COLUMN ex_{n} INT DEFAULT 0")
+                            }
+                        };
+                        let _ = c.execute_sql(&sql);
+                    }
+                    ev_clear.lock().unwrap().clear();
+                }
+            }));
+        });
+
+        let del_res = s1.execute_sql("DELETE FROM t");
+        ON_BEFORE_AUTOCOMMIT_STAGE.with(|h| h.borrow_mut().take());
+
+        // Check that DELETE's CommitEvent never reported any surviving row of `t` as changed.
+        let mut survivor_clean = true;
+        if del_res.is_ok()
+            && let Some(del_ev) = events.lock().unwrap().last()
+        {
+            let snap = store.read_branch("main").unwrap();
+            let schema = s2.require_table(None, "t").unwrap();
+            let rp = row_prefix(schema.id);
+            let rp_end = next_prefix(&rp);
+            for (k, _) in snap.range(Some(&rp), rp_end.as_deref()).unwrap() {
+                if del_ev.written_keys.contains(&k)
+                    || del_ev.deleted_ranges.iter().any(|r| r.contains(&k))
+                {
+                    survivor_clean = false;
+                }
+            }
+        }
+
+        // Verify index = table consistency and collect final state.
+        let mut state = Vec::new();
+        for q in [
+            "SELECT id, a, b FROM t ORDER BY id",
+            "SELECT count(*) FROM t",
+            "SELECT id, t_id FROM c ORDER BY id",
+        ] {
+            state.push(fmt_res(&s2.execute_sql(q)));
+        }
+        // Check secondary, unique, and GIN indexes match table rows.
+        let rows = s2
+            .execute_sql("SELECT id, a, b FROM t ORDER BY id")
+            .unwrap()[0]
+            .rows
+            .clone();
+        for row in &rows {
+            let (Value::Int64(id), Value::Int64(a), Value::Int64(b)) = (&row[0], &row[1], &row[2])
+            else {
+                panic!("unexpected row shape");
+            };
+            let by_a = s2
+                .execute_sql(&format!("SELECT id FROM t WHERE a = {a}"))
+                .unwrap();
+            assert_eq!(by_a[0].rows, vec![vec![Value::Int64(*id)]]);
+            let by_b = s2
+                .execute_sql(&format!("SELECT id FROM t WHERE b = {b}"))
+                .unwrap();
+            assert!(
+                by_b[0].rows.iter().any(|r| r[0] == Value::Int64(*id)),
+                "seed={seed}: secondary index idx_b missing id={id}"
+            );
+        }
+        for k_val in 0..3 {
+            let by_gin = s2
+                .execute_sql(&format!(
+                    "SELECT id FROM t WHERE meta @> '{{\"k\":{k_val}}}' ORDER BY id"
+                ))
+                .unwrap();
+            let by_seq = s2
+                .execute_sql(&format!(
+                    "SELECT id FROM t WHERE (meta->>'k')::int = {k_val} ORDER BY id"
+                ))
+                .unwrap();
+            assert_eq!(
+                by_gin[0].rows, by_seq[0].rows,
+                "seed={seed}: GIN index mismatch for k={k_val}"
+            );
+        }
+
+        // Only compare Ok vs Err(sqlstate) and final state (note: on `TooManySurvivors`, the range
+        // path retries on a fresh snapshot and deletes newly inserted rows too, which is valid
+        // autocommit READ COMMITTED linearizable behavior just like a conflict retry).
+        let tag = match &del_res {
+            Ok(_) => "OK".to_string(),
+            Err(e) => format!("ERR[{}]", e.sqlstate()),
+        };
+        (tag, state, survivor_clean)
+    };
+
+    for seed in 0..SEEDS {
+        let (dr_tag, dr_state, survivor_clean) = run_one(seed, false);
+        let (pk_tag, pk_state, _) = run_one(seed, true);
+        assert!(
+            survivor_clean,
+            "seed={seed}: DELETE CommitEvent reported surviving row as changed"
+        );
+        assert_eq!(
+            dr_tag, pk_tag,
+            "seed={seed}: autocommit DELETE outcome differed: dr={dr_tag} pk={pk_tag}"
+        );
+        // When both paths committed on attempt 1 (without overflow fallback retrying onto a newer
+        // snapshot), the final table/child state must match bit-for-bit; when overflow fallback
+        // retried on a fresh snapshot, `t` must be empty (all rows deleted cleanly).
+        if dr_state != pk_state {
+            assert_eq!(
+                dr_state[1], "OK[SELECT 1]:Int64(0)",
+                "seed={seed}: unexpected divergence without clean fallback retry: dr={dr_state:?} pk={pk_state:?}"
+            );
+        }
+    }
+}

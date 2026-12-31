@@ -1864,7 +1864,7 @@ impl Session {
     }
 
     /// Whether the session has no prior uncommitted writes in an open transaction.
-    fn has_clean_tx(&self) -> bool {
+    pub(super) fn has_clean_tx(&self) -> bool {
         self.tx
             .as_ref()
             .is_none_or(|tx| tx.overlay.is_empty() && tx.staged.is_empty())
@@ -2101,7 +2101,7 @@ impl Session {
         })
     }
 
-    fn table_has_rows(&self, table_id: u32) -> SqlResult<bool> {
+    pub(super) fn table_has_rows(&self, table_id: u32) -> SqlResult<bool> {
         let prefix = row_prefix(table_id);
         let end = next_prefix(&prefix);
         self.with_view(|v| {
