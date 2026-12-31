@@ -708,6 +708,8 @@ struct Dispatch {
 
 /// What all handles of an open store share.
 struct StoreShared {
+    /// Monotonic process-local store identifier (never reused across store opens).
+    store_id: u64,
     /// Dropped first: it uses `core`.
     checkpointer: Checkpointer,
     core: Arc<StoreCore>,
@@ -3088,6 +3090,7 @@ fn sort_free_pages(free: &mut [PageId]) {
 pub struct WalSyncFuture {
     store: KvistStore,
     commit: Option<CommitId>,
+    catalog_version: u64,
     lsn: u64,
     term: u64,
     id: u64,
@@ -3097,6 +3100,11 @@ pub struct WalSyncFuture {
 impl WalSyncFuture {
     pub fn commit_id(&self) -> Option<CommitId> {
         self.commit
+    }
+
+    /// Branch catalog version observed atomically when this commit was applied (`0` if none).
+    pub fn catalog_version(&self) -> u64 {
+        self.catalog_version
     }
 
     pub fn lsn(&self) -> u64 {
@@ -4530,7 +4538,9 @@ impl KvistStore {
             role_listeners: RwLock::new(Vec::new()),
             role_transition_lock: Mutex::new(()),
         });
+        static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
         let shared = Arc::new(StoreShared {
+            store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             checkpointer: Checkpointer::default(),
             core,
         });
@@ -4686,7 +4696,7 @@ impl KvistStore {
         // (e.g. while `fence()` or `demote_to_standby()` is syncing superblocks to disk).
         shared.check_writable()?;
         let sync = shared.config.sync_wal_on_commit;
-        let (commit, lsn, term, need, unsynced_tap, data_write_tier) = {
+        let (commit, catalog_version, lsn, term, need, unsynced_tap, data_write_tier) = {
             let mut excl = shared.lock_exclusive_write();
             let ws = &mut *excl.ws;
             shared.check_writable()?;
@@ -4700,6 +4710,16 @@ impl KvistStore {
                 stop,
             };
             let commit = shared.apply_op_locked(ws, &op, limits)?;
+            let catalog_version = dirtying_branch(&op)
+                .and_then(|branch| {
+                    shared
+                        .dag
+                        .read()
+                        .branch(branch)
+                        .ok()
+                        .map(|b| b.catalog.get())
+                })
+                .unwrap_or(0);
             let data_write_tier =
                 dirtying_branch(&op).map(|branch| shared.write_tier_for_branch(branch));
             let commit_id = commit.map_or(0, |c| c.0);
@@ -4737,6 +4757,7 @@ impl KvistStore {
             }
             (
                 commit,
+                catalog_version,
                 lsn,
                 term,
                 ws.checkpoint_need(&shared.config, shared.page_pool.pages_in_use_approx()),
@@ -4761,6 +4782,7 @@ impl KvistStore {
         Ok(WalSyncFuture {
             store: self.clone(),
             commit,
+            catalog_version,
             lsn,
             term,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -4809,7 +4831,7 @@ impl KvistStore {
         let stop_ref = stop.as_ref().map(|s| &**s as &dyn Fn() -> bool);
         let sync = shared.config.sync_wal_on_commit;
 
-        let (commit, lsn, term, need, unsynced_tap, branch_id) = {
+        let (commit, catalog_version, lsn, term, need, unsynced_tap, branch_id) = {
             // Level 4: shared preparation gate (excludes checkpoint finalize, GC snapshots,
             // branch deletes/resets/restores/merges, audit, and role transitions).
             let _prep = shared.prep_gate.read();
@@ -4960,9 +4982,10 @@ impl KvistStore {
             let timestamp_ms = shared.clock.now_ms().max(parent_ts);
             payload.0[ts_offset..ts_offset + 8].copy_from_slice(&timestamp_ms.to_le_bytes());
 
-            let cid = {
+            let (cid, catalog_version) = {
                 let mut dag = shared.dag.write();
                 let cid = dag.add_commit(Some(head), None, root, timestamp_ms, message);
+                let mut catalog_version = 0u64;
                 if let Some(b) = dag.branches.get_mut(&branch) {
                     b.head = cid;
                     if touches_schema {
@@ -4970,13 +4993,14 @@ impl KvistStore {
                         // version.
                         b.catalog.bump();
                     }
+                    catalog_version = b.catalog.get();
                 }
                 if is_main {
                     shared.main_root_page.store(root, Ordering::Release);
                 }
                 // Root is now live in `dag`; disarm `PageAlloc` unwind rollback.
                 alloc.commit();
-                cid
+                (cid, catalog_version)
             };
 
             ws.superblock.commit_seq = cid.0;
@@ -5038,7 +5062,15 @@ impl KvistStore {
             }
 
             let need = ws.checkpoint_need(&shared.config, shared.page_pool.pages_in_use_approx());
-            (cid, lsn, term, need, unsynced_tap, branch_id)
+            (
+                cid,
+                catalog_version,
+                lsn,
+                term,
+                need,
+                unsynced_tap,
+                branch_id,
+            )
         };
 
         on_applied();
@@ -5059,6 +5091,7 @@ impl KvistStore {
             WalSyncFuture {
                 store: self.clone(),
                 commit: Some(commit),
+                catalog_version,
                 lsn,
                 term,
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -6066,6 +6099,11 @@ impl KvistStore {
     }
 
     // ---- Introspection, Checkpointing & Epoch GC ----
+
+    /// Process-local unique identifier for this open store instance.
+    pub fn store_id(&self) -> u64 {
+        self.shared.store_id
+    }
 
     pub fn branch_info(&self, branch: &str) -> Option<BranchInfo> {
         self.shared.dag.read().branches.get(branch).cloned()

@@ -77,6 +77,8 @@ mod tests {
         "DISTINCT_ON_HITS",
         "EARLY_PLANS",
         "FOLDED",
+        "FORCE_FULL_CATALOG_SCAN",
+    "CAT_PREFIX_SCANS",
         "FORCE_FULL_COMMIT_CHECKS",
         "FORCE_GRAPH_HNSW_INSERT",
         "FORCE_GRAPH_HNSW_SEARCH",

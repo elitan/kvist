@@ -5,7 +5,6 @@ use super::ddl::ObjectName;
 use super::view_binding::Rename;
 use super::*;
 use crate::deparse::format_matview_sql;
-use crate::entry_search::tables_where;
 use crate::eval::pg_quote_ident;
 
 /// A view or materialized view that depends on other relations.
@@ -37,7 +36,7 @@ impl DependentView {
     }
 }
 
-fn is_matview_raw(raw: &[u8]) -> bool {
+pub(super) fn is_matview_raw(raw: &[u8]) -> bool {
     const NEEDLE: &[u8] = b"\"matview_query\"";
     raw.windows(NEEDLE.len()).any(|w| w == NEEDLE)
 }
@@ -126,7 +125,7 @@ impl Session {
             };
             out.push((DependentView::View(view), sources));
         }
-        let matviews = self.with_view(|v| tables_where(v, is_matview_raw))?;
+        let matviews = self.matviews_indexed()?;
         for mut mv in matviews.into_iter().filter(TableSchema::is_matview) {
             let sources = match mv.matview_reads.take() {
                 Some(sources) => {
@@ -277,7 +276,7 @@ impl Session {
                 self.shown_name(&view.schema, &view.name)
             )));
         }
-        let matviews = self.with_view(|v| tables_where(v, is_matview_raw))?;
+        let matviews = self.matviews_indexed()?;
         let mv_reader = |t: &&TableSchema| {
             t.is_matview()
                 && t.matview_reads
