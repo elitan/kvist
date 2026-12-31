@@ -1366,6 +1366,10 @@ pub struct Session {
     /// Validate enum/composite cast values inside `eval_apart` without adding per-row catalog
     /// lookups to plain SQL queries (which already run `with_enum_order`).
     check_enum_casts: Cell<bool>,
+    /// Per-session heuristic predicting whether a query mentioning a user function will call it.
+    udf_inline_guess: RefCell<UdfInlineGuess>,
+    has_udf_inline_hints: Cell<bool>,
+    udf_guess_active: Cell<bool>,
     /// Stable per-statement `QueryId` per `(policy_query_id, table_alias)` so distinct aliases
     /// never collide in `subqueries` while repeated checks of the same alias reuse entries.
     rls_query_ids: RefCell<HashMap<(QueryId, String), QueryId>>,
@@ -1392,15 +1396,73 @@ struct PendingLocks {
     rows: Option<(Arc<ReadSnapshot>, BTreeSet<Vec<u8>>)>,
 }
 
+const MAX_UDF_INLINE_HINTS: usize = 16;
+
+/// Per-session guess of which user functions were actually called by the last query that
+/// mentioned them. A wrong guess only affects inline vs offload routing, never query results.
+#[derive(Default)]
+struct UdfInlineGuess {
+    bloom: u128,
+    offload: Vec<String>,
+    predicted: Vec<String>,
+    called: Vec<String>,
+}
+
+impl UdfInlineGuess {
+    #[inline]
+    fn bloom_mask(name: &str) -> u128 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in name.bytes() {
+            h = (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3);
+        }
+        (1u128 << (h & 127)) | (1u128 << ((h >> 7) & 127))
+    }
+
+    #[inline]
+    fn contains(&self, name: &str) -> bool {
+        let mask = Self::bloom_mask(name);
+        (self.bloom & mask) == mask && self.offload.iter().any(|s| s.eq_ignore_ascii_case(name))
+    }
+
+    fn finish_statement(&mut self, predicted: Vec<String>) -> bool {
+        let mut rebuild = false;
+        for name in predicted {
+            if !self.called.iter().any(|c| c == &name)
+                && let Some(pos) = self.offload.iter().position(|s| s == &name)
+            {
+                self.offload.remove(pos);
+                rebuild = true;
+            }
+        }
+        for name in self.called.drain(..) {
+            if !self.offload.iter().any(|s| s == &name) {
+                if self.offload.len() >= MAX_UDF_INLINE_HINTS {
+                    self.offload.remove(0);
+                    rebuild = true;
+                }
+                if !rebuild {
+                    self.bloom |= Self::bloom_mask(&name);
+                }
+                self.offload.push(name);
+            }
+        }
+        if rebuild {
+            self.bloom = self.offload.iter().fold(0, |b, n| b | Self::bloom_mask(n));
+        }
+        !self.offload.is_empty()
+    }
+}
+
 /// Bounded AST complexity checker rejecting queries whose planning or expression evaluation
 /// could exceed the inline Tokio-worker budget (large join graphs, huge `IN` lists, large literal
 /// payloads, or giant expression trees).
-struct InlineAstBudget {
+struct InlineAstBudget<'a> {
     tables_left: usize,
     nodes_left: usize,
+    udf_hints: Option<(&'a UdfInlineGuess, &'a mut Vec<String>)>,
 }
 
-impl InlineAstBudget {
+impl InlineAstBudget<'_> {
     const MAX_IN_LIST: usize = 64;
     const MAX_VALUES_ROWS: usize = 64;
     const MAX_LITERAL_BYTES: usize = 32 * 1024;
@@ -1539,9 +1601,7 @@ impl InlineAstBudget {
                     && self.check_expr(stop)
                     && step.as_ref().is_none_or(|e| self.check_expr(e))
             }
-            TableFactor::Unnest { exprs, is_call, .. } => {
-                !*is_call && exprs.iter().all(|e| self.check_expr(e))
-            }
+            TableFactor::Unnest { exprs, .. } => exprs.iter().all(|e| self.check_expr(e)),
         }
     }
 
@@ -1550,9 +1610,14 @@ impl InlineAstBudget {
             return false;
         }
         match expr {
-            Expr::Function {
-                name, function_id, ..
-            } if function_id.is_some() || !is_builtin(name) => return false,
+            Expr::Function { name, .. } => {
+                if let Some((guess, matched)) = &mut self.udf_hints
+                    && guess.contains(name)
+                    && !matched.iter().any(|s| s.eq_ignore_ascii_case(name))
+                {
+                    matched.push(name.to_ascii_lowercase());
+                }
+            }
             Expr::InList { list, .. } if list.len() > Self::MAX_IN_LIST => return false,
             Expr::Literal(Value::Text(s)) if s.len() > Self::MAX_LITERAL_BYTES => return false,
             Expr::Literal(Value::Bytea(b)) if b.len() > Self::MAX_LITERAL_BYTES => return false,
@@ -1998,6 +2063,9 @@ impl Session {
             function_may_write: Cell::new(false),
             settings_may_change: Cell::new(true),
             check_enum_casts: Cell::new(false),
+            udf_inline_guess: RefCell::default(),
+            has_udf_inline_hints: Cell::new(false),
+            udf_guess_active: Cell::new(false),
             rls_query_ids: RefCell::default(),
             functions_in_utc: Cell::new(false),
             stack_start: Cell::new(0),
@@ -2016,7 +2084,43 @@ impl Session {
     /// AST nodes / > 32 KB literals) are attempted inline; every side-effect or blocking site also
     /// enforces a runtime `NeedsOffload` barrier as defense-in-depth.
     pub fn can_try_inline(&self, stmt: &Statement) -> bool {
-        !(self.tx.is_none() && self.has_unsaved_sequences()) && Self::stmt_can_try_inline(stmt)
+        if self.udf_guess_active.replace(false) {
+            let mut g = self.udf_inline_guess.borrow_mut();
+            g.predicted.clear();
+            g.called.clear();
+        }
+        if self.tx.is_none() && self.has_unsaved_sequences() {
+            return false;
+        }
+        if !self.has_udf_inline_hints.get() {
+            return Self::stmt_can_try_inline(stmt);
+        }
+        let Statement::Query(q) = stmt else {
+            return false;
+        };
+        let mut matched = Vec::new();
+        let ok = InlineAstBudget {
+            tables_left: 4,
+            nodes_left: 256,
+            udf_hints: Some((&self.udf_inline_guess.borrow(), &mut matched)),
+        }
+        .check_query(q);
+        if ok && !matched.is_empty() {
+            self.udf_inline_guess.borrow_mut().predicted = matched;
+            self.udf_guess_active.set(true);
+            return false;
+        }
+        ok
+    }
+
+    pub(super) fn record_udf_call(&self, name: &str) {
+        if !self.is_fork {
+            let mut g = self.udf_inline_guess.borrow_mut();
+            if !g.called.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+                g.called.push(name.to_ascii_lowercase());
+            }
+            self.udf_guess_active.set(true);
+        }
     }
 
     /// Stateless AST eligibility check for inline worker execution (also cacheable on
@@ -2028,6 +2132,7 @@ impl Session {
         let mut budget = InlineAstBudget {
             tables_left: 4,
             nodes_left: 256,
+            udf_hints: None,
         };
         budget.check_query(q)
     }
@@ -3391,6 +3496,13 @@ impl Session {
     /// Run one statement: fresh snapshot, automatic retry after lost races, and transaction abort
     /// on error. `f` must not have side effects before its final `commit_or_stage`.
     fn run_statement<T>(&mut self, mut f: impl FnMut(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
+        let predicted_udfs = if !self.is_fork && self.udf_guess_active.replace(false) {
+            let g = self.udf_inline_guess.get_mut();
+            g.called.clear();
+            std::mem::take(&mut g.predicted)
+        } else {
+            Vec::new()
+        };
         self.check_transaction_timeout()?;
         self.check_not_aborted()?;
         let enforced_work_mem = self.enforced_work_mem_bytes()?;
@@ -3443,6 +3555,9 @@ impl Session {
             if attempt > 1 {
                 self.undo_statement(staged, saved_constraints.as_ref());
                 self.forget_notices(notices);
+                if self.udf_guess_active.replace(false) {
+                    self.udf_inline_guess.get_mut().called.clear();
+                }
             }
             self.function_budget.take();
             self.fork.take();
@@ -3556,6 +3671,16 @@ impl Session {
             return res;
         }
         self.interrupt.finish();
+        if !inline_attempt
+            && !self.is_fork
+            && (!predicted_udfs.is_empty() || self.udf_guess_active.replace(false))
+        {
+            let has_hints = self
+                .udf_inline_guess
+                .get_mut()
+                .finish_statement(predicted_udfs);
+            self.has_udf_inline_hints.set(has_hints);
+        }
         if let Some(tx) = &mut self.tx {
             tx.inline_added_read_keys.get_mut().clear();
         }

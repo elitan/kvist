@@ -764,32 +764,103 @@ fn enum_cast_resolves_by_search_path_and_checks_arrays_and_composites() {
     assert_eq!(code(&mut s, "SELECT f_comp_enum('(alice,bad)')"), "22P02");
 }
 
-/// Queries that call user-defined functions skip inline Tokio-worker attempts directly instead
-/// of scanning the table inline and bailing at `call_function` (`NeedsOffload`).
+/// Per-session UDF inline guess: unknown functions try inline first, flip to direct offload
+/// after being called, flip back to inline after a mentioning query does not call them, and
+/// never penalize built-in-only queries or alter results/side effects.
 #[test]
-fn user_function_queries_skip_inline_attempt() {
-    for sql in [
-        "SELECT f_small(id) FROM small_kv WHERE id = 1",
-        "SELECT f_small(1)",
-        "SELECT public.f_small(1)",
-        "SELECT * FROM my_srf(1)",
-        "SELECT id FROM small_kv WHERE f_small(id) > 0",
-    ] {
-        let stmts = kvist_sql::parse_sql(sql).unwrap();
-        assert!(
-            !kvist_sql::Session::stmt_can_try_inline(&stmts[0]),
-            "{sql} should offload directly without an inline bail"
-        );
-    }
-    for sql in [
-        "SELECT id FROM small_kv WHERE id = 1",
-        "SELECT lower(name), abs(id) FROM small_kv WHERE id = 1",
-        "SELECT * FROM unnest(ARRAY[1, 2, 3])",
-    ] {
-        let stmts = kvist_sql::parse_sql(sql).unwrap();
-        assert!(
-            kvist_sql::Session::stmt_can_try_inline(&stmts[0]),
-            "{sql} should remain inline-eligible"
-        );
-    }
+fn user_function_inline_guess_adapts_without_changing_results() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE small_kv (id int PRIMARY KEY, v int);
+         INSERT INTO small_kv VALUES (1, 10), (2, 20);
+         CREATE TABLE call_log (n int);
+         CREATE FUNCTION f_small(x int) RETURNS int LANGUAGE plpgsql AS $$
+         BEGIN
+             RETURN x + 1;
+         END; $$;
+         CREATE FUNCTION f_write(x int) RETURNS int LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO call_log VALUES (x);
+             RETURN x * 10;
+         END; $$;
+         CREATE FUNCTION f_srf(n int) RETURNS SETOF int LANGUAGE plpgsql AS $$
+         BEGIN
+             RETURN NEXT n;
+             RETURN NEXT n + 1;
+         END; $$;",
+    );
+
+    let hit_stmt = kvist_sql::parse_sql("SELECT f_small(id) FROM small_kv WHERE id = 1")
+        .unwrap()
+        .pop()
+        .unwrap();
+    let miss_stmt = kvist_sql::parse_sql("SELECT f_small(id) FROM small_kv WHERE id = -1")
+        .unwrap()
+        .pop()
+        .unwrap();
+    let builtin_stmt =
+        kvist_sql::parse_sql("SELECT lower('Row_' || id), abs(id - 50) FROM small_kv WHERE id = 1")
+            .unwrap()
+            .pop()
+            .unwrap();
+    let srf_stmt = kvist_sql::parse_sql("SELECT * FROM f_srf(5)")
+        .unwrap()
+        .pop()
+        .unwrap();
+    let write_hit = kvist_sql::parse_sql("SELECT f_write(id) FROM small_kv WHERE id = 1")
+        .unwrap()
+        .pop()
+        .unwrap();
+    let write_miss = kvist_sql::parse_sql("SELECT f_write(id) FROM small_kv WHERE id = -1")
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    // Stateless AST check stays pure (no is_builtin() cost on Parse).
+    assert!(kvist_sql::Session::stmt_can_try_inline(&hit_stmt));
+    assert!(kvist_sql::Session::stmt_can_try_inline(&builtin_stmt));
+
+    // 1. First call is unknown -> tries inline first.
+    assert!(s.can_try_inline(&hit_stmt));
+    assert!(s.can_try_inline(&miss_stmt));
+    assert!(s.can_try_inline(&srf_stmt));
+
+    // Simulate inline bail + offloaded execution of hit_stmt.
+    let qr = s.execute_typed(&hit_stmt, &[], Vec::new()).unwrap();
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0].to_string(), "2");
+
+    // 2. Now f_small is known to have been called -> offload directly, while built-ins stay inline.
+    assert!(!s.can_try_inline(&hit_stmt));
+    assert!(s.can_try_inline(&builtin_stmt));
+    assert!(s.can_try_inline(&srf_stmt));
+
+    // 3. A mentioning query that matches 0 rows offloads once, sees f_small was NOT called,
+    //    and flips the guess back to inline.
+    assert!(!s.can_try_inline(&miss_stmt));
+    let qr = s.execute_typed(&miss_stmt, &[], Vec::new()).unwrap();
+    assert!(qr.rows.is_empty());
+    assert!(s.can_try_inline(&miss_stmt));
+    assert!(s.can_try_inline(&hit_stmt));
+
+    // 4. Alternating hit / miss flips cleanly back and forth with exact side effects.
+    assert!(s.can_try_inline(&write_hit));
+    let qr = s.execute_typed(&write_hit, &[], Vec::new()).unwrap();
+    assert_eq!(qr.rows[0][0].to_string(), "10");
+    assert!(!s.can_try_inline(&write_miss));
+    let qr = s.execute_typed(&write_miss, &[], Vec::new()).unwrap();
+    assert!(qr.rows.is_empty());
+    assert!(s.can_try_inline(&write_miss));
+    assert!(s.can_try_inline(&write_hit));
+    let qr = s.execute_typed(&write_hit, &[], Vec::new()).unwrap();
+    assert_eq!(qr.rows[0][0].to_string(), "10");
+    assert!(!s.can_try_inline(&write_hit));
+    assert_eq!(q(&mut s, "SELECT count(*) FROM call_log"), "2");
+
+    // 5. SRF flips to offload after being called; built-ins stay inline.
+    let qr = s.execute_typed(&srf_stmt, &[], Vec::new()).unwrap();
+    assert_eq!(qr.rows.len(), 2);
+    assert!(!s.can_try_inline(&srf_stmt));
+    assert!(s.can_try_inline(&builtin_stmt));
 }

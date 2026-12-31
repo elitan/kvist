@@ -2171,6 +2171,7 @@ impl Session {
         crate::interrupt::before_side_effect("user_function")?;
         let (function, values) = self.bind_call_in(name, function_id, args, env, ctes)?;
         reject_set(&function)?;
+        self.record_udf_call(name);
         match values {
             Some(values) => call(Target::Shared(self), &function, values)?.into_value(),
             None => Ok(Value::Null),
@@ -2214,6 +2215,7 @@ impl Session {
         };
         let width = names.len() - usize::from(with_ordinality);
         let (function, values) = self.bind_call_in(name, None, &args, &env, ctes)?;
+        self.record_udf_call(name);
         let returns_set = function.schema.returns_set();
         let mut rows = match values {
             Some(values) => match call(Target::Shared(self), &function, values)? {
@@ -3661,6 +3663,9 @@ impl Session {
             function_may_write: Cell::new(false),
             settings_may_change: Cell::new(true),
             check_enum_casts: Cell::new(false),
+            udf_inline_guess: RefCell::default(),
+            has_udf_inline_hints: Cell::new(false),
+            udf_guess_active: Cell::new(false),
             rls_query_ids: RefCell::default(),
             functions_in_utc: Cell::new(false),
             stack_start: self.stack_start.clone(),
