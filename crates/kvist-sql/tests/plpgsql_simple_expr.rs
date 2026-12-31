@@ -437,6 +437,59 @@ fn null_records_case_conflict_recursion_security_and_timeout() {
     run(&mut s, "RESET statement_timeout");
 }
 
+/// Loops containing non-simple expressions (`clock_timestamp()`, `random()`, `current_setting()`)
+/// flush pending steps on every iteration via `with_params`; `check_interrupt` must still run on
+/// every `CHECK_EVERY` boundary so `statement_timeout` stops promptly.
+#[test]
+fn statement_timeout_in_non_simple_expr_loops() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE FUNCTION loop_clock_ts() RETURNS int LANGUAGE plpgsql AS $$
+         DECLARE t timestamptz; i int := 0;
+         BEGIN
+             LOOP
+                 t := clock_timestamp();
+                 i := i + 1;
+             END LOOP;
+             RETURN i;
+         END; $$;
+         CREATE FUNCTION loop_random() RETURNS int LANGUAGE plpgsql AS $$
+         DECLARE r double precision; i int := 0;
+         BEGIN
+             LOOP
+                 r := random();
+                 i := i + 1;
+             END LOOP;
+             RETURN i;
+         END; $$;
+         CREATE FUNCTION loop_setting() RETURNS int LANGUAGE plpgsql AS $$
+         DECLARE v text; i int := 0;
+         BEGIN
+             LOOP
+                 v := current_setting('timezone');
+                 i := i + 1;
+             END LOOP;
+             RETURN i;
+         END; $$;",
+    );
+    run(&mut s, "SET statement_timeout = '30ms'");
+    for query in [
+        "SELECT loop_clock_ts()",
+        "SELECT loop_random()",
+        "SELECT loop_setting()",
+    ] {
+        let t0 = std::time::Instant::now();
+        assert_eq!(code(&mut s, query), "57014", "{query} must time out");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "{query} took too long to time out: {:?}",
+            t0.elapsed()
+        );
+    }
+    run(&mut s, "RESET statement_timeout");
+}
+
 /// BEFORE/AFTER row triggers with NEW/OLD fields and text append edge cases (NOT NULL, self-append).
 #[test]
 fn trigger_old_new_and_text_append_edges() {

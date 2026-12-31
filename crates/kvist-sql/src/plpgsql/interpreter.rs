@@ -115,7 +115,10 @@ impl Function {
         let mut frame = Frame::new_boxed(self, host, budget);
         #[cfg(not(debug_assertions))]
         let mut frame = Frame::new(self, host, budget);
-        let result = frame.call(args);
+        let result = frame.call(args).and_then(|r| {
+            frame.flush_steps()?;
+            Ok(r)
+        });
         result.map_err(|e| frame.add_context(e))
     }
 
@@ -135,7 +138,10 @@ impl Function {
         };
         let _call = budget.enter()?;
         let mut frame = Frame::new(self, host, budget);
-        let result = frame.fire(variables, trigger);
+        let result = frame.fire(variables, trigger).and_then(|r| {
+            frame.flush_steps()?;
+            Ok(r)
+        });
         result.map_err(|e| frame.add_context(e))
     }
 }
@@ -549,7 +555,6 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     fn set(&mut self, variable: usize, value: Datum) -> SqlResult<()> {
         let slot = &mut self.slots[variable];
-        let known = &self.function.variables[variable];
         // Fast path when assigning a built-in scalar value that already matches the variable's type.
         if let (
             Type::Scalar(ScalarType {
@@ -565,7 +570,20 @@ impl<'a, 'h> Frame<'a, 'h> {
             slot.value = value;
             return Ok(());
         }
-        let value = coerce(self.host, value, &slot.ty, true)?;
+        let named = matches!(
+            self.slots[variable].ty,
+            Type::Scalar(ScalarType { name: Some(_), .. }) | Type::Row(_, Some(_))
+        );
+        if named && self.pending_steps > 0 {
+            self.flush_steps()?;
+        }
+        let coerced = coerce(self.host, value, &self.slots[variable].ty, true);
+        if named {
+            self.refresh_step_batch();
+        }
+        let value = coerced?;
+        let slot = &mut self.slots[variable];
+        let known = &self.function.variables[variable];
         if known.not_null && value.is_null() {
             return Err(SqlError::Pg {
                 code: "22004",
@@ -821,13 +839,14 @@ impl<'a, 'h> Frame<'a, 'h> {
         f: impl FnOnce(&mut dyn PlPgSqlHost, &Params) -> SqlResult<T>,
     ) -> SqlResult<T> {
         if self.pending_steps > 0 {
-            self.flush_steps(false)?;
+            self.flush_steps()?;
         }
         let name = |v: usize| self.function.variables[v].name.clone();
         let mut params = params(&self.slots, &bound.params, &name, true)?;
         self.swap_values(bound, &mut params);
         let result = f(self.host, &params);
         self.swap_values(bound, &mut params);
+        self.refresh_step_batch();
         result
     }
 
@@ -1522,10 +1541,12 @@ impl<'a, 'h> Frame<'a, 'h> {
         {
             return Err(no_rows());
         }
-        self.flush_steps(false)?;
+        self.flush_steps()?;
         let mut result = QueryResult::empty("");
         for stmt in &stmts {
-            result = self.host.execute(stmt, &params, None)?;
+            let r = self.host.execute(stmt, &params, None);
+            self.refresh_step_batch();
+            result = r?;
         }
         if let Some(no_rows) = no_rows
             && matches!(stmts.last(), Some(Statement::Execute { .. }))
@@ -1648,22 +1669,27 @@ impl<'a, 'h> Frame<'a, 'h> {
             || e.sqlstate().starts_with("57P")
     }
 
+    #[inline]
+    fn refresh_step_batch(&mut self) {
+        self.step_batch = self.budget.remaining().clamp(1, CHECK_EVERY);
+    }
+
     #[cfg_attr(not(debug_assertions), inline)]
     fn step(&mut self) -> SqlResult<()> {
         self.pending_steps += 1;
         if self.pending_steps >= self.step_batch {
-            return self.flush_steps(true);
+            return self.flush_steps();
         }
         Ok(())
     }
 
     #[inline(never)]
-    fn flush_steps(&mut self, check_interrupt: bool) -> SqlResult<()> {
+    fn flush_steps(&mut self) -> SqlResult<()> {
         let count = std::mem::replace(&mut self.pending_steps, 0);
         if count > 0 {
             let steps = self.budget.add_steps(count)?;
-            self.step_batch = self.budget.remaining().clamp(1, CHECK_EVERY);
-            if check_interrupt && (steps % CHECK_EVERY == 0 || count >= CHECK_EVERY) {
+            self.refresh_step_batch();
+            if (steps - count) / CHECK_EVERY != steps / CHECK_EVERY {
                 self.host.check_interrupt()?;
             }
         }
@@ -2407,9 +2433,11 @@ impl<'a, 'h> Frame<'a, 'h> {
         let Statement::Call(call) = &**stmt else {
             return Err(SqlError::internal("expected CALL"));
         };
-        self.flush_steps(false)?;
+        self.flush_steps()?;
         let params = self.params(&bound)?;
-        let outputs = self.host.call_procedure(call, &params)?;
+        let outputs = self.host.call_procedure(call, &params);
+        self.refresh_step_batch();
+        let outputs = outputs?;
         self.row_count = 0;
         for (i, value) in outputs {
             let Some(i) = i else {
