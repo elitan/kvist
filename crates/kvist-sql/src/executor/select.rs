@@ -318,6 +318,10 @@ fn merged_qualifiers(qualifier: Option<&str>) -> Option<impl Iterator<Item = &st
     Some(qualifier?.strip_prefix(MERGED)?.split(MERGED))
 }
 
+pub(super) fn is_merged_qualifier(qualifier: Option<&str>) -> bool {
+    merged_qualifiers(qualifier).is_some()
+}
+
 /// Does the merged column stand for column `i`?
 fn is_merged_into(bindings: &Bindings, merged: usize, i: usize) -> bool {
     let ((of, name), (qualifier, col)) = (&bindings[merged], &bindings[i]);

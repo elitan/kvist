@@ -269,8 +269,14 @@ fn compare(s: &mut Session, rng: &mut Rng, queries: usize) -> usize {
         let [sql, plain] = random_query(rng);
         // With such a limit, all rows are joined.
         let all = lines(s, &format!("{sql} LIMIT 1000000"));
-        let of_plain = lines(s, &format!("{plain} LIMIT 1000000"));
-        assert_eq!(all, of_plain, "{sql}\n{plain}");
+        let mut of_plain = lines(s, &format!("{plain} LIMIT 1000000"));
+        let mut found = all.clone();
+        // Rows that tie have a fixed order only if some page needs it.
+        if !stops_early(s, &format!("{sql} LIMIT 1")) {
+            found.sort();
+            of_plain.sort();
+        }
+        assert_eq!(found, of_plain, "{sql}\n{plain}");
         for _ in 0..3 {
             let (limit, offset) = (1 + rng.below(12), [0, rng.below(20)][rng.below(2)]);
             let sql = format!("{sql} LIMIT {limit} OFFSET {offset}");
@@ -478,7 +484,7 @@ fn explain_shows_how_the_first_table_is_read() {
         ),
         (
             "RIGHT JOIN users u ON u.id = o.user_id ORDER BY o.at DESC LIMIT 20",
-            scan,
+            "SeqScan on users (CoW B+Tree cursor scan)",
         ),
         (
             "LEFT JOIN users u ON u.id = o.user_id ORDER BY u.name DESC LIMIT 20",
