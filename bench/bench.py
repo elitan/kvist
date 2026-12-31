@@ -72,7 +72,7 @@ class KvistServer:
         env = os.environ.copy()
         env["RUST_LOG"] = "error"
         self.proc = subprocess.Popen(
-            [self.binary, "--data-dir", str(self.data_dir), "--port", str(self.port)],
+            [self.binary, "--data-dir", str(self.data_dir), "--listen", f"127.0.0.1:{self.port}", "--no-password"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,
