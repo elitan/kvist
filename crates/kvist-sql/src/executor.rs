@@ -207,6 +207,7 @@ mod outer_join_tests;
 mod outer_joins;
 mod own_names;
 mod parallel_filter;
+mod prepared;
 mod procedures;
 #[cfg(test)]
 mod relation_name_tests;
@@ -1269,6 +1270,8 @@ pub struct Session {
     statement: RefCell<StatementState>,
     /// Types of the parameters of the running statement.
     param_types: RefCell<Vec<Option<DataType>>>,
+    /// Session-scoped prepared statements (`PREPARE` and named wire `Parse`).
+    prepared_statements: HashMap<String, Arc<prepared::PreparedEntry>>,
     /// Row locks of the running autocommit statement, kept across retries.
     statement_locks: LockSet,
     /// The same for `run_atomic_stmt`, see [`Locker::earlier`].
@@ -1931,6 +1934,7 @@ impl Session {
             in_statement: false,
             statement: RefCell::default(),
             param_types: RefCell::default(),
+            prepared_statements: HashMap::new(),
             statement_locks: LockSet::default(),
             earlier_locks: RefCell::default(),
             retry: Cell::new(false),
@@ -3935,6 +3939,10 @@ impl Session {
                     ..
                 } => query_may_write(q),
                 Statement::Explain { analyze, inner } => *analyze && self.needs_transaction(inner),
+                Statement::Execute { name, .. } => self
+                    .prepared_statements
+                    .get(name)
+                    .is_some_and(|ps| self.needs_transaction(&ps.stmt)),
                 _ => false,
             };
         }
@@ -3954,6 +3962,13 @@ impl Session {
                 ..
             } => query_may_write(q),
             Statement::Explain { analyze, inner } => *analyze && self.needs_transaction(inner),
+            Statement::Execute { name, args } => {
+                args.iter().any(functions::has_user_call)
+                    || self
+                        .prepared_statements
+                        .get(name)
+                        .is_some_and(|ps| self.needs_transaction(&ps.stmt))
+            }
             _ => false,
         }
     }
@@ -4465,9 +4480,12 @@ impl Session {
             | Statement::Unlisten { .. }
             | Statement::Notify { .. }
             | Statement::Explain { .. }
+            | Statement::Prepare(_)
+            | Statement::Execute { .. }
             | Statement::Deallocate(_)
             | Statement::ResetAll
             | Statement::DiscardAll
+            | Statement::DiscardPlans
             | Statement::Vacuum
             | Statement::VacuumAnalyze { .. }
             // Those are asked about the statements in it.
@@ -4489,7 +4507,11 @@ impl Session {
                 Statement::Set { .. }
                     | Statement::SetConstraints { .. }
                     | Statement::Show { .. }
+                    | Statement::Prepare(_)
+                    | Statement::Execute { .. }
+                    | Statement::Deallocate(_)
                     | Statement::ResetAll
+                    | Statement::DiscardPlans
                     | Statement::LockTables(_)
                     | Statement::Listen { .. }
                     | Statement::Unlisten { .. }
@@ -4617,11 +4639,12 @@ impl Session {
                 kvist_store::check_blocking_allowed("analyze")?;
                 self.exec_analyze(*verbose, targets)
             }
-            // Prepared statements belong to the connection.
-            Statement::Deallocate(None) => Ok(QueryResult::empty("DEALLOCATE ALL")),
-            Statement::Deallocate(Some(_)) => Ok(QueryResult::empty("DEALLOCATE")),
+            Statement::Prepare(prep) => self.exec_prepare(prep),
+            Statement::Execute { name, args } => self.exec_execute(name, args),
+            Statement::Deallocate(name) => self.exec_deallocate(name.as_deref()),
             Statement::ResetAll => self.reset_settings().map(|()| QueryResult::empty("RESET")),
             Statement::DiscardAll => self.discard_all(),
+            Statement::DiscardPlans => self.exec_discard_plans(),
 
             // ---- DDL ----
             Statement::CreateDatabase {
@@ -15355,6 +15378,9 @@ impl Session {
         inner: &Statement,
         params: &[Value],
     ) -> SqlResult<QueryResult> {
+        if let Statement::Execute { name, args } = inner {
+            return self.exec_explain_execute(analyze, name, args);
+        }
         let mut lines = match inner {
             Statement::Query(q) => {
                 let changed = self.with_in_place(q, params, &CteMap::new())?;

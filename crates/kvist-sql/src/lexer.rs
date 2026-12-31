@@ -73,6 +73,28 @@ pub enum Token {
 }
 
 pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
+    tokenize_inner(input, None)
+}
+
+/// Slice the exact SQL substring spanning tokens `[start_tok..end_tok)`.
+pub(crate) fn slice_token_range(input: &str, start_tok: usize, end_tok: usize) -> &str {
+    if start_tok >= end_tok {
+        return "";
+    }
+    let mut spans = Vec::new();
+    if tokenize_inner(input, Some(&mut spans)).is_err() {
+        return input.trim();
+    }
+    let (Some(&(s, _)), Some(&(_, e))) = (spans.get(start_tok), spans.get(end_tok - 1)) else {
+        return input.trim();
+    };
+    input.get(s..e).unwrap_or_else(|| input.trim())
+}
+
+fn tokenize_inner(
+    input: &str,
+    mut spans: Option<&mut Vec<(usize, usize)>>,
+) -> SqlResult<Vec<Token>> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -114,364 +136,274 @@ pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
             continue;
         }
 
-        // Unicode escape string literal: U&'...' [UESCAPE 'c']
-        if (b == b'U' || b == b'u') && i + 2 < len && bytes[i + 1] == b'&' && bytes[i + 2] == b'\''
-        {
-            i += 2; // skip U&
-            let s = scan_unicode_string(input, &mut i)?;
-            tokens.push(Token::StringLit(s));
-            continue;
-        }
-
-        // Single-quoted string literal (and Postgres E'...' escape string)
-        if b == b'\'' || ((b == b'E' || b == b'e') && i + 1 < len && bytes[i + 1] == b'\'') {
-            let escape_mode = b != b'\'';
-            if escape_mode {
-                i += 1;
-            }
-            i += 1; // skip opening '
-            let mut s = String::new();
-            let mut closed = false;
-            while i < len {
-                let ch = input[i..].chars().next().unwrap();
-                let ch_len = ch.len_utf8();
-                if ch == '\'' {
-                    if i + 1 < len && bytes[i + 1] == b'\'' {
-                        s.push('\'');
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                if escape_mode && ch == '\\' && i + 1 < len {
-                    i += 1;
-                    let esc = input[i..].chars().next().unwrap();
-                    match esc {
-                        'x' | 'u' | 'U' | '0'..='7' => {
-                            let (value, width) = code_escape(&bytes[i..])?;
-                            i += width;
-                            push_code(&mut s, value, &mut i, bytes)?;
-                            continue;
-                        }
-                        'b' => s.push('\u{8}'),
-                        'f' => s.push('\u{c}'),
-                        'n' => s.push('\n'),
-                        'r' => s.push('\r'),
-                        't' => s.push('\t'),
-                        '\\' => s.push('\\'),
-                        '\'' => s.push('\''),
-                        other => s.push(other),
-                    }
-                    i += esc.len_utf8();
-                    continue;
-                }
-                s.push(ch);
-                i += ch_len;
-            }
-            if !closed {
-                return Err(SqlError::syntax("unterminated quoted string"));
-            }
-            tokens.push(Token::StringLit(s));
-            continue;
-        }
-
-        // Double-quoted identifier
-        if b == b'"' {
-            i += 1;
-            let mut s = String::new();
-            let mut closed = false;
-            while i < len {
-                let ch = input[i..].chars().next().unwrap();
-                let ch_len = ch.len_utf8();
-                if ch == '"' {
-                    if i + 1 < len && bytes[i + 1] == b'"' {
-                        s.push('"');
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                s.push(ch);
-                i += ch_len;
-            }
-            if !closed {
-                return Err(SqlError::syntax("unterminated quoted identifier"));
-            }
-            tokens.push(Token::QuotedIdent(s));
-            continue;
-        }
-
-        // Positional parameter $1, $2... or dollar-quoted string $$...$$
-        if b == b'$' {
-            let tag_len = (bytes[i + 1..].iter())
-                .take_while(|b| is_ident_start(**b) || b.is_ascii_digit())
-                .count();
-            let is_tag = !bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
-            if is_tag && bytes.get(i + 1 + tag_len) == Some(&b'$') {
-                let delimiter = &input[i..i + tag_len + 2];
-                let start = i + delimiter.len();
-                let end = input[start..]
-                    .find(delimiter)
-                    .ok_or_else(|| SqlError::syntax(format!("unterminated {delimiter} string")))?;
-                tokens.push(Token::StringLit(input[start..start + end].to_string()));
-                i = start + end + delimiter.len();
-                continue;
-            }
-            i += 1;
-            let start = i;
-            while i < len && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if start == i {
-                return Err(SqlError::syntax("expected parameter number after '$'"));
-            }
-            let n: usize = input[start..i]
-                .parse()
-                .map_err(|_| SqlError::syntax("invalid parameter number"))?;
-            if n == 0 {
-                return Err(SqlError::syntax("parameter numbers start at $1"));
-            }
-            // The wire protocol counts parameters with 16 bits.
-            if n > usize::from(u16::MAX) {
-                return Err(SqlError::syntax(format!("there is no parameter ${n}")));
-            }
-            tokens.push(Token::Param(n));
-            continue;
-        }
-
-        // Numbers
-        if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
-            tokens.push(number(input, &mut i)?);
-            continue;
-        }
-
-        // Identifiers / keywords
-        if is_ident_start(b) {
-            let start = i;
-            while i < len && (is_ident_start(bytes[i]) || matches!(bytes[i], b'0'..=b'9' | b'$')) {
-                i += 1;
-            }
-            tokens.push(Token::Ident(input[start..i].to_string()));
-            continue;
-        }
-
-        // Multi-char operators
-        let two = if i + 1 < len {
-            Some((b, bytes[i + 1]))
-        } else {
-            None
-        };
-        let three = if i + 2 < len {
-            Some((b, bytes[i + 1], bytes[i + 2]))
-        } else {
-            None
-        };
-
-        let like = [
-            ("!~~*", Token::NotILike),
-            ("!~~", Token::NotLike),
-            ("~~*", Token::ILike),
-            ("~~", Token::Like),
-            ("<<=", Token::ShiftLeftEq),
-            (">>=", Token::ShiftRightEq),
-        ];
-        if matches!(b, b'!' | b'~' | b'<' | b'>')
-            && let Some((symbol, token)) =
-                (like.into_iter()).find(|(symbol, _)| bytes[i..].starts_with(symbol.as_bytes()))
-        {
-            tokens.push(token);
-            i += symbol.len();
-            continue;
-        }
-
-        if let Some((b'-', b'>', b'>')) = three {
-            tokens.push(Token::DoubleArrow);
-            i += 3;
-            continue;
-        }
-        if let Some((b'#', b'>', b'>')) = three {
-            tokens.push(Token::HashDoubleArrow);
-            i += 3;
-            continue;
-        }
-        if let Some((b'<', b'-', b'>')) = three {
-            tokens.push(Token::VecL2);
-            i += 3;
-            continue;
-        }
-        if let Some((b'!', b'~', b'*')) = three {
-            tokens.push(Token::BangTildeStar);
-            i += 3;
-            continue;
-        }
-        if let Some((b'<', b'=', b'>')) = three {
-            tokens.push(Token::VecCosine);
-            i += 3;
-            continue;
-        }
-        if let Some((b'<', b'#', b'>')) = three {
-            tokens.push(Token::VecIp);
-            i += 3;
-            continue;
-        }
-
-        if let Some((b'<', b'<', b'%')) = three {
-            tokens.push(Token::StrictSimilar);
-            i += 3;
-            continue;
-        }
-        if let Some((b'%', b'>', b'>')) = three {
-            tokens.push(Token::StrictSimilarBy);
-            i += 3;
-            continue;
-        }
-
-        match two {
-            Some((b'<', b'%')) => {
-                tokens.push(Token::Similar);
-                i += 2;
-                continue;
-            }
-            Some((b'%', b'>')) => {
-                tokens.push(Token::SimilarBy);
-                i += 2;
-                continue;
-            }
-            Some((b'<', b'<')) => {
-                tokens.push(Token::ShiftLeft);
-                i += 2;
-                continue;
-            }
-            Some((b'>', b'>')) => {
-                tokens.push(Token::ShiftRight);
-                i += 2;
-                continue;
-            }
-            Some((b'~', b'*')) => {
-                tokens.push(Token::TildeStar);
-                i += 2;
-                continue;
-            }
-            Some((b'!', b'~')) => {
-                tokens.push(Token::BangTilde);
-                i += 2;
-                continue;
-            }
-            Some((b':', b':')) => {
-                tokens.push(Token::DoubleColon);
-                i += 2;
-                continue;
-            }
-            Some((b'-', b'>')) => {
-                tokens.push(Token::Arrow);
-                i += 2;
-                continue;
-            }
-            Some((b'@', b'>')) => {
-                tokens.push(Token::AtGt);
-                i += 2;
-                continue;
-            }
-            Some((b'@', b'@')) => {
-                tokens.push(Token::AtAt);
-                i += 2;
-                continue;
-            }
-            Some((b'!', b'!')) => {
-                tokens.push(Token::BangBang);
-                i += 2;
-                continue;
-            }
-            Some((b'<', b'@')) => {
-                tokens.push(Token::LtAt);
-                i += 2;
-                continue;
-            }
-            Some((b'&', b'&')) => {
-                tokens.push(Token::AmpAmp);
-                i += 2;
-                continue;
-            }
-            Some((b'#', b'>')) => {
-                tokens.push(Token::HashArrow);
-                i += 2;
-                continue;
-            }
-            Some((b'?', b'|')) => {
-                tokens.push(Token::QuestionPipe);
-                i += 2;
-                continue;
-            }
-            Some((b'?', b'&')) => {
-                tokens.push(Token::QuestionAmp);
-                i += 2;
-                continue;
-            }
-            Some((b'|', b'|')) => {
-                tokens.push(Token::Concat);
-                i += 2;
-                continue;
-            }
-            Some((b'!', b'=')) | Some((b'<', b'>')) => {
-                tokens.push(Token::Neq);
-                i += 2;
-                continue;
-            }
-            Some((b'<', b'=')) => {
-                tokens.push(Token::Lte);
-                i += 2;
-                continue;
-            }
-            Some((b'>', b'=')) => {
-                tokens.push(Token::Gte);
-                i += 2;
-                continue;
-            }
-            _ => {}
-        }
-
-        // Single-char punctuation & operators
-        let tok = match b {
-            b'(' => Token::LParen,
-            b')' => Token::RParen,
-            b'[' => Token::LBracket,
-            b']' => Token::RBracket,
-            b',' => Token::Comma,
-            b';' => Token::Semi,
-            b'.' => Token::Dot,
-            b':' => Token::Colon,
-            b'^' => Token::Caret,
-            b'@' => Token::At,
-            b'+' => Token::Plus,
-            b'-' => Token::Minus,
-            b'*' => Token::Star,
-            b'/' => Token::Slash,
-            b'%' => Token::Percent,
-            b'=' => Token::Eq,
-            b'<' => Token::Lt,
-            b'>' => Token::Gt,
-            b'~' => Token::Tilde,
-            b'?' => Token::Question,
-            b'&' => Token::Amp,
-            b'|' => Token::Pipe,
-            b'#' => Token::Hash,
-            other => {
-                return Err(SqlError::syntax(format!(
-                    "unexpected character '{}'",
-                    other as char
-                )));
-            }
-        };
+        let tok_start = i;
+        let tok = scan_token(input, &mut i)?;
         tokens.push(tok);
-        i += 1;
+        if let Some(spans) = &mut spans {
+            spans.push((tok_start, i));
+        }
     }
 
     tokens.push(Token::Eof);
     Ok(tokens)
+}
+
+fn scan_token(input: &str, idx: &mut usize) -> SqlResult<Token> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = *idx;
+    let b = bytes[i];
+
+    // Unicode escape string literal: U&'...' [UESCAPE 'c']
+    if (b == b'U' || b == b'u') && i + 2 < len && bytes[i + 1] == b'&' && bytes[i + 2] == b'\'' {
+        i += 2; // skip U&
+        let s = scan_unicode_string(input, &mut i)?;
+        *idx = i;
+        return Ok(Token::StringLit(s));
+    }
+
+    // Single-quoted string literal (and Postgres E'...' escape string)
+    if b == b'\'' || ((b == b'E' || b == b'e') && i + 1 < len && bytes[i + 1] == b'\'') {
+        let escape_mode = b != b'\'';
+        if escape_mode {
+            i += 1;
+        }
+        i += 1; // skip opening '
+        let mut s = String::new();
+        let mut closed = false;
+        while i < len {
+            let ch = input[i..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            if ch == '\'' {
+                if i + 1 < len && bytes[i + 1] == b'\'' {
+                    s.push('\'');
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                closed = true;
+                break;
+            }
+            if escape_mode && ch == '\\' && i + 1 < len {
+                i += 1;
+                let esc = input[i..].chars().next().unwrap();
+                match esc {
+                    'x' | 'u' | 'U' | '0'..='7' => {
+                        let (value, width) = code_escape(&bytes[i..])?;
+                        i += width;
+                        push_code(&mut s, value, &mut i, bytes)?;
+                        continue;
+                    }
+                    'b' => s.push('\u{8}'),
+                    'f' => s.push('\u{c}'),
+                    'n' => s.push('\n'),
+                    'r' => s.push('\r'),
+                    't' => s.push('\t'),
+                    '\\' => s.push('\\'),
+                    '\'' => s.push('\''),
+                    other => s.push(other),
+                }
+                i += esc.len_utf8();
+                continue;
+            }
+            s.push(ch);
+            i += ch_len;
+        }
+        if !closed {
+            return Err(SqlError::syntax("unterminated quoted string"));
+        }
+        *idx = i;
+        return Ok(Token::StringLit(s));
+    }
+
+    // Double-quoted identifier
+    if b == b'"' {
+        i += 1;
+        let mut s = String::new();
+        let mut closed = false;
+        while i < len {
+            let ch = input[i..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            if ch == '"' {
+                if i + 1 < len && bytes[i + 1] == b'"' {
+                    s.push('"');
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                closed = true;
+                break;
+            }
+            s.push(ch);
+            i += ch_len;
+        }
+        if !closed {
+            return Err(SqlError::syntax("unterminated quoted identifier"));
+        }
+        *idx = i;
+        return Ok(Token::QuotedIdent(s));
+    }
+
+    // Positional parameter $1, $2... or dollar-quoted string $$...$$
+    if b == b'$' {
+        let tag_len = (bytes[i + 1..].iter())
+            .take_while(|b| is_ident_start(**b) || b.is_ascii_digit())
+            .count();
+        let is_tag = !bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
+        if is_tag && bytes.get(i + 1 + tag_len) == Some(&b'$') {
+            let delimiter = &input[i..i + tag_len + 2];
+            let start = i + delimiter.len();
+            let end = input[start..]
+                .find(delimiter)
+                .ok_or_else(|| SqlError::syntax(format!("unterminated {delimiter} string")))?;
+            *idx = start + end + delimiter.len();
+            return Ok(Token::StringLit(input[start..start + end].to_string()));
+        }
+        i += 1;
+        let start = i;
+        while i < len && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if start == i {
+            return Err(SqlError::syntax("expected parameter number after '$'"));
+        }
+        let n: usize = input[start..i]
+            .parse()
+            .map_err(|_| SqlError::syntax("invalid parameter number"))?;
+        if n == 0 {
+            return Err(SqlError::syntax("parameter numbers start at $1"));
+        }
+        // The wire protocol counts parameters with 16 bits.
+        if n > usize::from(u16::MAX) {
+            return Err(SqlError::syntax(format!("there is no parameter ${n}")));
+        }
+        *idx = i;
+        return Ok(Token::Param(n));
+    }
+
+    // Numbers
+    if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+        let tok = number(input, &mut i)?;
+        *idx = i;
+        return Ok(tok);
+    }
+
+    // Identifiers / keywords
+    if is_ident_start(b) {
+        let start = i;
+        while i < len && (is_ident_start(bytes[i]) || matches!(bytes[i], b'0'..=b'9' | b'$')) {
+            i += 1;
+        }
+        *idx = i;
+        return Ok(Token::Ident(input[start..i].to_string()));
+    }
+
+    // Multi-char operators
+    let two = if i + 1 < len {
+        Some((b, bytes[i + 1]))
+    } else {
+        None
+    };
+    let three = if i + 2 < len {
+        Some((b, bytes[i + 1], bytes[i + 2]))
+    } else {
+        None
+    };
+
+    let like = [
+        ("!~~*", Token::NotILike),
+        ("!~~", Token::NotLike),
+        ("~~*", Token::ILike),
+        ("~~", Token::Like),
+        ("<<=", Token::ShiftLeftEq),
+        (">>=", Token::ShiftRightEq),
+    ];
+    if matches!(b, b'!' | b'~' | b'<' | b'>')
+        && let Some((symbol, token)) =
+            (like.into_iter()).find(|(symbol, _)| bytes[i..].starts_with(symbol.as_bytes()))
+    {
+        *idx = i + symbol.len();
+        return Ok(token);
+    }
+
+    let three_tok = match three {
+        Some((b'-', b'>', b'>')) => Some(Token::DoubleArrow),
+        Some((b'#', b'>', b'>')) => Some(Token::HashDoubleArrow),
+        Some((b'<', b'-', b'>')) => Some(Token::VecL2),
+        Some((b'!', b'~', b'*')) => Some(Token::BangTildeStar),
+        Some((b'<', b'=', b'>')) => Some(Token::VecCosine),
+        Some((b'<', b'#', b'>')) => Some(Token::VecIp),
+        Some((b'<', b'<', b'%')) => Some(Token::StrictSimilar),
+        Some((b'%', b'>', b'>')) => Some(Token::StrictSimilarBy),
+        _ => None,
+    };
+    if let Some(tok) = three_tok {
+        *idx = i + 3;
+        return Ok(tok);
+    }
+
+    let two_tok = match two {
+        Some((b'<', b'%')) => Some(Token::Similar),
+        Some((b'%', b'>')) => Some(Token::SimilarBy),
+        Some((b'<', b'<')) => Some(Token::ShiftLeft),
+        Some((b'>', b'>')) => Some(Token::ShiftRight),
+        Some((b'~', b'*')) => Some(Token::TildeStar),
+        Some((b'!', b'~')) => Some(Token::BangTilde),
+        Some((b':', b':')) => Some(Token::DoubleColon),
+        Some((b'-', b'>')) => Some(Token::Arrow),
+        Some((b'@', b'>')) => Some(Token::AtGt),
+        Some((b'@', b'@')) => Some(Token::AtAt),
+        Some((b'!', b'!')) => Some(Token::BangBang),
+        Some((b'<', b'@')) => Some(Token::LtAt),
+        Some((b'&', b'&')) => Some(Token::AmpAmp),
+        Some((b'#', b'>')) => Some(Token::HashArrow),
+        Some((b'?', b'|')) => Some(Token::QuestionPipe),
+        Some((b'?', b'&')) => Some(Token::QuestionAmp),
+        Some((b'|', b'|')) => Some(Token::Concat),
+        Some((b'!', b'=')) | Some((b'<', b'>')) => Some(Token::Neq),
+        Some((b'<', b'=')) => Some(Token::Lte),
+        Some((b'>', b'=')) => Some(Token::Gte),
+        _ => None,
+    };
+    if let Some(tok) = two_tok {
+        *idx = i + 2;
+        return Ok(tok);
+    }
+
+    // Single-char punctuation & operators
+    let tok = match b {
+        b'(' => Token::LParen,
+        b')' => Token::RParen,
+        b'[' => Token::LBracket,
+        b']' => Token::RBracket,
+        b',' => Token::Comma,
+        b';' => Token::Semi,
+        b'.' => Token::Dot,
+        b':' => Token::Colon,
+        b'^' => Token::Caret,
+        b'@' => Token::At,
+        b'+' => Token::Plus,
+        b'-' => Token::Minus,
+        b'*' => Token::Star,
+        b'/' => Token::Slash,
+        b'%' => Token::Percent,
+        b'=' => Token::Eq,
+        b'<' => Token::Lt,
+        b'>' => Token::Gt,
+        b'~' => Token::Tilde,
+        b'?' => Token::Question,
+        b'&' => Token::Amp,
+        b'|' => Token::Pipe,
+        b'#' => Token::Hash,
+        other => {
+            return Err(SqlError::syntax(format!(
+                "unexpected character '{}'",
+                other as char
+            )));
+        }
+    };
+    *idx = i + 1;
+    Ok(tok)
 }
 
 fn is_ident_start(b: u8) -> bool {

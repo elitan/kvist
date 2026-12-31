@@ -894,3 +894,81 @@ async fn binary_catalog_vectors_count_from_zero() {
         assert_eq!(c.binary(&sql, &[]).await, raw, "{column}");
     }
 }
+
+/// SQL-level `PREPARE` and wire-level `Parse`/`Bind`/`Describe`/`Close` share one statement namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_prepare_and_wire_protocol_share_namespace() {
+    let server = start().await;
+    let mut c = server.connect(&[]).await;
+    c.run("CREATE TABLE items (id int PRIMARY KEY, label text); INSERT INTO items VALUES (1, 'one'), (2, 'two');")
+        .await;
+
+    // 1. SQL PREPARE -> wire Describe + Bind + Execute
+    c.run("PREPARE p_sql (int) AS SELECT label FROM items WHERE id = $1")
+        .await;
+
+    // Wire Describe('S', "p_sql")
+    c.send(b'D', b"Sp_sql\0").await;
+    c.send(b'S', &[]).await;
+    let desc = c.ready().await;
+    assert!(
+        desc.iter().any(|m| m.0 == b't') && desc.iter().any(|m| m.0 == b'T'),
+        "expected ParameterDescription + RowDescription: {desc:?}"
+    );
+
+    // Wire Bind("", "p_sql", ["2"]) + Execute("", 0)
+    let mut bind = b"\0p_sql\0".to_vec();
+    bind.extend(0i16.to_be_bytes()); // 0 param formats (default text)
+    bind.extend(1i16.to_be_bytes()); // 1 param
+    bind.extend(1i32.to_be_bytes()); // len 1
+    bind.extend(b"2");
+    bind.extend(0i16.to_be_bytes()); // 0 result formats (default text)
+    c.send(b'B', &bind).await;
+    c.send(b'E', b"\0\0\0\0\0").await;
+    c.send(b'S', &[]).await;
+    let exec = c.ready().await;
+    assert_eq!(first_values(&exec), ["two"]);
+
+    // 2. Wire Parse("p_wire", ...) -> SQL EXECUTE + pg_prepared_statements + DEALLOCATE
+    let mut parse = b"p_wire\0SELECT id FROM items WHERE label = $1\0".to_vec();
+    parse.extend(0i16.to_be_bytes());
+    c.send(b'P', &parse).await;
+    c.send(b'S', &[]).await;
+    let parsed = c.ready().await;
+    assert!(parsed.iter().any(|m| m.0 == b'1'), "{parsed:?}");
+
+    assert_eq!(c.show("EXECUTE p_wire('one')").await, "1");
+    assert_eq!(
+        c.show("SELECT count(*) FROM pg_prepared_statements WHERE name IN ('p_sql', 'p_wire')")
+            .await,
+        "2"
+    );
+
+    // 3. DISCARD PLANS keeps both statements usable
+    c.run("DISCARD PLANS").await;
+    assert_eq!(c.show("EXECUTE p_sql(1)").await, "one");
+    assert_eq!(c.show("EXECUTE p_wire('two')").await, "2");
+
+    // 4. Wire Close('S', "p_sql") removes it from SQL EXECUTE too
+    c.send(b'C', b"Sp_sql\0").await;
+    c.send(b'S', &[]).await;
+    let closed = c.ready().await;
+    assert!(closed.iter().any(|m| m.0 == b'3'), "{closed:?}");
+    let after_close = c.query("EXECUTE p_sql(1)").await;
+    let err = after_close.iter().find(|m| m.0 == b'E').unwrap();
+    assert_eq!(error(&err.1).0, "26000");
+
+    // 5. SQL DEALLOCATE removes wire statement so wire Bind fails with 26000
+    c.run("DEALLOCATE p_wire").await;
+    let mut bind_missing = b"\0p_wire\0".to_vec();
+    bind_missing.extend(0i16.to_be_bytes());
+    bind_missing.extend(1i16.to_be_bytes());
+    bind_missing.extend(3i32.to_be_bytes());
+    bind_missing.extend(b"one");
+    bind_missing.extend(0i16.to_be_bytes());
+    c.send(b'B', &bind_missing).await;
+    c.send(b'S', &[]).await;
+    let missing = c.ready().await;
+    let err = missing.iter().find(|m| m.0 == b'E').unwrap();
+    assert_eq!(error(&err.1).0, "26000");
+}
