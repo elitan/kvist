@@ -1,7 +1,7 @@
 name: Benchmark PR 487 (tie forward scan)
 on:
   push:
-    branches: [t3/10wh-bench-feedtie]
+    branches: [t3/10wh-bench-feedtie2]
 permissions:
   contents: read
   actions: read
@@ -17,7 +17,7 @@ jobs:
         run: |
           mkdir -p bin/mainfeed bin/feedtie
           gh run download 52483811578 -R elitan/kvist -n kvistdb-linux-mainfeed -D bin/mainfeed
-          gh run download 52483811578 -R elitan/kvist -n kvistdb-linux-feedtie -D bin/feedtie
+          gh run download 52816215228 -R elitan/kvist -n kvistdb-linux-feedtie2 -D bin/feedtie
           chmod +x bin/mainfeed/kvistdb bin/feedtie/kvistdb
           sudo apt-get update -qq
           sudo apt-get install -y -qq curl ca-certificates gnupg

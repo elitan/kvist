@@ -202,7 +202,7 @@ try:
         return s[len(s) // 2]
 
     lines = [
-        "## PR #487 Benchmark (`mainfeed` `ff9eb4366` vs `feedtie` `943c58d1d` vs PG 18, 9 rotating turns)",
+        "## PR #487 Benchmark (`mainfeed` `ff9eb4366` vs `feedtie` `0ade92d50` vs PG 18, 9 rotating turns)",
         "| query | c | mainfeed stmts/s | feedtie stmts/s | vs base | pg18 stmts/s | feedtie/pg18 | base p50/p99 | feedtie p50/p99 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
