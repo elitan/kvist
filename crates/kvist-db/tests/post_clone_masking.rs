@@ -473,18 +473,25 @@ async fn per_command_mask_sql_and_mask_file_and_layering() {
     assert_eq!(both_out.status.code(), Some(2));
     assert!(!srv.try_branch(&["url", "both_err"]).status.success());
 
-    // 5. Oversized per-command mask SQL is rejected cleanly.
+    // 5. Oversized per-command mask SQL is rejected cleanly (via `--mask-file` to stay under Linux MAX_ARG_STRLEN).
     let huge_sql = format!(
         "/* {} */ DELETE FROM sessions;",
         "x".repeat(MAX_CLIENT_MASK_SQL_BYTES)
     );
-    let huge_out = srv.try_branch(&["create", "huge_err", "--mask-sql", &huge_sql]);
+    let huge_mask = temp_file("huge-mask", &huge_sql);
+    let huge_out = srv.try_branch(&[
+        "create",
+        "huge_err",
+        "--mask-file",
+        huge_mask.to_str().unwrap(),
+    ]);
     assert!(!huge_out.status.success());
     assert!(
         String::from_utf8_lossy(&huge_out.stderr).contains("exceeds maximum size"),
         "expected size cap error, got: {}",
         String::from_utf8_lossy(&huge_out.stderr)
     );
+    let _ = std::fs::remove_file(&huge_mask);
 
     // 6. Remote backend rejects `--mask-sql` with a clear unsupported error.
     let remote = Remote::new("http://127.0.0.1:9", None, None).unwrap();
