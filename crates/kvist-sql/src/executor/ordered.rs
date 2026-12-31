@@ -14,7 +14,7 @@ use super::*;
 use crate::key_lookup::{SCANNED_ROWS_PER_LOOKUP, estimate_cost};
 use crate::old_keys;
 use crate::partial_index::lists_all;
-use crate::planner::{KeyValue, Predicates, build_range_bounds, known_columns};
+use crate::planner::{KeyValue, Predicates, PrefixBound, build_range_bounds, known_columns};
 use crate::read_ahead::ReadAhead;
 use crate::types::sort_key_value_len;
 
@@ -118,30 +118,49 @@ impl OrderedScan {
     }
 
     /// Do all rows that it reads meet `filter`? If unsure, no.
-    pub(super) fn covers(&self, filter: &Expr, schema: &TableSchema, alias: Option<&str>) -> bool {
+    pub(super) fn covers(
+        &self,
+        filter: &Expr,
+        schema: &TableSchema,
+        alias: Option<&str>,
+        env: &RowEnv<'_>,
+    ) -> SqlResult<bool> {
         let (fixed, rest) = self.key.split_at(self.eq.len());
         let is_in = |name: &str, columns: &[usize]| {
             (schema.col_index(name)).is_some_and(|column| columns.contains(&column))
         };
         let mut conjuncts = Vec::new();
         split_and_conjuncts(filter, &mut conjuncts);
-        conjuncts.into_iter().all(|e| {
+        for e in conjuncts {
             let Predicates {
                 eq,
                 range,
+                prefix,
                 null,
                 not_null,
                 ..
-            } = Predicates::of(e, schema, alias);
+            } = Predicates::of(e, schema, alias, env)?;
             let next = rest.get(..1).unwrap_or_default();
             let mut known = (eq.iter().map(|(name, _)| name)).chain(&null).peekable();
             let mut bounded = (range.iter().map(|(name, ..)| name))
                 .chain(&not_null)
                 .peekable();
-            (known.peek().is_some() || bounded.peek().is_some())
+            let prefix_ok = prefix.iter().all(|(name, pb)| {
+                is_in(name, next)
+                    && matches!(
+                        pb,
+                        PrefixBound::Prefix { covered: true, .. } | PrefixBound::Empty
+                    )
+            });
+            let ok = (known.peek().is_some() || bounded.peek().is_some() || !prefix.is_empty())
                 && known.all(|name| is_in(name, fixed))
                 && bounded.all(|name| is_in(name, next))
-        })
+                && prefix_ok;
+            if !ok {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Does this read the rows that the limit asks for, and no others? Then no plan is better, except
@@ -151,17 +170,18 @@ impl OrderedScan {
         filter: &Expr,
         schema: &TableSchema,
         alias: Option<&str>,
-    ) -> bool {
+        env: &RowEnv<'_>,
+    ) -> SqlResult<bool> {
         let mut used = self.key[..self.used_columns()].iter();
         let is_key = |c: &usize| schema.primary_key.first() == Some(c);
         let reads_rows = self.index.is_none() || !used.clone().any(is_key);
-        self.within_base
+        Ok(self.within_base
             && self.has_range()
             && reads_rows
             && (!self.sorted || self.is_in_order())
             // With odd keys, `run` leaves the rows to the other plan.
             && used.all(|&c| tag_with_odd_keys(&schema.columns[c].data_type).is_none())
-            && self.covers(filter, schema, alias)
+            && self.covers(filter, schema, alias, env)?)
     }
 
     /// Does this read the index that `plan` reads a range of?
@@ -228,7 +248,7 @@ impl OrderedScan {
             None => self,
         };
         let mut rows = 0;
-        for (lo, hi) in scan.ranges(schema, env).unwrap_or_default() {
+        for (lo, hi) in scan.ranges(schema, env)?.unwrap_or_default() {
             rows += rough_size(view, Some(&lo), hi.as_deref(), far)? as usize;
         }
         Ok(rows.min(far))
@@ -241,7 +261,7 @@ impl OrderedScan {
         schema: &TableSchema,
         env: &RowEnv<'_>,
     ) -> SqlResult<bool> {
-        Ok(self.ranges(schema, env).is_some() && max_waste(self, view, schema, env)?.is_some())
+        Ok(self.ranges(schema, env)?.is_some() && max_waste(self, view, schema, env)?.is_some())
     }
 
     /// To be called before key column `i` is added to `key`: row keys have a prefix of their own.
@@ -301,7 +321,7 @@ impl OrderedScan {
     }
 
     /// The key ranges to read, in this order. `None` if a condition cannot be turned into keys.
-    fn ranges(&self, schema: &TableSchema, env: &RowEnv<'_>) -> Option<Vec<Range>> {
+    fn ranges(&self, schema: &TableSchema, env: &RowEnv<'_>) -> SqlResult<Option<Vec<Range>>> {
         let mut prefix = match &self.index {
             Some((_, id)) => index_prefix(schema.id, *id),
             None => row_prefix(schema.id),
@@ -311,9 +331,10 @@ impl OrderedScan {
             self.start_column(schema, i, &mut prefix);
             let value = match e {
                 KeyValue::Null => Value::Null,
-                KeyValue::Equal(e) => match operand(e, column(i), env)? {
-                    (Value::Null, _) | (_, false) => return Some(Vec::new()),
-                    (value, true) => value,
+                KeyValue::Equal(e) => match operand(e, column(i), env) {
+                    Some((Value::Null, _) | (_, false)) => return Ok(Some(Vec::new())),
+                    Some((value, true)) => value,
+                    None => return Ok(None),
                 },
             };
             encode_sort_key(&[value], &mut prefix);
@@ -325,19 +346,27 @@ impl OrderedScan {
 
         let (low, high) = (self.low.parts(), self.high.parts());
         if self.has_range() {
+            if self.low.has_empty() || self.high.has_empty() {
+                return Ok(Some(Vec::new()));
+            }
             let (mut lo, mut hi) = (prefix.clone(), nulls);
             let low = low.into_iter().map(|bound| (bound, true));
             for ((e, inclusive), is_low) in low.chain(high.into_iter().map(|bound| (bound, false)))
             {
-                let (v, exact) = operand(e, column(self.eq.len()), env)?;
+                let Some((v, exact)) = operand(e, column(self.eq.len()), env) else {
+                    return Ok(None);
+                };
                 if v.is_null() {
-                    return Some(Vec::new());
+                    return Ok(Some(Vec::new()));
                 }
                 let mut k = prefix.clone();
                 encode_sort_key(&[v], &mut k);
                 // A value that had to be rounded is no exact bound. The filter does the rest.
                 if is_low != (inclusive || !exact) {
-                    k = next_prefix(&k)?;
+                    let Some(next) = next_prefix(&k) else {
+                        return Ok(None);
+                    };
+                    k = next;
                 }
                 if is_low {
                     lo = lo.max(k);
@@ -345,27 +374,37 @@ impl OrderedScan {
                     hi = hi.min(k);
                 }
             }
+            for text_prefix in self.high.prefix_ends() {
+                let mut k = prefix.clone();
+                crate::types::encode_text_sort_prefix(text_prefix, &mut k);
+                let Some(next) = next_prefix(&k) else {
+                    return Ok(None);
+                };
+                k = next;
+                hi = hi.min(k);
+            }
             for e in &self.ors {
-                let Some((from, to)) = self.range_of(e, schema, env, &prefix, self.eq.len()) else {
-                    return Some(Vec::new());
+                let Some((from, to)) = self.range_of(e, schema, env, &prefix, self.eq.len())?
+                else {
+                    return Ok(Some(Vec::new()));
                 };
                 (lo, hi) = (lo.max(from), hi.min(to));
             }
-            return Some(match lo < hi {
+            return Ok(Some(match lo < hi {
                 true => vec![(lo, Some(hi))],
                 false => Vec::new(),
-            });
+            }));
         }
         if !self.split_nulls {
-            return Some(vec![(prefix, end)]);
+            return Ok(Some(vec![(prefix, end)]));
         }
         let values = (prefix, Some(nulls.clone()));
         let nulls = (nulls, end);
-        Some(if self.desc {
+        Ok(Some(if self.desc {
             vec![values, nulls]
         } else {
             vec![nulls, values]
-        })
+        }))
     }
 
     /// A range that has the keys of all rows that meet `condition`. `prefix` is what the keys start
@@ -377,16 +416,31 @@ impl OrderedScan {
         env: &RowEnv<'_>,
         prefix: &[u8],
         mut i: usize,
-    ) -> Option<(Vec<u8>, Vec<u8>)> {
+    ) -> SqlResult<Option<(Vec<u8>, Vec<u8>)>> {
         if is_or(condition) {
-            return (alternatives(condition).into_iter())
-                .filter_map(|e| self.range_of(e, schema, env, prefix, i))
-                .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)));
+            let mut merged: Option<(Vec<u8>, Vec<u8>)> = None;
+            for e in alternatives(condition) {
+                if let Some((c, d)) = self.range_of(e, schema, env, prefix, i)? {
+                    merged = Some(match merged {
+                        Some((a, b)) => (a.min(c), b.max(d)),
+                        None => (c, d),
+                    });
+                }
+            }
+            return Ok(merged);
         }
         let alias = self.alias.as_deref();
-        let Predicates { eq, range, .. } = Predicates::of(condition, schema, alias);
+        let Predicates {
+            eq,
+            range,
+            prefix: prefix_preds,
+            ..
+        } = Predicates::of(condition, schema, alias, env)?;
         let mut prefix = prefix.to_vec();
-        let (mut lo, mut hi) = (prefix.clone(), next_prefix(&prefix)?);
+        let Some(mut hi) = next_prefix(&prefix) else {
+            return Ok(None);
+        };
+        let mut lo = prefix.clone();
         // What cannot be turned into keys, like an invalid value, does not bound anything here.
         while let Some(&c) = self.key.get(i) {
             let column = &schema.columns[c];
@@ -397,23 +451,26 @@ impl OrderedScan {
                 break;
             };
             if value.is_null() || !is_exact {
-                return None;
+                return Ok(None);
             }
             encode_sort_key(&[value], &mut prefix);
             i += 1;
             self.start_column(schema, i, &mut prefix);
-            (lo, hi) = (prefix.clone(), next_prefix(&prefix)?);
+            let Some(next) = next_prefix(&prefix) else {
+                return Ok(None);
+            };
+            (lo, hi) = (prefix.clone(), next);
             // [`run`] only looks for keys of older versions in the first column.
             let is_certain = |&c: &usize| {
                 let data_type = &schema.columns[c].data_type;
                 is_sortable(data_type) && tag_with_odd_keys(data_type).is_none()
             };
             if !self.key.get(i).is_some_and(is_certain) {
-                return Some((lo, hi));
+                return Ok(Some((lo, hi)));
             }
         }
         let Some(&c) = self.key.get(i) else {
-            return Some((lo, hi));
+            return Ok(Some((lo, hi)));
         };
         let column = &schema.columns[c];
         for (_, op, e) in (range.iter()).filter(|(n, ..)| n.eq_ignore_ascii_case(&column.name)) {
@@ -421,11 +478,13 @@ impl OrderedScan {
                 continue;
             };
             if value.is_null() {
-                return None;
+                return Ok(None);
             }
             let mut key = prefix.clone();
             encode_sort_key(&[value], &mut key);
-            let after = next_prefix(&key)?;
+            let Some(after) = next_prefix(&key) else {
+                return Ok(None);
+            };
             match op {
                 BinaryOp::Gt if is_exact => lo = lo.max(after),
                 BinaryOp::Gt | BinaryOp::Gte => lo = lo.max(key),
@@ -433,13 +492,35 @@ impl OrderedScan {
                 _ => hi = hi.min(after),
             }
         }
+        for (_, pb) in (prefix_preds.iter()).filter(|(n, _)| n.eq_ignore_ascii_case(&column.name)) {
+            match pb {
+                PrefixBound::Empty => return Ok(None),
+                PrefixBound::Prefix { text, exact, .. } => {
+                    let mut low_key = prefix.clone();
+                    encode_sort_key(&[Value::Text(text.clone())], &mut low_key);
+                    lo = lo.max(low_key.clone());
+                    let Some(high_key) = (if *exact {
+                        next_prefix(&low_key)
+                    } else {
+                        let mut pk = prefix.clone();
+                        crate::types::encode_text_sort_prefix(text, &mut pk);
+                        next_prefix(&pk)
+                    }) else {
+                        return Ok(None);
+                    };
+                    hi = hi.min(high_key);
+                }
+            }
+        }
         let mut conjuncts = Vec::new();
         split_and_conjuncts(condition, &mut conjuncts);
         for or in conjuncts.into_iter().filter(|e| is_or(e)) {
-            let (from, to) = self.range_of(or, schema, env, &prefix, i)?;
+            let Some((from, to)) = self.range_of(or, schema, env, &prefix, i)? else {
+                return Ok(None);
+            };
             (lo, hi) = (lo.max(from), hi.min(to));
         }
-        (lo < hi).then_some((lo, hi))
+        Ok((lo < hi).then_some((lo, hi)))
     }
 }
 
@@ -470,21 +551,42 @@ pub(crate) fn alternatives(e: &Expr) -> Vec<&Expr> {
 }
 
 /// Does `condition` compare the column `name` with a constant, whichever side of an `OR` is true?
-fn compares(condition: &Expr, name: &str, schema: &TableSchema, alias: Option<&str>) -> bool {
-    let of = |e: &Expr| compares(e, name, schema, alias);
+fn compares(
+    condition: &Expr,
+    name: &str,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    env: &RowEnv<'_>,
+) -> SqlResult<bool> {
     match condition {
         Expr::Binary {
             op: BinaryOp::Or, ..
-        } => alternatives(condition).into_iter().all(of),
+        } => {
+            for e in alternatives(condition) {
+                if !compares(e, name, schema, alias, env)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
         Expr::Binary {
             left,
             op: BinaryOp::And,
             right,
-        } => of(left) || of(right),
+        } => {
+            Ok(compares(left, name, schema, alias, env)?
+                || compares(right, name, schema, alias, env)?)
+        }
         _ => {
-            let Predicates { eq, range, .. } = Predicates::of(condition, schema, alias);
-            let columns = eq.iter().map(|(n, _)| n).chain(range.iter().map(|r| &r.0));
-            columns.into_iter().any(|n| n.eq_ignore_ascii_case(name))
+            let Predicates {
+                eq, range, prefix, ..
+            } = Predicates::of(condition, schema, alias, env)?;
+            let columns = eq
+                .iter()
+                .map(|(n, _)| n)
+                .chain(range.iter().map(|r| &r.0))
+                .chain(prefix.iter().map(|(n, _)| n));
+            Ok(columns.into_iter().any(|n| n.eq_ignore_ascii_case(name)))
         }
     }
 }
@@ -573,16 +675,20 @@ pub(crate) fn plan_ordered_scan(
     order_by: &[OrderByExpr],
     limit: Option<usize>,
     base: &ScanPlan,
-) -> Option<OrderedScan> {
-    let limit = limit?;
+) -> SqlResult<Option<OrderedScan>> {
+    let Some(limit) = limit else {
+        return Ok(None);
+    };
     if where_clause.is_none() && order_by.is_empty()
         || where_clause.is_some_and(|w| !only_uses_row(w, schema, alias))
     {
-        return None;
+        return Ok(None);
     }
+    let empty_env = RowEnv::empty(&[], "");
+    let env = planning.map_or(&empty_env, |p| p.env);
     let mut found = Predicates::default();
     if let Some(w) = where_clause {
-        found.add(w, schema, alias);
+        found.add(w, schema, alias, env)?;
     }
     let mut ors = Vec::new();
     if let Some(w) = where_clause.filter(|_| !order_by.is_empty()) {
@@ -608,7 +714,9 @@ pub(crate) fn plan_ordered_scan(
             })
             .collect();
         let (low, high) = (key.get(values.len()))
-            .and_then(|&c| build_range_bounds(name(c), &found.range, &found.not_null))
+            .and_then(|&c| {
+                build_range_bounds(name(c), &found.range, &found.prefix, &found.not_null)
+            })
             .unwrap_or((BoundExpr::Unbounded, BoundExpr::Unbounded));
         OrderedScan {
             table: schema.name.clone(),
@@ -641,11 +749,13 @@ pub(crate) fn plan_ordered_scan(
     let (base, base_cols) = match base {
         ScanPlan::SeqScan { .. } => (Ok(access(None)), Vec::new()),
         ScanPlan::IndexScan { index_id, .. } => {
-            let index = by_id(*index_id).filter(|i| !i.is_expression_index())?;
+            let Some(index) = by_id(*index_id).filter(|i| !i.is_expression_index()) else {
+                return Ok(None);
+            };
             own_index = Some(index);
             let scan = access(Some(index));
             if scan.eq.is_empty() {
-                return None;
+                return Ok(None);
             }
             let col = scan.key[0];
             (Ok(scan), vec![col])
@@ -661,21 +771,24 @@ pub(crate) fn plan_ordered_scan(
         }
         ScanPlan::IndexRangeScan { index, eq, .. } => {
             let index = index.as_ref().and_then(|(_, id, _)| by_id(*id));
+            if index.is_some_and(IndexSchema::is_expression_index) {
+                return Ok(None);
+            }
             own_index = index;
             let scan = access(index);
             has_bounds = !scan.is_unbounded();
             if scan.eq.len() < eq.len() {
-                return None;
+                return Ok(None);
             }
             let cols = scan.key[..=eq.len()].to_vec();
             (Ok(scan), cols)
         }
         // It looks for values of several columns, and a walk has no use for any of them.
         ScanPlan::AnyOf(any) => (Err(any.cost), Vec::new()),
-        _ => return None,
+        _ => return Ok(None),
     };
     if order_by.is_empty() {
-        return base.ok();
+        return Ok(base.ok());
     }
     let is_scan = base.is_ok() && base_cols.is_empty();
 
@@ -687,20 +800,32 @@ pub(crate) fn plan_ordered_scan(
     });
     // All rows of a partial index are among those that `base` reads. This tells if finding them one
     // by one is better than reading the table.
-    let is_small = |scan: &OrderedScan| {
-        planning.is_some_and(|planning| {
-            let size = |scan: &OrderedScan| {
-                let ranges = scan.ranges(schema, planning.env)?;
-                ranges.into_iter().try_fold(0, |sum, (lo, hi)| {
-                    let far = FEW_PENDING_WRITES;
-                    let size = rough_size(planning.view, Some(&lo), hi.as_deref(), far);
-                    Some(sum + size.ok()?)
-                })
+    let is_small = |scan: &OrderedScan| -> SqlResult<bool> {
+        let Some(planning) = planning else {
+            return Ok(false);
+        };
+        let size = |scan: &OrderedScan| -> SqlResult<Option<u64>> {
+            let Some(ranges) = scan.ranges(schema, planning.env)? else {
+                return Ok(None);
             };
-            size(scan)
-                .zip(size(&access(None)))
-                .is_some_and(|(entries, rows)| entries * SCANNED_ROWS_PER_LOOKUP <= rows)
-        })
+            let mut sum = 0u64;
+            for (lo, hi) in ranges {
+                let far = FEW_PENDING_WRITES;
+                match rough_size(planning.view, Some(&lo), hi.as_deref(), far) {
+                    Ok(n) => sum += n,
+                    Err(e) if e.is_needs_offload() => return Err(e),
+                    Err(_) => return Ok(None),
+                }
+            }
+            Ok(Some(sum))
+        };
+        let Some(entries) = size(scan)? else {
+            return Ok(false);
+        };
+        let Some(rows) = size(&access(None))? else {
+            return Ok(false);
+        };
+        Ok(entries * SCANNED_ROWS_PER_LOOKUP <= rows)
     };
     let own_partial = own_index.filter(|i| i.where_clause.is_some());
     let mut best: Option<OrderedScan> = None;
@@ -711,8 +836,13 @@ pub(crate) fn plan_ordered_scan(
         }
         if let Some(&next) = scan.key.get(scan.eq.len()) {
             let name = &schema.columns[next].name;
-            let bounding = ors.iter().filter(|e| compares(e, name, schema, alias));
-            scan.ors = bounding.map(|e| (*e).clone()).collect();
+            let mut bounding = Vec::new();
+            for &e in &ors {
+                if compares(e, name, schema, alias, env)? {
+                    bounding.push(e.clone());
+                }
+            }
+            scan.ors = bounding;
         }
         let read_by = match base {
             Ok(_) => scan.key.len().min(scan.eq.len() + 1),
@@ -721,7 +851,7 @@ pub(crate) fn plan_ordered_scan(
         };
         let is_own = own_partial.is_none_or(|own| index.is_some_and(|i| i.id == own.id));
         scan.within_base = match &base_cols[..] {
-            [] => is_scan && (index.is_none() || scan.is_partial && is_small(&scan)),
+            [] => is_scan && (index.is_none() || scan.is_partial && is_small(&scan)?),
             cols => {
                 let has_columns = || cols.iter().all(|c| scan.key[..read_by].contains(c));
                 is_own && (!has_bounds || has_columns())
@@ -743,14 +873,16 @@ pub(crate) fn plan_ordered_scan(
             best = Some(scan);
         }
     }
-    let mut best = best?;
+    let Some(mut best) = best else {
+        return Ok(None);
+    };
     if !best.within_base && !is_scan {
         best.other = Some(match base {
             Ok(scan) => Other::Scan(Box::new(scan)),
             Err(cost) => Other::Lookups(cost),
         });
     }
-    Some(best)
+    Ok(Some(best))
 }
 
 /// Match `ORDER BY` with the key of `scan`. False if the key is of no use for it.
@@ -1013,7 +1145,7 @@ fn max_waste(
     }
     let (mut found, ranges) = match &scan.other {
         Some(Other::Lookups(cost)) => (*cost as usize, Vec::new()),
-        Some(Other::Scan(other)) => match other.ranges(schema, env) {
+        Some(Other::Scan(other)) => match other.ranges(schema, env)? {
             Some(ranges) => (0, ranges),
             None => return Ok(None),
         },
@@ -1063,7 +1195,7 @@ pub(super) fn run(
     barrier_prefix: usize,
 ) -> SqlResult<Option<Walked>> {
     let env = RowEnv::empty(params, &session.branch);
-    let Some(ranges) = scan.ranges(schema, &env) else {
+    let Some(ranges) = scan.ranges(schema, &env)? else {
         return Ok(None);
     };
     let Some(max_waste) = max_waste(scan, view, schema, &env)? else {
@@ -1196,7 +1328,7 @@ pub(super) fn plan_index_walk(
         query.order_by,
         all,
         base,
-    );
+    )?;
     let Some(scan) = scan.filter(|s| s.index.is_some()) else {
         return Ok(None);
     };
@@ -1209,7 +1341,7 @@ pub(super) fn plan_index_walk(
     if !is_ordered || !scan.within_base && where_clause.is_some() {
         return Ok(None);
     }
-    let Some(ranges) = scan.ranges(schema, planning.env) else {
+    let Some(ranges) = scan.ranges(schema, planning.env)? else {
         return Ok(None);
     };
     let mut found = 0;
@@ -1551,6 +1683,7 @@ mod tests {
                 Some(limit),
                 &plan,
             )
+            .unwrap()
             .unwrap();
             let view = Counting(&snap, Cell::new(0));
             let res = run(&session, &scan, &view, &table, None, wc, &[], 0).unwrap();

@@ -601,7 +601,7 @@ fn narrowest_last(
     target: Target<'_>,
     env: &RowEnv<'_>,
 ) -> Option<Expr> {
-    let bounds = |e| Predicates::of(e, target.table, target.alias).range;
+    let bounds = |e| Predicates::of_without_prefixes(e, target.table, target.alias).range;
     let all: Vec<_> = conjuncts.iter().map(bounds).collect();
     let mut is_wider = vec![false; conjuncts.len()];
     for (i, known) in all.iter().enumerate().filter(|(i, _)| is_known[*i]) {

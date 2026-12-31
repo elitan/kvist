@@ -1064,7 +1064,7 @@ pub(crate) fn has_single_unique_lookup(
     filter: &Expr,
     env: &RowEnv<'_>,
 ) -> bool {
-    let found = crate::planner::Predicates::of(filter, schema, alias);
+    let found = crate::planner::Predicates::of_without_prefixes(filter, schema, alias);
     if found.eq.is_empty() {
         return false;
     }

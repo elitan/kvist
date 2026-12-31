@@ -21,6 +21,7 @@ pub enum Token {
     Dot,
     Colon,
     Caret,           // ^
+    CaretAt,         // ^@
     At,              // @
     DoubleColon,     // ::
     Arrow,           // ->
@@ -354,6 +355,7 @@ fn scan_token(input: &str, idx: &mut usize) -> SqlResult<Token> {
         Some((b'@', b'>')) => Some(Token::AtGt),
         Some((b'@', b'@')) => Some(Token::AtAt),
         Some((b'!', b'!')) => Some(Token::BangBang),
+        Some((b'^', b'@')) => Some(Token::CaretAt),
         Some((b'<', b'@')) => Some(Token::LtAt),
         Some((b'&', b'&')) => Some(Token::AmpAmp),
         Some((b'#', b'>')) => Some(Token::HashArrow),

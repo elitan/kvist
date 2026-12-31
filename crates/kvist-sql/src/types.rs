@@ -1645,6 +1645,23 @@ fn encode_escaped_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(0x00);
 }
 
+/// Encode a text prefix for B-Tree prefix range bounds without the `[0x00, 0x00]` terminator.
+///
+/// Every key encoded by [`encode_sort_key`] for `Value::Text(s)` starts with this prefix iff
+/// `s.starts_with(prefix)`. Taking `next_prefix` on the resulting bytes yields the exact
+/// exclusive upper bound, strictly below `0xFF` (`NULL`) even for high UTF-8 bytes or `\0`.
+pub fn encode_text_sort_prefix(prefix: &str, out: &mut Vec<u8>) {
+    out.push(0x04);
+    for &b in prefix.as_bytes() {
+        if b == 0x00 {
+            out.push(0x00);
+            out.push(0xFF);
+        } else {
+            out.push(b);
+        }
+    }
+}
+
 /// Length of the first value in `key`, as written by [`encode_sort_key`].
 pub fn sort_key_value_len(key: &[u8]) -> Option<usize> {
     let len = match key.first()? {
@@ -3167,5 +3184,83 @@ mod tests {
         assert!(decode_value(&[NOT_LOADED], &mut 0).is_err());
         assert!(skip_value(&[MISSING_COL], &mut 0).is_err());
         assert!(skip_value(&[NOT_LOADED], &mut 0).is_err());
+    }
+
+    #[test]
+    fn text_sort_prefix_bounds_match_starts_with_for_all_utf8_boundaries() {
+        let prefixes = [
+            "",
+            "User500",
+            "\x7F",
+            "a\x7F",
+            "ß",
+            "ÿ",
+            "\u{D7FF}",
+            "\u{E000}",
+            "\u{10FFFF}",
+            "a\u{10FFFF}",
+            "😀",
+            "a\0b",
+            "a\0",
+        ];
+        let candidates = [
+            "",
+            "User50",
+            "User500",
+            "User5000",
+            "User500\0x",
+            "User501",
+            "\x7E",
+            "\x7F",
+            "\x7F!",
+            "\u{80}",
+            "a\x7F",
+            "a\x7Fz",
+            "a\u{80}",
+            "ß",
+            "ßz",
+            "à",
+            "ÿ",
+            "ÿz",
+            "Ā",
+            "\u{D7FF}",
+            "\u{D7FF}x",
+            "\u{E000}",
+            "\u{E000}x",
+            "\u{10FFFE}",
+            "\u{10FFFF}",
+            "\u{10FFFF}x",
+            "a\u{10FFFF}",
+            "a\u{10FFFF}x",
+            "b",
+            "😀",
+            "😀!",
+            "😁",
+            "a",
+            "a\0",
+            "a\0a",
+            "a\0b",
+            "a\0bc",
+            "a\x01",
+        ];
+        let mut null_key = Vec::new();
+        encode_sort_key(&[Value::Null], &mut null_key);
+        for p in prefixes {
+            let mut low = Vec::new();
+            encode_sort_key(&[Value::Text(p.into())], &mut low);
+            let mut pref = Vec::new();
+            encode_text_sort_prefix(p, &mut pref);
+            let high = kvist_store::next_prefix(&pref).expect("0x04 prefix always has next");
+            assert!(
+                high < null_key,
+                "prefix {p:?} upper bound must stay before NULL"
+            );
+            for s in candidates {
+                let mut key = Vec::new();
+                encode_sort_key(&[Value::Text(s.into())], &mut key);
+                let in_range = key >= low && key < high;
+                assert_eq!(in_range, s.starts_with(p), "prefix={p:?} candidate={s:?}");
+            }
+        }
     }
 }

@@ -1228,7 +1228,7 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                 (NetWithinEq | NetContainsEq, _) => Some(T::Inet),
                 (ShiftLeft | ShiftRight, Some(_)) => Some(T::Int4),
                 (Concat, Some(t @ (T::Array(_) | T::Jsonb | T::Bytea))) => Some(t),
-                (Concat | Like | ILike | NotLike | NotILike, _) => Some(T::Text),
+                (Concat | Like | ILike | NotLike | NotILike | StartsWith, _) => Some(T::Text),
                 (
                     Similar | WordSimilar | HasSimilarWord | StrictWordSimilar
                     | HasStrictSimilarWord,
@@ -1463,6 +1463,7 @@ fn takes_left(op: BinaryOp, l: &T) -> bool {
         | RegexNotIMatch => {
             matches!(l, T::Text | T::Bytea)
         }
+        StartsWith => *l == T::Text,
         ShiftLeft | ShiftRight | ArrayOverlap if is_network(l) => true,
         NetWithinEq | NetContainsEq => is_network(l),
         BitAnd | BitOr | BitXor => is_int(l),
@@ -1520,6 +1521,7 @@ fn is_operator(op: BinaryOp, l: &T, r: &T) -> bool {
         | RegexNotIMatch => {
             matches!((l, r), (T::Text, T::Text) | (T::Bytea, T::Bytea))
         }
+        StartsWith => matches!((l, r), (T::Text, T::Text)),
         JsonContains | ContainedBy | ArrayOverlap => match (l, r) {
             (T::Jsonb, T::Jsonb) => op != ArrayOverlap,
             (T::TsQuery, T::TsQuery) => op == ArrayOverlap,
