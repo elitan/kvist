@@ -64,8 +64,8 @@ use crate::old_keys::{
 use crate::parser::{VARIADIC_ARG, argument_value, base_name, call, parse_sql};
 use crate::planner::{
     BoundExpr, ExplainTables, KeyValue, Planning, ScanPlan, extract_col_for_scan,
-    format_explain_query, gives_text_vector, is_const_or_param, known_columns, plan_table_scan,
-    same_index_expr,
+    format_explain_query, gives_text_vector, is_const_or_param, known_index_columns,
+    plan_table_scan, same_index_expr,
 };
 use crate::plpgsql::{Budget, TriggerEvent};
 use crate::range_scan::plan_primary_key_range;
@@ -13670,13 +13670,23 @@ impl Session {
         let where_clause = where_clause.as_deref();
         let reads = OuterReads::default();
         let bind = |e: &Expr| bind_outer_refs(e, tbl, alias, &outer, &reads);
-        let bound_where = where_clause.filter(|_| binds).map(bind);
+        let bound_where = where_clause.filter(|_| binds).map(|wc| {
+            let bound = bind(wc);
+            if !reads.is_empty() {
+                self.condition_for_indexes((tbl, qual), &bound, params)
+                    .into_owned()
+            } else {
+                bound
+            }
+        });
+        let resolved_order_by =
+            self.order_by_for_indexes((tbl, qual), (&names, &types), order_by, ctes)?;
         let bound_order_by: Option<Vec<OrderByExpr>> = binds.then(|| {
             let bind = |o: &OrderByExpr| OrderByExpr {
                 expr: bind(&o.expr),
                 ..o.clone()
             };
-            order_by.iter().map(bind).collect()
+            resolved_order_by.iter().map(bind).collect()
         });
         let effective_where = bound_where.as_ref().or(where_clause);
         let mut columns = used.and_then(|u| u.columns_of(qual, tbl));
@@ -13699,7 +13709,9 @@ impl Session {
         };
         let mut was_full_scan = false;
         let own_order_by = order_by;
-        let order_by = bound_order_by.as_deref().unwrap_or(order_by);
+        let order_by = bound_order_by
+            .as_deref()
+            .unwrap_or(resolved_order_by.as_ref());
         let limit = limit_hint.filter(|_| !by_position);
         let plan = |wc, order_by| plan_table_scan(&planning, tbl, alias, wc, order_by, limit);
         let (wc, order_by) = match by_position {
@@ -17514,6 +17526,18 @@ impl Session {
                                 .into_owned(),
                         ))
                     },
+                    order_by: &|table, name, order_by| {
+                        let names = column_bindings(table, name);
+                        let types = column_types(table);
+                        Ok(self
+                            .order_by_for_indexes(
+                                (table, name),
+                                (&names, &types),
+                                order_by,
+                                &CteMap::new(),
+                            )?
+                            .into_owned())
+                    },
                     aggregate: &|sel| {
                         // Not if it would fail.
                         let agg = match self.plan_streaming_agg(sel, params, &CteMap::new(), false)
@@ -17840,7 +17864,7 @@ fn run_table_scan(
                 let idx = idx.expect("planned index exists");
                 let may_repeat = idx.may_repeat_rows(
                     schema,
-                    known_columns((&low, &high), schema, &idx.columns, eq.len()),
+                    known_index_columns((&low, &high), schema, idx, eq.len()),
                 );
                 let columns = idx.key_len();
                 if in_table_order {
@@ -17912,7 +17936,7 @@ fn run_table_scan(
                 return Ok(out);
             };
             let idx = schema.indexes.iter().find(|i| i.id == index_id);
-            let width = idx.expect("planned index exists").columns.len();
+            let width = idx.expect("planned index exists").key_len();
             // In the order of the table, like a scan.
             let mut row_keys = BTreeSet::new();
             for key in &keys {
@@ -18945,6 +18969,57 @@ fn bind_outer_refs<'a>(
             high: bind(high),
             negated: *negated,
         },
+        Expr::Function {
+            name,
+            function_id,
+            args,
+            distinct: false,
+            filter: None,
+            over: None,
+            order_by,
+        } if order_by.is_empty() && !is_agg_name(name) && !contains_subquery(expr) => {
+            Expr::Function {
+                name: name.clone(),
+                function_id: *function_id,
+                args: args
+                    .iter()
+                    .map(|a| bind_outer_refs(a, schema, alias, outer, reads))
+                    .collect(),
+                distinct: false,
+                filter: None,
+                over: None,
+                order_by: Vec::new(),
+            }
+        }
+        Expr::InList {
+            expr: e,
+            list,
+            negated,
+        } if !contains_subquery(expr) => Expr::InList {
+            expr: bind(e),
+            list: list
+                .iter()
+                .map(|item| bind_outer_refs(item, schema, alias, outer, reads))
+                .collect(),
+            negated: *negated,
+        },
+        Expr::AnyAll {
+            expr: e,
+            op,
+            all,
+            right,
+        } if !contains_subquery(expr) => Expr::AnyAll {
+            expr: bind(e),
+            op: *op,
+            all: *all,
+            right: bind(right),
+        },
+        Expr::ArrayLiteral(items) if !contains_subquery(expr) => Expr::ArrayLiteral(
+            items
+                .iter()
+                .map(|item| bind_outer_refs(item, schema, alias, outer, reads))
+                .collect(),
+        ),
         _ => expr.clone(),
     }
 }

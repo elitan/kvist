@@ -1521,6 +1521,7 @@ mod tests {
                 rows: Some(rows),
                 pairs,
                 computed: Vec::new(),
+                expr_conditions: Vec::new(),
                 names: &names,
                 conjuncts,
             };

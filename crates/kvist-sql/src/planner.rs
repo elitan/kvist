@@ -127,6 +127,363 @@ pub(crate) fn known_columns(
     equal + usize::from(is_known)
 }
 
+/// Same as [`known_columns`] for mixed plain-column / expression [`KeySlot`] keys.
+pub(crate) fn known_slot_columns(
+    bounds: (&BoundExpr, &BoundExpr),
+    table: &TableSchema,
+    key: &[KeySlot],
+    equal: usize,
+) -> usize {
+    let is_array = |slot: &KeySlot| matches!(slot.data_type(table), Some(DataType::Array(_)));
+    let is_known = match bounds {
+        (BoundExpr::Unbounded, BoundExpr::Unbounded) => false,
+        (_, BoundExpr::NotNull) => !key.get(equal).is_some_and(is_array),
+        _ => true,
+    };
+    equal + usize::from(is_known)
+}
+
+/// Same as [`known_columns`] for a plain or expression B-Tree index without allocating for plain indexes.
+pub(crate) fn known_index_columns(
+    bounds: (&BoundExpr, &BoundExpr),
+    table: &TableSchema,
+    idx: &IndexSchema,
+    equal: usize,
+) -> usize {
+    if !idx.is_expression_index() {
+        return known_columns(bounds, table, &idx.columns, equal);
+    }
+    KeySlot::of_index(Some(idx), table)
+        .map_or(0, |slots| known_slot_columns(bounds, table, &slots, equal))
+}
+
+/// One key position in a primary key or B-Tree index: either a plain table column or an
+/// immutable expression at `pos` of expression index `index_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum KeySlot {
+    Column(usize),
+    Expr { index_id: u32, pos: usize },
+}
+
+impl KeySlot {
+    /// Key slots of the primary key (`index == None`) or a B-Tree index (`index == Some(idx)`).
+    /// Returns `None` if an expression slot has no resolved immutable type or depends on session TZ.
+    pub(crate) fn of_index(index: Option<&IndexSchema>, schema: &TableSchema) -> Option<Vec<Self>> {
+        let Some(idx) = index else {
+            return schema.has_pk_row_key().then(|| {
+                schema
+                    .primary_key
+                    .iter()
+                    .copied()
+                    .map(Self::Column)
+                    .collect()
+            });
+        };
+        if idx.method != IndexMethod::BTree {
+            return None;
+        }
+        if !idx.is_expression_index() {
+            return Some(idx.columns.iter().copied().map(Self::Column).collect());
+        }
+        let mut slots = Vec::with_capacity(idx.expressions.len());
+        for (pos, expr) in idx.expressions.iter().enumerate() {
+            let ty = idx.expression_types.get(pos)?.as_ref()?;
+            if !has_entries_of(expr, Some(ty), schema) {
+                return None;
+            }
+            if let Some(name) = extract_col_for_scan(expr, schema, None)
+                && let Some(c) = schema.col_index(name)
+                && schema.columns[c].data_type == *ty
+            {
+                slots.push(Self::Column(c));
+            } else {
+                slots.push(Self::Expr {
+                    index_id: idx.id,
+                    pos,
+                });
+            }
+        }
+        Some(slots)
+    }
+
+    pub(crate) fn as_column(self) -> Option<usize> {
+        match self {
+            Self::Column(c) => Some(c),
+            Self::Expr { .. } => None,
+        }
+    }
+
+    pub(crate) fn data_type(self, schema: &TableSchema) -> Option<&DataType> {
+        match self {
+            Self::Column(c) => schema.columns.get(c).map(|col| &col.data_type),
+            Self::Expr { index_id, pos } => schema
+                .indexes
+                .iter()
+                .find(|i| i.id == index_id)?
+                .key_type(schema, pos),
+        }
+    }
+
+    /// True if byte order of this key slot matches SQL comparison order for range scans.
+    /// (`OrderedScan` additionally checks `ordered::is_sortable(dt)`, which excludes `Composite`
+    /// and `Spatial`.)
+    pub(crate) fn is_sortable(self, schema: &TableSchema) -> bool {
+        match self {
+            Self::Column(c) => schema.columns.get(c).is_some_and(has_sorted_column_keys),
+            Self::Expr { index_id, pos } => {
+                let Some(idx) = schema.indexes.iter().find(|i| i.id == index_id) else {
+                    return false;
+                };
+                let Some(expr) = idx.expressions.get(pos) else {
+                    return false;
+                };
+                let Some(ty) = idx.key_type(schema, pos) else {
+                    return false;
+                };
+                has_sorted_keys(ty)
+                    && has_entries_of(expr, Some(ty), schema)
+                    && !expr_may_be_enum(expr, ty, schema)
+            }
+        }
+    }
+
+    /// True if this slot can produce `NULL` keys. Expression results are conservatively nullable.
+    pub(crate) fn may_be_null(self, schema: &TableSchema) -> bool {
+        match self {
+            Self::Column(c) => schema.columns[c].nullable && !schema.primary_key.contains(&c),
+            Self::Expr { .. } => true,
+        }
+    }
+
+    pub(crate) fn describe(self, schema: &TableSchema) -> String {
+        match self {
+            Self::Column(c) => schema.columns[c].name.clone(),
+            Self::Expr { index_id, pos } => schema
+                .indexes
+                .iter()
+                .find(|i| i.id == index_id)
+                .and_then(|i| i.expressions.get(pos))
+                .map(format_expr_sql)
+                .unwrap_or_else(|| format!("expr#{pos}")),
+        }
+    }
+}
+
+/// Conservatively true if `expr` (whose storage type is `ty`) may evaluate to a PostgreSQL enum
+/// value (stored as text in keys, so byte order does not match enum declaration rank order).
+fn expr_may_be_enum(expr: &Expr, ty: &DataType, schema: &TableSchema) -> bool {
+    *ty == DataType::Text && expr_may_be_enum_text(expr, schema)
+}
+
+fn expr_may_be_enum_text(expr: &Expr, schema: &TableSchema) -> bool {
+    if let Some(name) = extract_col_for_scan(expr, schema, None)
+        && let Some(c) = schema.col_index(name)
+    {
+        let col = &schema.columns[c];
+        return col.data_type == DataType::Text && col.type_display.is_some();
+    }
+    match expr {
+        Expr::Cast {
+            data_type: DataType::Text,
+            type_name: Some(_),
+            ..
+        } => true,
+        Expr::Cast { expr, .. } => expr_may_be_enum_text(expr, schema),
+        Expr::Subscript { .. } | Expr::Field { .. } => true,
+        Expr::Function { name, args, .. } => {
+            let lower = name.to_ascii_lowercase();
+            if matches!(lower.as_str(), "coalesce" | "nullif" | "least" | "greatest") {
+                args.iter().any(|a| expr_may_be_enum_text(a, schema))
+            } else {
+                !is_builtin(name)
+            }
+        }
+        Expr::Case {
+            when_then,
+            else_expr,
+            ..
+        } => {
+            when_then
+                .iter()
+                .any(|(_, t)| expr_may_be_enum_text(t, schema))
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_may_be_enum_text(e, schema))
+        }
+        _ => false,
+    }
+}
+
+/// Shared matcher: does `expr` (from `WHERE`, `ORDER BY`, or `JOIN ON`) match `slot`?
+///
+/// When `for_order` is true (ranges and `ORDER BY`), also checks that byte key order matches SQL
+/// comparison order (rejecting enum-rank wrappers and enum-typed expressions).
+pub(crate) fn matches_key_slot(
+    expr: &Expr,
+    slot: KeySlot,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    for_order: bool,
+) -> bool {
+    if for_order && crate::executor::enum_call_argument(expr).is_some() {
+        return false;
+    }
+    if for_order && !slot.is_sortable(schema) {
+        return false;
+    }
+    match slot {
+        KeySlot::Column(c) => {
+            extract_col_for_scan(expr, schema, alias).and_then(|n| schema.col_index(n)) == Some(c)
+        }
+        KeySlot::Expr { index_id, pos } => {
+            let Some(idx) = schema.indexes.iter().find(|i| i.id == index_id) else {
+                return false;
+            };
+            let Some(indexed) = idx.expressions.get(pos) else {
+                return false;
+            };
+            let Some(ty) = idx.key_type(schema, pos) else {
+                return false;
+            };
+            if !has_entries_of(indexed, Some(ty), schema) {
+                return false;
+            }
+            same_index_expr(expr, indexed, schema, alias)
+        }
+    }
+}
+
+/// Find a top-level `AND` conjunct constraining `slot` to one value (`= const` or `IS NULL`).
+pub(crate) fn find_slot_key_value(
+    filter: &Expr,
+    slot: KeySlot,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> Option<KeyValue> {
+    let mut conjuncts = Vec::new();
+    split_and_conjuncts(filter, &mut conjuncts);
+    let mut is_null = false;
+    for c in conjuncts {
+        match c {
+            Expr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } => {
+                if is_const_or_param(right) && matches_key_slot(left, slot, schema, alias, false) {
+                    return Some(KeyValue::Equal((**right).clone()));
+                }
+                if is_const_or_param(left) && matches_key_slot(right, slot, schema, alias, false) {
+                    return Some(KeyValue::Equal((**left).clone()));
+                }
+            }
+            Expr::IsNull {
+                expr,
+                negated: false,
+            } if !matches!(slot.data_type(schema), Some(DataType::Composite(_)))
+                && matches_key_slot(expr, slot, schema, alias, false) =>
+            {
+                is_null = true;
+            }
+            _ => {}
+        }
+    }
+    is_null.then_some(KeyValue::Null)
+}
+
+/// Build `(low, high)` range bounds from top-level `AND` conjuncts on `slot`
+/// (`<`, `<=`, `>`, `>=`, `BETWEEN`, text prefix `LIKE`/`ILIKE`/`starts_with`/`^@`, and `IS NOT NULL`).
+pub(crate) fn build_slot_range_bounds(
+    filter: &Expr,
+    slot: KeySlot,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    env: &RowEnv<'_>,
+    allow_not_null: bool,
+) -> SqlResult<Option<(BoundExpr, BoundExpr)>> {
+    let mut conjuncts = Vec::new();
+    split_and_conjuncts(filter, &mut conjuncts);
+    let sortable = slot.is_sortable(schema);
+    let mut low = BoundExpr::Unbounded;
+    let mut high = BoundExpr::Unbounded;
+    let mut found = false;
+    let mut has_not_null = false;
+    for c in conjuncts {
+        match c {
+            Expr::Binary {
+                left,
+                op: op @ (BinaryOp::Gt | BinaryOp::Gte | BinaryOp::Lt | BinaryOp::Lte),
+                right,
+            } if sortable => {
+                let (op, bound) = if is_const_or_param(right)
+                    && matches_key_slot(left, slot, schema, alias, true)
+                {
+                    (*op, &**right)
+                } else if is_const_or_param(left)
+                    && matches_key_slot(right, slot, schema, alias, true)
+                {
+                    let flipped = match op {
+                        BinaryOp::Gt => BinaryOp::Lt,
+                        BinaryOp::Gte => BinaryOp::Lte,
+                        BinaryOp::Lt => BinaryOp::Gt,
+                        BinaryOp::Lte => BinaryOp::Gte,
+                        _ => *op,
+                    };
+                    (flipped, &**left)
+                } else {
+                    continue;
+                };
+                found = true;
+                match op {
+                    BinaryOp::Gt => low.add(BoundExpr::Exclusive(bound.clone())),
+                    BinaryOp::Gte => low.add(BoundExpr::Inclusive(bound.clone())),
+                    BinaryOp::Lt => high.add(BoundExpr::Exclusive(bound.clone())),
+                    BinaryOp::Lte => high.add(BoundExpr::Inclusive(bound.clone())),
+                    _ => {}
+                }
+            }
+            Expr::Between {
+                expr,
+                low: lo,
+                high: hi,
+                negated: false,
+            } if sortable
+                && is_const_or_param(lo)
+                && is_const_or_param(hi)
+                && matches_key_slot(expr, slot, schema, alias, true) =>
+            {
+                found = true;
+                low.add(BoundExpr::Inclusive((**lo).clone()));
+                high.add(BoundExpr::Inclusive((**hi).clone()));
+            }
+            Expr::IsNull {
+                expr,
+                negated: true,
+            } if allow_not_null
+                && slot.may_be_null(schema)
+                && !matches!(slot.data_type(schema), Some(DataType::Composite(_)))
+                && matches_key_slot(expr, slot, schema, alias, false) =>
+            {
+                has_not_null = true;
+            }
+            _ => {
+                if sortable
+                    && slot.data_type(schema) == Some(&DataType::Text)
+                    && let Some((target, pb)) = eval_prefix_pred(c, env)?
+                    && matches_key_slot(target, slot, schema, alias, true)
+                {
+                    found = true;
+                    pb.add_to(&mut low, &mut high);
+                }
+            }
+        }
+    }
+    if !found && has_not_null {
+        (found, high) = (true, BoundExpr::NotNull);
+    }
+    Ok(found.then_some((low, high)))
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 // One per scan, so its size does not matter.
@@ -783,9 +1140,9 @@ fn plan_by_rules_inner(
         }
     }
 
-    // 7a. Expression B-Tree prefix range scan (e.g. `lower(email) LIKE 'user500%'`).
+    // 7a. Expression B-Tree range / prefix scan (e.g. `lower(email) >= 'a'`, `lower(email) LIKE 'user500%'`).
     if let Some(w) = where_clause
-        && let Some((_, plan)) = expression_prefix_ranges(schema, alias, w, env)?
+        && let Some((_, plan)) = expression_ranges(schema, alias, w, env)?
             .into_iter()
             .find(|(idx, _)| idx.where_clause.is_none())
     {
@@ -2023,9 +2380,8 @@ pub(crate) fn expression_lookups<'a>(
     })
 }
 
-/// Expression B-Tree indexes whose leading (or post-equality) text key matches a `LIKE` /
-/// `ILIKE` / `starts_with` / `^@` prefix predicate in `filter`.
-pub(crate) fn expression_prefix_ranges<'a>(
+/// Expression B-Tree indexes whose leading (or post-equality) slot has range or prefix bounds in `filter`.
+pub(crate) fn expression_ranges<'a>(
     schema: &'a TableSchema,
     alias: Option<&str>,
     filter: &'a Expr,
@@ -2038,72 +2394,45 @@ pub(crate) fn expression_prefix_ranges<'a>(
     {
         return Ok(Vec::new());
     }
-    let mut conjuncts = Vec::new();
-    split_and_conjuncts(filter, &mut conjuncts);
-    let mut prefix_preds: Vec<(&Expr, PrefixBound)> = Vec::new();
-    for c in conjuncts {
-        if let Some((target, bound)) = eval_prefix_pred(c, env)?
-            && crate::executor::enum_call_argument(target).is_none()
-        {
-            prefix_preds.push((target, bound));
-        }
-    }
-    if prefix_preds.is_empty() {
-        return Ok(Vec::new());
-    }
-    let is_enum_col = |e: &Expr| {
-        extract_col_for_scan(e, schema, None)
-            .and_then(|n| schema.col_index(n))
-            .is_some_and(|c| {
-                schema.columns[c].data_type == DataType::Text
-                    && schema.columns[c].type_display.is_some()
-            })
-    };
     let mut out = Vec::new();
     for idx in &schema.indexes {
         if !idx.is_expression_index() || !has_entries_for_all(idx, schema, alias, Some(filter), env)
         {
             continue;
         }
-        let mut eq = Vec::new();
-        for pos in 0..idx.key_len() {
-            let Some(key_type) = idx.key_type(schema, pos) else {
-                break;
-            };
-            let Some(val_expr) = find_expression_key(filter, idx, pos, schema, alias) else {
-                break;
-            };
-            if !has_one_key_per_value(key_type) || is_rounded_constant(val_expr, key_type, env) {
-                break;
-            }
-            let label = extract_col_for_scan(&idx.expressions[pos], schema, None)
-                .and_then(|n| schema.col_index(n))
-                .map(|c| schema.columns[c].name.clone())
-                .unwrap_or_else(|| crate::catalog::format_expr_sql(&idx.expressions[pos]));
-            eq.push((label, KeyValue::Equal(val_expr.clone())));
-        }
-        let pos = eq.len();
-        if pos >= idx.key_len()
-            || idx.key_type(schema, pos) != Some(&DataType::Text)
-            || is_enum_col(&idx.expressions[pos])
-        {
+        let Some(slots) = KeySlot::of_index(Some(idx), schema) else {
             continue;
-        }
-        let mut low = BoundExpr::Unbounded;
-        let mut high = BoundExpr::Unbounded;
-        let mut matched = false;
-        for (target, pb) in &prefix_preds {
-            if is_index_key(target, idx, pos, schema, alias) {
-                pb.add_to(&mut low, &mut high);
-                matched = true;
+        };
+        let mut eq = Vec::new();
+        for &slot in &slots {
+            let Some(dt) = slot.data_type(schema) else {
+                break;
+            };
+            let Some(kv) = find_slot_key_value(filter, slot, schema, alias) else {
+                break;
+            };
+            let ok = match &kv {
+                KeyValue::Equal(val) => {
+                    has_one_key_per_value(dt) && crate::key_lookup::has_one_key(val, dt, env)
+                }
+                KeyValue::Null => true,
+            };
+            if !ok {
+                break;
             }
+            eq.push((slot.describe(schema), kv));
         }
-        if matched {
+        let Some(&next) = slots.get(eq.len()) else {
+            continue;
+        };
+        if let Some((low, high)) =
+            build_slot_range_bounds(filter, next, schema, alias, env, !eq.is_empty())?
+        {
             out.push((
                 idx,
                 ScanPlan::IndexRangeScan {
                     table: schema.name.clone(),
-                    index: Some((idx.name.clone(), idx.id, pos)),
+                    index: Some((idx.name.clone(), idx.id, eq.len())),
                     eq,
                     low,
                     high,
@@ -2393,6 +2722,8 @@ pub struct ExplainTables<'a> {
     pub find: &'a dyn Fn(&str) -> Option<TableSchema>,
     /// The `WHERE` that a scan of a table gets, which goes by a name (including any active RLS).
     pub condition: &'a ExplainConditionFn<'a>,
+    /// `ORDER BY` resolved against the table (casts and search_path-qualified functions).
+    pub order_by: &'a ExplainOrderByFn<'a>,
     /// The plan of a query that computes its aggregates while it reads a table.
     pub aggregate: &'a dyn Fn(&SelectStmt) -> SqlResult<Option<String>>,
     /// How a query with this order and limit reads its first table, if it joins only the first rows.
@@ -2409,6 +2740,9 @@ pub struct ExplainTables<'a> {
 
 pub type ExplainConditionFn<'a> =
     dyn Fn(&TableSchema, &str, Option<&Expr>) -> SqlResult<Option<Expr>> + 'a;
+
+pub type ExplainOrderByFn<'a> =
+    dyn Fn(&TableSchema, &str, &[OrderByExpr]) -> SqlResult<Vec<OrderByExpr>> + 'a;
 
 pub type MergeFn<'a> = dyn Fn(
         &SelectStmt,
@@ -2547,6 +2881,7 @@ fn format_explain_select(
                     let wc = of_joins.fold(sel.where_clause.clone(), and);
                     let wc = (tables.condition)(&schema, alias.unwrap_or(name), wc.as_ref())?;
                     let wc = wc.as_ref();
+                    let order_by = (tables.order_by)(&schema, alias.unwrap_or(name), &order_by)?;
                     let lim_hint = lim_hint.filter(|_| sel.joins.is_empty());
                     let scan_planning = Planning {
                         stats: if as_of.is_some() {

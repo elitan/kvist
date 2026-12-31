@@ -12,7 +12,7 @@ use crate::key_lookup::{
 };
 use crate::planner::{
     BoundExpr, KeyValue, Planning, Predicates, ScanPlan, build_range_bounds, expression_lookups,
-    expression_prefix_ranges, has_sorted_column_keys,
+    expression_ranges, has_sorted_column_keys,
 };
 use crate::stats::{SEQSCAN_SELECTIVITY_CUTOFF, STATS_SEQSCAN_MIN_ROWS, TableStats};
 
@@ -422,7 +422,7 @@ pub(crate) fn cheapest_scan(
         others.extend(partial.map(|(_, plan)| plan));
     }
     if has_expr_index {
-        for (_, expr_plan) in expression_prefix_ranges(schema, alias, filter, planning.env)? {
+        for (_, expr_plan) in expression_ranges(schema, alias, filter, planning.env)? {
             others.push(expr_plan);
         }
     }

@@ -2,12 +2,16 @@
 
 use std::iter::repeat;
 
+use super::computed_keys::equal_sides;
 use super::first_table::{and, max_lookup_cost};
 use super::known_keys::OtherRows;
 use super::select::{Bindings, column_of, for_each_child};
 use super::*;
 use crate::key_filter::KeyColumn;
 use crate::key_lookup::{KnownRows, has_one_key, has_one_key_per_value};
+use crate::partial_index::has_entries_for_all;
+use crate::planner::{KeySlot, matches_key_slot};
+use crate::typing::static_type;
 
 /// Can equal values of these types be compared by key? Others may need a conversion first.
 pub(super) fn same_kind(a: &DataType, b: &DataType) -> bool {
@@ -39,6 +43,11 @@ pub(super) fn conditions<'a>(join: &'a Join, early: Option<&'a EarlyWhere<'_>>) 
         }
     }
     conjuncts
+}
+
+/// True if `expr` references a column that is not in `names` (e.g. an outer query column).
+fn uses_outer_refs(expr: &Expr, names: &Bindings) -> bool {
+    !has_names(expr, names)
 }
 
 /// Does `expr` use a column of the tables in `left`?
@@ -148,6 +157,8 @@ pub(super) struct RightTable<'a> {
     pub pairs: Vec<(usize, usize, usize)>,
     /// More tables on the left side for `pairs`, see [`Session::computed_values`].
     pub computed: Vec<Relation>,
+    /// Right-side expression-index predicates derived from `left` (e.g. `lower(u2.email) IN (...)`).
+    pub expr_conditions: Vec<Expr>,
 }
 
 /// How to find the rows of a table that can match those of other tables.
@@ -191,6 +202,7 @@ impl Session {
             let mut pairs = equal_pairs(left, &join.using, &conjuncts, &names);
             let mut cached_rows: Option<u64> = None;
             let mut computed = Vec::new();
+            let mut expr_conditions = Vec::new();
             if !matches!(join.join_type, JoinType::Right | JoinType::Full) {
                 let columns = (&names[..], &column_types(&table)[..]);
                 for (column, values) in self.computed_values(
@@ -215,6 +227,30 @@ impl Session {
                     pairs.push((left.len() + computed.len(), 0, column));
                     computed.push(values);
                 }
+                if table
+                    .indexes
+                    .iter()
+                    .any(|i| i.method == IndexMethod::BTree && i.is_expression_index())
+                {
+                    expr_conditions = self.expr_join_conditions(
+                        left,
+                        &conjuncts,
+                        (&table, qual, &names, columns.1),
+                        || {
+                            let rows = match cached_rows {
+                                Some(rows) => rows,
+                                None => {
+                                    let rows = self.rough_rows(&table)?;
+                                    cached_rows = Some(rows);
+                                    rows
+                                }
+                            };
+                            Ok(max_lookup_cost(rows).max(FEW_LOOKUPS))
+                        },
+                        params,
+                        ctes,
+                    )?;
+                }
             }
             let single_unique =
                 cached_rows.is_none() && has_single_unique_join_key(left, &table, &pairs);
@@ -238,6 +274,7 @@ impl Session {
                 rows: cached_rows,
                 pairs,
                 computed,
+                expr_conditions,
                 names: &names,
                 conjuncts,
             };
@@ -423,13 +460,53 @@ impl Session {
         let mut conjuncts = Vec::new();
         split_and_conjuncts(&condition, &mut conjuncts);
         let mut filter = EarlyFilter::default();
+        let mut uncompiled = Vec::new();
         for c in conjuncts {
             if !filter.add(early, c, &names) {
-                return Ok(None);
+                // Expression-index join filters (e.g. `lower(u2.email) IN (...)`) only reference
+                // `right` columns and are evaluated directly on the live candidate rows.
+                if !right.expr_conditions.is_empty() && !uses_outer_refs(c, &names) {
+                    uncompiled.push(c);
+                } else {
+                    return Ok(None);
+                }
             }
         }
         filter.keep_own(&mut rows, &self.interrupt)?;
         filter.keep_by_outer(&mut rows, &self.interrupt)?;
+        if !uncompiled.is_empty() && !rows.is_empty() {
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in rows {
+                self.interrupt.tick()?;
+                let env = RowEnv {
+                    col_names: &names,
+                    values: &row,
+                    types: &types,
+                    params,
+                    active_branch: &self.branch,
+                    outer: &[],
+                };
+                let mut ok = true;
+                for c in &uncompiled {
+                    match self.eval_expr_full(c, &env, ctes).and_then(|v| v.as_bool()) {
+                        Ok(Some(true)) => {}
+                        Ok(_) => {
+                            ok = false;
+                            break;
+                        }
+                        Err(e) => {
+                            self.if_retry_may_help(e)?;
+                            // Keep the row so the real join condition decides whether it fails.
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    kept.push(row);
+                }
+            }
+            rows = kept;
+        }
         Ok(Some((names, types, rows)))
     }
 
@@ -440,22 +517,151 @@ impl Session {
         plan: &ScanPlan,
         params: &[Value],
     ) -> bool {
-        let (column, value) = match plan {
-            ScanPlan::PkLookup { pk_expr, .. } => (table.primary_key[0], pk_expr),
+        let (data_type, value) = match plan {
+            ScanPlan::PkLookup { pk_expr, .. } => {
+                (&table.columns[table.primary_key[0]].data_type, pk_expr)
+            }
             ScanPlan::IndexScan {
                 index_id, key_expr, ..
             } => {
                 let index = table.indexes.iter().find(|i| i.id == *index_id);
-                // None if it is on an expression.
-                let Some(&column) = index.and_then(|i| i.columns.first()) else {
+                let Some(dt) = index.and_then(|i| i.leading_type(table)) else {
                     return false;
                 };
-                (column, key_expr)
+                (dt, key_expr)
             }
             _ => return true,
         };
         let env = RowEnv::empty(params, &self.branch);
-        has_one_key(value, &table.columns[column].data_type, &env)
+        has_one_key(value, data_type, &env)
+    }
+
+    /// Build right-side lookup predicates (`right_expr = val` / `right_expr IN (...)` / `false`)
+    /// from join equalities whose right side matches an expression B-Tree index slot on `table`.
+    #[allow(clippy::too_many_arguments)]
+    fn expr_join_conditions(
+        &self,
+        left: &[Relation],
+        conjuncts: &[&Expr],
+        (table, qual, names, types): (&TableSchema, &str, &Bindings, &[DataType]),
+        mut max_rows: impl FnMut() -> SqlResult<u64>,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Vec<Expr>> {
+        let raw_right_filter = conjuncts
+            .iter()
+            .copied()
+            .filter(|c| !uses_left(c, left) && !uses_outer_refs(c, names))
+            .fold(None, |acc, c| and(acc, c.clone()));
+        let right_filter = raw_right_filter
+            .as_ref()
+            .map(|c| self.condition_for_indexes((table, qual), c, params));
+        let env = RowEnv::empty(params, &self.branch);
+        let expr_slots: Vec<KeySlot> = table
+            .indexes
+            .iter()
+            .filter(|i| {
+                i.method == IndexMethod::BTree
+                    && i.is_expression_index()
+                    && has_entries_for_all(i, table, Some(qual), right_filter.as_deref(), &env)
+            })
+            .filter_map(|i| KeySlot::of_index(Some(i), table))
+            .flatten()
+            .filter(|s| matches!(s, KeySlot::Expr { .. }))
+            .collect();
+        if expr_slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let tables: Vec<&Bindings> = (left.iter()).map(|t| &t.0[..]).chain([names]).collect();
+        for cond in conjuncts {
+            let Some([a, b]) = equal_sides(cond, &tables) else {
+                continue;
+            };
+            if b.0 != left.len() || column_of(b.1, names).is_some() {
+                continue;
+            }
+            let (left_names, left_types, rows) = &left[a.0];
+            let max_left = max_rows()?;
+            if rows.len() as u64 > max_left && !rows.is_empty() {
+                continue;
+            }
+            let both = [&left_names[..], names].concat();
+            let both_types = [&left_types[..], types].concat();
+            let resolved = match self.resolve_condition(cond, "WHERE", &both, &both_types, ctes) {
+                Ok(c) => c,
+                Err(e) if e.is_needs_offload() => return Err(e),
+                Err(_) => continue,
+            };
+            let Some([(_, left_expr), (_, right_expr)]) =
+                equal_sides(&resolved, &[left_names, names])
+            else {
+                continue;
+            };
+            let Some(slot) = expr_slots
+                .iter()
+                .copied()
+                .find(|&s| matches_key_slot(right_expr, s, table, Some(qual), false))
+            else {
+                continue;
+            };
+            let Some(slot_ty) = slot.data_type(table) else {
+                continue;
+            };
+            if !has_one_key_per_value(slot_ty) {
+                continue;
+            }
+            let Some(left_ty) = self.with_types(left_names, left_types, ctes, |env| {
+                static_type(left_expr, env)
+            }) else {
+                continue;
+            };
+            if !same_kind(&left_ty, slot_ty) {
+                continue;
+            }
+            let from = (&left_names[..], &left_types[..], &rows[..]);
+            let Ok(values) = self.key_values(left_expr, from, &[], params, ctes)? else {
+                continue;
+            };
+            let max_vals = max_left.max(FEW_LOOKUPS);
+            let mut distinct = BTreeMap::new();
+            let mut key = Vec::new();
+            let mut too_many = false;
+            for v in values {
+                self.interrupt.tick()?;
+                if v.loaded()?.is_null() {
+                    continue;
+                }
+                key.clear();
+                encode_sort_key(std::slice::from_ref(&v), &mut key);
+                if !distinct.contains_key(&key) {
+                    if distinct.len() as u64 >= max_vals {
+                        too_many = true;
+                        break;
+                    }
+                    distinct.insert(key.clone(), v);
+                }
+            }
+            if too_many {
+                continue;
+            }
+            let list: Vec<Expr> = distinct.into_values().map(Expr::Literal).collect();
+            let pred = match list.len() {
+                0 => Expr::Literal(Value::Bool(false)),
+                1 => Expr::Binary {
+                    left: Box::new(right_expr.clone()),
+                    op: BinaryOp::Eq,
+                    right: Box::new(list.into_iter().next().unwrap()),
+                },
+                _ => Expr::InList {
+                    expr: Box::new(right_expr.clone()),
+                    list,
+                    negated: false,
+                },
+            };
+            out.push(pred);
+        }
+        Ok(out)
     }
 
     /// A condition on the right side of `join` alone that holds for all rows that can match those in
@@ -483,6 +689,9 @@ impl Session {
             if is_early {
                 condition = and(condition, c.clone());
             }
+        }
+        for c in &right.expr_conditions {
+            condition = and(condition, c.clone());
         }
         // Collecting them and planning with them takes about as long as the lookups, and all of that
         // runs on one core.
