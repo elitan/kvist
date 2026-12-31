@@ -891,7 +891,7 @@ impl Session {
         table: u32,
         column: Option<&str>,
     ) -> SqlResult<Vec<SequenceSchema>> {
-        let mut owned = self.with_view(|v| sequences_owned_by(v, &HashSet::from([table])))?;
+        let mut owned = self.sequences_owned_by_indexed(&HashSet::from([table]))?;
         owned.retain(|s| {
             s.owner
                 .as_ref()

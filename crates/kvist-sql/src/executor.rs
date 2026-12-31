@@ -95,6 +95,8 @@ mod anti_join_tests;
 mod any_of;
 #[cfg(test)]
 mod catalog_filter_tests;
+#[cfg(test)]
+mod catalog_index_tests;
 mod catalog_tables;
 #[cfg(test)]
 mod catalog_tests;
@@ -2926,6 +2928,268 @@ impl Session {
         !historical && !self.is_as_of_pinned() && !self.has_staged_ddl()
     }
 
+    /// Return the committed [`crate::catalog_index::CatalogIndex`] plus any uncommitted transaction
+    /// overlay delta for `self`'s current database, or `None` when the full scan must run
+    /// (historical `AS OF`, read-tracked live query, `NO_CATALOG_VERSION`, catalog `DeleteRange`
+    /// in the transaction overlay, or test oracle switch).
+    pub(super) fn catalog_index_read(
+        &self,
+        record_seqs: bool,
+    ) -> SqlResult<
+        Option<(
+            Arc<crate::catalog_index::CatalogIndex>,
+            crate::catalog_index::CatalogDelta,
+        )>,
+    > {
+        #[cfg(test)]
+        if crate::catalog_index::FORCE_FULL_CATALOG_SCAN.get() {
+            return Ok(None);
+        }
+        if self.is_as_of_pinned() || self.is_tracking_reads() {
+            return Ok(None);
+        }
+        let tbl_start = self.scope_physical_key(PREFIX_CAT_TABLE);
+        let tbl_end = next_prefix(&tbl_start);
+        let seq_start = self.scope_physical_key(PREFIX_CAT_SEQUENCE);
+        let seq_end = next_prefix(&seq_start);
+
+        let (snap, cat_ver, delta) = match &self.tx {
+            Some(tx) => {
+                if tx.cat_ver == NO_CATALOG_VERSION {
+                    return Ok(None);
+                }
+                let before = self.overlay_before();
+                let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                if overlay.deleted_ranges_overlap(Some(&tbl_start), tbl_end.as_deref())
+                    || overlay.deleted_ranges_overlap(Some(&seq_start), seq_end.as_deref())
+                {
+                    return Ok(None);
+                }
+                let mut delta = crate::catalog_index::CatalogDelta::default();
+                let plen = self.db_prefix.len();
+                for (k, v) in overlay.pending_range(Some(&tbl_start), tbl_end.as_deref()) {
+                    let unscoped = k[plen..].to_vec();
+                    let entry = match v {
+                        Some(raw) => match crate::catalog_index::TableEntry::from_raw(raw) {
+                            Ok(entry) => Some(entry),
+                            Err(_) => return Ok(None),
+                        },
+                        None => None,
+                    };
+                    delta.tables.insert(unscoped, entry);
+                }
+                for (k, v) in overlay.pending_range(Some(&seq_start), seq_end.as_deref()) {
+                    let unscoped = k[plen..].to_vec();
+                    let owner = match v {
+                        Some(raw) => match crate::catalog_index::seq_owner_from_raw(raw) {
+                            Ok(owner) => Some(owner),
+                            Err(_) => return Ok(None),
+                        },
+                        None => None,
+                    };
+                    delta.seqs.insert(unscoped, owner);
+                }
+                // Preserve exact SSI / repeatable-read range tracking that `kv_scan_prefix` records.
+                tx.record_range(Some(&tbl_start), tbl_end.as_deref());
+                if record_seqs {
+                    tx.record_range(Some(&seq_start), seq_end.as_deref());
+                }
+                (Arc::clone(&tx.snapshot), tx.cat_ver, delta)
+            }
+            None => {
+                let (snap, cat_ver) = self.statement_snapshot()?;
+                if cat_ver == NO_CATALOG_VERSION {
+                    return Ok(None);
+                }
+                (snap, cat_ver, crate::catalog_index::CatalogDelta::default())
+            }
+        };
+
+        let store_id = self.store.store_id();
+        let commit_id = snap.commit_id();
+        let base_view = BaseView {
+            source: BaseSource::Snapshot(snap),
+            prefix: &self.db_prefix,
+        };
+        let Some(idx) = crate::catalog_index::get_or_load(
+            cat_ver,
+            store_id,
+            commit_id,
+            &self.db_prefix,
+            || crate::catalog_index::CatalogIndex::load(&base_view),
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((idx, delta)))
+    }
+
+    /// O(1) version of [`crate::catalog::relation_kind`] backed by [`crate::catalog_index`].
+    pub(super) fn relation_kind_indexed(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> SqlResult<Option<&'static str>> {
+        if let Some(found) = self.with_view(|view| {
+            if let Some(raw) = view.kv_get(&table_catalog_key_in_schema(schema, name))? {
+                if let Ok(entry) = crate::catalog_index::TableEntry::from_raw(&raw) {
+                    return Ok(Some(if entry.is_matview {
+                        "materialized view"
+                    } else {
+                        "table"
+                    }));
+                }
+                return relation_kind(view, schema, name);
+            }
+            for (kind, key) in [
+                ("view", view_catalog_key_in_schema(schema, name)),
+                ("sequence", sequence_catalog_key(schema, name)),
+            ] {
+                if view.kv_get(&key)?.is_some() {
+                    return Ok(Some(kind));
+                }
+            }
+            Ok(None)
+        })? {
+            return Ok(Some(found));
+        }
+        let Some((idx, delta)) = self.catalog_index_read(false)? else {
+            return self.with_view(|v| relation_kind(v, schema, name));
+        };
+        if name.to_ascii_lowercase().ends_with("_seq")
+            && idx.has_implicit_seq_in_schema(&delta, schema, name)
+        {
+            return Ok(Some("sequence"));
+        }
+        if idx.has_index_in_schema(&delta, schema, name) {
+            return Ok(Some("index"));
+        }
+        self.with_view(|view| {
+            let is_type = view.kv_get(&composite_catalog_key(schema, name))?.is_some();
+            Ok(is_type.then_some("type"))
+        })
+    }
+
+    /// O(1) version of [`crate::catalog::tables_with_index`] backed by [`crate::catalog_index`].
+    pub(super) fn tables_with_index_indexed(&self, name: &str) -> SqlResult<Vec<TableSchema>> {
+        let Some((idx, delta)) = self.catalog_index_read(false)? else {
+            return self.with_view(|v| tables_with_index(v, name));
+        };
+        let keys = idx.table_keys_with_index(&delta, name);
+        self.load_tables_by_keys(&keys)
+    }
+
+    /// O(1) version of [`crate::entry_search::sequences_owned_by`] backed by [`crate::catalog_index`].
+    pub(super) fn sequences_owned_by_indexed(
+        &self,
+        owner_ids: &HashSet<u32>,
+    ) -> SqlResult<Vec<SequenceSchema>> {
+        let Some((idx, delta)) = self.catalog_index_read(true)? else {
+            return self.with_view(|v| crate::entry_search::sequences_owned_by(v, owner_ids));
+        };
+        let seq_keys = idx.seq_keys_owned_by(&delta, owner_ids);
+        let tbl_keys = idx.implicit_seq_table_keys_for_owners(&delta, owner_ids);
+        let mut found = Vec::with_capacity(seq_keys.len() + tbl_keys.len());
+        self.with_view(|v| {
+            for k in &seq_keys {
+                if let Some(raw) = v.kv_get(k)? {
+                    let s: SequenceSchema = from_json(&raw)?;
+                    if s.owner.as_ref().is_some_and(|(t, _)| owner_ids.contains(t)) {
+                        found.push(s);
+                    }
+                }
+            }
+            for k in &tbl_keys {
+                if let Some(raw) = v.kv_get(k)? {
+                    let t = read_table(&raw)?;
+                    if owner_ids.contains(&t.id) {
+                        found.extend(implicit_sequences(&t));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        found.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+        Ok(found)
+    }
+
+    /// O(1) candidate lookup for tables that may depend on `dropped` tables (via FKs) or on
+    /// `sequences` (via column defaults), sorted by table id.
+    pub(super) fn tables_dependent_on_drop_indexed(
+        &self,
+        dropped: &[TableSchema],
+        sequences: &[SequenceSchema],
+        ids: &HashSet<u32>,
+    ) -> SqlResult<Vec<TableSchema>> {
+        let Some((idx, delta)) = self.catalog_index_read(false)? else {
+            let parents =
+                crate::entry_search::Names::of_parents(dropped.iter().map(|t| t.name.as_str()))?;
+            let defaults = crate::entry_search::Names::of_sequences(sequences)?;
+            let mut others = self.with_view(|v| {
+                crate::entry_search::tables_where(v, |raw| {
+                    parents.are_in(raw) || defaults.are_in(raw)
+                })
+            })?;
+            others.retain(|t| !ids.contains(&t.id));
+            return Ok(others);
+        };
+        let dropped_names: HashSet<(String, String)> = dropped
+            .iter()
+            .map(|t| (t.schema.to_ascii_lowercase(), t.name.to_ascii_lowercase()))
+            .collect();
+        let dropped_seq_names: HashSet<String> = sequences
+            .iter()
+            .map(SequenceSchema::qualified_name)
+            .collect();
+        let keys =
+            idx.table_keys_dependent_on_drop(&delta, &dropped_names, &dropped_seq_names, ids);
+        self.load_tables_by_keys(&keys)
+    }
+
+    /// O(1) lookup of all materialized views in catalog-key order.
+    pub(super) fn matviews_indexed(&self) -> SqlResult<Vec<TableSchema>> {
+        let Some((idx, delta)) = self.catalog_index_read(false)? else {
+            return self
+                .with_view(|v| crate::entry_search::tables_where(v, view_deps::is_matview_raw));
+        };
+        let keys = idx.matview_keys(&delta);
+        self.load_tables_by_keys(&keys)
+    }
+
+    /// O(1) version of [`crate::entry_search::tables_referencing`] backed by
+    /// [`crate::catalog_index`].
+    pub(super) fn tables_referencing_indexed(
+        &self,
+        parent: &TableSchema,
+    ) -> SqlResult<Vec<TableSchema>> {
+        let Some((idx, delta)) = self.catalog_index_read(false)? else {
+            return self.with_view(|v| crate::entry_search::tables_referencing(v, parent));
+        };
+        let keys = idx.fk_child_table_keys(&delta, &parent.schema, &parent.name);
+        let mut found = self.load_tables_by_keys(&keys)?;
+        found.retain(|t| t.foreign_keys.iter().any(|fk| fk.references(parent)));
+        Ok(found)
+    }
+
+    fn load_tables_by_keys(&self, keys: &[Vec<u8>]) -> SqlResult<Vec<TableSchema>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sorted: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut out = Vec::with_capacity(sorted.len());
+        self.with_view(|v| {
+            for k in sorted {
+                if let Some(raw) = v.kv_get(k)? {
+                    out.push(read_table(&raw)?);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     fn lookup_table_cached(
         &self,
         schema: Option<&str>,
@@ -4344,6 +4608,8 @@ impl Session {
         // Detects Write-Write (G0/P4) AND Read-Write anti-dependencies (G2-item) atomically with
         // the commit itself.
         let why = Arc::<StopReason>::default();
+        let mut committed_cat_ops: Option<Vec<crate::catalog_index::CatalogOp>> = None;
+        let mut committed_old_ver = 0u64;
         let committed = self.store.stage_commit(
             wb.stop_if(self.must_stop(&why)),
             |head, ops| {
@@ -4369,12 +4635,28 @@ impl Session {
                 if WriteSet::leaves_duplicates(&tx.staged, head, ops)? {
                     return Err(SqlError::serialization_failure());
                 }
-                merge_counters(head, ops)
+                merge_counters(head, ops)?;
+                committed_old_ver = now;
+                committed_cat_ops =
+                    crate::catalog_index::extract_catalog_ops(&self.db_prefix, ops)?;
+                Ok(())
             },
             || locks.clear(),
         );
         tx.held_locks = locks;
         let (commit, staged) = committed.map_err(|e| why.lock().unwrap().take().unwrap_or(e))?;
+        if let Some(ops) = committed_cat_ops
+            && staged.catalog_version() != committed_old_ver
+        {
+            crate::catalog_index::advance(
+                committed_old_ver,
+                staged.catalog_version(),
+                self.store.store_id(),
+                commit,
+                &self.db_prefix,
+                ops,
+            );
+        }
         self.used_sequences.get_mut().unsaved.clear();
         self.last_commit_id = Some(commit);
         Ok(Some(staged))
@@ -5203,6 +5485,7 @@ impl Session {
             &self.interrupt,
         );
         let why = Arc::<StopReason>::default();
+        let mut committed_cat_ops: Option<Vec<crate::catalog_index::CatalogOp>> = None;
         let res = store.stage_commit(
             (batch.for_branch_id(self.branch_id)).stop_if(self.must_stop(&why)),
             |head, ops| {
@@ -5224,13 +5507,27 @@ impl Session {
                     }
                 }
                 preserve_survivors(std::slice::from_ref(&ws), &mut survivors, ops)?;
-                merge_counters(head, ops)
+                merge_counters(head, ops)?;
+                committed_cat_ops = crate::catalog_index::extract_catalog_ops(db_prefix, ops)?;
+                Ok(())
             },
             || locks.clear(),
         );
         // A retry may go on with the same locks.
         self.statement_locks = locks;
         let (commit_id, synced) = res.map_err(|e| why.lock().unwrap().take().unwrap_or(e))?;
+        if let Some(ops) = committed_cat_ops
+            && synced.catalog_version() != cat_ver
+        {
+            crate::catalog_index::advance(
+                cat_ver,
+                synced.catalog_version(),
+                self.store.store_id(),
+                commit_id,
+                db_prefix,
+                ops,
+            );
+        }
         self.last_commit_id = Some(commit_id);
         self.used_sequences.get_mut().unsaved.clear();
         self.wait_or_defer_wal_sync(synced)?;

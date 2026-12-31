@@ -16,8 +16,8 @@ use super::sequences::{check_identity_type, delete_sequences, with_altered};
 use crate::ctid::relations_in;
 use crate::deparse::format_matview_sql;
 use crate::entry_search::{
-    Children, Names, sequences_in_schema, sequences_owned_by, tables_in_schema, tables_referencing,
-    tables_where, use_pending,
+    Children, sequences_in_schema, sequences_owned_by, tables_in_schema, tables_referencing,
+    use_pending,
 };
 use crate::eval::pg_quote_ident;
 use crate::extensions::list_extensions;
@@ -643,7 +643,7 @@ impl Session {
 
     /// Tables, views, sequences and indexes of a schema share their names.
     pub(super) fn relation_exists(&self, schema: &str, name: &str) -> SqlResult<bool> {
-        self.with_view(|v| Ok(relation_kind(v, schema, name)?.is_some()))
+        Ok(self.relation_kind_indexed(schema, name)?.is_some())
     }
 
     /// For `DROP` of a `kind` that is not there: it is something else, or does not exist at all.
@@ -657,7 +657,7 @@ impl Session {
     ) -> SqlResult<()> {
         let article = |kind: &str| if kind == "index" { "an" } else { "a" };
         for s in self.schemas_of(schema) {
-            if let Some(found) = self.with_view(|v| relation_kind(v, &s, name))? {
+            if let Some(found) = self.relation_kind_indexed(&s, name)? {
                 return Err(SqlError::Pg {
                     code: "42809",
                     message: format!("\"{name}\" is not {} {kind}", article(kind)),
@@ -1235,7 +1235,7 @@ impl Session {
             }),
             Err(e) if e.sqlstate() == "42P01" => {
                 for s in self.schemas_of(schema) {
-                    if self.with_view(|v| relation_kind(v, &s, name))?.is_some() {
+                    if self.relation_kind_indexed(&s, name)?.is_some() {
                         return Err(SqlError::Pg {
                             code: "42809",
                             message: format!("\"{name}\" is not a materialized view"),
@@ -1696,12 +1696,8 @@ impl Session {
             rekeyed: dropped.iter().map(|t| t.id).collect(),
             ..Effects::default()
         };
-        let sequences = self.with_view(|v| sequences_owned_by(v, &ids))?;
-        let parents = Names::of_parents(dropped.iter().map(|t| t.name.as_str()))?;
-        let defaults = Names::of_sequences(&sequences)?;
-        let mut others =
-            self.with_view(|v| tables_where(v, |raw| parents.are_in(raw) || defaults.are_in(raw)))?;
-        others.retain(|t| !ids.contains(&t.id));
+        let sequences = self.sequences_owned_by_indexed(&ids)?;
+        let mut others = self.tables_dependent_on_drop_indexed(&dropped, &sequences, &ids)?;
         let mut changed = HashSet::new();
 
         let lower =
@@ -3813,7 +3809,7 @@ impl Session {
         let is_stale = |fk: &ForeignKeyConstraint| {
             fk.references(before) && is_valid(fk, before) && !is_valid(fk, &unchanged)
         };
-        let mut tables = self.with_view(|v| tables_referencing(v, before))?;
+        let mut tables = self.tables_referencing_indexed(before)?;
         use_pending(wb, &mut tables)?;
         for (t, is_self) in with_altered(&mut tables, Some(after)) {
             if !t.foreign_keys.iter().any(is_stale) {
@@ -4228,7 +4224,7 @@ impl Session {
         schema: &mut TableSchema,
         f: impl Fn(&mut ForeignKeyConstraint),
     ) -> SqlResult<()> {
-        for mut other in self.with_view(|v| tables_referencing(v, schema))? {
+        for mut other in self.tables_referencing_indexed(schema)? {
             let mut fks = (other.foreign_keys.iter_mut())
                 .filter(|fk| fk.references(schema))
                 .peekable();
@@ -4864,7 +4860,7 @@ impl Session {
         if_exists: bool,
         concurrently: bool,
     ) -> SqlResult<QueryResult> {
-        let tables = self.with_view(|v| tables_with_index(v, name))?;
+        let tables = self.tables_with_index_indexed(name)?;
         let found = (self.schemas_of(schema).into_iter())
             .find_map(|s| (tables.iter()).find(|t| t.schema.eq_ignore_ascii_case(&s)));
         let Some(before) = found else {
@@ -5010,7 +5006,7 @@ impl Session {
                         found = Some(t.clone());
                         break;
                     }
-                    if self.with_view(|v| relation_kind(v, &s, name))?.is_some() {
+                    if self.relation_kind_indexed(&s, name)?.is_some() {
                         return Err(SqlError::Pg {
                             code: "42809",
                             message: format!("\"{name}\" is not an index"),

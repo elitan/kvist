@@ -2154,6 +2154,10 @@ impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
     }
 
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        #[cfg(test)]
+        if prefix == PREFIX_CAT_TABLE || prefix == PREFIX_CAT_SEQUENCE {
+            crate::catalog_index::CAT_PREFIX_SCANS.with(|c| c.set(c.get() + 1));
+        }
         if self.prefix.is_empty() {
             self.inner.kv_scan_prefix(prefix)
         } else {

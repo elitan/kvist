@@ -5,6 +5,7 @@
 pub mod ast;
 mod builtins;
 pub mod catalog;
+mod catalog_index;
 mod catalog_lookup;
 mod catalog_reader;
 pub mod clock;

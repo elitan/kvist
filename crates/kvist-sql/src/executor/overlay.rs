@@ -312,6 +312,10 @@ impl Overlay {
         !self.deleted_ranges.is_empty()
     }
 
+    pub(super) fn deleted_ranges_overlap(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> bool {
+        self.deleted_ranges.overlaps(start, end)
+    }
+
     /// Total key + value bytes in `pending` (called only when `len() <= 64`).
     pub(super) fn pending_bytes(&self) -> usize {
         self.pending
