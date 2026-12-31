@@ -9234,6 +9234,7 @@ impl Session {
                     is_sorted: is_sorted || in_order,
                     rows: None,
                     prefetched,
+                    rotated: None,
                 };
                 self.exec_select(sel, params, ctes, order_by, limit_hint, offer, first)
             }
@@ -11445,7 +11446,8 @@ impl Session {
             (names, types, cur_rows)
         };
         let (mut col_bindings, mut col_types, mut rows) = (col_bindings, col_types, rows);
-        if let Some(meta) = &reordered
+        let reorder_meta = reordered.as_deref().or(first.rotated);
+        if let Some(meta) = reorder_meta
             && sel
                 .projection
                 .iter()

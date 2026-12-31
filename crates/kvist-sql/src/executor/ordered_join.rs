@@ -23,6 +23,14 @@ use crate::parser::may_be_named;
 /// what the usual way costs at least, and not more than a fixed number.
 const TRIES_PART: usize = 10;
 const MAX_TRIES_COST: usize = 10_000;
+/// Maximum `LIMIT + OFFSET` for a rotated `ORDER BY <later_table_col> LIMIT` join; above this,
+/// probing thousands of rows through nested index lookups loses to hash join + sort.
+const ROTATED_MAX_WANTED: usize = 512;
+/// Cap on total lookup budget for a rotated join.
+const ROTATED_MAX_TRIES_COST: usize = 4_000;
+/// Cap on 0-match retry batch size for a rotated join (e.g. a skewed prefix of users with no
+/// matching orders), so empty prefixes bail out in < 1 ms.
+const ROTATED_ZERO_RETRY: usize = 160;
 /// Counting more rows than this makes no difference.
 const FAR: usize = MAX_TRIES_COST * TRIES_PART;
 /// Rows that the first try may leave out per wanted row, in any case.
@@ -58,6 +66,8 @@ struct OrderedJoin {
     wanted: usize,
     /// Is there an `ORDER BY`?
     is_ordered: bool,
+    /// True if the leading inner-join block was rotated so a later table became `from[0]`.
+    is_rotated: bool,
     /// True if an inner/cross joined table has unpushed filters (so `filtered_first` can solve
     /// 0-match or very selective filters cheaply on fallback).
     rhs_may_filter_first: bool,
@@ -121,6 +131,9 @@ pub(super) struct FirstTable<'a> {
     pub is_sorted: bool,
     pub rows: Option<FirstRows<'a>>,
     pub prefetched: Option<Box<PrefetchedRhs>>,
+    /// If the leading inner-join block was rotated for `ORDER BY <later_table_col> LIMIT`,
+    /// `exec_select` uses this to restore `SELECT *` column order back to original `FROM` order.
+    pub rotated: Option<&'a super::joins::ReorderedJoins>,
 }
 
 /// The first rows of the first table, to be joined alone.
@@ -161,22 +174,48 @@ impl Session {
         order_by: &[OrderByExpr],
         limit: Option<usize>,
     ) -> SqlResult<Tried> {
-        let Some((qual, table, known_rows)) =
-            self.sorted_first_table(sel, ctes, order_by, limit)?
-        else {
-            return Ok(Tried::Not {
-                is_sorted: false,
-                prefetched: None,
-            });
+        let mut rotated = None;
+        let first_table = match self.sorted_first_table(sel, ctes, order_by, limit)? {
+            Some(found) => found,
+            None => {
+                // If `ORDER BY` sorts by a later table inside the leading plain `INNER JOIN`
+                // block, try rotating that table into `from[0]` so `ordered_join` can stream its
+                // index in order and stop at `LIMIT`.
+                let Some(_wanted) = rows_limit(sel, limit).filter(|&n| n > 0) else {
+                    return Ok(Tried::Not {
+                        is_sorted: false,
+                        prefetched: None,
+                    });
+                };
+                let Some(rot) = self.rotate_join_for_order_by(sel, params, ctes, order_by)? else {
+                    return Ok(Tried::Not {
+                        is_sorted: false,
+                        prefetched: None,
+                    });
+                };
+                rotated = Some(rot);
+                let rot_sel = &rotated.as_ref().unwrap().sel;
+                let Some(found) = self.sorted_first_table(rot_sel, ctes, order_by, limit)? else {
+                    return Ok(Tried::Not {
+                        is_sorted: false,
+                        prefetched: None,
+                    });
+                };
+                found
+            }
         };
+        let sel_ref = rotated.as_ref().map_or(sel, |r| &r.sel);
         // Rewrite enum comparisons to enum order before `first_rows`, `probe_filtered_rhs`, or
         // `stream_first_with_key_filter` evaluates predicates (otherwise `<`/`<=`/`BETWEEN` run as
         // lexicographical text).
-        let sel = self.with_enum_order(sel, params, ctes)?;
-        let sel = &*sel;
-        let first = (qual, table);
-        let mut is_sorted = !order_by.is_empty();
+        let sel_cow = self.with_enum_order(sel_ref, params, ctes)?;
+        let sel = &*sel_cow;
+        let first = (first_table.0.as_str(), first_table.1);
+        let known_rows = first_table.2;
+        let is_rotated = rotated.is_some();
+        let mut is_sorted = !order_by.is_empty() && !is_rotated;
         let mut prefetched: Option<Box<PrefetchedRhs>> = None;
+        let rotated_ref = rotated.as_deref();
         let mut run = || {
             let known = self.known_conditions(sel, &first, params, ctes, true)?;
             let Some(known) = known else {
@@ -193,6 +232,7 @@ impl Session {
                 ctes,
                 order_by,
                 limit,
+                is_rotated,
             )?;
             let Some(join) = plan else {
                 return Ok(None);
@@ -211,14 +251,21 @@ impl Session {
                 order_by,
                 limit,
                 &mut prefetched,
+                rotated_ref,
             )
         };
-        // It may be an error of a row that a join leaves out in the usual way.
+        // It may be an error of a row that a join leaves out in the usual way. On error or
+        // give-up, drop `rotated` so fallback runs the original query as written.
         let res = run().or_else(|e| match &e.sqlstate()[..2] {
             // Out of resources, or the statement has to run again.
             "53" | "40" => Err(e),
             _ if e.is_needs_offload() => Err(e),
-            _ => self.if_retry_may_help(e).map(|()| None),
+            _ => {
+                if is_rotated {
+                    is_sorted = false;
+                }
+                self.if_retry_may_help(e).map(|()| None)
+            }
         });
         #[cfg(test)]
         if matches!(res, Ok(None)) {
@@ -236,13 +283,13 @@ impl Session {
     /// The first table of a join, or the only one if `WHERE` has a subquery, and how its columns are
     /// qualified. Applies to `ORDER BY <first_table_col> ... LIMIT` as well as unordered `LIMIT`.
     #[allow(clippy::type_complexity)]
-    fn sorted_first_table<'a>(
+    fn sorted_first_table(
         &self,
-        sel: &'a SelectStmt,
+        sel: &SelectStmt,
         ctes: &CteMap,
         order_by: &[OrderByExpr],
         limit: Option<usize>,
-    ) -> SqlResult<Option<(&'a str, Arc<TableSchema>, Option<usize>)>> {
+    ) -> SqlResult<Option<(String, Arc<TableSchema>, Option<usize>)>> {
         if rows_limit(sel, limit).is_none() {
             return Ok(None);
         }
@@ -283,14 +330,14 @@ impl Session {
             if rows < UNORDERED_MIN_ROWS {
                 return Ok(None);
             }
-            return Ok(Some((qual, table, Some(rows))));
+            return Ok(Some((qual.to_string(), table, Some(rows))));
         }
         let key = &order_by[0];
         let alias = alias_of(&sel.from[0]);
         let first = self.plain_table(&sel.from[0], ctes)?;
         Ok(first
             .filter(|(_, t)| extract_col_for_scan(&key.expr, t, alias).is_some())
-            .map(|(q, t)| (q, t, None)))
+            .map(|(q, t)| (q.to_string(), t, None)))
     }
 
     /// The conditions on the only table that get a value from [`Self::with_known_values`], with that
@@ -391,6 +438,7 @@ impl Session {
         order_by: &[OrderByExpr],
         limit: Option<usize>,
         prefetched: &mut Option<Box<PrefetchedRhs>>,
+        rotated: Option<&super::joins::ReorderedJoins>,
     ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
         let mut n = if !join.is_ordered && sel.joins.is_empty() {
             join.wanted.min(UNORDERED_EXISTS_FIRST_TRY)
@@ -404,7 +452,9 @@ impl Session {
                 .min(join.found / TRIES_PART),
             None => join.found / TRIES_PART,
         };
-        if !join.is_ordered {
+        if join.is_rotated {
+            max_waste = max_waste.min(ROTATED_MAX_TRIES_COST / 4);
+        } else if !join.is_ordered {
             let cap = (join.found / 40)
                 .min(UNORDERED_MAX_WASTE)
                 .max(n.saturating_mul(4));
@@ -423,11 +473,23 @@ impl Session {
             let seen = self.first_rows_read.get().max(read);
             spent += seen;
             let max_cost = join.max_cost(read as f64 / seen.max(1) as f64);
-            // The first try is small in any case.
-            let few = join.wanted.saturating_mul(sel.joins.len());
+            // The first try is small in any case. For a rotated join whose table-0 filter already
+            // scanned rows on try 1 (e.g. `WHERE u.tier = 'pro'`), still leave enough budget to
+            // probe the joined table(s) for the matched batch once before giving up.
+            let few = if join.is_rotated {
+                join.wanted
+                    .saturating_mul(sel.joins.len())
+                    .saturating_mul(16)
+                    .min(ROTATED_MAX_WANTED)
+            } else {
+                join.wanted.saturating_mul(sel.joins.len())
+            };
             let left = max_cost
                 .saturating_sub(spent)
                 .max(if is_first { few } else { 0 });
+            if left == 0 && !join.keeps_rows {
+                return Ok(None);
+            }
             let budget = ReadBudget(Cell::new(left));
             let first = FirstTable {
                 is_sorted: join.is_ordered,
@@ -436,6 +498,7 @@ impl Session {
                     budget: (!join.keeps_rows).then_some(&budget),
                 }),
                 prefetched: None,
+                rotated,
             };
             let res = self.exec_select(sel, params, ctes, order_by, limit, None, first)?;
             let found = res.1.len();
@@ -443,7 +506,21 @@ impl Session {
                 return Ok(Some(res));
             }
             spent += left - budget.0.get();
-            if !join.is_ordered && found == 0 {
+            if join.is_rotated {
+                // If an unpushed filter on another table rejected every row of try 1, bail out
+                // immediately rather than retrying 8x (keeps correlated / unanalyzed rare filters
+                // within <= 5% overhead). For empty prefixes without a WHERE filter (skewed
+                // users with 0 orders), cap 0-match retries tightly at `ROTATED_ZERO_RETRY`.
+                if found == 0
+                    && ((is_first && join.rhs_may_filter_first) || read >= ROTATED_ZERO_RETRY)
+                {
+                    return Ok(None);
+                }
+                n = match found {
+                    0 => read.saturating_mul(GROWTH).min(ROTATED_ZERO_RETRY),
+                    _ => (read.saturating_mul(join.wanted) / found).saturating_mul(3) / 2 + 1,
+                };
+            } else if !join.is_ordered && found == 0 {
                 // After a 0-hit first try on an RHS-filtered join or EXISTS, probe the RHS /
                 // EXISTS keys once and keep them: few/0 keys fall back reusing them (nothing read
                 // twice); many keys stream the driving table in memory against a KeyFilter up to
@@ -474,7 +551,7 @@ impl Session {
             }
             let left = max_cost.saturating_sub(spent);
             let next = n.saturating_mul(seen) / read.max(1);
-            if next > left {
+            if next > left || (join.is_rotated && n > left) {
                 return Ok(None);
             }
             // The subquery may hold for a few keys only. If no row was left, the next try may be lost
@@ -814,6 +891,7 @@ impl Session {
                         budget: Some(&budget),
                     }),
                     prefetched: None,
+                    rotated: None,
                 };
                 let res = self.exec_select(sel, params, ctes, order_by, limit, None, first)?;
                 drop(batch_mem);
@@ -840,6 +918,7 @@ impl Session {
                         budget: None,
                     }),
                     prefetched: None,
+                    rotated: None,
                 };
                 return Ok(Some(
                     self.exec_select(sel, params, ctes, order_by, limit, None, first)?,
@@ -920,10 +999,16 @@ impl Session {
         ctes: &CteMap,
         order_by: &[OrderByExpr],
         limit: Option<usize>,
+        is_rotated: bool,
     ) -> SqlResult<Option<OrderedJoin>> {
         let Some(wanted) = rows_limit(sel, limit).filter(|n| *n > 0) else {
             return Ok(None);
         };
+        // For rotated joins, skip large `LIMIT + OFFSET` (`> ROTATED_MAX_WANTED`) upfront:
+        // probing thousands of rows through nested index lookups loses to hash join + sort.
+        if is_rotated && wanted > ROTATED_MAX_WANTED {
+            return Ok(None);
+        }
         // RIGHT and FULL joins make up rows for those that are missing on the left.
         let makes_rows = |j: &Join| matches!(j.join_type, JoinType::Right | JoinType::Full);
         if sel.joins.iter().any(makes_rows)
@@ -1042,7 +1127,9 @@ impl Session {
                         }))
             });
         // Or it finds the rows of the first table by the filter of another one.
-        let mut max_tries_cost = if is_ordered {
+        let mut max_tries_cost = if is_rotated {
+            ROTATED_MAX_TRIES_COST
+        } else if is_ordered {
             MAX_TRIES_COST
         } else {
             MAX_TRIES_COST / 5
@@ -1052,7 +1139,7 @@ impl Session {
             && let Some(cost) = self.cost_of_filtered_first(&early, MIN_FOUND as u64, ctes)?
         {
             let cost = cost as usize;
-            if cost < MIN_FOUND {
+            if cost < MIN_FOUND || (is_rotated && cost < wanted.saturating_mul(32).max(1_000)) {
                 return Ok(None);
             }
             // If those are all over the index, this many of its rows have as many of them as wanted.
@@ -1068,6 +1155,7 @@ impl Session {
         let mut join = OrderedJoin {
             wanted,
             is_ordered,
+            is_rotated,
             rhs_may_filter_first,
             all_joins_have_lookup_key: true,
             scan,
@@ -1077,11 +1165,19 @@ impl Session {
             condition,
             keeps_rows,
         };
+        if is_rotated && wanted > join.max_cost(1.0) {
+            return Ok(None);
+        }
         if !keeps_rows {
             let Some(all_keys) = self.is_cheap_to_repeat(&early, (&table, names), ctes, &join)?
             else {
                 return Ok(None);
             };
+            // Rotated joins must have an index/PK lookup key into every non-lateral joined table;
+            // otherwise each try would repeatedly scan an unindexed joined table.
+            if is_rotated && !all_keys {
+                return Ok(None);
+            }
             join.all_joins_have_lookup_key = all_keys;
         }
         Ok(Some(join))
@@ -1163,6 +1259,27 @@ impl Session {
         order_by: &[OrderByExpr],
         limit: Option<usize>,
     ) -> SqlResult<Option<String>> {
+        self.explain_ordered_join_inner(sel, params, order_by, limit, false)
+    }
+
+    pub(super) fn explain_rotated_ordered_join(
+        &self,
+        sel: &SelectStmt,
+        params: &[Value],
+        order_by: &[OrderByExpr],
+        limit: Option<usize>,
+    ) -> SqlResult<Option<String>> {
+        self.explain_ordered_join_inner(sel, params, order_by, limit, true)
+    }
+
+    fn explain_ordered_join_inner(
+        &self,
+        sel: &SelectStmt,
+        params: &[Value],
+        order_by: &[OrderByExpr],
+        limit: Option<usize>,
+        is_rotated: bool,
+    ) -> SqlResult<Option<String>> {
         let ctes = CteMap::new();
         // Only running the subquery can tell.
         if has_list(sel) {
@@ -1175,7 +1292,7 @@ impl Session {
         };
         let sel = self.with_enum_order(sel, params, &ctes)?;
         let sel = &*sel;
-        let first = (qual, table);
+        let first = (qual.as_str(), table);
         // The values are not known, but which conditions get one is.
         if (self.known_conditions(sel, &first, params, &ctes, false)?).is_none() {
             return Ok(None);
@@ -1190,6 +1307,7 @@ impl Session {
             &ctes,
             order_by,
             limit,
+            is_rotated,
         )?;
         let Some(join) = join else {
             return Ok(None);
@@ -2290,6 +2408,386 @@ mod tests {
             TRIES.take().joined.len() <= 1,
             "unindexed joined table must not run multi-batch key-filter tries"
         );
+    }
+
+    #[test]
+    fn rotate_join_for_order_by_later_table_and_safety_gates() {
+        let mut s = session(
+            "CREATE TYPE tier AS ENUM ('vip', 'pro', 'free');
+             CREATE TABLE shops (id INT PRIMARY KEY, name TEXT, score INT);
+             INSERT INTO shops SELECT i, 'sh' || i, (i * 37) % 100 FROM generate_series(1, 200) i;
+             CREATE INDEX ON shops (score);
+             CREATE TABLE users (
+                 id INT PRIMARY KEY,
+                 name TEXT,
+                 created_at INT,
+                 created_null INT,
+                 dup_rank INT,
+                 t tier
+             );
+             INSERT INTO users SELECT i, 'u' || i,
+                 i,
+                 CASE WHEN i % 10 = 0 THEN NULL ELSE i END,
+                 i / 20,
+                 CASE WHEN i % 3 = 0 THEN 'vip'::tier WHEN i % 3 = 1 THEN 'pro'::tier ELSE 'free'::tier END
+             FROM generate_series(1, 2000) i;
+             CREATE INDEX ON users (created_at);
+             CREATE INDEX ON users (created_null);
+             CREATE INDEX ON users (dup_rank);
+             CREATE INDEX ON users (t);
+             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, shop_id INT, status TEXT);
+             INSERT INTO orders SELECT i,
+                 1 + ((i * 79) % 2000),
+                 1 + (i % 200),
+                 CASE WHEN i <= 15 THEN 'rare' WHEN i % 10 = 0 THEN 'open' ELSE 'closed' END
+             FROM generate_series(1, 20000) i;
+             CREATE INDEX ON orders (user_id);
+             CREATE INDEX ON orders (shop_id);
+             CREATE INDEX ON orders (status);
+             CREATE TABLE sm_u (id INT PRIMARY KEY, created_at INT);
+             INSERT INTO sm_u SELECT i, i FROM generate_series(1, 50) i;
+             CREATE INDEX ON sm_u (created_at);
+             CREATE TABLE sm_o (id INT PRIMARY KEY, user_id INT);
+             INSERT INTO sm_o SELECT i, 1 + (i % 50) FROM generate_series(1, 50) i;
+             CREATE INDEX ON sm_o (user_id);
+             ANALYZE;",
+        );
+
+        let check_ordered = |s: &mut Session, sql: &str, expect_early: bool| {
+            TRIES.take();
+            subquery::READS.take();
+            let got = s.execute_sql(sql).unwrap().pop().unwrap();
+            let tries = TRIES.take();
+            let reads = subquery::READS.take().0;
+            if expect_early {
+                assert!(
+                    !tries.joined.is_empty(),
+                    "expected rotated ordered_join to trigger: {sql}"
+                );
+                assert!(
+                    reads < 2_500,
+                    "expected early stop (< 2,500 rows read), read {reads}: {sql}"
+                );
+            } else {
+                assert!(
+                    tries.joined.is_empty(),
+                    "expected rotation to be skipped: {sql} (tries={:?})",
+                    tries.joined
+                );
+            }
+            // Compare against full un-rotated execution (using a volatile barrier `random() >= 0`).
+            let full_sql = if let Some((head, tail)) = sql.split_once(" WHERE ") {
+                format!("{head} WHERE random() >= 0 AND {tail}")
+            } else {
+                let (head, tail) = sql.split_once(" ORDER BY ").unwrap();
+                format!("{head} WHERE random() >= 0 ORDER BY {tail}")
+            };
+            let want = s.execute_sql(&full_sql).unwrap().pop().unwrap();
+            assert_eq!(got.columns.len(), want.columns.len(), "col count: {sql}");
+            assert_eq!(got.rows.len(), want.rows.len(), "row count: {sql}");
+            // Verify exact column names & values when tie-breaker `o.id` is deterministic.
+            if sql.contains(", o.id") {
+                assert_eq!(got.rows, want.rows, "exact rows mismatch: {sql}");
+            } else {
+                // Only ordering by listed ORDER BY key is promised on ties; check key column
+                // sequence matches exactly and every returned row belongs to the full join.
+                assert_eq!(
+                    got.rows.iter().map(|r| &r[1]).collect::<Vec<_>>(),
+                    want.rows.iter().map(|r| &r[1]).collect::<Vec<_>>(),
+                    "ORDER BY key sequence mismatch: {sql}"
+                );
+            }
+            got
+        };
+
+        // 1. Core 2-table & 3-table INNER JOIN + trailing LEFT JOIN, ASC/DESC, OFFSET, NULLS, dup keys.
+        for sql in [
+            "SELECT o.id, u.created_at, u.name FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.created_at DESC, o.id ASC LIMIT 20",
+            "SELECT o.id, u.created_at, u.name FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.created_at ASC, o.id ASC LIMIT 20",
+            "SELECT o.id, u.created_at, s.name FROM orders o JOIN users u ON u.id = o.user_id JOIN shops s ON s.id = o.shop_id ORDER BY u.created_at DESC, o.id ASC LIMIT 20",
+            "SELECT o.id, u.created_at, s.name FROM orders o JOIN users u ON u.id = o.user_id LEFT JOIN shops s ON s.id = o.shop_id ORDER BY u.created_at DESC, o.id ASC LIMIT 20",
+            "SELECT o.id, u.created_null FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.created_null DESC NULLS LAST, o.id ASC LIMIT 20",
+            "SELECT o.id, u.created_null FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.created_null DESC NULLS FIRST, o.id ASC LIMIT 20",
+            "SELECT o.id, u.created_null FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.created_null ASC NULLS FIRST, o.id ASC LIMIT 20",
+            "SELECT o.id, u.created_null FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.created_null ASC NULLS LAST, o.id ASC LIMIT 20",
+            "SELECT o.id, u.dup_rank FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.dup_rank DESC LIMIT 20",
+            "SELECT o.id, u.dup_rank FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.dup_rank DESC, o.id ASC LIMIT 20",
+            "SELECT o.id, u.created_at FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.created_at DESC, o.id ASC LIMIT 20 OFFSET 50",
+        ] {
+            check_ordered(&mut s, sql, true);
+        }
+
+        // 2. SELECT * restores original FROM column order (orders columns first, then users).
+        let star_sql = "SELECT * FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.created_at DESC, o.id ASC LIMIT 10";
+        let star_res = check_ordered(&mut s, star_sql, true);
+        let col_names: Vec<&str> = star_res.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            col_names,
+            vec![
+                "id",
+                "user_id",
+                "shop_id",
+                "status",
+                "id",
+                "name",
+                "created_at",
+                "created_null",
+                "dup_rank",
+                "t"
+            ]
+        );
+
+        // 3. EXPLAIN reflects rotated ordered scan.
+        let exp = s
+            .execute_sql("EXPLAIN SELECT o.id, u.created_at FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.created_at DESC LIMIT 20")
+            .unwrap()
+            .pop()
+            .unwrap();
+        let plan_text: String = exp
+            .rows
+            .iter()
+            .map(|r| r[0].to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan_text.contains("IndexRangeScan on users")
+                && plan_text.contains("LIMIT pushdown=20"),
+            "EXPLAIN should show rotated IndexRangeScan on users, got:\n{plan_text}"
+        );
+
+        // 4. Safety gates that MUST skip rotation (and still produce exact results):
+        // - Very selective filter on old table 0 (`orders.status = 'rare'`, 15 rows out of 20k)
+        // - Enum column ORDER BY (`u.t`: logical enum order != stored text index order)
+        // - Outer join before target table (`LEFT JOIN users`)
+        // - Small tables (< 1,000 rows)
+        for sql in [
+            "SELECT o.id, u.created_at FROM orders o JOIN users u ON u.id = o.user_id WHERE o.status = 'rare' ORDER BY u.created_at DESC, o.id ASC LIMIT 20",
+            "SELECT o.id, u.t FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.t ASC, o.id ASC LIMIT 20",
+            "SELECT o.id, u.t FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.t DESC, o.id ASC LIMIT 20",
+            "SELECT o.id, u.created_at FROM orders o LEFT JOIN users u ON u.id = o.user_id ORDER BY u.created_at DESC, o.id ASC LIMIT 20",
+            "SELECT o.id, u.created_at FROM sm_o o JOIN sm_u u ON u.id = o.user_id ORDER BY u.created_at DESC, o.id ASC LIMIT 20",
+        ] {
+            check_ordered(&mut s, sql, false);
+        }
+
+        // 5. EXPLAIN fault-injection check for rotated join (must propagate NeedsOffload).
+        let exp_stmt = crate::parse_sql(
+            "EXPLAIN SELECT o.id, u.created_at FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.created_at DESC LIMIT 20",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        let mut bailed = false;
+        for every in 1..=80u64 {
+            let _fault = kvist_store::enter_thread_inline_fault_inject(every);
+            let _guard = kvist_store::enter_inline_guard();
+            let res = s.execute_stmt(&exp_stmt, &[]);
+            drop(_guard);
+            drop(_fault);
+            match res {
+                Ok(_) => {}
+                Err(e) if e.is_needs_offload() => bailed = true,
+                Err(e) => panic!("unexpected error under fault injection (every={every}): {e}"),
+            }
+        }
+        assert!(
+            bailed,
+            "expected at least one NeedsOffload bail on rotated EXPLAIN"
+        );
+
+        // 6. Regression tests for review findings 1–4:
+        // Finding 1: unqualified ON column that becomes ambiguous if a later table with the same
+        // column is rotated ahead of it must NOT fail with 42702.
+        let mut s1 = session(
+            "CREATE TABLE no_val_a (id INT PRIMARY KEY);
+             INSERT INTO no_val_a SELECT i FROM generate_series(1, 2000) i;
+             CREATE TABLE b (id INT PRIMARY KEY, a_id INT, val INT);
+             INSERT INTO b SELECT i, i, i % 10 FROM generate_series(1, 2000) i;
+             CREATE INDEX ON b (a_id);
+             CREATE TABLE c (id INT PRIMARY KEY, b_id INT, val INT, created_at INT);
+             INSERT INTO c SELECT i, i, i % 10, i FROM generate_series(1, 2000) i;
+             CREATE INDEX ON c (b_id);
+             CREATE INDEX ON c (created_at);
+             ANALYZE;",
+        );
+        let q1 = "SELECT no_val_a.id, c.created_at FROM no_val_a JOIN b ON b.a_id = no_val_a.id AND val > 5 JOIN c ON c.b_id = b.id ORDER BY c.created_at DESC LIMIT 10";
+        TRIES.take();
+        let r1 = s1.execute_sql(q1).unwrap().pop().unwrap().rows;
+        assert_eq!(r1.len(), 10, "Finding 1 query must succeed, not 42702");
+        assert!(
+            TRIES.take().joined.is_empty(),
+            "Finding 1 must skip rotation when unqualified ON name would collide"
+        );
+
+        // Finding 2: fallible WHERE expression (`100 / u.denom > 0`) on a row eliminated by
+        // `o.status = 'empty'` must fall back to the un-rotated query instead of failing again!
+        let mut s2 = session(
+            "CREATE TABLE u_err (id INT PRIMARY KEY, denom INT, created_at INT);
+             INSERT INTO u_err SELECT i, CASE WHEN i > 1950 THEN 0 ELSE 1 END, i FROM generate_series(1, 2000) i;
+             CREATE INDEX ON u_err (created_at);
+             CREATE TABLE o_err (id INT PRIMARY KEY, u_id INT, status TEXT);
+             INSERT INTO o_err SELECT i, 1 + (i % 2000), 'full' FROM generate_series(1, 5000) i;
+             CREATE INDEX ON o_err (u_id);
+             ANALYZE;",
+        );
+        let q2 = "SELECT o.id, u.created_at FROM o_err o JOIN u_err u ON u.id = o.u_id WHERE o.status = 'empty' AND 100 / u.denom > 0 ORDER BY u.created_at DESC LIMIT 10";
+        let r2 = s2.execute_sql(q2).unwrap().pop().unwrap().rows;
+        assert!(
+            r2.is_empty(),
+            "Finding 2 must return 0 rows, not div-by-zero"
+        );
+
+        // Finding 3a: tiny UNFILTERED table (20 rows) joined with large target (5,000 rows) must
+        // skip rotation (40 reads, not 5,000+).
+        let mut s3 = session(
+            "CREATE TABLE tiny_o (id INT PRIMARY KEY, u_id INT);
+             INSERT INTO tiny_o SELECT i, i FROM generate_series(1, 20) i;
+             CREATE INDEX ON tiny_o (u_id);
+             CREATE TABLE big_u (id INT PRIMARY KEY, created_at INT);
+             INSERT INTO big_u SELECT i, i FROM generate_series(1, 5000) i;
+             CREATE INDEX ON big_u (created_at);
+             CREATE TABLE unidx_o (id INT PRIMARY KEY, u_id INT, tag TEXT);
+             INSERT INTO unidx_o SELECT i, 1 + (i % 5000), CASE WHEN i = 1 THEN 'one' ELSE 'many' END FROM generate_series(1, 5000) i;
+             ANALYZE;",
+        );
+        TRIES.take();
+        subquery::READS.take();
+        let r3a = s3
+            .execute_sql("SELECT o.id, u.created_at FROM tiny_o o JOIN big_u u ON u.id = o.u_id ORDER BY u.created_at DESC LIMIT 10")
+            .unwrap()
+            .pop()
+            .unwrap()
+            .rows;
+        assert_eq!(r3a.len(), 10);
+        assert!(
+            TRIES.take().joined.is_empty(),
+            "Finding 3a: tiny unfiltered orders must skip rotation"
+        );
+        assert!(
+            subquery::READS.take().0 < 500,
+            "Finding 3a: tiny unfiltered orders must stay cheap"
+        );
+
+        // Finding 3b: unindexed joined table (`unidx_o.u_id` has no index) must NOT trigger
+        // rotated ordered_join (and fallback must drop rotation).
+        TRIES.take();
+        let r3b = s3
+            .execute_sql("SELECT o.id, u.created_at FROM unidx_o o JOIN big_u u ON u.id = o.u_id ORDER BY u.created_at DESC LIMIT 10")
+            .unwrap()
+            .pop()
+            .unwrap()
+            .rows;
+        assert_eq!(r3b.len(), 10);
+        assert!(
+            TRIES.take().joined.is_empty(),
+            "Finding 3b: unindexed orders.u_id must skip rotated ordered_join"
+        );
+
+        // Finding 3c: large LIMIT/OFFSET (> ROTATED_MAX_WANTED) skips rotated tries upfront.
+        TRIES.take();
+        let r3c = s
+            .execute_sql("SELECT o.id, u.created_at FROM orders o JOIN users u ON u.id = o.user_id ORDER BY u.created_at DESC LIMIT 20 OFFSET 600")
+            .unwrap()
+            .pop()
+            .unwrap()
+            .rows;
+        assert_eq!(r3c.len(), 20);
+        assert!(
+            TRIES.take().joined.is_empty(),
+            "Finding 3c: large OFFSET must skip rotated ordered_join upfront"
+        );
+
+        // Finding 3d: unanalyzed / correlated 0-match filter on orders bails out after 1 small try
+        // and falls back to the un-rotated plan with tiny wasted reads; stale stats (100x growth)
+        // still rotates via `rough_rows`; and a selective filter on `users` (`t = 'vip'`) rotates
+        // and succeeds on try 1.
+        let mut s_adv = session(
+            "CREATE TABLE u_ns (id INT PRIMARY KEY, created_at INT, tier TEXT);
+             INSERT INTO u_ns SELECT i, i, CASE WHEN i % 5 = 0 THEN 'pro' ELSE 'free' END FROM generate_series(1, 3000) i;
+             CREATE INDEX ON u_ns (created_at);
+             CREATE TABLE o_ns (id INT PRIMARY KEY, u_id INT, tag TEXT);
+             INSERT INTO o_ns SELECT i, 1 + ((i * 79) % 3000), CASE WHEN i = 1 THEN 'one' ELSE 'many' END FROM generate_series(1, 15000) i;
+             CREATE INDEX ON o_ns (u_id);
+             CREATE TABLE u_stale (id INT PRIMARY KEY, created_at INT);
+             INSERT INTO u_stale SELECT i, i FROM generate_series(1, 200) i;
+             CREATE INDEX ON u_stale (created_at);
+             CREATE TABLE o_stale (id INT PRIMARY KEY, u_id INT);
+             INSERT INTO o_stale SELECT i, 1 + (i % 200) FROM generate_series(1, 200) i;
+             CREATE INDEX ON o_stale (u_id);
+             ANALYZE u_stale;
+             ANALYZE o_stale;
+             INSERT INTO u_stale SELECT i, i FROM generate_series(201, 2000) i;
+             INSERT INTO o_stale SELECT i, 1 + ((i * 79) % 2000) FROM generate_series(201, 10000) i;",
+        );
+        // Unanalyzed rare unindexed filter: bails out after 1 try (tiny gave_up reads).
+        TRIES.take();
+        let r_ns = s_adv
+            .execute_sql("SELECT o.id, u.created_at FROM o_ns o JOIN u_ns u ON u.id = o.u_id WHERE o.tag = 'none' ORDER BY u.created_at DESC LIMIT 20")
+            .unwrap()
+            .pop()
+            .unwrap()
+            .rows;
+        assert!(r_ns.is_empty());
+        let t_ns = TRIES.take();
+        assert_eq!(
+            t_ns.joined,
+            vec![20],
+            "unanalyzed 0-match filter must bail out after try 1"
+        );
+        assert!(
+            t_ns.gave_up.0 < 500,
+            "unanalyzed 0-match filter wasted too many reads before fallback: {}",
+            t_ns.gave_up.0
+        );
+
+        // 5% filter on rotated target `users`: succeeds on try 1.
+        TRIES.take();
+        let r_pro = s_adv
+            .execute_sql("SELECT o.id, u.created_at FROM o_ns o JOIN u_ns u ON u.id = o.u_id WHERE u.tier = 'pro' ORDER BY u.created_at DESC LIMIT 20")
+            .unwrap()
+            .pop()
+            .unwrap()
+            .rows;
+        assert_eq!(r_pro.len(), 20);
+        assert_eq!(
+            TRIES.take().joined,
+            vec![20],
+            "5% filter on target table must succeed on try 1"
+        );
+
+        // Stale stats (analyzed at 200 rows, grew to 2k/10k): `rough_rows` guard lets it rotate.
+        TRIES.take();
+        let r_stale = s_adv
+            .execute_sql("SELECT o.id, u.created_at FROM o_stale o JOIN u_stale u ON u.id = o.u_id ORDER BY u.created_at DESC LIMIT 20")
+            .unwrap()
+            .pop()
+            .unwrap()
+            .rows;
+        assert_eq!(r_stale.len(), 20);
+        assert_eq!(
+            TRIES.take().joined,
+            vec![20],
+            "stale stats after 10x+ growth must still rotate and succeed on try 1"
+        );
+
+        // Finding 4: EXPLAIN with alias (`ORDER BY c DESC`) and ordinal (`ORDER BY 2 DESC`) must
+        // match execution and show rotated `IndexRangeScan on users`.
+        for exp_sql in [
+            "EXPLAIN SELECT o.id, u.created_at AS c FROM orders o JOIN users u ON u.id = o.user_id ORDER BY c DESC LIMIT 20",
+            "EXPLAIN SELECT o.id, u.created_at FROM orders o JOIN users u ON u.id = o.user_id ORDER BY 2 DESC LIMIT 20",
+        ] {
+            let exp = s.execute_sql(exp_sql).unwrap().pop().unwrap();
+            let text: String = exp
+                .rows
+                .iter()
+                .map(|r| r[0].to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("IndexRangeScan on users") && text.contains("LIMIT pushdown=20"),
+                "Finding 4 EXPLAIN mismatch for `{exp_sql}`:\n{text}"
+            );
+        }
     }
 
     #[test]
