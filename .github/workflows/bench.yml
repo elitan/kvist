@@ -1,0 +1,53 @@
+# Test branch of the 10x Win Hunt: compares release builds on a quiet machine. Never merge.
+name: Hunt benchmark (PR 502 auto-ANALYZE)
+on:
+  push:
+    branches: [ "t3/10wh-bench-*" ]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  bench:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [mem_bug_stats, speed_reads, speed_pgbench, large_writes]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Get the builds and PostgreSQL
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p bin out
+          while read -r run name; do
+            [ -n "$name" ] || continue
+            gh run download "$run" -R "$GITHUB_REPOSITORY" -n "kvistdb-linux-$name" -D "bin/$name"
+            chmod +x "bin/$name/kvistdb"
+            echo "$name $(cat "bin/$name/sha")"
+          done < bench/builds
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y > /dev/null
+          sudo apt-get install -qy postgresql-18 > /dev/null
+          sudo systemctl stop postgresql
+          sudo chmod 777 /var/run/postgresql
+          echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
+          lscpu | grep -E "Model name|^CPU\(s\)"; free -m; df -h .; cat /proc/loadavg
+      - name: Wait until the machine is quiet
+        run: |
+          for _ in $(seq 24); do
+            busy=$(top -bn2 -d1 | grep '%Cpu' | tail -1 | awk '{print int(100-$8)}')
+            [ "$busy" -lt 5 ] && break
+            sleep 5
+          done
+          echo "busy: $busy %"; cat /proc/loadavg
+      - name: Measure (${{ matrix.suite }})
+        run: bash bench/run.sh "${{ matrix.suite }}" 2>&1 | tee "out/log_${{ matrix.suite }}.txt"; exit "${PIPESTATUS[0]}"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.suite }}
+          path: out
+          retention-days: 3
