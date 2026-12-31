@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: idxexpr2, sha: c7d72024e492cefe93fec3374953f932c9c14f0e, with: "" }
+          - { name: asof2, sha: 638c8e553cbfaec3c78a84123895dc1098570f40, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
