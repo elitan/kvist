@@ -115,6 +115,8 @@ mod deferrable_tests;
 mod delete_range_tests;
 #[cfg(test)]
 mod fk_scan_tests;
+#[cfg(test)]
+mod index_build_tests;
 mod overlay;
 #[cfg(test)]
 mod update_skip_tests;
