@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: plpg4, sha: d8fa4578269bb9dd233a31420875aaa4f48df04a, with: "" }
+          - { name: setops3, sha: 6ca5e1ce1ef5752f13995837c4507b836ffd6259, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
