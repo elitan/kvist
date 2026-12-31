@@ -11,7 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: hnsw3, sha: a8f312bce51edf81a8f1a45bab19820b1ae5fd4d, with: "" }
+          - { name: main73, sha: 6eadb8cab658a4f6576bdac3e13ca1e3925fb628, with: "" }
+          - { name: rollup2, sha: a2d10c0a8079df4ca99447eadb93d5b7b444f695, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
