@@ -8,7 +8,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kvist_db::admin::{AdminServer, BranchPasswords, HaHttpServer, prepare_data_dir};
+use kvist_db::admin::{
+    AdminServer, BranchPasswords, HaHttpServer, MAX_POST_CLONE_SQL_BYTES, is_internal_mask_branch,
+    load_mask_sql_file, prepare_data_dir,
+};
 use kvist_db::cli::mcp::McpServer;
 use kvist_db::cli::{
     Command, HaServeOptions, ServeOptions, USAGE, parse_args, run_branch, run_ha, run_import,
@@ -123,6 +126,10 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
         Some((cert, key)) => Some(load_tls_acceptor(cert, key)?),
         None => None,
     };
+    let post_clone_sql = match &opts.post_clone_sql_file {
+        Some(path) => Some(load_mask_sql_file(path, MAX_POST_CLONE_SQL_BYTES)?),
+        None => None,
+    };
     let lock_file = prepare_data_dir(&data_dir)?;
     check_store(&data_dir)?;
     inherited.ready();
@@ -193,13 +200,14 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
         Some(p)
     };
 
-    let admin =
-        AdminServer::bind(&data_dir, db.store().clone(), passwords, bound).map_err(|e| {
+    let admin = AdminServer::bind(&data_dir, db.store().clone(), passwords, bound)
+        .map_err(|e| {
             format!(
                 "cannot open the branch socket in {}: {e}",
                 data_dir.display()
             )
-        })?;
+        })?
+        .with_post_clone_sql(post_clone_sql);
     let (http_stop_tx, http_task) = match opts.http_listen {
         Some(addr) => {
             let http = HaHttpServer::bind(addr, None, opts.admin_token)
@@ -229,6 +237,12 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
             d.as_secs() / 3600
         ),
         None => println!("Keeping all history; the data directory will keep growing"),
+    }
+    if let Some(path) = &opts.post_clone_sql_file {
+        println!(
+            "Post-clone data masking enabled (--post-clone-sql-file: {})",
+            path.display()
+        );
     }
     if opts.no_password && !bound.ip().is_loopback() {
         eprintln!("Warning: --no-password lets anyone on the network open every branch");
@@ -322,6 +336,9 @@ impl StoreResolver for HaStoreResolver {
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.default_branch)
             .to_string();
+        if is_internal_mask_branch(&branch) {
+            return Err(format!("branch \"{branch}\" not found"));
+        }
         store
             .branch_head(&branch)
             .map_err(|e| format!("branch \"{branch}\" not found: {e}"))?;

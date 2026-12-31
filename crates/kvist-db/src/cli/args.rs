@@ -24,6 +24,7 @@ Start the server:
   kvistdb [--data-dir <DIR>] [--listen <HOST:PORT>] [--no-password]
           [--tls-cert <PEM> --tls-key <PEM>] [--retention-hours <N|forever>]
           [--drain-timeout-secs <N>] [--max-branch-bytes <BYTES>]
+          [--post-clone-sql-file <PATH>]
           [--http-listen <HOST:PORT>]
           [--ha-node-id <ID> --ha-cluster-id <ID> --ha-config-store <URI>]
           [--ha-role <auto|primary|standby>] [--ha-repl-listen <HOST:PORT>]
@@ -32,6 +33,7 @@ Start the server:
 
 Manage branches of the running server:
   kvistdb branch create <NAME> [--from <BRANCH>] [--at <TIME>] [--ttl <DURATION>]
+                               [--mask-sql <SQL> | --mask-file <PATH>]
                                     Create a branch and print its connection string
   kvistdb branch list               List branches
   kvistdb branch url <NAME>         Print a branch's connection string
@@ -40,7 +42,8 @@ Manage branches of the running server:
                                     Show what a branch changed: definitions and row counts,
                                     or runnable PostgreSQL DDL with --sql (3-way from merge
                                     base by default)
-  kvistdb branch reset <NAME> [--from <BRANCH>] [-- <COMMAND> [ARGS...]]
+  kvistdb branch reset <NAME> [--from <BRANCH>] [--mask-sql <SQL> | --mask-file <PATH>]
+                              [-- <COMMAND> [ARGS...]]
                                     Replace a branch with a fresh copy, and optionally run
                                     a command with DATABASE_URL and KVIST_BRANCH set
   kvistdb branch delete <NAME>      Delete a branch
@@ -86,6 +89,9 @@ Options:
   --max-branch-bytes <BYTES>
                      Maximum CoW delta bytes per branch, or set KVIST_MAX_BRANCH_BYTES
                      (0 or unset: unlimited)
+  --post-clone-sql-file <PATH>
+                     Mandatory SQL masking file run on every branch create and reset
+                     before the branch is published, or set KVIST_POST_CLONE_SQL_FILE
   --http-listen <ADDR>
                      Optional HTTP health and HA admin address (/healthz, /readyz,
                      /ha/status), or set KVIST_HTTP_LISTEN
@@ -115,6 +121,8 @@ Options:
   --two-way          With --sql, compare directly against --base head instead of merge base
   --at <TIME>        Copy the branch as it was, e.g. -5m, -2h or a timestamp
   --ttl <DURATION>   Delete the branch after this time, e.g. 30m, 2h or 1d
+  --mask-sql <SQL>   SQL masking script to run before publishing a created or reset branch
+  --mask-file <PATH> File with SQL masking statements to run before publishing a branch
   --ephemeral        Delete the branch when the command ends
   --name <NAME>      Branch to sync. Default: the current git branch
   --parent <BRANCH>  Branch to copy or --reset to. Default: main
@@ -147,6 +155,8 @@ pub const DRAIN_TIMEOUT_VAR: &str = "KVIST_DRAIN_TIMEOUT_SECS";
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default per-branch CoW delta byte cap (`0` or unset means unlimited).
 pub const MAX_BRANCH_BYTES_VAR: &str = "KVIST_MAX_BRANCH_BYTES";
+/// Mandatory server-wide post-clone data masking SQL file path.
+pub const POST_CLONE_SQL_FILE_VAR: &str = "KVIST_POST_CLONE_SQL_FILE";
 /// Optional HTTP health & HA admin listener address.
 pub const HTTP_LISTEN_VAR: &str = "KVIST_HTTP_LISTEN";
 /// Bearer token guarding mutating HA admin endpoints (`POST /ha/step-down`, `POST /ha/promote`).
@@ -370,6 +380,8 @@ pub struct ServeOptions {
     pub drain_timeout: Duration,
     /// `None` allows unlimited CoW delta bytes per branch.
     pub max_branch_bytes: Option<u64>,
+    /// Optional mandatory server-wide post-clone SQL masking script path.
+    pub post_clone_sql_file: Option<PathBuf>,
     /// Optional HTTP health & HA admin listener.
     pub http_listen: Option<SocketAddr>,
     /// Optional Bearer token guarding mutating HA admin HTTP actions.
@@ -388,6 +400,7 @@ impl std::fmt::Debug for ServeOptions {
             .field("retention", &self.retention)
             .field("drain_timeout", &self.drain_timeout)
             .field("max_branch_bytes", &self.max_branch_bytes)
+            .field("post_clone_sql_file", &self.post_clone_sql_file)
             .field("http_listen", &self.http_listen)
             .field("has_admin_token", &self.admin_token.is_some())
             .field("ha", &self.ha)
@@ -464,6 +477,13 @@ impl std::fmt::Debug for HaAction {
     }
 }
 
+/// Optional per-command post-clone data masking script (`--mask-sql` or `--mask-file`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaskHook {
+    Sql(String),
+    File(PathBuf),
+}
+
 #[derive(Debug)]
 pub enum Action {
     Create {
@@ -471,6 +491,7 @@ pub enum Action {
         from: Option<String>,
         at: Option<String>,
         ttl: Option<Duration>,
+        mask: Option<MaskHook>,
     },
     List,
     Info {
@@ -489,6 +510,7 @@ pub enum Action {
     Reset {
         name: String,
         from: Option<String>,
+        mask: Option<MaskHook>,
         exec: Option<ChildCommand>,
     },
     Delete {
@@ -613,6 +635,7 @@ pub fn parse_args(
     let mut retention = None;
     let mut drain_timeout = None;
     let mut max_branch_bytes = None;
+    let mut post_clone_sql_file = None;
     let mut http_listen = None;
     let mut ha_node_id = None;
     let mut ha_cluster_id = None;
@@ -626,6 +649,8 @@ pub fn parse_args(
     let mut from = None;
     let mut at = None;
     let mut ttl = None;
+    let mut mask_sql = None;
+    let mut mask_file = None;
     let mut base = None;
     let mut samples = None;
     let mut url = None;
@@ -690,6 +715,27 @@ pub fn parse_args(
                 let limit = parse_max_branch_bytes(&value_str()?);
                 max_branch_bytes =
                     Some(limit.ok_or_else(|| format!("{arg} needs a whole number of bytes"))?);
+            }
+            "--post-clone-sql-file" => {
+                let v = value_os()?;
+                if v.is_empty() {
+                    return Err("--post-clone-sql-file is empty".into());
+                }
+                post_clone_sql_file = Some(PathBuf::from(v));
+            }
+            "--mask-sql" => {
+                let v = value_str()?;
+                if v.trim().is_empty() {
+                    return Err("--mask-sql must not be empty".into());
+                }
+                mask_sql = Some(v);
+            }
+            "--mask-file" => {
+                let v = value_os()?;
+                if v.is_empty() {
+                    return Err("--mask-file is empty".into());
+                }
+                mask_file = Some(PathBuf::from(v));
             }
             "--http-listen" => {
                 let v = value_str()?;
@@ -812,6 +858,7 @@ pub fn parse_args(
             "--retention-hours",
             "--drain-timeout-secs",
             "--max-branch-bytes",
+            "--post-clone-sql-file",
             "--http-listen",
             "--ha-node-id",
             "--ha-cluster-id",
@@ -833,8 +880,8 @@ pub fn parse_args(
         },
         ["import", _] => &["--branch", "--pg-dump", "--strict"],
         ["branch", action, ..] => match action {
-            "create" => &["--from", "--at", "--ttl"],
-            "reset" => &["--from"],
+            "create" => &["--from", "--at", "--ttl", "--mask-sql", "--mask-file"],
+            "reset" => &["--from", "--mask-sql", "--mask-file"],
             "diff" => &["--base", "--samples", "--sql", "--two-way"],
             "exec" => &["--from", "--ttl", "--ephemeral"],
             "sync" => &[
@@ -853,6 +900,13 @@ pub fn parse_args(
     let for_branches = ["--json", "--url", "--api-key", "--project"];
     let is_branch = matches!(words[..], ["branch", ..] | ["import", _]);
 
+    let mask = match (mask_sql, mask_file) {
+        (Some(_), Some(_)) => return Err("use either --mask-sql or --mask-file".into()),
+        (Some(sql), None) => Some(MaskHook::Sql(sql)),
+        (None, Some(path)) => Some(MaskHook::File(path)),
+        (None, None) => None,
+    };
+
     let name = |n: &str| n.to_string();
     let action = match words[..] {
         [] | ["mcp"] | ["import", _] | ["verify"] | ["ha", "status" | "step-down" | "promote"] => {
@@ -863,6 +917,7 @@ pub fn parse_args(
             from,
             at,
             ttl,
+            mask,
         }),
         ["branch", "list"] => Some(Action::List),
         ["branch", "info", n] => Some(Action::Info { name: name(n) }),
@@ -900,6 +955,7 @@ pub fn parse_args(
             Some(Action::Reset {
                 name: name(n),
                 from,
+                mask,
                 exec,
             })
         }
@@ -992,6 +1048,12 @@ pub fn parse_args(
                 })?,
                 None => None,
             },
+        };
+        let post_clone_sql_file = match post_clone_sql_file {
+            Some(path) => Some(path),
+            None => env(POST_CLONE_SQL_FILE_VAR)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
         };
         let tls = match (cert, key) {
             (Some(c), Some(k)) => Some((c, k)),
@@ -1151,6 +1213,7 @@ pub fn parse_args(
             retention: retention.unwrap_or(Some(Duration::from_secs(168 * 3600))),
             drain_timeout,
             max_branch_bytes,
+            post_clone_sql_file,
             http_listen,
             admin_token,
             ha,
@@ -1301,9 +1364,20 @@ mod tests {
     fn parses_branch_commands_and_rejects_mistakes() {
         assert!(matches!(
             parse("branch create a --from b --at -5m --ttl 2h"),
-            Ok(Command::Branch { json: false, action: Action::Create { name, from, at, ttl }, .. })
-                if name == "a" && from.as_deref() == Some("b") && at.as_deref() == Some("-5m")
-                    && ttl == Some(Duration::from_secs(7200))
+            Ok(Command::Branch {
+                json: false,
+                action: Action::Create {
+                    name,
+                    from,
+                    at,
+                    ttl,
+                    mask: None,
+                },
+                ..
+            }) if name == "a"
+                && from.as_deref() == Some("b")
+                && at.as_deref() == Some("-5m")
+                && ttl == Some(Duration::from_secs(7200))
         ));
         assert!(matches!(
             parse("--listen 127.0.0.1:5433 --retention-hours 2 --tls-cert c --tls-key k"),
@@ -1352,7 +1426,7 @@ mod tests {
             parse("branch reset a --from dev -- npm run migrate --flag"),
             Ok(Command::Branch {
                 json: false,
-                action: Action::Reset { name, from, exec: Some(cmd) },
+                action: Action::Reset { name, from, mask: None, exec: Some(cmd) },
                 ..
             }) if name == "a"
                 && from.as_deref() == Some("dev")
@@ -1363,7 +1437,7 @@ mod tests {
             parse("branch reset a"),
             Ok(Command::Branch {
                 json: false,
-                action: Action::Reset { name, from: None, exec: None },
+                action: Action::Reset { name, from: None, mask: None, exec: None },
                 ..
             }) if name == "a"
         ));
@@ -1792,6 +1866,128 @@ mod tests {
                 ]
                 .into_iter()
                 .map(OsString::from),
+                |_| None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_post_clone_masking_options() {
+        let Ok(Command::Serve(opts)) = parse("--post-clone-sql-file /etc/kvist/mask.sql") else {
+            panic!("expected Serve with post-clone-sql-file");
+        };
+        assert_eq!(
+            opts.post_clone_sql_file,
+            Some(PathBuf::from("/etc/kvist/mask.sql"))
+        );
+
+        let Ok(Command::Serve(opts)) =
+            parse_with("", &[(POST_CLONE_SQL_FILE_VAR, "/env/mask.sql")])
+        else {
+            panic!("expected Serve with KVIST_POST_CLONE_SQL_FILE");
+        };
+        assert_eq!(
+            opts.post_clone_sql_file,
+            Some(PathBuf::from("/env/mask.sql"))
+        );
+
+        // CLI flag overrides env var.
+        let Ok(Command::Serve(opts)) = parse_with(
+            "--post-clone-sql-file /cli/mask.sql",
+            &[(POST_CLONE_SQL_FILE_VAR, "/env/mask.sql")],
+        ) else {
+            panic!("expected Serve with CLI override");
+        };
+        assert_eq!(
+            opts.post_clone_sql_file,
+            Some(PathBuf::from("/cli/mask.sql"))
+        );
+
+        // Branch create with --mask-sql (with spaces in SQL).
+        let create_sql = parse_args(
+            [
+                "branch",
+                "create",
+                "dev",
+                "--mask-sql",
+                "UPDATE users SET email = 'x@example.com';",
+            ]
+            .into_iter()
+            .map(OsString::from),
+            |_| None,
+        );
+        assert!(matches!(
+            create_sql,
+            Ok(Command::Branch {
+                action: Action::Create {
+                    name,
+                    mask: Some(MaskHook::Sql(sql)),
+                    ..
+                },
+                ..
+            }) if name == "dev" && sql == "UPDATE users SET email = 'x@example.com';"
+        ));
+
+        // Branch create with --mask-file.
+        assert!(matches!(
+            parse("branch create dev --mask-file mask.sql"),
+            Ok(Command::Branch {
+                action: Action::Create {
+                    name,
+                    mask: Some(MaskHook::File(path)),
+                    ..
+                },
+                ..
+            }) if name == "dev" && path == std::path::Path::new("mask.sql")
+        ));
+
+        // Branch reset with --mask-file and post-reset command.
+        assert!(matches!(
+            parse("branch reset dev --from main --mask-file mask.sql -- echo ok"),
+            Ok(Command::Branch {
+                action: Action::Reset {
+                    name,
+                    from: Some(from),
+                    mask: Some(MaskHook::File(path)),
+                    exec: Some(cmd),
+                },
+                ..
+            }) if name == "dev"
+                && from == "main"
+                && path == std::path::Path::new("mask.sql")
+                && cmd.program == "echo"
+        ));
+
+        // Reject mutually exclusive --mask-sql and --mask-file, empty values, or wrong subcommands.
+        for bad in [
+            "branch create dev --mask-sql SELECT --mask-file mask.sql",
+            "branch reset dev --mask-sql SELECT --mask-file mask.sql",
+            "branch list --mask-sql SELECT",
+            "branch delete dev --mask-file mask.sql",
+            "branch create dev --post-clone-sql-file mask.sql",
+            "--mask-sql SELECT",
+            "--mask-file mask.sql",
+            "--post-clone-sql-file",
+            "branch create dev --mask-sql",
+            "branch create dev --mask-file",
+        ] {
+            assert!(parse(bad).is_err(), "{bad} should be rejected");
+        }
+        assert!(
+            parse_args(
+                ["branch", "create", "dev", "--mask-sql", "   "]
+                    .into_iter()
+                    .map(OsString::from),
+                |_| None,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args(
+                ["--post-clone-sql-file", ""]
+                    .into_iter()
+                    .map(OsString::from),
                 |_| None,
             )
             .is_err()

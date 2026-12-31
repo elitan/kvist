@@ -20,9 +20,11 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use kvist_core::naming::normalize_slug;
+use kvist_sql::ast::Statement;
 use kvist_sql::types::parse_as_of_timestamp_ms;
-use kvist_sql::{DiffBaseMode, DiffOptions, branch_diff, branch_diff_sql};
+use kvist_sql::{DiffBaseMode, DiffOptions, Session, branch_diff, branch_diff_sql, parse_sql};
 use kvist_store::{BranchInfo, CommitId, KvistStore, StoreError};
+pub use kvist_wire::{MASK_STAGE_BRANCH_PREFIX, is_internal_mask_branch};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -39,9 +41,15 @@ const SECRET_FILE: &str = "kvistdb.secret";
 const EXPIRY_FILE: &str = "kvistdb.expiry.json";
 /// The operating system limit for socket paths, without the ending zero byte.
 const MAX_SOCKET_PATH: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
-const MAX_REQUEST_BYTES: u64 = 16 * 1024;
+/// Maximum admin socket request length (512 KiB). Large enough for JSON-encoded per-command
+/// masking SQL up to [`MAX_CLIENT_MASK_SQL_BYTES`] while still bounding untrusted input.
+const MAX_REQUEST_BYTES: u64 = 512 * 1024;
 /// How much more of a request that is too long is read and thrown away.
 const MAX_DRAIN_BYTES: u64 = 4 << 20;
+/// Maximum size of a server-wide `--post-clone-sql-file` script (1 MiB).
+pub const MAX_POST_CLONE_SQL_BYTES: usize = 1024 * 1024;
+/// Maximum size of a per-command `--mask-sql` / `--mask-file` script (256 KiB).
+pub const MAX_CLIENT_MASK_SQL_BYTES: usize = 256 * 1024;
 /// Commits in one answer to [`BranchCommand::Commits`].
 pub const MAX_COMMITS: usize = 500;
 const REAP_INTERVAL: Duration = Duration::from_secs(1);
@@ -63,6 +71,10 @@ pub enum BranchCommand {
         /// Delete the branch after this many seconds.
         #[serde(default)]
         ttl_secs: Option<u64>,
+        /// Optional per-command post-clone SQL masking script executed on a private staging
+        /// branch before publishing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mask_sql: Option<String>,
     },
     List,
     /// One branch, including its connection string.
@@ -97,6 +109,10 @@ pub enum BranchCommand {
     Reset {
         name: String,
         from: String,
+        /// Optional per-command post-clone SQL masking script executed on a private staging
+        /// branch before publishing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mask_sql: Option<String>,
     },
     Delete {
         name: String,
@@ -262,6 +278,9 @@ impl BranchPasswords {
     /// Derive the password for `branch` on `store` using a secret loaded via
     /// [`Self::load_or_create_secret`].
     pub fn derive_for_store(secret: &[u8], store: &KvistStore, branch: &str) -> Option<String> {
+        if is_internal_mask_branch(branch) {
+            return None;
+        }
         let id = store.branch_id(branch)?;
         let input = format!("{id}:{branch}");
         let mac = hmac_sha256(secret, input.as_bytes());
@@ -284,6 +303,9 @@ impl BranchPasswords {
     /// Password for `branch` at rotation `version`, or `None` if it does not exist.
     /// Version `0` matches [`Self::password_for`] (standalone `kvistdb` default).
     pub fn password_for_version(&self, branch: &str, version: u64) -> Option<String> {
+        if is_internal_mask_branch(branch) {
+            return None;
+        }
         let id = self.store.branch_id(branch)?;
         let input = if version == 0 {
             format!("{id}:{branch}")
@@ -384,6 +406,176 @@ fn expiry_from_ttl(ttl_secs: u64) -> Result<u64, String> {
         .ok_or_else(|| "that time limit is too long".into())
 }
 
+/// Load and validate a post-clone data masking SQL file.
+///
+/// Enforces that `path` is a readable regular file, valid UTF-8, non-empty (not just whitespace),
+/// and at most `max_bytes` bytes.
+pub fn load_mask_sql_file(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("cannot read masking SQL file {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "masking SQL path {} is not a regular file",
+            path.display()
+        ));
+    }
+    let file = File::open(path)
+        .map_err(|e| format!("cannot open masking SQL file {}: {e}", path.display()))?;
+    let mut raw = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("cannot read masking SQL file {}: {e}", path.display()))?;
+    if raw.len() > max_bytes {
+        return Err(format!(
+            "masking SQL file {} exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    let sql = String::from_utf8(raw).map_err(|_| {
+        format!(
+            "masking SQL file {} is not valid UTF-8 text",
+            path.display()
+        )
+    })?;
+    if sql.trim().is_empty() {
+        return Err(format!("masking SQL file {} is empty", path.display()));
+    }
+    Ok(sql)
+}
+
+/// Validate a per-command masking SQL string before sending or executing it.
+pub fn validate_client_mask_sql(sql: &str) -> Result<(), String> {
+    if sql.trim().is_empty() {
+        return Err("masking SQL must not be empty".into());
+    }
+    if sql.len() > MAX_CLIENT_MASK_SQL_BYTES {
+        return Err(format!(
+            "masking SQL exceeds maximum size of {MAX_CLIENT_MASK_SQL_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// Delete any orphaned internal post-clone masking staging branches left behind by a crash.
+pub fn sweep_orphaned_mask_branches(store: &KvistStore) {
+    for branch in store.list_branches() {
+        if is_internal_mask_branch(&branch.name) {
+            match store.delete_branch(&branch.name) {
+                Ok(()) => {
+                    tracing::warn!(
+                        branch = %branch.name,
+                        "deleted orphaned post-clone masking staging branch on startup"
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "kvistdb: cannot delete orphaned masking branch {}: {e}",
+                        branch.name
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn new_staging_branch_name() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut bytes);
+    let hi = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+    let lo = u64::from_ne_bytes(bytes[8..].try_into().unwrap());
+    format!("{MASK_STAGE_BRANCH_PREFIX}{hi:016x}{lo:016x}")
+}
+
+fn reject_internal_branch(name: &str) -> Result<(), String> {
+    if is_internal_mask_branch(name) {
+        return Err(StoreError::BranchNotFound(name.to_string()).to_string());
+    }
+    Ok(())
+}
+
+/// RAII guard that always deletes the private masking staging branch on exit (error, panic, or
+/// after atomic publish).
+struct StagingBranchGuard {
+    store: KvistStore,
+    name: String,
+    active: bool,
+}
+
+impl StagingBranchGuard {
+    fn new(store: KvistStore, name: String) -> Self {
+        Self {
+            store,
+            name,
+            active: true,
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if self.active {
+            self.active = false;
+            if let Err(e) = self.store.delete_branch(&self.name) {
+                tracing::warn!(
+                    branch = %self.name,
+                    error = %e,
+                    "cannot delete post-clone masking staging branch"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for StagingBranchGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Execute a multi-statement masking SQL script on `staging_branch`, failing closed on any parse,
+/// execution, or unclosed-transaction error.
+fn run_mask_sql_script(
+    store: &KvistStore,
+    staging_branch: &str,
+    sql: &str,
+    source_label: &str,
+) -> Result<(), String> {
+    let stmts = parse_sql(sql)
+        .map_err(|e| format!("post-clone masking SQL ({source_label}) failed to parse: {e}"))?;
+    let mut session = Session::new(store.clone(), staging_branch);
+    let several = stmts.len() > 1;
+    for stmt in &stmts {
+        let controls_transaction = matches!(
+            stmt,
+            Statement::Begin { .. }
+                | Statement::Commit
+                | Statement::Rollback { .. }
+                | Statement::Savepoint(_)
+                | Statement::ReleaseSavepoint(_)
+                | Statement::Empty
+        );
+        if several && !controls_transaction {
+            session
+                .begin_implicit()
+                .map_err(|e| format!("post-clone masking SQL ({source_label}) failed: {e}"))?;
+        }
+        session
+            .execute_stmt(stmt, &[])
+            .map_err(|e| format!("post-clone masking SQL ({source_label}) failed: {e}"))?;
+    }
+    if session.in_implicit_transaction() {
+        session.execute_stmt(&Statement::Commit, &[]).map_err(|e| {
+            format!("post-clone masking SQL ({source_label}) failed to commit: {e}")
+        })?;
+    }
+    if session.tx_status_byte() != b'I' {
+        return Err(format!(
+            "post-clone masking SQL ({source_label}) left an uncommitted transaction open; \
+             add COMMIT or remove BEGIN"
+        ));
+    }
+    Ok(())
+}
+
 /// Serves [`BranchCommand`]s for a running `kvistdb`.
 pub struct AdminServer {
     listener: UnixListener,
@@ -393,6 +585,8 @@ pub struct AdminServer {
     passwords: Option<BranchPasswords>,
     pg_addr: SocketAddr,
     expiries: Expiries,
+    /// Mandatory server-wide post-clone SQL masking script (`--post-clone-sql-file`).
+    post_clone_sql: Option<String>,
 }
 
 /// Create `data_dir` if necessary, and keep other users out. Returns the path for its
@@ -568,10 +762,20 @@ impl AdminServer {
             passwords,
             pg_addr,
             expiries: Expiries::load(&real_dir)?,
+            post_clone_sql: None,
         };
+        // Sweep any orphaned internal masking staging branches left behind by a crash.
+        sweep_orphaned_mask_branches(&this.store);
         // Branches that expired while the server was down must not open again.
         this.reap_expired();
         Ok(this)
+    }
+
+    /// Attach a mandatory server-wide post-clone masking SQL script that runs on every
+    /// `branch create` and `branch reset`.
+    pub fn with_post_clone_sql(mut self, sql: Option<String>) -> Self {
+        self.post_clone_sql = sql;
+        self
     }
 
     /// Delete every branch whose time is up.
@@ -583,7 +787,7 @@ impl AdminServer {
         }
         for branch in self.store.list_branches() {
             let expired = by_id.get(&branch.id).is_some_and(|at| *at <= now);
-            if !expired || branch.name == DEFAULT_BRANCH {
+            if !expired || branch.name == DEFAULT_BRANCH || is_internal_mask_branch(&branch.name) {
                 continue;
             }
             if let Err(e) = self.store.delete_branch(&branch.name) {
@@ -715,6 +919,86 @@ impl AdminServer {
         Ok(())
     }
 
+    fn create_branch_from_spec(
+        &self,
+        dest: &str,
+        from: &str,
+        at: Option<&str>,
+        at_commit: Option<u64>,
+        now: u64,
+    ) -> Result<CommitId, String> {
+        match (at, at_commit) {
+            (Some(_), Some(_)) => Err("use either at or at_commit".into()),
+            (Some(at), None) => {
+                let ts = parse_as_of_timestamp_ms(at, now).map_err(|e| e.to_string())?;
+                match self.store.create_branch_at_time(dest, from, ts) {
+                    Err(StoreError::BeforeHistory { oldest_ms, .. }) => {
+                        let oldest = chrono::DateTime::from_timestamp_millis(oldest_ms as i64)
+                            .unwrap_or_default();
+                        Err(format!(
+                            "{from} has no history that far back; it starts at {}",
+                            oldest.format("%Y-%m-%d %H:%M:%S UTC")
+                        ))
+                    }
+                    created => created.map_err(|e| e.to_string()),
+                }
+            }
+            (None, Some(commit)) => {
+                let commit = CommitId(commit);
+                if !self
+                    .store
+                    .branch_contains_commit(from, commit)
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err(format!(
+                        "commit {} is not in the history of {from}",
+                        commit.0
+                    ));
+                }
+                self.store
+                    .create_branch_at_commit(dest, commit, now)
+                    .map_err(|e| e.to_string())
+            }
+            (None, None) => self
+                .store
+                .create_branch(dest, from)
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    fn apply_masking_hooks(
+        &self,
+        staging_branch: &str,
+        client_mask_sql: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(server_sql) = self.post_clone_sql.as_deref() {
+            run_mask_sql_script(
+                &self.store,
+                staging_branch,
+                server_sql,
+                "--post-clone-sql-file",
+            )?;
+            if client_mask_sql.is_some() {
+                // Sever ancestry to unmasked source commits before running client-supplied SQL so
+                // `--mask-sql` cannot read unmasked rows via `AS OF` / `kvist.as_of_commit`.
+                self.store
+                    .publish_branch_root(
+                        staging_branch,
+                        None,
+                        staging_branch,
+                        false,
+                        false,
+                        "post-clone mask barrier",
+                    )
+                    .map_err(|e| format!("post-clone masking barrier failed: {e}"))?;
+            }
+        }
+        if let Some(client_sql) = client_mask_sql {
+            run_mask_sql_script(&self.store, staging_branch, client_sql, "--mask-sql")?;
+        }
+        Ok(())
+    }
+
     fn run(&self, cmd: BranchCommand) -> Result<serde_json::Value, String> {
         self.reap_expired();
         match cmd {
@@ -724,56 +1008,65 @@ impl AdminServer {
                 at,
                 at_commit,
                 ttl_secs,
+                mask_sql,
             } => {
                 if let Some(ttl) = ttl_secs {
                     expiry_from_ttl(ttl)?;
                 }
                 let name = normalize_slug(&name).map_err(|e| e.to_string())?;
                 let from = self.find(from);
+                reject_internal_branch(&from)?;
                 let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                // Keeps the new branch from being deleted, and another one from taking its name,
-                // before its time limit is set.
-                let mut by_id = ttl_secs.map(|_| self.expiries.lock());
-                match (at, at_commit) {
-                    (Some(_), Some(_)) => return Err("use either at or at_commit".into()),
-                    (Some(at), None) => {
-                        let ts = parse_as_of_timestamp_ms(&at, now).map_err(|e| e.to_string())?;
-                        match self.store.create_branch_at_time(&name, &from, ts) {
-                            Err(StoreError::BeforeHistory { oldest_ms, .. }) => {
-                                let oldest =
-                                    chrono::DateTime::from_timestamp_millis(oldest_ms as i64)
-                                        .unwrap_or_default();
-                                return Err(format!(
-                                    "{from} has no history that far back; it starts at {}",
-                                    oldest.format("%Y-%m-%d %H:%M:%S UTC")
-                                ));
-                            }
-                            created => created,
-                        }
+                let has_masking = self.post_clone_sql.is_some() || mask_sql.is_some();
+                if !has_masking {
+                    // Fast path when no masking hook is configured: zero overhead.
+                    // Keeps the new branch from being deleted, and another one from taking its
+                    // name, before its time limit is set.
+                    let mut by_id = ttl_secs.map(|_| self.expiries.lock());
+                    self.create_branch_from_spec(&name, &from, at.as_deref(), at_commit, now)?;
+                    if let Some(by_id) = &mut by_id
+                        && let Err(e) = self.set_ttl(by_id, &name, ttl_secs)
+                    {
+                        let _ = self.store.delete_branch(&name);
+                        return Err(e);
                     }
-                    (None, Some(commit)) => {
-                        let commit = CommitId(commit);
-                        if !self
-                            .store
-                            .branch_contains_commit(&from, commit)
-                            .map_err(|e| e.to_string())?
-                        {
-                            return Err(format!(
-                                "commit {} is not in the history of {from}",
-                                commit.0
-                            ));
-                        }
-                        self.store.create_branch_at_commit(&name, commit, now)
-                    }
-                    (None, None) => self.store.create_branch(&name, &from),
+                    return self.url(&name).map(Into::into);
                 }
-                .map_err(|e| e.to_string())?;
+
+                if let Some(ref client_sql) = mask_sql {
+                    validate_client_mask_sql(client_sql)?;
+                }
+                // Fail fast before running masking if the target branch already exists.
+                if self.store.branch_id(&name).is_some() {
+                    return Err(StoreError::BranchAlreadyExists(name).to_string());
+                }
+
+                let staging = new_staging_branch_name();
+                self.create_branch_from_spec(&staging, &from, at.as_deref(), at_commit, now)?;
+                let mut guard = StagingBranchGuard::new(self.store.clone(), staging.clone());
+
+                self.apply_masking_hooks(&staging, mask_sql.as_deref())?;
+
+                // Publish atomically as one masked commit with no unmasked ancestor history so
+                // neither transient readers nor `AS OF` time travel can see unmasked source rows.
+                let mut by_id = ttl_secs.map(|_| self.expiries.lock());
+                self.store
+                    .publish_branch_root(
+                        &name,
+                        None,
+                        &staging,
+                        true,
+                        false,
+                        format!("create masked branch {name} from {from}"),
+                    )
+                    .map_err(|e| e.to_string())?;
                 if let Some(by_id) = &mut by_id
                     && let Err(e) = self.set_ttl(by_id, &name, ttl_secs)
                 {
                     let _ = self.store.delete_branch(&name);
                     return Err(e);
                 }
+                guard.cleanup();
                 self.url(&name).map(Into::into)
             }
             BranchCommand::List => {
@@ -782,12 +1075,14 @@ impl AdminServer {
                 to_value(
                     &branches
                         .into_iter()
+                        .filter(|b| !is_internal_mask_branch(&b.name))
                         .map(|b| self.entry(b, &by_id))
                         .collect::<Vec<_>>(),
                 )
             }
             BranchCommand::Info { name } => {
                 let name = self.find(name);
+                reject_internal_branch(&name)?;
                 let by_id = self.expiries.lock();
                 let branches = self.store.list_branches();
                 let branch = branches
@@ -800,7 +1095,9 @@ impl AdminServer {
                 })
             }
             BranchCommand::SetTtl { name, ttl_secs } => {
-                self.set_ttl(&mut self.expiries.lock(), &self.find(name), ttl_secs)?;
+                let name = self.find(name);
+                reject_internal_branch(&name)?;
+                self.set_ttl(&mut self.expiries.lock(), &name, ttl_secs)?;
                 Ok(serde_json::Value::Null)
             }
             BranchCommand::Commits {
@@ -810,6 +1107,8 @@ impl AdminServer {
                 before,
                 since,
             } => {
+                let name = self.find(name);
+                reject_internal_branch(&name)?;
                 let now = now_ms();
                 let time = |at: Option<String>| {
                     let ms = at.map(|at| parse_as_of_timestamp_ms(&at, now));
@@ -822,26 +1121,72 @@ impl AdminServer {
                 };
                 let limit = limit.min(MAX_COMMITS);
                 let page = (self.history)
-                    .commits(&self.find(name), range, limit)
+                    .commits(&name, range, limit)
                     .map_err(|e| e.to_string())?;
                 let commits = page.commits.into_iter().map(CommitEntry::from);
                 to_value(&commits.collect::<Vec<_>>())
             }
-            BranchCommand::Url { name } => self.url(&self.find(name)).map(Into::into),
-            BranchCommand::Reset { name, from } => {
+            BranchCommand::Url { name } => {
+                let name = self.find(name);
+                reject_internal_branch(&name)?;
+                self.url(&name).map(Into::into)
+            }
+            BranchCommand::Reset {
+                name,
+                from,
+                mask_sql,
+            } => {
                 let (name, from) = (self.find(name), self.find(from));
+                reject_internal_branch(&name)?;
+                reject_internal_branch(&from)?;
                 if name == from {
                     return Err(format!(
                         "cannot reset '{name}' to itself; pass another branch with --from"
                     ));
                 }
+                let has_masking = self.post_clone_sql.is_some() || mask_sql.is_some();
+                if !has_masking {
+                    self.store
+                        .reset_branch_to_branch(&name, &from)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(format!("Reset {name} to {from}").into());
+                }
+
+                if let Some(ref client_sql) = mask_sql {
+                    validate_client_mask_sql(client_sql)?;
+                }
+                // Verify target and source exist before staging, and pin target branch ID so a
+                // concurrent delete+recreate cannot be overwritten.
+                let expected_id = self.existing_id(&name)?;
+                self.store.branch_head(&from).map_err(|e| e.to_string())?;
+
+                let staging = new_staging_branch_name();
                 self.store
-                    .reset_branch_to_branch(&name, &from)
+                    .create_branch(&staging, &from)
                     .map_err(|e| e.to_string())?;
+                let mut guard = StagingBranchGuard::new(self.store.clone(), staging.clone());
+
+                self.apply_masking_hooks(&staging, mask_sql.as_deref())?;
+
+                // Atomically point `name` at the masked root while preserving its branch ID
+                // (and therefore its password/connection string). `keep_parent: false` ensures
+                // `AS OF` time travel on `name` cannot reach pre-mask commits.
+                self.store
+                    .publish_branch_root(
+                        &name,
+                        Some(expected_id),
+                        &staging,
+                        false,
+                        false,
+                        format!("reset branch {name} to {from} (masked)"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                guard.cleanup();
                 Ok(format!("Reset {name} to {from}").into())
             }
             BranchCommand::Delete { name, id } => {
                 let name = self.find(name);
+                reject_internal_branch(&name)?;
                 self.delete(&name, id)?;
                 Ok(format!("Deleted {name}").into())
             }
@@ -851,6 +1196,8 @@ impl AdminServer {
                 samples,
             } => {
                 let (name, base) = (self.find(name), self.find(base));
+                reject_internal_branch(&name)?;
+                reject_internal_branch(&base)?;
                 let diff = DiffOptions::with_samples(samples)
                     .and_then(|options| branch_diff(&self.store, &base, &name, options));
                 to_value(&diff.map_err(|e| e.to_string())?)
@@ -861,6 +1208,8 @@ impl AdminServer {
                 two_way,
             } => {
                 let (name, base) = (self.find(name), self.find(base));
+                reject_internal_branch(&name)?;
+                reject_internal_branch(&base)?;
                 let mode = if two_way {
                     DiffBaseMode::TwoWay
                 } else {
@@ -873,6 +1222,7 @@ impl AdminServer {
     }
 
     fn url(&self, branch: &str) -> Result<String, String> {
+        reject_internal_branch(branch)?;
         self.store.branch_head(branch).map_err(|e| e.to_string())?;
         let user = if branch == DEFAULT_BRANCH {
             "postgres".to_string()

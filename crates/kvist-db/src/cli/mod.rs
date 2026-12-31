@@ -28,8 +28,8 @@ pub use args::{
     HA_ADVERTISE_PG_VAR, HA_ADVERTISE_REPL_VAR, HA_CLUSTER_ID_VAR, HA_CONFIG_STORE_VAR,
     HA_NODE_ID_VAR, HA_REPL_LISTEN_VAR, HA_REPL_SECRET_VAR, HA_ROLE_VAR, HA_SYNC_MODE_VAR,
     HA_SYNC_STANDBYS_VAR, HA_URL_VAR, HTTP_LISTEN_VAR, HaAction, HaCommand, HaServeOptions,
-    MAX_BRANCH_BYTES_VAR, ServeOptions, USAGE, parse_args, parse_drain_timeout, parse_ha_timeout,
-    parse_max_branch_bytes, parse_ttl,
+    MAX_BRANCH_BYTES_VAR, MaskHook, POST_CLONE_SQL_FILE_VAR, ServeOptions, USAGE, parse_args,
+    parse_drain_timeout, parse_ha_timeout, parse_max_branch_bytes, parse_ttl,
 };
 pub use exec::{ChildCommand, ExecOptions};
 pub use git::git_branch_slug;
@@ -154,11 +154,43 @@ pub trait Backend: Send {
         at: Option<&str>,
         ttl: Option<Duration>,
     ) -> Result<Branch, String>;
+    /// Create a branch with an optional per-command post-clone SQL masking script.
+    fn create_with_mask(
+        &self,
+        name: &str,
+        from: Option<&str>,
+        at: Option<&str>,
+        ttl: Option<Duration>,
+        mask_sql: Option<&str>,
+    ) -> Result<Branch, String> {
+        if mask_sql.is_some() {
+            return Err(
+                "--mask-sql and --mask-file are currently supported on local kvistdb servers only"
+                    .into(),
+            );
+        }
+        self.create(name, from, at, ttl)
+    }
     /// Delete the branch `ttl` from now.
     fn set_ttl(&self, name: &str, ttl: Duration) -> Result<Branch, String>;
     /// Connection string with password.
     fn url(&self, name: &str) -> Result<String, String>;
     fn reset(&self, name: &str, from: Option<&str>) -> Result<Branch, String>;
+    /// Reset a branch with an optional per-command post-clone SQL masking script.
+    fn reset_with_mask(
+        &self,
+        name: &str,
+        from: Option<&str>,
+        mask_sql: Option<&str>,
+    ) -> Result<Branch, String> {
+        if mask_sql.is_some() {
+            return Err(
+                "--mask-sql and --mask-file are currently supported on local kvistdb servers only"
+                    .into(),
+            );
+        }
+        self.reset(name, from)
+    }
     /// With `id`, only delete the branch if it is still that one.
     fn delete(&self, name: &str, id: Option<&str>) -> Result<(), String>;
     /// What the branch changed compared to `base`, with up to `samples` rows of each table.
@@ -187,6 +219,21 @@ pub trait Backend: Send {
     }
 }
 
+fn resolve_mask_hook(mask: Option<&MaskHook>) -> Result<Option<String>, String> {
+    match mask {
+        None => Ok(None),
+        Some(MaskHook::Sql(sql)) => {
+            crate::admin::validate_client_mask_sql(sql)?;
+            Ok(Some(sql.clone()))
+        }
+        Some(MaskHook::File(path)) => {
+            let sql =
+                crate::admin::load_mask_sql_file(path, crate::admin::MAX_CLIENT_MASK_SQL_BYTES)?;
+            Ok(Some(sql))
+        }
+    }
+}
+
 /// Run a branch command. Returns the exit code: that of the child for `exec`, else 0.
 pub fn run_branch(
     target: &Target,
@@ -202,8 +249,16 @@ pub fn run_branch(
             from,
             at,
             ttl,
+            mask,
         } => {
-            let branch = backend.create(name, from.as_deref(), at.as_deref(), *ttl)?;
+            let mask_sql = resolve_mask_hook(mask.as_ref())?;
+            let branch = backend.create_with_mask(
+                name,
+                from.as_deref(),
+                at.as_deref(),
+                *ttl,
+                mask_sql.as_deref(),
+            )?;
             let url = branch.url.clone().unwrap_or_default();
             (json!(branch), url)
         }
@@ -256,9 +311,18 @@ pub fn run_branch(
         Action::Reset {
             name,
             from,
+            mask,
             exec: Some(command),
         } => {
-            let report = exec::reset_and_exec(backend, name, from.as_deref(), command, json)?;
+            let mask_sql = resolve_mask_hook(mask.as_ref())?;
+            let report = exec::reset_and_exec(
+                backend,
+                name,
+                from.as_deref(),
+                mask_sql.as_deref(),
+                command,
+                json,
+            )?;
             if json {
                 writeln!(out, "{}", json!(report)).map_err(|e| e.to_string())?;
             }
@@ -267,9 +331,11 @@ pub fn run_branch(
         Action::Reset {
             name,
             from,
+            mask,
             exec: None,
         } => {
-            let branch = backend.reset(name, from.as_deref())?;
+            let mask_sql = resolve_mask_hook(mask.as_ref())?;
+            let branch = backend.reset_with_mask(name, from.as_deref(), mask_sql.as_deref())?;
             let from = from.as_deref().or(branch.parent.as_deref());
             let text = format!("Reset {} to {}", branch.name, from.unwrap_or("main"));
             (json!(branch), text)
