@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
-use kvist_db::BranchDiff;
+use kvist_db::{BranchDiff, DiffBaseMode, SchemaDiffSql};
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use uuid::Uuid;
 
@@ -1213,6 +1213,28 @@ pub async fn diff_inner(
     let project = branch.project_id.to_string();
     let (base, branch) = (base.slug.clone(), branch.slug.clone());
     tokio::task::spawn_blocking(move || kvistdb.branch_diff(&project, &base, &branch, samples))
+        .await
+        .map_err(RpcError::internal)?
+        .map_err(map_kvist_err)
+}
+
+/// Runnable PostgreSQL DDL for schema changes on `branch` compared to `base`, a branch of the same
+/// project.
+pub async fn diff_sql_inner(
+    state: &AppState,
+    branch: &Branch,
+    base: &Branch,
+    two_way: bool,
+) -> RpcResult<SchemaDiffSql> {
+    let kvistdb = state.kvistdb.clone();
+    let project = branch.project_id.to_string();
+    let (base, branch) = (base.slug.clone(), branch.slug.clone());
+    let mode = if two_way {
+        DiffBaseMode::TwoWay
+    } else {
+        DiffBaseMode::ThreeWay
+    };
+    tokio::task::spawn_blocking(move || kvistdb.branch_diff_sql(&project, &base, &branch, mode))
         .await
         .map_err(RpcError::internal)?
         .map_err(map_kvist_err)

@@ -18,7 +18,8 @@ use kvist_core::{
     BranchLifecycleState, ComputeHandle, KvistError, PhaseTimings, Result, StorageUsage,
 };
 use kvist_sql::{
-    BranchDiff, BranchTier, DiffOptions, GlobalMemoryBudget, MemoryStats, SessionLimits, SqlError,
+    BranchDiff, BranchTier, DiffBaseMode, DiffOptions, GlobalMemoryBudget, MemoryStats,
+    SchemaDiffSql, SessionLimits, SqlError,
 };
 use kvist_store::{
     CommitId, HistoryPolicy, KvistStore, StoreConfig, StoreError, TieredRetention, VacuumReport,
@@ -1140,6 +1141,18 @@ impl KvistDbManager {
         let options = DiffOptions::with_samples(samples)
             .map_err(|e| KvistError::InvalidInput(e.to_string()))?;
         kvist_sql::branch_diff(&store, base, branch, options).map_err(sql_err)
+    }
+
+    /// Runnable PostgreSQL DDL for schema changes on `branch` compared to `base`.
+    pub fn branch_diff_sql(
+        &self,
+        project_id: &str,
+        base: &str,
+        branch: &str,
+        mode: DiffBaseMode,
+    ) -> Result<SchemaDiffSql> {
+        let store = self.get_or_open_store(project_id)?;
+        kvist_sql::branch_diff_sql(&store, base, branch, mode).map_err(sql_err)
     }
 
     pub fn backup_vault_dir(&self, project_id: &str, backup_id: &str) -> PathBuf {

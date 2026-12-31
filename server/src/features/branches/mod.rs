@@ -7,8 +7,8 @@ pub mod types;
 
 pub use procedures::{
     BranchPatch, branch_slug, create_branch_inner, delete_branch_if, delete_branch_inner,
-    diff_inner, expiry_from_ttl_hours, get_branch_inner, list_branches_inner, reset_branch_inner,
-    rotate_branch_password_inner, update_branch_inner,
+    diff_inner, diff_sql_inner, expiry_from_ttl_hours, get_branch_inner, list_branches_inner,
+    reset_branch_inner, rotate_branch_password_inner, update_branch_inner,
 };
 
 use northstack::{Cron, Jobs, Rpc};

@@ -67,6 +67,7 @@ mod tests {
         "DISABLE_ANTI_JOIN",
         "DISABLE_DISTINCT_ON",
         "DISABLE_GROUP_TOPK",
+        "DISABLE_SIMPLE_EXPR",
         "DISABLE_STREAMING_AGG",
         "DISABLE_UNION_LIMIT",
         "DISABLE_WINDOW_LIMIT",

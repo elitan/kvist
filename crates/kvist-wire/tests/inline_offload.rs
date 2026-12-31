@@ -2855,3 +2855,106 @@ fn review_v2_5_domain_check_cast_is_not_demotable() {
         "RLS policy casting to domain with CHECK must not be demotable"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udf_inline_guess_wire_alternating_and_first_call() {
+    let store = mem_store();
+    let srv = start_server(store, true).await;
+    let (c, h) = connect_pg(srv.port, "").await;
+    c.batch_execute(
+        "CREATE TABLE udf_t (id INT PRIMARY KEY, v INT NOT NULL);
+         INSERT INTO udf_t VALUES (1, 10), (2, 20);
+         CREATE TABLE udf_log (n INT NOT NULL);
+         CREATE FUNCTION udf_inc(x INT) RETURNS INT LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO udf_log VALUES (x);
+             RETURN x + 1;
+         END; $$;
+         CREATE FUNCTION udf_fail(x INT) RETURNS INT LANGUAGE plpgsql AS $$
+         BEGIN
+             IF x = 1 THEN
+                 RAISE EXCEPTION 'boom %', x USING ERRCODE = '22012';
+             END IF;
+             RETURN x;
+         END; $$;",
+    )
+    .await
+    .unwrap();
+
+    // First call (unknown -> inline bail -> offload) and alternating 0-row / 1-row simple queries
+    // must match exact results, errors, and side-effect counts (no double execution).
+    let mut expected_calls = 0i64;
+    for round in 0..4 {
+        let rows = c
+            .simple_query("SELECT udf_inc(id) FROM udf_t WHERE id = 1")
+            .await
+            .unwrap();
+        let val = rows.iter().find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+            _ => None,
+        });
+        assert_eq!(val.as_deref(), Some("2"), "round {round} hit");
+        expected_calls += 1;
+
+        // 0-row match: first time offloads and flips guess back to inline; second runs inline.
+        for sub in 0..2 {
+            let empty = c
+                .simple_query("SELECT udf_inc(id) FROM udf_t WHERE id = -1")
+                .await
+                .unwrap();
+            let has_row = empty
+                .iter()
+                .any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(_)));
+            assert!(!has_row, "round {round} miss {sub}");
+        }
+    }
+
+    let log_cnt: i64 = c
+        .query_one("SELECT count(*) FROM udf_log", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(log_cnt, expected_calls, "no duplicate side effects");
+
+    // Same error code whether first call (inline bail -> offload) or predicted offload.
+    for attempt in 0..2 {
+        let err = c
+            .simple_query("SELECT udf_fail(id) FROM udf_t WHERE id = 1")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code().map(|c| c.code()),
+            Some("22012"),
+            "attempt {attempt} error code"
+        );
+    }
+
+    // READ COMMITTED snapshot parity: concurrent insert by another connection is immediately
+    // visible even when the guess flipped to inline after 0-row matches.
+    let (c2, h2) = connect_pg(srv.port, "").await;
+    c.simple_query("SELECT udf_inc(id) FROM udf_t WHERE id = 99")
+        .await
+        .unwrap();
+    c.simple_query("SELECT udf_inc(id) FROM udf_t WHERE id = 99")
+        .await
+        .unwrap();
+    c2.batch_execute("INSERT INTO udf_t VALUES (99, 990)")
+        .await
+        .unwrap();
+    let rows = c
+        .simple_query("SELECT udf_inc(id) FROM udf_t WHERE id = 99")
+        .await
+        .unwrap();
+    let val = rows.iter().find_map(|m| match m {
+        tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+        _ => None,
+    });
+    assert_eq!(val.as_deref(), Some("100"));
+
+    drop(c2);
+    let _ = h2.await;
+    drop(c);
+    let _ = h.await;
+    let _ = srv.stop.send(true);
+    let _ = srv.handle.await;
+}

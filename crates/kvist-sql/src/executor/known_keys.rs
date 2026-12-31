@@ -204,11 +204,43 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_known_keys(
         &self,
+        target: (&TableSchema, &str),
+        own: Option<&ScanPlan>,
+        condition: Option<&Expr>,
+        others: Option<OtherRows<'_>>,
+        max_exists: Option<EarlyCost>,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Option<(ScanPlan, Expr)>> {
+        self.plan_known_keys_inner(
+            target, own, condition, others, max_exists, None, params, ctes,
+        )
+    }
+
+    /// Like [`Self::plan_known_keys`], with tighter cost caps `(max_pk, max_secondary)` for
+    /// streaming aggregation where a parallel scan does not materialize matching rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_known_keys_capped(
+        &self,
+        target: (&TableSchema, &str),
+        own: Option<&ScanPlan>,
+        condition: Option<&Expr>,
+        caps: (u64, u64),
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Option<(ScanPlan, Expr)>> {
+        self.plan_known_keys_inner(target, own, condition, None, None, Some(caps), params, ctes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_known_keys_inner(
+        &self,
         (table, qual): (&TableSchema, &str),
         own: Option<&ScanPlan>,
         condition: Option<&Expr>,
         others: Option<OtherRows<'_>>,
         max_exists: Option<EarlyCost>,
+        caps: Option<(u64, u64)>,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Option<(ScanPlan, Expr)>> {
@@ -248,6 +280,32 @@ impl Session {
             return Ok(None);
         }
         let mut max_cost = (rows / SCANNED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS);
+        if let Some((max_pk, _)) = caps {
+            max_cost = max_cost.min(max_pk.max(FEW_LOOKUPS));
+        }
+        // On a large table, a single-threaded secondary-index KeyLookup over thousands of keys
+        // loses to parallel_filter / streaming_agg with a typed foldhash set. Keep SERIALIZABLE
+        // on narrow index lookups to avoid widening SSI conflict ranges.
+        let is_serializable =
+            (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
+        let secondary_cap = if let Some((_, max_sec)) = caps {
+            Some(max_sec.max(FEW_LOOKUPS))
+        } else if others.is_none()
+            && rows >= super::parallel_filter::MIN_ROWS
+            && !self.is_tracking_reads()
+            && !is_serializable
+            && matches!(
+                own,
+                Some(ScanPlan::SeqScan {
+                    limit_pushdown: None,
+                    ..
+                })
+            )
+        {
+            Some((rows / 64).max(128))
+        } else {
+            None
+        };
         let mut max_early = EarlyCost {
             known: max_cost,
             unknown: rows / ROWS_PER_UNKNOWN_STEP,
@@ -285,18 +343,31 @@ impl Session {
             _ => return Ok(None),
         }
         let max_exists = max_exists.unwrap_or(max_early);
-        let find = |lists: &Option<Expr>, known_rows: &[KnownRows]| {
+        let find = |lists: &Option<Expr>, known_rows: &[KnownRows], limit: u64| {
             // An index may need more columns.
             let own = (conjuncts.iter()).filter(|c| compile_expr(c, &names, params).is_some());
             let known = own.fold(lists.clone(), |all, c| and(all, (*c).clone()));
             let Some(known) = known else {
                 return Ok(None);
             };
-            let plan =
-                self.plan_early_scan(table, qual, Some(&known), params, max_cost, known_rows);
+            let plan = self.plan_early_scan(table, qual, Some(&known), params, limit, known_rows);
             match plan {
                 Ok((plan, is_faster)) => {
-                    let finds_all = is_faster && self.has_one_key(table, &plan, params);
+                    let fits_sec = match (&plan, secondary_cap) {
+                        (ScanPlan::KeyLookup(lookup), Some(sec)) if lookup.index.is_some() => {
+                            lookup.cost <= sec
+                        }
+                        (
+                            ScanPlan::IndexScan { .. }
+                            | ScanPlan::IndexRangeScan { index: Some(_), .. },
+                            Some(sec),
+                        ) => match self.lookup_cost(table, &plan, params) {
+                            Ok(c) => c <= sec,
+                            Err(e) => return self.if_retry_may_help(e).map(|()| None),
+                        },
+                        _ => true,
+                    };
+                    let finds_all = is_faster && fits_sec && self.has_one_key(table, &plan, params);
                     Ok(finds_all.then_some((plan, known)))
                 }
                 // A key could not be computed. Maybe there is no row that needs it.
@@ -310,7 +381,7 @@ impl Session {
             let known = self.known_values((table, qual), others, max_cost, max_cost)?;
             lists = known.lists.into_iter().fold(None, and);
             known_rows.extend(known.rows);
-            let found = find(&lists, &known_rows)?;
+            let found = find(&lists, &known_rows, max_cost)?;
             if found.is_some() {
                 return Ok(found);
             }
@@ -321,6 +392,7 @@ impl Session {
         let mut all_types = column_types(table);
         all_types.push(DataType::Text);
         let mut is_known = false;
+        let mut any_pk_col = false;
         for subquery in subqueries {
             let (result, columns) = match subquery {
                 Source::List(expr, columns, query, is_in) => {
@@ -369,22 +441,33 @@ impl Session {
             let equal: Vec<(usize, usize)> = (columns.iter().enumerate())
                 .filter_map(|(i, column)| Some(((*column)?, i)))
                 .collect();
+            let uses_pk = table.has_pk_row_key()
+                && equal.iter().any(|(col, _)| table.primary_key.contains(col));
+            any_pk_col |= uses_pk;
+            let list_cap = match (uses_pk, secondary_cap) {
+                (false, Some(sec)) => (sec / 2).max(FEW_LOOKUPS).min(max_cost),
+                _ => max_cost,
+            };
             let others = OtherRows {
                 types: &types,
                 rows: &result.rows,
                 equal: &equal,
             };
             // Reading the table is faster then.
-            if columns.len() > 1 && self.has_many_rows(table, &others, max_cost)? {
+            if columns.len() > 1 && self.has_many_rows(table, &others, list_cap)? {
                 continue;
             }
-            let known = self.known_values((table, qual), &others, max_cost, max_cost)?;
+            let known = self.known_values((table, qual), &others, list_cap, list_cap)?;
             is_known |= !known.lists.is_empty();
             lists = known.lists.into_iter().fold(lists, and);
             known_rows.extend(known.rows);
         }
         if is_known {
-            find(&lists, &known_rows)
+            let plan_limit = match (any_pk_col, secondary_cap) {
+                (false, Some(sec)) => sec.min(max_cost),
+                _ => max_cost,
+            };
+            find(&lists, &known_rows, plan_limit)
         } else {
             Ok(None)
         }

@@ -115,6 +115,8 @@ pub struct Variable {
     pub ty: TypeSpec,
     pub constant: bool,
     pub not_null: bool,
+    /// True when the slot's runtime type is overwritten on each use (e.g. `CASE` operand).
+    pub(super) dynamic_type: bool,
     /// Set for a bound cursor (`name [NO SCROLL | SCROLL] CURSOR [(args)] FOR query`).
     pub cursor: Option<Box<BoundCursor>>,
 }

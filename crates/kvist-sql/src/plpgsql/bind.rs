@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use super::interpreter::returns_rows;
 use super::lexer::{Tok, Token, no_parameter};
+use super::simple::SimpleCell;
 use crate::ast::{
     BinaryOp, Cte, CteBody, DeleteStmt, Expr, FrameBound, InsertSource, InsertStmt, Join,
     MergeAction, MergeMatchKind, MergeStmt, OnConflictAction, OrderByExpr, Query, SelectItem,
@@ -51,6 +52,8 @@ pub(super) struct Bound {
     pub plan: Plan,
     /// What to pass for `$1`, `$2`, ...
     pub params: Vec<Reference>,
+    /// Lazily-initialized simple-expression cache for `Plan::Expr` (zero bind-time allocation).
+    pub simple: SimpleCell,
 }
 
 #[derive(Debug, Clone)]
@@ -353,6 +356,7 @@ impl<'a> Binder<'a> {
                         fields,
                     },
                     params: Vec::new(),
+                    simple: SimpleCell::default(),
                 });
             }
             Err(e) => return Err(e),
@@ -362,7 +366,11 @@ impl<'a> Binder<'a> {
         let params = std::mem::take(&mut self.params);
         if kind == SqlKind::Command {
             let plan = Plan::Statement(Box::new(stmt));
-            return Ok(Bound { plan, params });
+            return Ok(Bound {
+                plan,
+                params,
+                simple: SimpleCell::default(),
+            });
         }
         let plan = match only_expression(stmt) {
             Ok(Expr::Literal(v)) => Plan::Constant(v),
@@ -371,7 +379,11 @@ impl<'a> Binder<'a> {
             Ok(expr) => Plan::Expr(expr),
             Err(stmt) => Plan::Statement(stmt),
         };
-        Ok(Bound { plan, params })
+        Ok(Bound {
+            plan,
+            params,
+            simple: SimpleCell::default(),
+        })
     }
 
     /// The parameter for a variable.

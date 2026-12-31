@@ -26,7 +26,7 @@ use crate::AppState;
 use crate::db::{ApiKeyRole, Branch, BranchCloneStrategy, Project, ProjectWalLevel, Snapshot};
 use crate::features::branches::types::{BranchView, CreateBranchInput};
 use crate::features::branches::{
-    BranchPatch, branch_slug, create_branch_inner, delete_branch_inner, diff_inner,
+    BranchPatch, branch_slug, create_branch_inner, delete_branch_inner, diff_inner, diff_sql_inner,
     expiry_from_ttl_hours, get_branch_inner, list_branches_inner, reset_branch_inner,
     rotate_branch_password_inner, update_branch_inner,
 };
@@ -63,7 +63,7 @@ fn routes() -> Vec<Route> {
         ),
     ];
     for base in ["/branches/{slug}", "/projects/{slug}/branches/{branch}"] {
-        let on_branch: [(&'static str, &str, MethodRouter<AppState>); 13] = [
+        let on_branch: [(&'static str, &str, MethodRouter<AppState>); 14] = [
             ("get", "", get(get_branch)),
             ("patch", "", patch(update_branch)),
             ("delete", "", delete(delete_branch)),
@@ -73,6 +73,7 @@ fn routes() -> Vec<Route> {
             ("get", "/snapshots", get(list_snapshots)),
             ("post", "/snapshots", post(create_snapshot)),
             ("get", "/diff", get(get_diff)),
+            ("get", "/diff/sql", get(get_diff_sql)),
             ("post", "/query", post(run_query)),
             ("get", "/metrics", get(get_metrics)),
             ("get", "/logs", get(get_logs)),
@@ -574,6 +575,25 @@ async fn get_diff(
     let (project, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
     let base = diff_base(&state, &caller, &project, &branch, query.base.as_deref()).await?;
     Ok(Json(diff_inner(&state, &branch, &base, query.samples).await?).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiffSqlQuery {
+    base: Option<String>,
+    #[serde(default)]
+    two_way: bool,
+}
+
+async fn get_diff_sql(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    path: BranchPath,
+    ApiQuery(query): ApiQuery<DiffSqlQuery>,
+) -> RestResult {
+    let (project, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
+    let base = diff_base(&state, &caller, &project, &branch, query.base.as_deref()).await?;
+    Ok(Json(diff_sql_inner(&state, &branch, &base, query.two_way).await?).into_response())
 }
 
 #[derive(Deserialize)]

@@ -1169,7 +1169,7 @@ impl Session {
             }
             let outer = self.outer();
             let compiled_res =
-                self.compile_conditions(residual_on.to_vec(), all_names, params, Some(ctes));
+                self.try_compile_conditions(residual_on.to_vec(), all_names, params, ctes)?;
             // Only stop at the first matching right row in a bucket when residual ON is proven
             // leakproof (cannot fail with runtime errors such as division by zero or invalid cast).
             // Otherwise evaluate every candidate in the bucket so errors match main and PostgreSQL.

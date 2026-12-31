@@ -523,7 +523,7 @@ impl Session {
             split_and_conjuncts(wc, &mut conjuncts);
         }
         let conditions =
-            self.compile_conditions_guarded(conjuncts, p.names, p.params, None, p.barrier_prefix);
+            self.compile_conditions_guarded(conjuncts, p.names, p.params, p.barrier_prefix);
         let compiled_order: Vec<Option<CompiledExpr>> = resolved_order
             .iter()
             .map(|e| compile_expr(e, p.names, p.params))
