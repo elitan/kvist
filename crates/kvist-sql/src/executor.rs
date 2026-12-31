@@ -202,6 +202,7 @@ mod in_subquery_tests;
 mod index_count;
 mod index_entries;
 mod join_groups;
+mod joined_predicates;
 mod joined_table;
 mod joins;
 mod known_keys;
