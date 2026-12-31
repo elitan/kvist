@@ -587,6 +587,10 @@ pub struct ForeignKeyConstraint {
     pub on_update: ForeignKeyAction,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub validated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferrable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub initially_deferred: bool,
 }
 
 impl ForeignKeyConstraint {
@@ -1451,6 +1455,8 @@ impl NewConstraints {
                 on_delete_columns: Vec::new(),
                 on_update: fk.on_update,
                 validated: true,
+                deferrable: false,
+                initially_deferred: false,
             });
         }
         if let Some(check) = &col.check_expr {
@@ -1504,6 +1510,8 @@ impl NewConstraints {
                 on_delete_columns,
                 on_update,
                 not_valid,
+                deferrable,
+                initially_deferred,
             } => {
                 let name = self.name(name, &format!("{}_fkey", cols.join("_")))?;
                 let positions = |names| {
@@ -1541,6 +1549,8 @@ impl NewConstraints {
                     on_delete_columns: set_on_delete,
                     on_update,
                     validated: !not_valid,
+                    deferrable,
+                    initially_deferred,
                 });
             }
             TableConstraint::Check {

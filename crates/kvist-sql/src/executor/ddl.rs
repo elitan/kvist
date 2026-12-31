@@ -1710,6 +1710,7 @@ impl Session {
         let goes =
             |fk: &ForeignKeyConstraint| names.contains(&lower(&fk.ref_schema, &fk.ref_table));
         let mut detail = Vec::new();
+        let mut dropped_fks: Vec<(u32, String)> = Vec::new();
         for other in &mut others {
             if !other.foreign_keys.iter().any(goes) {
                 continue;
@@ -1723,6 +1724,9 @@ impl Session {
                 )
             }));
             if cascade {
+                for fk in other.foreign_keys.iter().filter(|fk| goes(fk)) {
+                    dropped_fks.push((other.id, fk.constraint_name(&other.name)));
+                }
                 other.foreign_keys.retain(|fk| !goes(fk));
                 changed.insert(other.id);
             }
@@ -1779,6 +1783,12 @@ impl Session {
             self.with_view(|v| crate::stats::delete_table_stats_if_present(v, &mut wb, t.id))?;
         }
         self.commit_and_drop(wb, effects, functions)?;
+        for t in &dropped {
+            self.drop_deferred_fks_for_table(t.id);
+        }
+        for (tid, fname) in dropped_fks {
+            self.drop_deferred_fk_constraint(tid, &fname);
+        }
         Ok(QueryResult::empty("DROP TABLE"))
     }
 
@@ -2200,13 +2210,31 @@ impl Session {
                 let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
                 let mut effects = Effects::redefining(&table);
                 sess.adopt_implicit_sequences(&mut wb, &mut table)?;
+                let before_has_pk_row_key = table.has_pk_row_key();
                 let before_missing: Option<Vec<Option<String>>> = matches!(
                     action,
                     AlterTableAction::AlterColumnType { .. }
                         | AlterTableAction::AlterColumnSetExpression { .. }
                 )
                 .then(|| table.columns.iter().map(|c| c.missing.clone()).collect());
-                sess.alter_table(&mut wb, &mut effects, &mut table, action, params)?;
+                let mut dropped_fks: Vec<(u32, String)> = Vec::new();
+                sess.alter_table(
+                    &mut wb,
+                    &mut effects,
+                    &mut table,
+                    action,
+                    params,
+                    &mut dropped_fks,
+                )?;
+                let rekeyed_rows = table.has_pk_row_key() != before_has_pk_row_key
+                    || (matches!(
+                        action,
+                        AlterTableAction::AddPrimaryKey(_)
+                            | AlterTableAction::AddConstraint(TableConstraint::PrimaryKey { .. })
+                            | AlterTableAction::DropConstraint { .. }
+                            | AlterTableAction::AlterColumnType { .. }
+                            | AlterTableAction::AlterColumnSetExpression { .. }
+                    ) && batch_touches_table_rows(&wb, table.id));
                 if let AlterTableAction::AlterColumnType { name, .. }
                 | AlterTableAction::AlterColumnSetExpression { name, .. } = action
                 {
@@ -2227,6 +2255,28 @@ impl Session {
                     sess.recheck_foreign_keys(&wb, &mut effects, &table, changes)?;
                 }
                 sess.commit_or_stage(wb, effects)?;
+                if rekeyed_rows {
+                    sess.widen_deferred_fk_child_rows(table.id);
+                }
+                for (tid, fname) in dropped_fks {
+                    sess.drop_deferred_fk_constraint(tid, &fname);
+                }
+                match action {
+                    AlterTableAction::RenameConstraint { old, new } => {
+                        sess.rename_deferred_fk_constraint(table.id, old, new);
+                    }
+                    AlterTableAction::DropConstraint { name, .. } => {
+                        sess.drop_deferred_fk_constraint(table.id, name);
+                    }
+                    AlterTableAction::AlterConstraint {
+                        name,
+                        deferrable: false,
+                        ..
+                    } => {
+                        sess.flush_deferred_fk_constraint(table.id, name)?;
+                    }
+                    _ => {}
+                }
             }
             Ok(())
         };
@@ -2252,6 +2302,7 @@ impl Session {
         schema: &mut TableSchema,
         action: &AlterTableAction,
         params: &[Value],
+        dropped_fks: &mut Vec<(u32, String)>,
     ) -> SqlResult<()> {
         let column = |schema: &TableSchema, name: &str| {
             schema
@@ -2297,7 +2348,7 @@ impl Session {
                         .map(|c| self.needed_column(schema, c))
                         .collect();
                     self.drop_views_on(wb, effects, needed, &[what], detail, *cascade)?;
-                    self.drop_columns(wb, effects, schema, &dependents, *cascade)
+                    self.drop_columns(wb, effects, schema, &dependents, *cascade, dropped_fks)
                 }
                 None if *if_exists => Ok(()),
                 None => Err(SqlError::undefined_column_of(&schema.name, name)),
@@ -2349,7 +2400,7 @@ impl Session {
                 if_exists,
                 cascade,
             } => {
-                let found = self.drop_constraint(wb, schema, name, *cascade)?;
+                let found = self.drop_constraint(wb, schema, name, *cascade, dropped_fks)?;
                 if found || *if_exists {
                     return Ok(());
                 }
@@ -2364,6 +2415,11 @@ impl Session {
             AlterTableAction::ValidateConstraint(name) => {
                 self.validate_constraint(wb, effects, schema, name)
             }
+            AlterTableAction::AlterConstraint {
+                name,
+                deferrable,
+                initially_deferred,
+            } => self.alter_constraint(schema, name, *deferrable, *initially_deferred),
             AlterTableAction::RenameConstraint { old, new } => {
                 self.rename_constraint(schema, old, new)
             }
@@ -3625,13 +3681,14 @@ impl Session {
         schema: &mut TableSchema,
         names: &[String],
         cascade: bool,
+        dropped_fks: &mut Vec<(u32, String)>,
     ) -> SqlResult<()> {
         let mut rows = self.table_rows(schema)?;
         for name in names {
             if let Some(c) = schema.col_index(name) {
                 let sequences = self.owned_sequences(schema.id, Some(name))?;
                 let (column, table) = (pg_quote_ident(name), pg_quote_ident(&schema.name));
-                rows = self.drop_column(wb, schema, c, rows, cascade)?;
+                rows = self.drop_column(wb, schema, c, rows, cascade, dropped_fks)?;
                 let what = format!("column {column} of table {table}");
                 self.drop_sequences(wb, effects, &sequences, Some(&what), Some(schema), cascade)?;
             }
@@ -3647,6 +3704,7 @@ impl Session {
         c: usize,
         mut rows: Rows,
         cascade: bool,
+        dropped_fks: &mut Vec<(u32, String)>,
     ) -> SqlResult<Rows> {
         let before = schema.clone();
         let name = before.columns[c].name.as_str();
@@ -3693,12 +3751,19 @@ impl Session {
         retain_by(&mut schema.check_constraints, &kept_checks);
         retain_by(&mut schema.check_names, &kept_checks);
         retain_by(&mut schema.check_validated, &kept_checks);
+        for fk in schema
+            .foreign_keys
+            .iter()
+            .filter(|fk| fk.columns.contains(&c))
+        {
+            dropped_fks.push((schema.id, fk.constraint_name(&before.name)));
+        }
         schema.foreign_keys.retain(|fk| !fk.columns.contains(&c));
         let table = pg_quote_ident(&before.name);
         let what = format!("column {} of table {table}", pg_quote_ident(name));
         trigger_ddl::drop_triggers_using(schema, name, cascade, &what)?;
         super::rls::drop_policies_using(schema, name, cascade, &what)?;
-        self.drop_stale_references(wb, &before, schema, cascade, &what, &what)?;
+        self.drop_stale_references(wb, &before, schema, cascade, &what, &what, dropped_fks)?;
 
         // Everything else refers to columns by position.
         self.drop_column_stats(wb, schema.id, name)?;
@@ -3730,6 +3795,7 @@ impl Session {
 
     /// Drop foreign keys to `after` that lost the unique key they referenced in `before`. Without
     /// `cascade` they make the statement fail, as they depend on `what` it drops.
+    #[allow(clippy::too_many_arguments)]
     fn drop_stale_references(
         &self,
         wb: &mut WriteBatch,
@@ -3738,6 +3804,7 @@ impl Session {
         cascade: bool,
         what: &str,
         needed: &str,
+        dropped_fks: &mut Vec<(u32, String)>,
     ) -> SqlResult<()> {
         let is_valid = |fk: &ForeignKeyConstraint, t: &TableSchema| {
             referenced_columns(fk, t).is_ok_and(|cols| has_unique_key(t, &cols))
@@ -3762,6 +3829,9 @@ impl Session {
                 );
                 return Err(SqlError::still_needed(what, detail));
             }
+            for fk in t.foreign_keys.iter().filter(|fk| is_stale(fk)) {
+                dropped_fks.push((t.id, fk.constraint_name(&t.name)));
+            }
             t.foreign_keys.retain(|fk| !is_stale(fk));
             if !is_self {
                 save_table_to_batch(wb, t)?;
@@ -3776,6 +3846,7 @@ impl Session {
         schema: &mut TableSchema,
         name: &str,
         cascade: bool,
+        dropped_fks: &mut Vec<(u32, String)>,
     ) -> SqlResult<bool> {
         let before = schema.clone();
         let is_named = |n: &String| n.eq_ignore_ascii_case(name);
@@ -3791,7 +3862,7 @@ impl Session {
                 let idx = schema.indexes.remove(pos);
                 self.with_view(|v| delete_index_entries_for_method(v, wb, schema.id, &idx))?;
             }
-            self.drop_stale_references(wb, &before, schema, cascade, &what, &index)?;
+            self.drop_stale_references(wb, &before, schema, cascade, &what, &index, dropped_fks)?;
             let rows = self.table_rows(schema)?;
             schema.clear_missing_defaults();
             self.rewrite_rows(wb, schema, rows, true)?;
@@ -3804,7 +3875,7 @@ impl Session {
                 let idx = schema.indexes.remove(i);
                 self.with_view(|v| delete_index_entries_for_method(v, wb, schema.id, &idx))?;
             }
-            self.drop_stale_references(wb, &before, schema, cascade, &what, &index)?;
+            self.drop_stale_references(wb, &before, schema, cascade, &what, &index, dropped_fks)?;
             return Ok(true);
         }
         if let Some(i) = schema.check_names.iter().position(is_named) {
@@ -3899,6 +3970,46 @@ impl Session {
             }
             schema.foreign_keys[i].validated = true;
             return Ok(());
+        }
+        Err(SqlError::Pg {
+            code: "42704",
+            message: format!(
+                "constraint \"{name}\" of relation \"{}\" does not exist",
+                schema.name
+            ),
+        })
+    }
+
+    fn alter_constraint(
+        &self,
+        schema: &mut TableSchema,
+        name: &str,
+        deferrable: bool,
+        initially_deferred: bool,
+    ) -> SqlResult<()> {
+        let is_named = |n: &str| n.eq_ignore_ascii_case(name);
+        if let Some(fk) = schema
+            .foreign_keys
+            .iter_mut()
+            .find(|fk| is_named(&fk.constraint_name(&schema.name)))
+        {
+            fk.deferrable = deferrable;
+            fk.initially_deferred = initially_deferred;
+            return Ok(());
+        }
+        if !schema.primary_key.is_empty() && is_named(&schema.primary_key_constraint_name())
+            || (0..schema.unique_constraints.len())
+                .any(|i| is_named(&schema.unique_constraint_name(i)))
+            || (0..schema.check_constraints.len())
+                .any(|i| is_named(&schema.check_constraint_name(i)))
+        {
+            return Err(SqlError::Pg {
+                code: "42809",
+                message: format!(
+                    "constraint \"{name}\" of relation \"{}\" is not a foreign key constraint",
+                    schema.name
+                ),
+            });
         }
         Err(SqlError::Pg {
             code: "42704",
@@ -4087,6 +4198,12 @@ impl Session {
         // The generated name includes the old table name.
         if !schema.primary_key.is_empty() {
             schema.pk_name = Some(schema.primary_key_constraint_name());
+        }
+        let old_name = schema.name.clone();
+        for fk in &mut schema.foreign_keys {
+            if fk.name.is_none() {
+                fk.name = Some(fk.constraint_name(&old_name));
+            }
         }
         self.rename_rows_in_functions(wb, schema, new)?;
         spell_out_rows(schema);
@@ -4781,7 +4898,16 @@ impl Session {
             self.with_view(|v| delete_index_entries_for_method(v, &mut wb, schema.id, &idx))?;
         }
         let what = format!("index {}", pg_quote_ident(name));
-        self.drop_stale_references(&mut wb, before, &mut schema, false, &what, &what)?;
+        let mut dropped_fks = Vec::new();
+        self.drop_stale_references(
+            &mut wb,
+            before,
+            &mut schema,
+            false,
+            &what,
+            &what,
+            &mut dropped_fks,
+        )?;
         save_table_to_batch(&mut wb, &schema)?;
         self.commit_or_stage(wb, Effects::redefining(&schema))?;
         Ok(QueryResult::empty("DROP INDEX"))

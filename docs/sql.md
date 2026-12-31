@@ -92,7 +92,6 @@ Event triggers, two-phase commit (`PREPARE TRANSACTION`), logical replication sl
 **Statements and types**
 
 - `GRANT` and `REVOKE` are accepted but do nothing.
-- Deferred foreign keys are checked at the end of each statement, not at commit. Deferred `UNIQUE` and `PRIMARY KEY` constraints are checked at commit or `SET CONSTRAINTS ... IMMEDIATE`.
 - `JSON` columns are stored like `JSONB`, and `CHAR(n)` like `VARCHAR(n)`: it is not padded, and spaces at the end count.
 - `TIMESTAMPTZ '...'` in a prepared statement is read in the time zone of the session each time it runs. PostgreSQL reads it once, in `PREPARE`.
 - Indexes on functions of your own that take or return dates or times are only used by sessions in UTC.

@@ -45,6 +45,83 @@ fn force_old_fk_scan() -> bool {
 type Row = Vec<Value>;
 type CommonKeyMap<'a> = HashMap<Vec<u8>, Vec<&'a Vec<u8>>>;
 
+/// A foreign key check deferred until `SET CONSTRAINTS ... IMMEDIATE` or `COMMIT`.
+#[derive(Clone, Debug)]
+pub(crate) enum DeferredFkCheck {
+    /// A child row written while `constraint_name` was deferred. Re-read `row_key` at check
+    /// time; if it still exists and its FK columns are non-NULL, verify the parent exists.
+    ChildRow {
+        child_id: u32,
+        child_key: Arc<[u8]>,
+        constraint_name: String,
+        row_key: Vec<u8>,
+    },
+    /// Parent key(s) deleted or changed while `NO ACTION` FK `constraint_name` on `child` was
+    /// deferred. For each old key value that still does not exist in `parent`, verify no row
+    /// of `child` references it.
+    ParentKeys {
+        parent_id: u32,
+        parent_key: Arc<[u8]>,
+        child_id: u32,
+        child_key: Arc<[u8]>,
+        constraint_name: String,
+        keys: Vec<Row>,
+    },
+    /// Fallback when a table with pending `ChildRow` checks had its row-key layout rewritten
+    /// within the same transaction.
+    FullChild {
+        child_id: u32,
+        child_key: Arc<[u8]>,
+        constraint_name: String,
+    },
+}
+
+impl DeferredFkCheck {
+    pub(crate) fn child_id(&self) -> u32 {
+        match self {
+            Self::ChildRow { child_id, .. }
+            | Self::ParentKeys { child_id, .. }
+            | Self::FullChild { child_id, .. } => *child_id,
+        }
+    }
+
+    pub(crate) fn constraint_name(&self) -> &str {
+        match self {
+            Self::ChildRow {
+                constraint_name, ..
+            }
+            | Self::ParentKeys {
+                constraint_name, ..
+            }
+            | Self::FullChild {
+                constraint_name, ..
+            } => constraint_name,
+        }
+    }
+
+    pub(crate) fn matches_constraint(&self, table_id: u32, name_lower: &str) -> bool {
+        self.child_id() == table_id && self.constraint_name().eq_ignore_ascii_case(name_lower)
+    }
+
+    pub(crate) fn rename_constraint(&mut self, table_id: u32, old_lower: &str, new_name: &str) {
+        if self.matches_constraint(table_id, old_lower) {
+            match self {
+                Self::ChildRow {
+                    constraint_name, ..
+                }
+                | Self::ParentKeys {
+                    constraint_name, ..
+                }
+                | Self::FullChild {
+                    constraint_name, ..
+                } => {
+                    *constraint_name = new_name.to_string();
+                }
+            }
+        }
+    }
+}
+
 /// A parent row that was updated or, if `new` is `None`, deleted.
 pub(crate) struct ParentChange {
     pub old: Row,
@@ -384,6 +461,52 @@ fn key_of(row: &[Value], cols: &[usize]) -> Option<Row> {
     (!vals.iter().any(Value::is_null)).then_some(vals)
 }
 
+fn check_single_fk<'a>(
+    view: &dyn KvView,
+    effects: &mut Effects,
+    schema: &TableSchema,
+    fk: &ForeignKeyConstraint,
+    rows: impl IntoIterator<Item = &'a Row>,
+    interrupt: &Interrupt,
+) -> SqlResult<()> {
+    let parent = load_table_in_schema(view, &fk.ref_schema, &fk.ref_table)?
+        .ok_or_else(|| SqlError::undefined_table(&fk.ref_table))?;
+    let ref_cols = referenced_columns(fk, &parent)?;
+    let mut seen = HashSet::new();
+    for row in rows {
+        interrupt.tick()?;
+        let Some(vals) = key_of(row, &fk.columns) else {
+            continue;
+        };
+        // Compare in the parent's column types.
+        let cast = (vals.iter().zip(&ref_cols))
+            .map(|(v, &c)| v.cast_to(&parent.columns[c].data_type))
+            .collect::<SqlResult<Row>>()?;
+        // A value like 1.5 does not fit in an integer column, so no parent can have it.
+        let is_exact = vals == cast;
+        let vals = cast;
+        if !seen.insert(encode_row_key(0, &vals)) && is_exact {
+            continue;
+        }
+        let found = match is_exact {
+            true => {
+                let odd = &mut effects.old_keys;
+                find_key(view, &parent, (&ref_cols, &vals), odd, interrupt)?
+            }
+            false => None,
+        };
+        let Some(found) = found else {
+            return Err(fk_violation(schema, fk, &parent, row));
+        };
+        // The parent must not be deleted before this commits.
+        effects
+            .parents
+            .extend(Some(found).filter(|k| !k.is_empty()));
+    }
+    effects.catalog.push(parent.catalog_key());
+    Ok(())
+}
+
 /// Check that everything `rows` of `schema` reference exists.
 pub(crate) fn check_references<'a>(
     view: &dyn KvView,
@@ -393,41 +516,51 @@ pub(crate) fn check_references<'a>(
     interrupt: &Interrupt,
 ) -> SqlResult<()> {
     for fk in &schema.foreign_keys {
-        let parent = load_table_in_schema(view, &fk.ref_schema, &fk.ref_table)?
-            .ok_or_else(|| SqlError::undefined_table(&fk.ref_table))?;
-        let ref_cols = referenced_columns(fk, &parent)?;
-        let mut seen = HashSet::new();
-        for row in rows.clone() {
-            interrupt.tick()?;
-            let Some(vals) = key_of(row, &fk.columns) else {
-                continue;
-            };
-            // Compare in the parent's column types.
-            let cast = (vals.iter().zip(&ref_cols))
-                .map(|(v, &c)| v.cast_to(&parent.columns[c].data_type))
-                .collect::<SqlResult<Row>>()?;
-            // A value like 1.5 does not fit in an integer column, so no parent can have it.
-            let is_exact = vals == cast;
-            let vals = cast;
-            if !seen.insert(encode_row_key(0, &vals)) && is_exact {
-                continue;
-            }
-            let found = match is_exact {
-                true => {
-                    let odd = &mut effects.old_keys;
-                    find_key(view, &parent, (&ref_cols, &vals), odd, interrupt)?
+        check_single_fk(view, effects, schema, fk, rows.clone(), interrupt)?;
+    }
+    Ok(())
+}
+
+/// Check foreign key references for written `(row_key, row)` pairs, queueing deferred checks for
+/// constraints that are currently `DEFERRED` in the active transaction.
+pub(crate) fn check_references_or_defer(
+    view: &dyn KvView,
+    effects: &mut Effects,
+    schema: &TableSchema,
+    rows: &[(Vec<u8>, Row)],
+    interrupt: &Interrupt,
+    mut is_deferred: impl FnMut(&TableSchema, &ForeignKeyConstraint) -> bool,
+    mut defer: impl FnMut(DeferredFkCheck),
+) -> SqlResult<()> {
+    if schema.foreign_keys.is_empty() || rows.is_empty() {
+        return Ok(());
+    }
+    let mut child_key: Option<Arc<[u8]>> = None;
+    for fk in &schema.foreign_keys {
+        if is_deferred(schema, fk) {
+            let ck = child_key.get_or_insert_with(|| Arc::from(schema.catalog_key()));
+            let cname = fk.constraint_name(&schema.name);
+            for (rk, row) in rows {
+                interrupt.tick()?;
+                if key_of(row, &fk.columns).is_some() {
+                    defer(DeferredFkCheck::ChildRow {
+                        child_id: schema.id,
+                        child_key: Arc::clone(ck),
+                        constraint_name: cname.clone(),
+                        row_key: rk.clone(),
+                    });
                 }
-                false => None,
-            };
-            let Some(found) = found else {
-                return Err(fk_violation(schema, fk, &parent, row));
-            };
-            // The parent must not be deleted before this commits.
-            effects
-                .parents
-                .extend(Some(found).filter(|k| !k.is_empty()));
+            }
+            continue;
         }
-        effects.catalog.push(parent.catalog_key());
+        check_single_fk(
+            view,
+            effects,
+            schema,
+            fk,
+            rows.iter().map(|(_, r)| r),
+            interrupt,
+        )?;
     }
     Ok(())
 }
@@ -905,6 +1038,14 @@ pub(crate) trait Cascade {
         rows: Vec<ChildRow>,
         effects: &mut Effects,
     ) -> SqlResult<Vec<(Vec<u8>, ParentChange)>>;
+
+    /// Whether `fk` on `child` is currently `DEFERRED` in the active transaction.
+    fn is_fk_deferred(&self, _child: &TableSchema, _fk: &ForeignKeyConstraint) -> bool {
+        false
+    }
+
+    /// Queue a deferred FK check for `SET CONSTRAINTS ... IMMEDIATE` or `COMMIT`.
+    fn defer_fk(&mut self, _check: DeferredFkCheck) {}
 }
 
 /// Apply `ON DELETE` / `ON UPDATE` actions after the rows of `parent` in `changes` were changed.
@@ -970,28 +1111,47 @@ pub(crate) fn cascade(
                 if keys.is_empty() {
                     continue;
                 }
-                effects.catalog.push(child.catalog_key());
-                effects.children.push(ChildRef {
-                    table_id: child.id,
-                    decoder: RowDecoder::new(child),
-                    columns: fk.columns.clone(),
-                    keys: keys.keys().cloned().collect(),
-                });
                 // A batch holds only deletes or only updates.
                 let deleted = keys.values().any(|(_, new)| new.is_none());
                 let action = if deleted { fk.on_delete } else { fk.on_update };
+                let defer_no_action = matches!(
+                    action,
+                    ForeignKeyAction::NoAction | ForeignKeyAction::SetDefault
+                ) && tables.is_fk_deferred(child, fk);
+                effects.catalog.push(child.catalog_key());
+                if !(action == ForeignKeyAction::NoAction && defer_no_action) {
+                    effects.children.push(ChildRef {
+                        table_id: child.id,
+                        decoder: RowDecoder::new(child),
+                        columns: fk.columns.clone(),
+                        keys: keys.keys().cloned().collect(),
+                    });
+                }
                 // The defaults may be the old key.
                 if matches!(
                     action,
                     ForeignKeyAction::NoAction | ForeignKeyAction::SetDefault
                 ) {
-                    no_action.push((
-                        Arc::clone(parent),
-                        ref_cols.clone(),
-                        Arc::clone(child),
-                        fk.clone(),
-                        keys.clone(),
-                    ));
+                    if defer_no_action {
+                        let old_keys: Vec<Row> =
+                            keys.values().map(|(old, _)| old.clone()).collect();
+                        tables.defer_fk(DeferredFkCheck::ParentKeys {
+                            parent_id: parent.id,
+                            parent_key: Arc::from(parent.catalog_key()),
+                            child_id: child.id,
+                            child_key: Arc::from(child.catalog_key()),
+                            constraint_name: fk.constraint_name(&child.name),
+                            keys: old_keys,
+                        });
+                    } else {
+                        no_action.push((
+                            Arc::clone(parent),
+                            ref_cols.clone(),
+                            Arc::clone(child),
+                            fk.clone(),
+                            keys.clone(),
+                        ));
+                    }
                 }
                 if action == ForeignKeyAction::NoAction {
                     continue;
@@ -1078,21 +1238,31 @@ pub(crate) fn cascade(
     }
     check_no_action(tables, std::mem::take(&mut no_action))?;
     if !updated.is_empty() {
+        let mut deferred = Vec::new();
         tables.read(&mut |view| {
             // Cascaded columns may be part of other foreign keys, or not fit the new value exactly.
             for (child, keys) in std::mem::take(&mut updated).into_values() {
                 let mut rows = Vec::new();
                 for rk in keys {
-                    rows.extend(
-                        view.kv_get(&rk)?
-                            .map(|raw| child.decode_row(&raw))
-                            .transpose()?,
-                    );
+                    if let Some(raw) = view.kv_get(&rk)? {
+                        rows.push((rk, child.decode_row(&raw)?));
+                    }
                 }
-                check_references(view, effects, &child, &rows, tables.interrupt())?;
+                check_references_or_defer(
+                    view,
+                    effects,
+                    &child,
+                    &rows,
+                    tables.interrupt(),
+                    |c, fk| tables.is_fk_deferred(c, fk),
+                    |chk| deferred.push(chk),
+                )?;
             }
             Ok(())
         })?;
+        for chk in deferred {
+            tables.defer_fk(chk);
+        }
     }
     Ok(())
 }
@@ -1142,4 +1312,289 @@ fn check_no_action(tables: &dyn Cascade, mut keys: Vec<NoAction>) -> SqlResult<(
         }
     }
     Ok(())
+}
+
+/// Outcome of validating deferred foreign key checks.
+pub(crate) enum DeferredFkOutcome {
+    Ok,
+    Violated {
+        wait_row_key: Option<Vec<u8>>,
+        error: SqlError,
+    },
+}
+
+struct DeferredParentWork<'a> {
+    parent: &'a TableSchema,
+    ref_cols: Vec<usize>,
+    child: &'a TableSchema,
+    fk: &'a ForeignKeyConstraint,
+    keys: HashMap<Vec<u8>, (Row, Option<Row>)>,
+}
+
+/// Validate deferred foreign key checks against `tables` (the current transactional view).
+pub(crate) fn validate_deferred_fks(
+    tables: &dyn Cascade,
+    effects: &mut Effects,
+    by_id: &HashMap<u32, TableSchema>,
+    checks: &[DeferredFkCheck],
+) -> SqlResult<DeferredFkOutcome> {
+    if checks.is_empty() {
+        return Ok(DeferredFkOutcome::Ok);
+    }
+    let interrupt = tables.interrupt();
+
+    let mut full_children: BTreeSet<(u32, String)> = BTreeSet::new();
+    let mut child_rows: BTreeMap<(u32, String), Vec<&[u8]>> = BTreeMap::new();
+    let mut parent_groups: BTreeMap<(u32, u32, String), Vec<&Row>> = BTreeMap::new();
+
+    for check in checks {
+        match check {
+            DeferredFkCheck::FullChild {
+                child_id,
+                constraint_name,
+                ..
+            } => {
+                full_children.insert((*child_id, constraint_name.to_ascii_lowercase()));
+            }
+            DeferredFkCheck::ChildRow {
+                child_id,
+                constraint_name,
+                row_key,
+                ..
+            } => {
+                child_rows
+                    .entry((*child_id, constraint_name.to_ascii_lowercase()))
+                    .or_default()
+                    .push(row_key.as_slice());
+            }
+            DeferredFkCheck::ParentKeys {
+                parent_id,
+                child_id,
+                constraint_name,
+                keys,
+                ..
+            } => {
+                parent_groups
+                    .entry((*parent_id, *child_id, constraint_name.to_ascii_lowercase()))
+                    .or_default()
+                    .extend(keys.iter());
+            }
+        }
+    }
+
+    // Ensure every `FullChild` constraint is visited even if no `ChildRow` entries exist for it.
+    for key in &full_children {
+        child_rows.entry(key.clone()).or_default();
+    }
+
+    // 1. Validate child-side deferred checks (`INSERT` / `UPDATE` on child).
+    let mut violation: Option<(Option<Vec<u8>>, SqlError)> = None;
+    if !child_rows.is_empty() {
+        tables.read(&mut |view| {
+            for ((child_id, cname_lower), row_keys) in &child_rows {
+                let Some(child) = by_id.get(child_id) else {
+                    continue;
+                };
+                let Some(fk) = child.foreign_keys.iter().find(|fk| {
+                    fk.constraint_name(&child.name)
+                        .eq_ignore_ascii_case(cname_lower)
+                }) else {
+                    continue;
+                };
+                let Some(parent) = load_table_in_schema(view, &fk.ref_schema, &fk.ref_table)?
+                else {
+                    continue;
+                };
+                let ref_cols = referenced_columns(fk, &parent)?;
+                let parent_pk_exact = parent.has_pk_row_key()
+                    && ref_cols.len() == parent.primary_key.len()
+                    && ref_cols.iter().all(|c| parent.primary_key.contains(c));
+                let mut seen_vals = HashSet::new();
+                let mut check_row = |row: &Row| -> SqlResult<bool> {
+                    interrupt.tick()?;
+                    let Some(vals) = key_of(row, &fk.columns) else {
+                        return Ok(true);
+                    };
+                    let cast = (vals.iter().zip(&ref_cols))
+                        .map(|(v, &c)| v.cast_to(&parent.columns[c].data_type))
+                        .collect::<SqlResult<Row>>()?;
+                    let is_exact = vals == cast;
+                    if !seen_vals.insert(encode_row_key(0, &cast)) && is_exact {
+                        return Ok(true);
+                    }
+                    let found = if is_exact {
+                        find_key(
+                            view,
+                            &parent,
+                            (&ref_cols, &cast),
+                            &mut effects.old_keys,
+                            interrupt,
+                        )?
+                    } else {
+                        None
+                    };
+                    let Some(found) = found else {
+                        let wait_key = (is_exact && parent_pk_exact)
+                            .then(|| lookup_prefix(&parent, &ref_cols, &cast))
+                            .flatten();
+                        violation = Some((wait_key, fk_violation(child, fk, &parent, row)));
+                        return Ok(false);
+                    };
+                    effects
+                        .parents
+                        .extend(Some(found).filter(|k| !k.is_empty()));
+                    Ok(true)
+                };
+
+                if full_children.contains(&(*child_id, cname_lower.clone())) {
+                    for (_, raw) in view.kv_scan_prefix(&row_prefix(child.id))? {
+                        let row = child.decode_row(&raw)?;
+                        if !check_row(&row)? {
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    let mut seen_rks: HashSet<&[u8]> = HashSet::with_capacity(row_keys.len());
+                    for &rk in row_keys {
+                        if !seen_rks.insert(rk) {
+                            continue;
+                        }
+                        let Some(raw) = view.kv_get(rk)? else {
+                            continue;
+                        };
+                        let row = child.decode_row(&raw)?;
+                        if !check_row(&row)? {
+                            return Ok(());
+                        }
+                    }
+                }
+                effects.catalog.push(parent.catalog_key());
+                effects.catalog.push(child.catalog_key());
+            }
+            Ok(())
+        })?;
+    }
+    if let Some((wait_row_key, error)) = violation {
+        return Ok(DeferredFkOutcome::Violated {
+            wait_row_key,
+            error,
+        });
+    }
+
+    // 2. Validate parent-side deferred `NO ACTION` checks (`DELETE` / `UPDATE` on parent).
+    if parent_groups.is_empty() {
+        return Ok(DeferredFkOutcome::Ok);
+    }
+    let mut work: Vec<DeferredParentWork<'_>> = Vec::new();
+    for ((parent_id, child_id, cname_lower), raw_keys) in parent_groups {
+        let Some(parent) = by_id.get(&parent_id) else {
+            continue;
+        };
+        let Some(child) = by_id.get(&child_id) else {
+            continue;
+        };
+        let Some(fk) = child.foreign_keys.iter().find(|fk| {
+            fk.constraint_name(&child.name)
+                .eq_ignore_ascii_case(&cname_lower)
+        }) else {
+            continue;
+        };
+        if !fk.references(parent) {
+            continue;
+        }
+        let ref_cols = referenced_columns(fk, parent)?;
+        let to_child = |key: &Row| -> SqlResult<Row> {
+            (key.iter().zip(&fk.columns))
+                .map(|(v, &c)| v.cast_to(&child.columns[c].data_type))
+                .collect()
+        };
+        let mut keys_map: HashMap<Vec<u8>, (Row, Option<Row>)> = HashMap::new();
+        for old in raw_keys {
+            if old.len() != fk.columns.len() {
+                continue;
+            }
+            if let Ok(cast) = to_child(old)
+                && cast == *old
+            {
+                keys_map.insert(encode_row_key(0, &cast), (cast, None));
+            }
+        }
+        if !keys_map.is_empty() {
+            work.push(DeferredParentWork {
+                parent,
+                ref_cols,
+                child,
+                fk,
+                keys: keys_map,
+            });
+        }
+    }
+    if !force_old_fk_scan() && work.len() > 1 {
+        work.sort_by_key(|w| !has_lookup_index(w.child, &w.fk.columns));
+    }
+    let mut odd = OddKeys::default();
+    for DeferredParentWork {
+        parent,
+        ref_cols,
+        child,
+        fk,
+        keys: mut keys_map,
+    } in work
+    {
+        let mut gone = HashMap::new();
+        let mut saw_parent = false;
+        tables.read(&mut |view| {
+            for (enc, (old, new)) in keys_map.drain() {
+                interrupt.tick()?;
+                let vals = (old.iter().zip(&ref_cols))
+                    .map(|(v, &c)| v.cast_to(&parent.columns[c].data_type))
+                    .collect::<SqlResult<Row>>()?;
+                match find_key(view, parent, (&ref_cols, &vals), &mut odd, interrupt)? {
+                    Some(found) => {
+                        saw_parent = true;
+                        effects
+                            .parents
+                            .extend(Some(found).filter(|k| !k.is_empty()));
+                    }
+                    None => {
+                        gone.insert(enc, (old, new));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if saw_parent {
+            effects.catalog.push(parent.catalog_key());
+        }
+        if gone.is_empty() {
+            continue;
+        }
+        effects.catalog.push(parent.catalog_key());
+        effects.catalog.push(child.catalog_key());
+        if !effects.rekeyed.contains(&parent.id) {
+            effects.rekeyed.push(parent.id);
+        }
+        effects.children.push(ChildRef {
+            table_id: child.id,
+            decoder: RowDecoder::new(child),
+            columns: fk.columns.clone(),
+            keys: gone.keys().cloned().collect(),
+        });
+        if let Some((child_rk, _, enc)) =
+            referencing_rows(tables, child, &fk.columns, &gone, true)?.first()
+        {
+            let err = still_referenced(
+                (parent, ref_cols.as_slice()),
+                &gone[enc].0,
+                child,
+                fk,
+                ForeignKeyAction::NoAction,
+            );
+            return Ok(DeferredFkOutcome::Violated {
+                wait_row_key: Some(child_rk.clone()),
+                error: err,
+            });
+        }
+    }
+    Ok(DeferredFkOutcome::Ok)
 }

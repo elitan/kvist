@@ -26,7 +26,10 @@ use crate::composite::{RowType, eval_field};
 use crate::ctid::{CtidUse, expr_uses_ctid, query_uses_ctid, statement_uses_ctid};
 use crate::error::{ErrorFields, SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin_now_us};
-use crate::foreign_keys::{ParentChange, check_references};
+use crate::foreign_keys::{
+    Cascade, ChildKeyMatcher, ChildMatch, ChildRow, DeferredFkCheck, DeferredFkOutcome,
+    ParentChange, check_references, validate_deferred_fks,
+};
 use crate::interrupt::{
     self, BranchTier, ClientWait, Interrupt, Locker, SessionLimits, format_duration_ms,
     instant_to_epoch_ms, limits_scans, now_instant, parse_duration_ms, spend_scan,
@@ -407,11 +410,18 @@ pub(super) struct DeferredUniqueCheck {
     pub prefix: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ConstraintTarget {
+    Unique(u32, u32),
+    ForeignKey(u32, String),
+}
+
 /// Snapshot of transaction-local deferrable constraint state for statement retry rollback.
 struct ConstraintSnapshot {
     all: Option<bool>,
-    modes: Vec<(u32, u32, bool)>,
+    modes: Vec<(ConstraintTarget, bool)>,
     deferred: Vec<DeferredUniqueCheck>,
+    deferred_fks: Vec<DeferredFkCheck>,
 }
 
 /// Active MVCC explicit transaction state with read-your-own-writes overlay, savepoints,
@@ -465,11 +475,13 @@ struct TxState {
     channel_actions: Vec<ChannelAction>,
     /// `SET CONSTRAINTS ALL { DEFERRED | IMMEDIATE }` override for this transaction.
     constraints_all: Option<bool>,
-    /// Per-constraint `SET CONSTRAINTS name { DEFERRED | IMMEDIATE }` overrides as
-    /// `(table_id, index_id, deferred)` in chronological order.
-    constraint_modes: Vec<(u32, u32, bool)>,
+    /// Per-constraint `SET CONSTRAINTS name { DEFERRED | IMMEDIATE }` overrides in chronological
+    /// order.
+    constraint_modes: Vec<(ConstraintTarget, bool)>,
     /// Deferred unique/PK checks validated at `COMMIT` or `SET CONSTRAINTS ... IMMEDIATE`.
     deferred_unique: Vec<DeferredUniqueCheck>,
+    /// Deferred foreign key checks validated at `COMMIT` or `SET CONSTRAINTS ... IMMEDIATE`.
+    deferred_fks: Vec<DeferredFkCheck>,
     aborted: bool,
     /// Begun by `begin_implicit`, and no `BEGIN` has followed.
     implicit: bool,
@@ -506,8 +518,9 @@ struct Savepoint {
     read_only: bool,
     channel_actions: usize,
     constraints_all: Option<bool>,
-    constraint_modes: Vec<(u32, u32, bool)>,
+    constraint_modes: Vec<(ConstraintTarget, bool)>,
     deferred_unique: Vec<DeferredUniqueCheck>,
+    deferred_fks: Vec<DeferredFkCheck>,
 }
 
 impl TxState {
@@ -543,6 +556,7 @@ impl TxState {
             constraints_all: None,
             constraint_modes: Vec::new(),
             deferred_unique: Vec::new(),
+            deferred_fks: Vec::new(),
             aborted: false,
             implicit: false,
             own_statement: false,
@@ -3401,6 +3415,7 @@ impl Session {
             all: tx.constraints_all,
             modes: tx.constraint_modes.clone(),
             deferred: tx.deferred_unique.clone(),
+            deferred_fks: tx.deferred_fks.clone(),
         });
         let mut attempt = 0;
         self.read_all_columns.set(false);
@@ -3598,6 +3613,7 @@ impl Session {
             tx.constraints_all = saved.all;
             tx.constraint_modes.clone_from(&saved.modes);
             tx.deferred_unique.clone_from(&saved.deferred);
+            tx.deferred_fks.clone_from(&saved.deferred_fks);
         }
     }
 
@@ -4135,6 +4151,7 @@ impl Session {
                         let saved_constraints_all = sp.constraints_all;
                         let saved_constraint_modes = sp.constraint_modes.clone();
                         let saved_deferred_unique = sp.deferred_unique.clone();
+                        let saved_deferred_fks = sp.deferred_fks.clone();
                         tx.held_locks.release_since(locks);
                         store.advisory_unlock_xact(owner, &sp.advisory_locks);
                         tx.has_xact_advisory_locks
@@ -4143,6 +4160,7 @@ impl Session {
                         tx.constraints_all = saved_constraints_all;
                         tx.constraint_modes = saved_constraint_modes;
                         tx.deferred_unique = saved_deferred_unique;
+                        tx.deferred_fks = saved_deferred_fks;
                         as_of_changed = tx.as_of_commit != saved_as_of;
                         tx.as_of_commit = saved_as_of;
                         tx.track_reads = saved_track;
@@ -4186,6 +4204,7 @@ impl Session {
                     constraints_all: tx.constraints_all,
                     constraint_modes: tx.constraint_modes.clone(),
                     deferred_unique: tx.deferred_unique.clone(),
+                    deferred_fks: tx.deferred_fks.clone(),
                 });
                 Ok(QueryResult::empty("SAVEPOINT"))
             }
@@ -4273,6 +4292,12 @@ impl Session {
         if !tx.deferred_unique.is_empty() {
             self.check_deferred_unique(tx, &tx.deferred_unique)?;
             tx.deferred_unique.clear();
+        }
+        if !tx.deferred_fks.is_empty() {
+            let checks = std::mem::take(&mut tx.deferred_fks);
+            if let Some(ws) = self.check_deferred_fks(tx, &checks)? {
+                tx.staged.push(ws);
+            }
         }
         tx.savepoints = Vec::new();
         let mut locks = std::mem::take(&mut tx.held_locks);
@@ -6229,6 +6254,7 @@ impl Session {
         tag: &str,
     ) -> SqlResult<QueryResult> {
         self.settle_pending_unique(writes)?;
+        self.settle_pending_fks(writes);
         // Functions in `RETURNING` see the rows, unlike the queries in there.
         if functions::any_user_call(returning) {
             self.flush(writes)?;
@@ -6294,7 +6320,76 @@ impl Session {
         Ok(())
     }
 
-    /// Whether a deferrable constraint is currently `DEFERRED` in the active transaction.
+    /// Apply any pending row-key rekeying recorded in `writes` to `tx.deferred_fks`, preserving
+    /// sequential phase order across direct updates and cascade hops.
+    fn apply_rekeyed_fks(&mut self, writes: &mut Writes<'_>) {
+        let rekeyed = std::mem::take(&mut writes.rekeyed);
+        let rekeyed_children = std::mem::take(&mut writes.rekeyed_children);
+        let Some(tx) = &mut self.tx else { return };
+        if tx.deferred_fks.is_empty() || (rekeyed.is_empty() && rekeyed_children.is_empty()) {
+            return;
+        }
+        if !rekeyed.is_empty() {
+            let table_id = writes.schema.id;
+            let map: HashMap<&[u8], &[u8]> = rekeyed
+                .iter()
+                .map(|(old, new)| (old.as_slice(), new.as_slice()))
+                .collect();
+            for check in &mut tx.deferred_fks {
+                if let DeferredFkCheck::ChildRow {
+                    child_id, row_key, ..
+                } = check
+                    && *child_id == table_id
+                    && let Some(&new_key) = map.get(row_key.as_slice())
+                {
+                    *row_key = new_key.to_vec();
+                }
+            }
+        }
+        if !rekeyed_children.is_empty() {
+            for (tid, old, new) in &rekeyed_children {
+                for check in &mut tx.deferred_fks {
+                    if let DeferredFkCheck::ChildRow {
+                        child_id, row_key, ..
+                    } = check
+                        && *child_id == *tid
+                        && row_key.as_slice() == old.as_slice()
+                    {
+                        *row_key = new.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Move statement-local deferred FK checks into the open transaction, remapping any prior
+    /// `ChildRow` keys whose primary key changed during this statement.
+    fn settle_pending_fks(&mut self, writes: &mut Writes<'_>) {
+        // Any `ChildRow` created from `writes.written` before a cascade rekeyed the child must
+        // follow the cascade hops as well.
+        if !writes.rekeyed_children.is_empty() && !writes.pending_fks.is_empty() {
+            for (tid, old, new) in &writes.rekeyed_children {
+                for check in &mut writes.pending_fks {
+                    if let DeferredFkCheck::ChildRow {
+                        child_id, row_key, ..
+                    } = check
+                        && *child_id == *tid
+                        && row_key.as_slice() == old.as_slice()
+                    {
+                        *row_key = new.clone();
+                    }
+                }
+            }
+        }
+        self.apply_rekeyed_fks(writes);
+        let pending = std::mem::take(&mut writes.pending_fks);
+        let Some(tx) = &mut self.tx else { return };
+        if !pending.is_empty() {
+            tx.deferred_fks.extend(pending);
+        }
+    }
+
+    /// Whether a deferrable unique/PK constraint is currently `DEFERRED` in the active transaction.
     fn is_constraint_deferred(
         &self,
         table_id: u32,
@@ -6308,12 +6403,212 @@ impl Session {
         let Some(tx) = &self.tx else {
             return false;
         };
-        for &(tid, iid, deferred) in tx.constraint_modes.iter().rev() {
-            if tid == table_id && iid == index_id {
-                return deferred;
+        for (target, deferred) in tx.constraint_modes.iter().rev() {
+            if matches!(target, ConstraintTarget::Unique(tid, iid) if *tid == table_id && *iid == index_id)
+            {
+                return *deferred;
             }
         }
         tx.constraints_all.unwrap_or(initially_deferred)
+    }
+
+    /// Whether a foreign key constraint on `child` is currently `DEFERRED` in the active
+    /// transaction.
+    pub(super) fn is_fk_deferred(&self, child: &TableSchema, fk: &ForeignKeyConstraint) -> bool {
+        if !fk.deferrable {
+            return false;
+        }
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        if !tx.constraint_modes.is_empty() {
+            let cname = fk.constraint_name(&child.name);
+            for (target, deferred) in tx.constraint_modes.iter().rev() {
+                if let ConstraintTarget::ForeignKey(tid, name) = target
+                    && *tid == child.id
+                    && name.eq_ignore_ascii_case(&cname)
+                {
+                    return *deferred;
+                }
+            }
+        }
+        tx.constraints_all.unwrap_or(fk.initially_deferred)
+    }
+
+    /// Convert pending `ChildRow` checks for `table_id` to `FullChild` after a DDL table rewrite
+    /// that changed row storage keys.
+    pub(super) fn widen_deferred_fk_child_rows(&mut self, table_id: u32) {
+        let Some(tx) = &mut self.tx else { return };
+        for check in &mut tx.deferred_fks {
+            if let DeferredFkCheck::ChildRow {
+                child_id,
+                child_key,
+                constraint_name,
+                ..
+            } = check
+                && *child_id == table_id
+            {
+                *check = DeferredFkCheck::FullChild {
+                    child_id: *child_id,
+                    child_key: Arc::clone(child_key),
+                    constraint_name: constraint_name.clone(),
+                };
+            }
+        }
+    }
+
+    /// Update transaction-local deferred FK state when a constraint is renamed mid-transaction.
+    pub(super) fn rename_deferred_fk_constraint(&mut self, table_id: u32, old: &str, new: &str) {
+        let Some(tx) = &mut self.tx else { return };
+        let old_lower = old.to_ascii_lowercase();
+        let new_lower = new.to_ascii_lowercase();
+        for (target, _) in &mut tx.constraint_modes {
+            if let ConstraintTarget::ForeignKey(tid, name) = target
+                && *tid == table_id
+                && *name == old_lower
+            {
+                *name = new_lower.clone();
+            }
+        }
+        for check in &mut tx.deferred_fks {
+            check.rename_constraint(table_id, &old_lower, new);
+        }
+    }
+
+    /// Clear transaction-local deferred FK state when a constraint is dropped mid-transaction.
+    pub(super) fn drop_deferred_fk_constraint(&mut self, table_id: u32, name: &str) {
+        let Some(tx) = &mut self.tx else { return };
+        let name_lower = name.to_ascii_lowercase();
+        tx.constraint_modes.retain(
+            |(target, _)| !matches!(target, ConstraintTarget::ForeignKey(tid, n) if *tid == table_id && *n == name_lower),
+        );
+        tx.deferred_fks
+            .retain(|c| !c.matches_constraint(table_id, &name_lower));
+    }
+
+    /// Clear transaction-local deferred FK state for all constraints on a dropped table.
+    pub(super) fn drop_deferred_fks_for_table(&mut self, table_id: u32) {
+        let Some(tx) = &mut self.tx else { return };
+        tx.constraint_modes.retain(
+            |(target, _)| !matches!(target, ConstraintTarget::ForeignKey(tid, _) if *tid == table_id),
+        );
+        tx.deferred_fks.retain(|c| c.child_id() != table_id);
+    }
+
+    /// Validate and clear any pending deferred FK checks for a constraint that was just altered to
+    /// `NOT DEFERRABLE`.
+    pub(super) fn flush_deferred_fk_constraint(
+        &mut self,
+        table_id: u32,
+        name: &str,
+    ) -> SqlResult<()> {
+        let name_lower = name.to_ascii_lowercase();
+        let ws = if let Some(tx) = &self.tx {
+            let to_check: Vec<_> = tx
+                .deferred_fks
+                .iter()
+                .filter(|c| c.matches_constraint(table_id, &name_lower))
+                .cloned()
+                .collect();
+            if !to_check.is_empty() {
+                self.check_deferred_fks(tx, &to_check)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(tx) = &mut self.tx {
+            if let Some(ws) = ws {
+                tx.staged.push(ws);
+            }
+            tx.constraint_modes.retain(
+                |(target, _)| !matches!(target, ConstraintTarget::ForeignKey(tid, n) if *tid == table_id && *n == name_lower),
+            );
+            tx.deferred_fks
+                .retain(|c| !c.matches_constraint(table_id, &name_lower));
+        }
+        Ok(())
+    }
+
+    /// Validate deferred foreign key checks against the latest committed state plus `tx.overlay`.
+    #[inline(never)]
+    fn check_deferred_fks(
+        &self,
+        tx: &TxState,
+        checks: &[DeferredFkCheck],
+    ) -> SqlResult<Option<WriteSet>> {
+        if checks.is_empty() {
+            return Ok(None);
+        }
+        loop {
+            self.interrupt.check()?;
+            let (head, ver) = self.store.read_branch_versioned(&self.branch)?;
+            tx.check_fits(&self.store, &head, ver, &self.interrupt)?;
+            let head = Arc::new(head);
+            // Reads for a check are not those of the transaction.
+            let newest = TxState::new(
+                IsolationLevel::ReadCommitted,
+                true,
+                (Arc::clone(&head), ver),
+                false,
+            );
+            let view = BaseView {
+                source: BaseSource::Tx(TxView {
+                    tx: &newest,
+                    overlay: &tx.overlay,
+                }),
+                prefix: &self.db_prefix,
+            };
+            let by_id = tables_of_fk_checks(&view, checks)?;
+            let tables = DeferredCheckView {
+                session: self,
+                head: &head,
+                overlay: &tx.overlay,
+                view: &view,
+            };
+            let mut effects = Effects::default();
+            match validate_deferred_fks(&tables, &mut effects, &by_id, checks)? {
+                DeferredFkOutcome::Ok => {
+                    let has_deps = !effects.parents.is_empty()
+                        || !effects.children.is_empty()
+                        || !effects.rekeyed.is_empty();
+                    if !has_deps {
+                        return Ok(None);
+                    }
+                    effects.locked.append(&mut effects.catalog);
+                    let empty = WriteBatch::new(&self.branch);
+                    return Ok(Some(WriteSet::new(
+                        (head, ver),
+                        &self.db_prefix,
+                        &empty,
+                        effects,
+                    )));
+                }
+                DeferredFkOutcome::Violated {
+                    wait_row_key,
+                    error,
+                } => {
+                    let mut waited = false;
+                    if let Some(rk) = wait_row_key {
+                        let full = self.scope_physical_key(&rk);
+                        let locker = self.locker();
+                        if self.store.is_row_changed_by_other(
+                            locker.branch_id,
+                            &full,
+                            self.lock_owner,
+                        ) {
+                            let guard = locker.lock(&full)?;
+                            self.earlier_locks.borrow_mut().insert(full, guard);
+                            waited = self.newer_than(&head)?.is_some();
+                        }
+                    }
+                    if !waited {
+                        return Err(error);
+                    }
+                }
+            }
+        }
     }
 
     /// Fails if two rows are in conflict on one of `checks`. As in PostgreSQL, that counts what
@@ -6490,13 +6785,21 @@ impl Session {
                 tx.constraint_modes.clear();
             }
             if !deferred {
-                if let Some(tx) = &self.tx
-                    && !tx.deferred_unique.is_empty()
-                {
-                    self.check_deferred_unique(tx, &tx.deferred_unique)?;
+                let mut fk_ws = None;
+                if let Some(tx) = &self.tx {
+                    if !tx.deferred_unique.is_empty() {
+                        self.check_deferred_unique(tx, &tx.deferred_unique)?;
+                    }
+                    if !tx.deferred_fks.is_empty() {
+                        fk_ws = self.check_deferred_fks(tx, &tx.deferred_fks)?;
+                    }
                 }
                 if let Some(tx) = &mut self.tx {
+                    if let Some(ws) = fk_ws {
+                        tx.staged.push(ws);
+                    }
                     tx.deferred_unique.clear();
+                    tx.deferred_fks.clear();
                 }
             }
             return Ok(QueryResult::empty("SET CONSTRAINTS"));
@@ -6505,6 +6808,7 @@ impl Session {
         let tables = self.with_view(|v| list_tables(v))?;
         let search_path = self.search_path();
         let mut target_indexes: HashSet<(u32, u32)> = HashSet::new();
+        let mut target_fks: HashSet<(u32, String)> = HashSet::new();
         for (opt_schema, cname) in names {
             let mut found_any = false;
             let mut found_deferrable = false;
@@ -6543,8 +6847,13 @@ impl Session {
                     }
                 }
                 for fk in &t.foreign_keys {
-                    if fk.constraint_name(&t.name).eq_ignore_ascii_case(cname) {
+                    let fname = fk.constraint_name(&t.name);
+                    if fname.eq_ignore_ascii_case(cname) {
                         found_any = true;
+                        if fk.deferrable {
+                            found_deferrable = true;
+                            target_fks.insert((t.id, fname.to_ascii_lowercase()));
+                        }
                     }
                 }
                 for ci in 0..t.check_constraints.len() {
@@ -6568,26 +6877,60 @@ impl Session {
         }
         if let Some(tx) = &mut self.tx {
             for &(tid, iid) in &target_indexes {
-                tx.constraint_modes.push((tid, iid, deferred));
+                tx.constraint_modes
+                    .push((ConstraintTarget::Unique(tid, iid), deferred));
+            }
+            for (tid, fname) in &target_fks {
+                tx.constraint_modes
+                    .push((ConstraintTarget::ForeignKey(*tid, fname.clone()), deferred));
             }
         }
-        if !deferred && !target_indexes.is_empty() {
+        if !deferred && (!target_indexes.is_empty() || !target_fks.is_empty()) {
+            let mut fk_ws = None;
             if let Some(tx) = &self.tx {
-                let is_target =
-                    |c: &&DeferredUniqueCheck| target_indexes.contains(&(c.table_id, c.index_id));
-                let to_check: Vec<_> = tx
-                    .deferred_unique
-                    .iter()
-                    .filter(is_target)
-                    .cloned()
-                    .collect();
-                if !to_check.is_empty() {
-                    self.check_deferred_unique(tx, &to_check)?;
+                if !target_indexes.is_empty() {
+                    let is_target = |c: &&DeferredUniqueCheck| {
+                        target_indexes.contains(&(c.table_id, c.index_id))
+                    };
+                    let to_check: Vec<_> = tx
+                        .deferred_unique
+                        .iter()
+                        .filter(is_target)
+                        .cloned()
+                        .collect();
+                    if !to_check.is_empty() {
+                        self.check_deferred_unique(tx, &to_check)?;
+                    }
+                }
+                if !target_fks.is_empty() {
+                    let to_check: Vec<_> = tx
+                        .deferred_fks
+                        .iter()
+                        .filter(|c| {
+                            target_fks
+                                .contains(&(c.child_id(), c.constraint_name().to_ascii_lowercase()))
+                        })
+                        .cloned()
+                        .collect();
+                    if !to_check.is_empty() {
+                        fk_ws = self.check_deferred_fks(tx, &to_check)?;
+                    }
                 }
             }
             if let Some(tx) = &mut self.tx {
-                tx.deferred_unique
-                    .retain(|c| !target_indexes.contains(&(c.table_id, c.index_id)));
+                if let Some(ws) = fk_ws {
+                    tx.staged.push(ws);
+                }
+                if !target_indexes.is_empty() {
+                    tx.deferred_unique
+                        .retain(|c| !target_indexes.contains(&(c.table_id, c.index_id)));
+                }
+                if !target_fks.is_empty() {
+                    tx.deferred_fks.retain(|c| {
+                        !target_fks
+                            .contains(&(c.child_id(), c.constraint_name().to_ascii_lowercase()))
+                    });
+                }
             }
         }
         Ok(QueryResult::empty("SET CONSTRAINTS"))
@@ -17099,6 +17442,115 @@ fn tables_of_checks(
         }
     }
     Ok(tables)
+}
+
+/// Read-only `Cascade` adapter for validating deferred FK checks against `(head, overlay)`.
+struct DeferredCheckView<'a> {
+    session: &'a Session,
+    head: &'a ReadSnapshot,
+    overlay: &'a Overlay,
+    view: &'a dyn KvView,
+}
+
+impl Cascade for DeferredCheckView<'_> {
+    fn interrupt(&self) -> &Interrupt {
+        &self.session.interrupt
+    }
+
+    fn read(&self, f: &mut dyn FnMut(&dyn KvView) -> SqlResult<()>) -> SqlResult<()> {
+        f(self.view)
+    }
+
+    fn scan_child_rows(
+        &self,
+        child: &TableSchema,
+        columns: Option<&crate::types::Columns<'_>>,
+        only_one: bool,
+        matcher: &ChildKeyMatcher<'_>,
+    ) -> SqlResult<Vec<ChildMatch>> {
+        self.session.scan_child_rows_in(
+            self.head,
+            Some(self.overlay),
+            None,
+            child,
+            columns,
+            only_one,
+            matcher,
+        )
+    }
+
+    fn children(&self, _: &TableSchema) -> SqlResult<Vec<Arc<TableSchema>>> {
+        Ok(Vec::new())
+    }
+
+    fn default_value(&self, _: &TableSchema, _: usize) -> SqlResult<Value> {
+        Ok(Value::Null)
+    }
+
+    fn change(
+        &mut self,
+        _: &Arc<TableSchema>,
+        _: &[usize],
+        _: Vec<ChildRow>,
+        _: &mut Effects,
+    ) -> SqlResult<Vec<(Vec<u8>, ParentChange)>> {
+        Ok(Vec::new())
+    }
+}
+
+/// The tables referenced by deferred FK `checks`, without decoding unrelated tables unless one
+/// was renamed or dropped since the check was recorded.
+fn tables_of_fk_checks(
+    view: &dyn KvView,
+    checks: &[DeferredFkCheck],
+) -> SqlResult<HashMap<u32, TableSchema>> {
+    let mut wanted: HashMap<u32, &[u8]> = HashMap::new();
+    for check in checks {
+        match check {
+            DeferredFkCheck::ChildRow {
+                child_id,
+                child_key,
+                ..
+            }
+            | DeferredFkCheck::FullChild {
+                child_id,
+                child_key,
+                ..
+            } => {
+                wanted.entry(*child_id).or_insert(child_key);
+            }
+            DeferredFkCheck::ParentKeys {
+                parent_id,
+                parent_key,
+                child_id,
+                child_key,
+                ..
+            } => {
+                wanted.entry(*parent_id).or_insert(parent_key);
+                wanted.entry(*child_id).or_insert(child_key);
+            }
+        }
+    }
+    let mut by_id = HashMap::with_capacity(wanted.len());
+    for (id, key) in &wanted {
+        match view
+            .kv_get(key)?
+            .map(|raw| crate::catalog::read_table(&raw))
+            .transpose()?
+        {
+            Some(table) if table.id == *id => {
+                by_id.insert(*id, table);
+            }
+            _ => {
+                by_id.clear();
+                for table in list_tables(view)? {
+                    by_id.insert(table.id, table);
+                }
+                break;
+            }
+        }
+    }
+    Ok(by_id)
 }
 
 /// `(a, lower(b))=(1, x)`

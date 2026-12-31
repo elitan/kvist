@@ -3,7 +3,10 @@
 use super::columns::RowRules;
 use super::triggers::RowChange;
 use super::*;
-use crate::foreign_keys::{Cascade, ChildKeyMatcher, ChildMatch, ChildRow, FirstHit, cascade};
+use crate::foreign_keys::{
+    Cascade, ChildKeyMatcher, ChildMatch, ChildRow, DeferredFkCheck, FirstHit, cascade,
+    check_references_or_defer,
+};
 
 pub(super) type Row = Vec<Value>;
 
@@ -19,8 +22,14 @@ pub(super) struct Writes<'a> {
     pub affected: u64,
     /// Rows for `RETURNING`, if there is one.
     pub returned: Option<Vec<Row>>,
-    /// Rows with new values in foreign keys.
-    pub written: Vec<Row>,
+    /// `(row_key, row)` pairs with new values in foreign keys.
+    pub written: Vec<(Vec<u8>, Row)>,
+    /// `(old_row_key, new_row_key)` pairs when an `UPDATE` changes a row's storage key on a table
+    /// with foreign keys (used to remap pending deferred child-row checks).
+    pub rekeyed: Vec<(Vec<u8>, Vec<u8>)>,
+    /// `(table_id, old_row_key, new_row_key)` pairs when a cascade changes a child row's storage
+    /// key on a table with foreign keys.
+    pub rekeyed_children: Vec<(u32, Vec<u8>, Vec<u8>)>,
     /// Rows whose keys other tables may reference.
     pub changes: Vec<ParentChange>,
     /// All of them with their new keys instead, if somebody asks.
@@ -31,6 +40,8 @@ pub(super) struct Writes<'a> {
     pub fired: Option<Vec<RowChange>>,
     /// Deferrable unique/PK checks collected during this statement.
     pub pending_unique: Vec<DeferredUniqueCheck>,
+    /// Deferred foreign key checks collected during this statement.
+    pub pending_fks: Vec<DeferredFkCheck>,
     /// Statement-scoped HNSW graph cache for multi-row DML without row triggers.
     hnsw: Option<Box<HnswBatch>>,
     /// Whether the target table has RLS enabled.
@@ -81,11 +92,14 @@ impl<'a> Writes<'a> {
             affected: 0,
             returned: None,
             written: Vec::new(),
+            rekeyed: Vec::new(),
+            rekeyed_children: Vec::new(),
             changes: Vec::new(),
             all_changes: None,
             touched: None,
             fired: None,
             pending_unique: Vec::new(),
+            pending_fks: Vec::new(),
             hnsw: None,
             rls_enabled: schema.row_security_enabled,
             rls_checks: 0,
@@ -277,7 +291,7 @@ impl<'a> Writes<'a> {
         self.maybe_spill_hnsw(ov, &session.interrupt)?;
         self.affected += 1;
         if let Some(touched) = &mut self.touched {
-            touched.insert(key);
+            touched.insert(key.clone());
         }
         if let Some(returned) = &mut self.returned {
             returned.push(row.clone());
@@ -289,7 +303,7 @@ impl<'a> Writes<'a> {
             });
         }
         if !self.schema.foreign_keys.is_empty() {
-            self.written.push(row);
+            self.written.push((key, row));
         }
         Ok(())
     }
@@ -336,8 +350,13 @@ impl<'a> Writes<'a> {
         if let Some(returned) = &mut self.returned {
             returned.push([&new, &values[schema.columns.len()..]].concat());
         }
-        if (schema.foreign_keys.iter()).any(|fk| fk.columns.iter().any(|&c| old[c] != new[c])) {
-            self.written.push(new.clone());
+        if !schema.foreign_keys.is_empty() {
+            if new_key.as_slice() != key {
+                self.rekeyed.push((key.to_vec(), new_key.clone()));
+            }
+            if (schema.foreign_keys.iter()).any(|fk| fk.columns.iter().any(|&c| old[c] != new[c])) {
+                self.written.push((new_key.clone(), new.clone()));
+            }
         }
         if let Some(fired) = &mut self.fired {
             fired.push(RowChange {
@@ -513,15 +532,19 @@ impl Session {
             ov,
             batch: &mut writes.batch,
             pending_unique: &mut writes.pending_unique,
+            pending_fks: &mut writes.pending_fks,
+            rekeyed_children: &mut writes.rekeyed_children,
             referencing: &referencing,
         };
         cascade(&mut tables, &mut writes.effects, writes.schema, changes)?;
-        check_references(
+        check_references_or_defer(
             ov,
             &mut writes.effects,
             writes.schema,
             &writes.written,
             &self.interrupt,
+            |t, fk| self.is_fk_deferred(t, fk),
+            |chk| writes.pending_fks.push(chk),
         )
     }
 
@@ -530,6 +553,37 @@ impl Session {
     /// overflow columns via `columns`, and fanning out across cores for large tables.
     pub(super) fn scan_child_rows(
         &self,
+        pending: Option<&Overlay>,
+        child: &TableSchema,
+        columns: Option<&Columns<'_>>,
+        only_one: bool,
+        matcher: &ChildKeyMatcher<'_>,
+    ) -> SqlResult<Vec<ChildMatch>> {
+        let start = row_prefix(child.id);
+        let end = next_prefix(&start);
+        let stmt_snap;
+        let (snap, tx_overlay): (&ReadSnapshot, Option<&Overlay>) = match &self.tx {
+            Some(tx) => {
+                let phys_start = self.scope_physical_key(&start);
+                let phys_end = end.as_ref().map(|k| self.scope_physical_key(k));
+                tx.record_range(Some(&phys_start), phys_end.as_deref());
+                (&tx.snapshot, Some(&tx.overlay))
+            }
+            None => {
+                stmt_snap = self.statement_snapshot()?.0;
+                (&stmt_snap, None)
+            }
+        };
+        self.scan_child_rows_in(snap, tx_overlay, pending, child, columns, only_one, matcher)
+    }
+
+    /// [`Self::scan_child_rows`] against an explicit `(snap, tx_overlay, pending)` stack without
+    /// recording into the transaction's SSI/reactive read set.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn scan_child_rows_in(
+        &self,
+        snap: &ReadSnapshot,
+        tx_overlay: Option<&Overlay>,
         pending: Option<&Overlay>,
         child: &TableSchema,
         columns: Option<&Columns<'_>>,
@@ -549,18 +603,6 @@ impl Session {
             self.limits.tier == BranchTier::Standard && self.interrupt.is_protected_active();
         let pending_touches =
             pending.is_some_and(|p| p.has_changes_in(Some(&start), end.as_deref()));
-
-        let stmt_snap;
-        let (snap, tx_overlay): (&ReadSnapshot, Option<&Overlay>) = match &self.tx {
-            Some(tx) => {
-                tx.record_range(phys_start.as_deref(), phys_end.as_deref());
-                (&tx.snapshot, Some(&tx.overlay))
-            }
-            None => {
-                stmt_snap = self.statement_snapshot()?.0;
-                (&stmt_snap, None)
-            }
-        };
 
         let child_match_bytes = |m: &ChildMatch| {
             std::mem::size_of::<ChildMatch>()
@@ -760,11 +802,21 @@ struct InBatch<'a, 'v> {
     ov: &'a mut OverlayView<'v>,
     batch: &'a mut WriteBatch,
     pending_unique: &'a mut Vec<DeferredUniqueCheck>,
+    pending_fks: &'a mut Vec<DeferredFkCheck>,
+    rekeyed_children: &'a mut Vec<(u32, Vec<u8>, Vec<u8>)>,
     /// Finds the tables with a foreign key to a table.
     referencing: &'a dyn Fn(&TableSchema) -> SqlResult<Vec<Arc<TableSchema>>>,
 }
 
 impl Cascade for InBatch<'_, '_> {
+    fn is_fk_deferred(&self, child: &TableSchema, fk: &ForeignKeyConstraint) -> bool {
+        self.session.is_fk_deferred(child, fk)
+    }
+
+    fn defer_fk(&mut self, check: DeferredFkCheck) {
+        self.pending_fks.push(check);
+    }
+
     fn interrupt(&self) -> &Interrupt {
         &self.session.interrupt
     }
@@ -823,6 +875,7 @@ impl Cascade for InBatch<'_, '_> {
             store_as_column_types(child, &mut new);
             compute_generated(session, child, [&mut new])?;
             validate_row(session, child, &new, &[])?;
+            let old_key = key.clone();
             let row = (&key[..], &old[..]);
             let key = replace_row(
                 session,
@@ -835,6 +888,9 @@ impl Cascade for InBatch<'_, '_> {
                 Some(self.pending_unique),
                 None,
             )?;
+            if key != old_key && !child.foreign_keys.is_empty() {
+                self.rekeyed_children.push((child.id, old_key, key.clone()));
+            }
             let new = Some(new);
             changes.push((key, ParentChange { old, new }));
         }
