@@ -724,11 +724,8 @@ mod tests {
         ("executor.rs", "kv_rough_size"),
         // Session snapshot/transaction lifecycle, locking, and DML write paths
         ("executor.rs", "active_commit_id"),
-        ("executor.rs", "pin_commit"),
         ("executor.rs", "snapshot_current_read_set"),
         ("executor.rs", "statement_snapshot"),
-        ("executor.rs", "refresh_snapshot"),
-        ("executor.rs", "run_stmt"),
         ("executor.rs", "run_in_own_tx"),
         ("executor.rs", "write_inner"),
         ("executor.rs", "stage"),
@@ -737,8 +734,6 @@ mod tests {
         ("executor.rs", "try_delete_all_range"),
         ("executor.rs", "exec_locking_query"),
         // Function fork/savepoint lifecycle (runs with as_of_snap suspended)
-        ("executor/functions.rs", "interrupted"),
-        ("executor/functions.rs", "go_back_to"),
         ("executor/functions.rs", "visible_snapshot"),
         // DDL / DML write-only validation and table locking
         ("executor/ddl.rs", "validate_foreign_keys"),

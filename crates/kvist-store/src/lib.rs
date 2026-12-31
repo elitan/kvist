@@ -1184,6 +1184,25 @@ mod tests {
         absent.extend_from_slice(&2_500u32.to_be_bytes());
         assert!(!snap.contains_key(&absent).unwrap());
 
+        // `for_each_key_in_range` visits exact keys (including overflow values) in order.
+        let mut streamed = Vec::new();
+        snap.for_each_key_in_range::<()>((Some(b"p/".as_slice()), Some(p_end.as_slice())), |k| {
+            streamed.push(k.to_vec());
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(streamed.len(), 2_500);
+        assert!(streamed.windows(2).all(|w| w[0] < w[1]));
+        let mut early = 0usize;
+        let finished = snap
+            .for_each_key_in_range::<()>((Some(b"p/".as_slice()), Some(p_end.as_slice())), |_| {
+                early += 1;
+                Ok(early < 7)
+            })
+            .unwrap();
+        assert!(!finished);
+        assert_eq!(early, 7);
+
         // `tick` error propagates unchanged.
         let mut ticks = 0usize;
         let err = snap.count_in_range((None, None), || {

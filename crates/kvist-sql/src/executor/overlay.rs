@@ -5,7 +5,7 @@
 //! commit path must go through [`Overlay`] and cannot forget `deleted_ranges`.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use kvist_store::btree::sample_positions;
@@ -14,6 +14,7 @@ use kvist_store::{KvOp, ReadSnapshot, Shorten, WriteBatch};
 use super::scanned_span;
 use crate::catalog::KvView;
 use crate::error::{SqlError, SqlResult};
+use crate::interrupt::Interrupt;
 use crate::thread_state;
 use crate::types::Columns;
 
@@ -290,6 +291,10 @@ pub(super) struct Overlay {
     pending: BTreeMap<Vec<u8>, OverlayValue>,
     /// Sorted, disjoint, non-adjacent half-open `[start, end)` ranges deleted in this overlay.
     deleted_ranges: RangeSet,
+    /// Keys inside `deleted_ranges` inserted concurrently after a `DELETE`'s snapshot (only ever
+    /// non-empty in `READ COMMITTED` transactions; recomputed from `tx.staged` on snapshot refresh
+    /// and savepoint rollback).
+    concurrent_survivors: BTreeSet<Vec<u8>>,
 }
 
 /// Pending puts, and pending deletes, that `estimate_with` looks up at most.
@@ -324,9 +329,17 @@ impl Overlay {
             .sum()
     }
 
-    /// True if `key` is covered by a `DeleteRange` in this overlay.
+    pub(super) fn concurrent_survivors(&self) -> &BTreeSet<Vec<u8>> {
+        &self.concurrent_survivors
+    }
+
+    pub(super) fn set_concurrent_survivors(&mut self, keys: BTreeSet<Vec<u8>>) {
+        self.concurrent_survivors = keys;
+    }
+
+    /// True if `key` is covered by a `DeleteRange` in this overlay (and not a concurrent survivor).
     pub(super) fn is_range_deleted(&self, key: &[u8]) -> bool {
-        self.deleted_ranges.contains(key)
+        self.deleted_ranges.contains(key) && !self.concurrent_survivors.contains(key)
     }
 
     /// Look up `key` in this overlay, honoring both `pending` and `deleted_ranges`.
@@ -551,6 +564,28 @@ impl Overlay {
             if before {
                 out.push((cur_start.take(), Some(ds.clone())));
             }
+            // Concurrent survivors inside the clipped deleted span stay visible from `base`.
+            if !self.concurrent_survivors.is_empty() {
+                let gap_lo = match start {
+                    Some(s) if s > ds.as_slice() => s,
+                    _ => ds.as_slice(),
+                };
+                let gap_hi = match end {
+                    Some(e) if e < de.as_slice() => e,
+                    _ => de.as_slice(),
+                };
+                if gap_lo < gap_hi {
+                    for k in self
+                        .concurrent_survivors
+                        .range::<[u8], _>((Bound::Included(gap_lo), Bound::Excluded(gap_hi)))
+                    {
+                        let mut k_end = Vec::with_capacity(k.len() + 1);
+                        k_end.extend_from_slice(k);
+                        k_end.push(0);
+                        out.push((Some(k.clone()), Some(k_end)));
+                    }
+                }
+            }
             // Advance past `de`.
             if let Some(e) = end
                 && de.as_slice() >= e
@@ -732,6 +767,45 @@ impl Overlay {
             }
             page = page.saturating_mul(2);
         }
+    }
+
+    /// Exact count of visible keys in `[start, end)` on `base` with this overlay applied.
+    pub(super) fn count_with(
+        &self,
+        base: &ReadSnapshot,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        interrupt: &Interrupt,
+    ) -> SqlResult<u64> {
+        let mut total = 0u64;
+        let live = self.live_subranges(start, end);
+        let mut any_base_rows = false;
+        for (sub_s, sub_e) in &live {
+            let n = base
+                .count_in_range((sub_s.as_deref(), sub_e.as_deref()), || interrupt.tick())
+                .map_err(|e| match e {
+                    Ok(store_err) => SqlError::from(store_err),
+                    Err(sql_err) => sql_err,
+                })?;
+            total += n;
+            any_base_rows |= n > 0;
+        }
+        for (k, v) in self.pending_range(start, end) {
+            interrupt.tick()?;
+            if self.is_range_deleted(k) {
+                if v.is_some() {
+                    total += 1;
+                }
+            } else {
+                let in_base = any_base_rows && base.contains_key(k)?;
+                match (v.is_some(), in_base) {
+                    (true, false) => total += 1,
+                    (false, true) => total = total.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+        Ok(total)
     }
 
     /// `kv_estimate_range` of `base` with this overlay applied on top.

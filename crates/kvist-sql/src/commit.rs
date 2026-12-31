@@ -4,6 +4,7 @@
 //! branch head, [`WriteSet::still_valid`] checks that nothing it depends on has changed.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::mem::size_of;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use crate::catalog::{
 use crate::entry_search::{Ids, Names, read_tables_where};
 use crate::error::{SqlError, SqlResult};
 use crate::interrupt::{Interrupt, Locker};
+use crate::memory::MemoryReservation;
 use crate::multimodal::update_fts_stats;
 use crate::old_keys::OddKeys;
 use crate::types::Value;
@@ -30,8 +32,9 @@ use crate::types::Value;
 pub(crate) const MAX_LOCKS: usize = 1_000;
 
 /// Maximum concurrently inserted survivor keys hole-punched under the branch commit lock.
-/// Beyond this cap, autocommit `DELETE FROM t` aborts and retries once on the per-key path so
-/// commit-lock work and memory stay strictly bounded.
+/// Beyond this cap, autocommit `DELETE FROM t` aborts and retries once on the per-key path, and
+/// explicit transactions expand the affected `DeleteRange` into per-key `KvOp::Delete` ops from
+/// their snapshot so commit-lock work and memory stay bounded and survivors remain untouched.
 pub(crate) const MAX_HOLE_PUNCH_SURVIVORS: usize = 64;
 
 /// Result of validating a [`WriteSet`] against the latest branch head.
@@ -40,6 +43,23 @@ pub(crate) enum ValidCheck {
     Valid,
     Conflict,
     TooManySurvivors,
+}
+
+/// Concurrently inserted keys inside `preserve_concurrent_inserts` `DeleteRange`s discovered
+/// during [`WriteSet::still_valid_collecting`].
+#[derive(Default)]
+pub(crate) struct RangeSurvivors {
+    /// Up to `max_hole_punch_survivors()` survivor keys to skip around with split `DeleteRange`s.
+    pub keys: Vec<Vec<u8>>,
+    /// Half-open `[start, end)` ranges that exceeded the hole-punch cap and must be expanded into
+    /// per-key `KvOp::Delete` ops from the covering `WriteSet` snapshots instead.
+    pub expand_ranges: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl RangeSurvivors {
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.expand_ranges.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -269,21 +289,70 @@ impl ChildRef {
     }
 }
 
-/// Child table referencing a bulk-deleted parent that was empty at snapshot time: any concurrent
-/// row with all non-NULL values in `columns` conflicts.
+/// Child table referencing a bulk-deleted parent that was empty at snapshot time: a concurrent
+/// child row conflicts only if its non-NULL FK values reference a parent row that existed in
+/// the `DELETE`'s snapshot (`base`). Concurrently inserted parent+child pairs survive cleanly.
 pub(crate) struct EmptyChildRef {
     pub table_id: u32,
     pub decoder: RowDecoder,
     pub columns: Vec<usize>,
+    pub parent: Arc<TableSchema>,
+    pub ref_columns: Vec<usize>,
 }
 
 impl EmptyChildRef {
-    pub(crate) fn references_any(&self, row: &[Value]) -> bool {
-        !self.columns.is_empty()
-            && self
-                .columns
-                .iter()
-                .all(|&c| row.get(c).is_some_and(|v| !v.is_null()))
+    pub(crate) fn conflicts_with_base(
+        &self,
+        base: &ReadSnapshot,
+        db_prefix: &[u8],
+        row: &[Value],
+    ) -> SqlResult<bool> {
+        if self.columns.is_empty() {
+            return Ok(false);
+        }
+        let mut vals = Vec::with_capacity(self.columns.len());
+        for &c in &self.columns {
+            let v = row.get(c).cloned().unwrap_or(Value::Null);
+            if v.is_null() {
+                return Ok(false);
+            }
+            vals.push(v);
+        }
+        let cast = vals
+            .iter()
+            .zip(&self.ref_columns)
+            .map(|(v, &c)| v.cast_to(&self.parent.columns[c].data_type))
+            .collect::<SqlResult<Vec<Value>>>()?;
+        if vals != cast {
+            return Ok(false);
+        }
+        let Some(prefix) =
+            crate::foreign_keys::lookup_prefix(&self.parent, &self.ref_columns, &cast)
+        else {
+            return Ok(true);
+        };
+        let phys = [db_prefix, prefix.as_slice()].concat();
+        let found = if prefix.first() == Some(&PREFIX_ROW) {
+            base.contains_key(&phys)?
+        } else {
+            crate::foreign_keys::snap_has_prefix(base, &phys)?
+        };
+        if found {
+            return Ok(true);
+        }
+        let view = DbScopedView {
+            inner: base,
+            prefix: db_prefix,
+        };
+        let mut odd = OddKeys::default();
+        Ok(crate::foreign_keys::find_odd_key(
+            &view,
+            &self.parent,
+            (&self.ref_columns, &cast),
+            &prefix,
+            &mut odd,
+        )?
+        .is_some())
     }
 }
 
@@ -461,7 +530,14 @@ impl WriteSet {
         self.all_changes_distinct
     }
 
-    #[cfg(test)]
+    pub fn preserves_concurrent_inserts(&self) -> bool {
+        self.preserve_concurrent_inserts
+    }
+
+    pub fn snapshot(&self) -> &Arc<ReadSnapshot> {
+        &self.snapshot
+    }
+
     pub fn deleted_ranges(&self) -> &[(Vec<u8>, Vec<u8>)] {
         &self.deleted_ranges
     }
@@ -614,24 +690,29 @@ impl WriteSet {
         cat_ver: u64,
         interrupt: &Interrupt,
     ) -> SqlResult<bool> {
-        let mut ignored = Vec::new();
+        let mut ignored = RangeSurvivors::default();
         Ok(
-            self.still_valid_collecting(store, head, cat_ver, interrupt, &mut ignored)?
+            self.still_valid_collecting(store, head, cat_ver, interrupt, true, &mut ignored)?
                 == ValidCheck::Valid,
         )
     }
 
     /// Like [`Self::still_valid`], streaming differences via `for_each_difference` without reading
     /// overflow values. Collects up to `MAX_HOLE_PUNCH_SURVIVORS` concurrently inserted keys inside
-    /// `preserve_concurrent_inserts` `DeleteRange`s; stops immediately with
-    /// [`ValidCheck::TooManySurvivors`] if more are found so work under the commit lock stays O(1).
+    /// `preserve_concurrent_inserts` `DeleteRange`s. Past the cap:
+    /// - When `allow_expand` is `false` (autocommit), stops immediately with
+    ///   [`ValidCheck::TooManySurvivors`] so the caller retries once on the per-key path.
+    /// - When `allow_expand` is `true` (explicit transaction commit), marks the range in
+    ///   `survivors.expand_ranges` and keeps scanning with zero per-survivor allocation to confirm
+    ///   there are no concurrent `Modified`/`Removed` conflicts.
     pub fn still_valid_collecting(
         &self,
         store: &KvistStore,
         head: &ReadSnapshot,
         cat_ver: u64,
         interrupt: &Interrupt,
-        survivors: &mut Vec<Vec<u8>>,
+        allow_expand: bool,
+        survivors: &mut RangeSurvivors,
     ) -> SqlResult<ValidCheck> {
         let base = &*self.snapshot;
         if base.commit_id() == head.commit_id() {
@@ -697,6 +778,8 @@ impl WriteSet {
                     end: Some(end.as_slice()),
                 };
                 let mut outcome = ValidCheck::Valid;
+                let mut count = 0usize;
+                let mut overflowed = false;
                 let mut seen = 0usize;
                 store.for_each_difference::<SqlError>(base, head, range, |d| {
                     seen += 1;
@@ -707,11 +790,19 @@ impl WriteSet {
                         outcome = ValidCheck::Conflict;
                         return Ok(false);
                     }
-                    if survivors.len() >= max_survivors {
-                        outcome = ValidCheck::TooManySurvivors;
-                        return Ok(false);
+                    if !overflowed {
+                        if count >= max_survivors || survivors.keys.len() >= max_survivors {
+                            if !allow_expand {
+                                outcome = ValidCheck::TooManySurvivors;
+                                return Ok(false);
+                            }
+                            overflowed = true;
+                            survivors.expand_ranges.push((start.clone(), end.clone()));
+                        } else {
+                            count += 1;
+                            survivors.keys.push(d.key.to_vec());
+                        }
                     }
-                    survivors.push(d.key.to_vec());
                     Ok(true)
                 })?;
                 if outcome != ValidCheck::Valid {
@@ -720,6 +811,8 @@ impl WriteSet {
             }
             return Ok(ValidCheck::Valid);
         }
+        let mut range_counts = vec![0usize; self.deleted_ranges.len()];
+        let mut range_overflow = vec![false; self.deleted_ranges.len()];
         let mut outcome = ValidCheck::Valid;
         let mut seen = 0usize;
         store.for_each_difference::<SqlError>(base, head, DiffRange::default(), |d| {
@@ -727,16 +820,25 @@ impl WriteSet {
             if seen.is_multiple_of(1024) {
                 interrupt.tick()?;
             }
-            if ranges_contain(&self.deleted_ranges, d.key) {
+            if let Some(ri) = ranges_find(&self.deleted_ranges, d.key) {
                 if !self.preserve_concurrent_inserts || d.old.is_some() {
                     outcome = ValidCheck::Conflict;
                     return Ok(false);
                 }
-                if survivors.len() >= max_survivors {
-                    outcome = ValidCheck::TooManySurvivors;
-                    return Ok(false);
+                if !range_overflow[ri] {
+                    if range_counts[ri] >= max_survivors || survivors.keys.len() >= max_survivors {
+                        if !allow_expand {
+                            outcome = ValidCheck::TooManySurvivors;
+                            return Ok(false);
+                        }
+                        range_overflow[ri] = true;
+                        let (s, e) = &self.deleted_ranges[ri];
+                        survivors.expand_ranges.push((s.clone(), e.clone()));
+                    } else {
+                        range_counts[ri] += 1;
+                        survivors.keys.push(d.key.to_vec());
+                    }
                 }
-                survivors.push(d.key.to_vec());
             }
             let key = d.key.strip_prefix(self.db_prefix.as_slice());
             let Some(tid) = key.and_then(row_key_table_id) else {
@@ -772,9 +874,11 @@ impl WriteSet {
             }
             if let Some(first) = empty_refs.peek() {
                 let row = first.decoder.decode(&raw)?;
-                if empty_refs.any(|c| c.references_any(&row)) {
-                    outcome = ValidCheck::Conflict;
-                    return Ok(false);
+                for c in empty_refs {
+                    if c.conflicts_with_base(base, &self.db_prefix, &row)? {
+                        outcome = ValidCheck::Conflict;
+                        return Ok(false);
+                    }
                 }
             }
             Ok(true)
@@ -879,36 +983,62 @@ pub(crate) fn diff_key(d: &DiffEntry) -> &Vec<u8> {
     }
 }
 
-/// Split `KvOp::DeleteRange` ops in `ops` around concurrently inserted keys in `survivors` so
-/// rows inserted after a `DELETE`'s snapshot (and their index entries) are never deleted.
+/// Preserve concurrently inserted keys inside `DeleteRange` ops in `ops`:
+/// - For ranges within `MAX_HOLE_PUNCH_SURVIVORS`, splits `DeleteRange` around each survivor key.
+/// - For ranges that exceeded the cap (explicit transactions), expands those subranges into
+///   per-key `KvOp::Delete` ops streamed from the covering `WriteSet` snapshots (leaving every
+///   survivor untouched in storage, diff/merge views, read tracking, and live queries), tracking
+///   memory in `mem`.
 pub(crate) fn preserve_survivors(
     sets: &[WriteSet],
-    survivors: &mut Vec<Vec<u8>>,
+    survivors: &mut RangeSurvivors,
     ops: &mut Vec<KvOp>,
+    interrupt: &Interrupt,
+    mem: &mut MemoryReservation,
 ) -> SqlResult<()> {
     if survivors.is_empty() {
         return Ok(());
     }
-    survivors.sort();
-    survivors.dedup();
-    // Keep a key only if EVERY range-deleting WriteSet covering it allows concurrent inserts AND
-    // did not already see the key in its own snapshot.
-    let mut keep = Vec::with_capacity(survivors.len());
-    for key in survivors.drain(..) {
-        let mut deleted_by_any = false;
-        for ws in sets {
-            if ws.deleted_ranges_contain(&key)
-                && (!ws.preserve_concurrent_inserts || ws.snapshot.contains_key(&key)?)
-            {
-                deleted_by_any = true;
-                break;
-            }
-        }
-        if !deleted_by_any {
-            keep.push(key);
+    let mut expand = std::mem::take(&mut survivors.expand_ranges);
+    merge_ranges(&mut expand);
+    if !expand.is_empty() {
+        let mut truncate_ranges: Vec<(Vec<u8>, Vec<u8>)> = sets
+            .iter()
+            .filter(|ws| !ws.preserve_concurrent_inserts)
+            .flat_map(|ws| ws.deleted_ranges.iter().cloned())
+            .collect();
+        if !truncate_ranges.is_empty() {
+            merge_ranges(&mut truncate_ranges);
+            expand = subtract_ranges(&expand, &truncate_ranges);
         }
     }
-    if keep.is_empty() {
+    let mut keep = Vec::new();
+    if !survivors.keys.is_empty() {
+        let mut raw_keys = std::mem::take(&mut survivors.keys);
+        if !expand.is_empty() {
+            raw_keys.retain(|k| !ranges_contain(&expand, k));
+        }
+        raw_keys.sort();
+        raw_keys.dedup();
+        // Keep a key only if EVERY range-deleting WriteSet covering it allows concurrent inserts
+        // AND did not already see the key in its own snapshot.
+        keep.reserve(raw_keys.len());
+        for key in raw_keys {
+            let mut deleted_by_any = false;
+            for ws in sets {
+                if ws.deleted_ranges_contain(&key)
+                    && (!ws.preserve_concurrent_inserts || ws.snapshot.contains_key(&key)?)
+                {
+                    deleted_by_any = true;
+                    break;
+                }
+            }
+            if !deleted_by_any {
+                keep.push(key);
+            }
+        }
+    }
+    if expand.is_empty() && keep.is_empty() {
         return Ok(());
     }
     let old_ops = std::mem::take(ops);
@@ -916,27 +1046,32 @@ pub(crate) fn preserve_survivors(
     for op in old_ops {
         match op {
             KvOp::DeleteRange { start, end } if start < end => {
-                let lo = keep.partition_point(|k| k.as_slice() < start.as_slice());
-                let hi = keep.partition_point(|k| k.as_slice() < end.as_slice());
-                if lo == hi {
-                    ops.push(KvOp::DeleteRange { start, end });
+                if expand.is_empty() {
+                    emit_hole_punched(start, end, &keep, ops);
                     continue;
                 }
                 let mut cursor = start;
-                for k in &keep[lo..hi] {
-                    if cursor.as_slice() < k.as_slice() {
-                        ops.push(KvOp::DeleteRange {
-                            start: cursor,
-                            end: k.clone(),
-                        });
+                let mut idx = expand.partition_point(|(_, ee)| ee.as_slice() <= cursor.as_slice());
+                while idx < expand.len() && expand[idx].0.as_slice() < end.as_slice() {
+                    let (es, ee) = &expand[idx];
+                    let ov_lo = if cursor.as_slice() < es.as_slice() {
+                        emit_hole_punched(cursor, es.clone(), &keep, ops);
+                        es.as_slice()
+                    } else {
+                        cursor.as_slice()
+                    };
+                    let ov_hi = end.as_slice().min(ee.as_slice());
+                    if ov_lo < ov_hi {
+                        expand_range_to_deletes(sets, ov_lo, ov_hi, ops, interrupt, mem)?;
                     }
-                    let mut next = Vec::with_capacity(k.len() + 1);
-                    next.extend_from_slice(k);
-                    next.push(0);
-                    cursor = next;
+                    cursor = ov_hi.to_vec();
+                    if cursor >= end {
+                        break;
+                    }
+                    idx += 1;
                 }
                 if cursor < end {
-                    ops.push(KvOp::DeleteRange { start: cursor, end });
+                    emit_hole_punched(cursor, end, &keep, ops);
                 }
             }
             other => ops.push(other),
@@ -945,10 +1080,166 @@ pub(crate) fn preserve_survivors(
     Ok(())
 }
 
+fn emit_hole_punched(start: Vec<u8>, end: Vec<u8>, keep: &[Vec<u8>], ops: &mut Vec<KvOp>) {
+    let lo = keep.partition_point(|k| k.as_slice() < start.as_slice());
+    let hi = keep.partition_point(|k| k.as_slice() < end.as_slice());
+    if lo == hi {
+        ops.push(KvOp::DeleteRange { start, end });
+        return;
+    }
+    let mut cursor = start;
+    for k in &keep[lo..hi] {
+        if cursor.as_slice() < k.as_slice() {
+            ops.push(KvOp::DeleteRange {
+                start: cursor,
+                end: k.clone(),
+            });
+        }
+        let mut next = Vec::with_capacity(k.len() + 1);
+        next.extend_from_slice(k);
+        next.push(0);
+        cursor = next;
+    }
+    if cursor < end {
+        ops.push(KvOp::DeleteRange { start: cursor, end });
+    }
+}
+
+/// Expand `[start, end)` into per-key `KvOp::Delete` ops for every key that existed in any
+/// covering `preserve_concurrent_inserts` `WriteSet`'s snapshot.
+fn expand_range_to_deletes(
+    sets: &[WriteSet],
+    start: &[u8],
+    end: &[u8],
+    ops: &mut Vec<KvOp>,
+    interrupt: &Interrupt,
+    mem: &mut MemoryReservation,
+) -> SqlResult<()> {
+    let mut pieces: Vec<(&Arc<ReadSnapshot>, &[u8], &[u8])> = Vec::new();
+    let mut distinct_cids = Vec::new();
+    for ws in sets {
+        if !ws.preserve_concurrent_inserts {
+            continue;
+        }
+        let mut matched = false;
+        let mut ri = ws
+            .deleted_ranges
+            .partition_point(|(_, de)| de.as_slice() <= start);
+        while ri < ws.deleted_ranges.len() && ws.deleted_ranges[ri].0.as_slice() < end {
+            let (ds, de) = &ws.deleted_ranges[ri];
+            let lo = ds.as_slice().max(start);
+            let hi = de.as_slice().min(end);
+            if lo < hi {
+                pieces.push((&ws.snapshot, lo, hi));
+                matched = true;
+            }
+            ri += 1;
+        }
+        if matched {
+            let cid = ws.snapshot.commit_id();
+            if !distinct_cids.contains(&cid) {
+                distinct_cids.push(cid);
+            }
+        }
+    }
+    if pieces.is_empty() {
+        return Ok(());
+    }
+    let map_scan_err = |e: std::result::Result<kvist_store::StoreError, SqlError>| match e {
+        Ok(store_err) => SqlError::from(store_err),
+        Err(sql_err) => sql_err,
+    };
+    let mut seen = 0usize;
+    if distinct_cids.len() == 1 && pieces.len() == 1 {
+        let (snap, lo, hi) = pieces[0];
+        snap.for_each_key_in_range((Some(lo), Some(hi)), |k| {
+            seen += 1;
+            if seen.is_multiple_of(1024) {
+                interrupt.tick()?;
+            }
+            mem.try_grow_with(|| size_of::<KvOp>() + k.len() + 16)?;
+            ops.push(KvOp::Delete { key: k.to_vec() });
+            Ok(true)
+        })
+        .map_err(map_scan_err)?;
+        return Ok(());
+    }
+    let mut keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut set_overhead = MemoryReservation::new();
+    for (snap, lo, hi) in pieces {
+        snap.for_each_key_in_range((Some(lo), Some(hi)), |k| {
+            seen += 1;
+            if seen.is_multiple_of(1024) {
+                interrupt.tick()?;
+            }
+            if !keys.contains(k) {
+                mem.try_grow_with(|| size_of::<KvOp>() + k.len() + 16)?;
+                set_overhead.try_grow_with(|| size_of::<Vec<u8>>() + 32)?;
+                keys.insert(k.to_vec());
+            }
+            Ok(true)
+        })
+        .map_err(map_scan_err)?;
+    }
+    ops.reserve(keys.len());
+    for key in keys {
+        ops.push(KvOp::Delete { key });
+    }
+    Ok(())
+}
+
+fn merge_ranges(ranges: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+    ranges.retain(|(s, e)| s < e);
+    ranges.sort_by(|a, b| a.0.cmp(&b.0));
+    ranges.dedup_by(|next, last| {
+        let overlaps = next.0 <= last.1;
+        if overlaps && next.1 > last.1 {
+            last.1 = std::mem::take(&mut next.1);
+        }
+        overlaps
+    });
+}
+
+fn subtract_ranges(
+    ranges: &[(Vec<u8>, Vec<u8>)],
+    cut: &[(Vec<u8>, Vec<u8>)],
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::with_capacity(ranges.len());
+    for (rs, re) in ranges {
+        let mut cur = rs.as_slice();
+        let mut ci = cut.partition_point(|(_, ce)| ce.as_slice() <= cur);
+        while ci < cut.len() && cut[ci].0.as_slice() < re.as_slice() {
+            let (cs, ce) = &cut[ci];
+            if cur < cs.as_slice() {
+                out.push((cur.to_vec(), cs.clone()));
+            }
+            if ce.as_slice() >= re.as_slice() {
+                cur = re.as_slice();
+                break;
+            }
+            cur = ce.as_slice();
+            ci += 1;
+        }
+        if cur < re.as_slice() {
+            out.push((cur.to_vec(), re.clone()));
+        }
+    }
+    out
+}
+
+/// Binary search over sorted, merged half-open `[start, end)` ranges.
+fn ranges_find(ranges: &[(Vec<u8>, Vec<u8>)], key: &[u8]) -> Option<usize> {
+    let after = ranges.partition_point(|(s, _)| s.as_slice() <= key);
+    if after > 0 && key < ranges[after - 1].1.as_slice() {
+        Some(after - 1)
+    } else {
+        None
+    }
+}
+
 /// Binary search over sorted, merged half-open `[start, end)` ranges.
 fn ranges_contain(ranges: &[(Vec<u8>, Vec<u8>)], key: &[u8]) -> bool {
-    let after = ranges.partition_point(|(s, _)| s.as_slice() <= key);
-    after > 0 && key < ranges[after - 1].1.as_slice()
+    ranges_find(ranges, key).is_some()
 }
 
 /// Binary search over sorted, merged borrowed half-open `[start, end)` ranges.
