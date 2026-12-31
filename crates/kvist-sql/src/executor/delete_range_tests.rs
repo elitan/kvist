@@ -2037,7 +2037,7 @@ fn delete_all_range_autocommit_fallback_guards_and_fk_checks() {
 /// autocommit `DELETE FROM t`, verifying bit-for-bit parity with `FORCE_PER_KEY_DELETE_RANGE`,
 /// index = table consistency, and zero surviving keys reported in `CommitEvent`.
 ///
-/// Defaults to 100 seeds in CI; run with `KVIST_DELETE_ALL_SEEDS=2500` locally for deep fuzzing.
+/// Raise `SEEDS` for deep fuzzing.
 #[test]
 fn delete_all_range_seeded_random_schedules() {
     use crate::commit::MAX_HOLE_PUNCH_SURVIVORS_OVERRIDE;
@@ -2053,10 +2053,7 @@ fn delete_all_range_seeded_random_schedules() {
     }
     let _reset = ResetHooks;
 
-    let seeds: u64 = std::env::var("KVIST_DELETE_ALL_SEEDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100);
+    const SEEDS: u64 = 100;
 
     #[derive(Clone)]
     enum ConcurrentOp {
@@ -2263,7 +2260,7 @@ fn delete_all_range_seeded_random_schedules() {
         (tag, state, survivor_clean)
     };
 
-    for seed in 0..seeds {
+    for seed in 0..SEEDS {
         let (dr_tag, dr_state, survivor_clean) = run_one(seed, false);
         let (pk_tag, pk_state, _) = run_one(seed, true);
         assert!(
