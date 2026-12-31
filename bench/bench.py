@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Focused 9-round Linux re-verification for PR #478 head f98279920 (gin3 vs main68 vs PG 18)."""
+"""9-round Linux re-check for PR #478 head 47e08e57a (gin4 vs main87 vs PG 18)."""
 
 import io
 import json
