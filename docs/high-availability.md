@@ -50,15 +50,16 @@ Standbys report `SELECT pg_is_in_recovery()` as `true` and reject writes with SQ
 
 When sitting behind `kvist-proxy`, attach a `PrimaryResolver` (or update the route's `RouteTarget::RemotePrimary`) from the coordinator's `primary_pg_addr`. The proxy replays the client startup handshake (with optional TLS and `kvist.branch` forwarding) to the current primary so applications keep a single stable endpoint across failovers.
 
-## Health-check probes
+## Health-check probes and Prometheus metrics
 
-Enable `--http-listen` (or `KVIST_HTTP_LISTEN`) to expose HTTP/1.1 probes on each node:
+Enable `--http-listen` (or `KVIST_HTTP_LISTEN`) to expose HTTP/1.1 probes and Prometheus metrics on each node:
 
 - `GET /healthz` — liveness probe. Returns `200` for `primary`, `standby`, `starting`, `fenced`, and degraded `s3-wal-fallback` (`status: "degraded"`), and `503` only when `stopped`.
 - `GET /readyz` — readiness probe for load balancers:
   - `/readyz` or `/readyz?role=primary` returns `200` only on the active primary (`503` otherwise).
   - `/readyz?role=standby` returns `200` only on a live standby (for read-replica pools).
   - `/readyz?role=any` returns `200` on either a live primary or standby.
+- `GET /metrics` — Prometheus text exposition (`text/plain; version=0.0.4; charset=utf-8`), available in both standalone and HA modes without `KVIST_ADMIN_TOKEN`. Exports process liveness/uptime (`kvistdb_up`, `kvistdb_uptime_seconds`, `kvistdb_ha_enabled`), HA role/term/recovery/degraded/lease/LSN/lag gauges (`kvistdb_ha_*`), local store metrics (`kvistdb_branches_total`, `kvistdb_snapshots_total`, `kvistdb_commits_total`, `kvistdb_page_read_ewma_seconds`, `kvistdb_writeback_throttled`), query admission QoS (`kvistdb_admission_*`), and query memory/OOM shedding telemetry (`kvistdb_query_memory_*`, `kvistdb_query_oom_rejected_total`, `kvistdb_standard_memory_shed_total`).
 
 ## Planned zero-downtime switchover
 

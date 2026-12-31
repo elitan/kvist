@@ -94,7 +94,7 @@ Run two `kvistdb` nodes backed by a shared S3-compatible bucket (or `file://` di
 kvistdb --data-dir /var/lib/kvist-a --listen 0.0.0.0:5432 --http-listen 127.0.0.1:8080 --ha-node-id node-a --ha-cluster-id prod --ha-config-store s3://my-bucket/prod --ha-role auto --ha-repl-listen 127.0.0.1:5433 --ha-advertise-pg 10.0.0.1:5432 --ha-advertise-repl 10.0.0.1:5433 --ha-sync-mode s3-wal-fallback --ha-sync-standbys node-b
 ```
 
-With `--http-listen`, `kvistdb` serves `/healthz` (liveness), `/readyz` (`200` on primary, `503` on standby or fenced; add `?role=standby` or `?role=any` for read probes), and `GET /ha/status`. Set `KVIST_ADMIN_TOKEN` to enable authenticated `POST /ha/step-down` and `POST /ha/promote` switchover endpoints (`Authorization: Bearer <token>`; disabled when unset), or operate them with `kvistdb ha status`, `kvistdb ha step-down`, and `kvistdb ha promote`. Set `KVIST_HA_REPL_SECRET` on both nodes and bind `--ha-repl-listen` to a private interface in production to authenticate replication traffic. See the [High availability guide](high-availability.md) for topology, `s3-wal-fallback`, driver routing, planned switchover, and fencing recovery.
+With `--http-listen`, `kvistdb` serves `/healthz` (liveness), `/readyz` (`200` on primary, `503` on standby or fenced; add `?role=standby` or `?role=any` for read probes), `GET /metrics` (Prometheus text exposition for HA, store, admission QoS, and query memory metrics, available in both standalone and HA modes), and `GET /ha/status`. Set `KVIST_ADMIN_TOKEN` to enable authenticated `POST /ha/step-down` and `POST /ha/promote` switchover endpoints (`Authorization: Bearer <token>`; disabled when unset), or operate them with `kvistdb ha status`, `kvistdb ha step-down`, and `kvistdb ha promote`. Set `KVIST_HA_REPL_SECRET` on both nodes and bind `--ha-repl-listen` to a private interface in production to authenticate replication traffic. See the [High availability guide](high-availability.md) for topology, `s3-wal-fallback`, driver routing, planned switchover, and fencing recovery.
 
 ### Memory
 
@@ -336,7 +336,7 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `KVIST_ALLOW_OPEN_API` | `false` | Open `/api/v1` to everyone while there are no API keys (dev only) |
 | `KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY` | unset | Credentials for [copies of backups](#backups-and-restore) and HA S3 config stores. `S3_*` and `AWS_*` names work too |
 | `KVIST_S3_ENDPOINT` / `KVIST_S3_REGION` | AWS S3 / `us-east-1` | Optional S3 endpoint and region for `kvistdb` HA `s3://` config stores (`S3_*` and `AWS_*` fallbacks work too) |
-| `KVIST_HTTP_LISTEN` | unset | Optional HTTP health and HA admin address for `kvistdb` (`--http-listen`) |
+| `KVIST_HTTP_LISTEN` | unset | Optional HTTP health, Prometheus `/metrics`, and HA admin address for `kvistdb` (`--http-listen`) |
 | `KVIST_ADMIN_TOKEN` | unset | Bearer token for `kvistdb` `POST /ha/step-down` and `POST /ha/promote` (endpoints stay disabled when unset) |
 | `KVIST_HA_NODE_ID` / `KVIST_HA_CLUSTER_ID` | unset | Node and cluster IDs that opt `kvistdb` into [high availability](#high-availability-pacifica-failover) (`--ha-node-id`, `--ha-cluster-id`) |
 | `KVIST_HA_CONFIG_STORE` | unset | HA `ConfigStore` and WAL fallback URI (`file://`, `s3://`, `http://`, or `https://`; `--ha-config-store`) |
