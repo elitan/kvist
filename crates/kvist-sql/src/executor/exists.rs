@@ -8,7 +8,9 @@
 //!
 //! If that last run is cheap, it goes first. The few values that it finds are keys of the outer rows.
 
+use super::hashed_rows::{FastSet, new_fast_set};
 use super::select::{contains_srf, for_each_child};
+use super::subquery::TypedSet;
 use super::*;
 use crate::eval::volatile_calls;
 use crate::interrupt::with_budget;
@@ -104,64 +106,65 @@ impl EarlyCost {
 /// The rows that a subquery found, but for those with a NULL.
 pub(super) enum KeySet {
     /// Of a single column.
-    Values(HashSet<HashableValue>, crate::memory::MemoryReservation),
-    Rows(
-        HashSet<Vec<HashableValue>>,
-        crate::memory::MemoryReservation,
-    ),
+    Values {
+        set: TypedSet,
+        _mem: crate::memory::MemoryReservation,
+    },
+    Rows {
+        set: FastSet<Vec<HashableValue>>,
+        _mem: crate::memory::MemoryReservation,
+    },
 }
 
 impl KeySet {
-    fn new(found: &[Vec<Value>], keys: &[JoinKeys], interrupt: &Interrupt) -> SqlResult<Self> {
-        let mut set = match keys {
-            [_] => Self::Values(
-                HashSet::with_capacity(found.len()),
-                crate::memory::MemoryReservation::new(),
-            ),
-            _ => Self::Rows(
-                HashSet::with_capacity(found.len()),
-                crate::memory::MemoryReservation::new(),
-            ),
-        };
+    fn new(
+        found: &[Vec<Value>],
+        keys: &[JoinKeys],
+        col_kinds: &[u32],
+        interrupt: &Interrupt,
+    ) -> SqlResult<Self> {
+        if let [only] = keys {
+            let (set, _, _mem) = TypedSet::build(found, *only, col_kinds[0], interrupt)?;
+            return Ok(Self::Values { set, _mem });
+        }
         let tracking = crate::memory::is_tracking_active();
+        let init_cap = if tracking {
+            found.len().min(256)
+        } else {
+            found.len()
+        };
+        let mut set = new_fast_set(init_cap);
+        let mut _mem = crate::memory::MemoryReservation::new();
         for row in found {
             interrupt.tick()?;
             if row.iter().any(Value::is_null) {
                 continue;
             }
-            match &mut set {
-                Self::Values(set, mem) => {
-                    let k = keys[0].key(&row[0]);
-                    let bytes = if tracking {
-                        crate::memory::estimate_hashable_bytes(&k) + 8
-                    } else {
-                        0
-                    };
-                    if set.insert(k) && tracking {
-                        mem.try_grow(bytes)?;
-                    }
-                }
-                Self::Rows(set, mem) => {
-                    let k: Vec<HashableValue> =
-                        keys.iter().zip(row).map(|(k, v)| k.key(v)).collect();
-                    let bytes = if tracking {
-                        crate::memory::estimate_group_key_bytes(&k) + 8
-                    } else {
-                        0
-                    };
-                    if set.insert(k) && tracking {
-                        mem.try_grow(bytes)?;
-                    }
-                }
+            let k: Vec<HashableValue> = keys.iter().zip(row).map(|(k, v)| k.key(v)).collect();
+            let bytes = if tracking {
+                crate::memory::estimate_group_key_bytes(&k) + 8
+            } else {
+                0
             };
+            if set.insert(k) && tracking {
+                _mem.try_grow(bytes)?;
+            }
         }
-        Ok(set)
+        Ok(Self::Rows { set, _mem })
     }
 
-    pub fn contains(&self, mut key: impl Iterator<Item = HashableValue>) -> bool {
+    #[inline]
+    pub fn contains_value(&self, v: &Value) -> bool {
         match self {
-            Self::Values(set, _) => key.next().is_some_and(|key| set.contains(&key)),
-            Self::Rows(set, _) => set.contains(&key.collect::<Vec<_>>()),
+            Self::Values { set, .. } => set.contains(v),
+            Self::Rows { .. } => false,
+        }
+    }
+
+    pub fn contains(&self, key: impl Iterator<Item = HashableValue>) -> bool {
+        match self {
+            Self::Values { .. } => false,
+            Self::Rows { set, .. } => set.contains(&key.collect::<Vec<_>>()),
         }
     }
 }
@@ -220,7 +223,10 @@ impl HashedExists {
             key.push(keys.key(value));
         }
         let set = self.set(floats, &session.interrupt)?;
-        Ok(Some(set.contains(key.into_iter())))
+        Ok(Some(match &wanted[..] {
+            [v] => set.contains_value(v),
+            _ => set.contains(key.into_iter()),
+        }))
     }
 
     pub fn set(&self, floats: Vec<bool>, interrupt: &Interrupt) -> SqlResult<Arc<KeySet>> {
@@ -229,7 +235,12 @@ impl HashedExists {
             return Ok(Arc::clone(set));
         }
         let keys: Vec<JoinKeys> = floats.iter().map(|f| JoinKeys::for_hashes(*f)).collect();
-        let set = Arc::new(KeySet::new(&self.found.rows, &keys, interrupt)?);
+        let set = Arc::new(KeySet::new(
+            &self.found.rows,
+            &keys,
+            &self.kinds,
+            interrupt,
+        )?);
         sets.push((floats, Arc::clone(&set)));
         Ok(set)
     }
