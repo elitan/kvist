@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: delall2, sha: 2cd50a8567f35576aff5b4970ef8501763f2831a, with: "" }
+          - { name: plpg2, sha: 88f14254a1f3a9624e8813f1e4e7c46734fed5c4, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
