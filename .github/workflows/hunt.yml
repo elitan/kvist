@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: jrot2, sha: 3ce03ea5dd63e460491405293f87f5c8d1f25ecd, with: "" }
+          - { name: pr505, sha: 75ec90181dd181f6686b41ea45b585a81d08e0ff, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
