@@ -1111,6 +1111,211 @@ fn simd_cosine_parts(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
     (dot, na, nb)
 }
 
+/// Computes vector distance directly against little-endian `f32` bytes without copying into a
+/// temporary `Vec<f32>`. Produces bit-for-bit identical results to [`vector_distance`].
+#[inline]
+pub fn vector_distance_le_bytes(a: &[f32], raw_b: &[u8], metric: VectorMetric) -> SqlResult<f64> {
+    if raw_b.len() != a.len().saturating_mul(4) {
+        return Err(SqlError::invalid_value(format!(
+            "vector dimension mismatch: {} vs {}",
+            a.len(),
+            raw_b.len() / 4
+        )));
+    }
+    Ok(match metric {
+        VectorMetric::L2 => {
+            let sum = simd_l2_sq_le(a, raw_b);
+            let sum = if is_exact(sum) {
+                sum
+            } else {
+                l2_sq_le(a, raw_b)
+            };
+            sum.sqrt()
+        }
+        VectorMetric::Cosine => {
+            let (dot, na, nb) = simd_cosine_parts_le(a, raw_b);
+            if dot.is_finite() && is_exact(na) && is_exact(nb) {
+                cosine_dist(dot, na, nb)
+            } else {
+                cosine_dist(
+                    dot_product_le(a, raw_b),
+                    dot_product(a, a),
+                    norm_sq_le(raw_b),
+                )
+            }
+        }
+        VectorMetric::InnerProduct => {
+            let sum = simd_dot_le(a, raw_b);
+            0.0 - if is_exact(sum) {
+                sum
+            } else {
+                dot_product_le(a, raw_b)
+            }
+        }
+    })
+}
+
+fn dot_product_le(a: &[f32], raw_b: &[u8]) -> f64 {
+    a.iter()
+        .zip(raw_b.as_chunks::<4>().0)
+        .map(|(&x, b)| f64::from(x) * f64::from(f32::from_le_bytes(*b)))
+        .sum()
+}
+
+fn norm_sq_le(raw_b: &[u8]) -> f64 {
+    raw_b
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| {
+            let y = f64::from(f32::from_le_bytes(*b));
+            y * y
+        })
+        .sum()
+}
+
+fn l2_sq_le(a: &[f32], raw_b: &[u8]) -> f64 {
+    a.iter()
+        .zip(raw_b.as_chunks::<4>().0)
+        .map(|(&x, b)| (f64::from(x) - f64::from(f32::from_le_bytes(*b))).powi(2))
+        .sum()
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+fn simd_dot_le(a: &[f32], raw_b: &[u8]) -> f64 {
+    use std::arch::aarch64::*;
+    let len = a.len();
+    let chunks = len / 4;
+    // SAFETY: `chunks * 4 <= len` and `raw_b.len() == len * 4`; `vld1q_u8` requires only 1-byte alignment.
+    let mut sum = unsafe {
+        let mut acc = vdupq_n_f32(0.0);
+        let pa = a.as_ptr();
+        let pb = raw_b.as_ptr();
+        for i in 0..chunks {
+            let va = vld1q_f32(pa.add(i * 4));
+            let vb = vreinterpretq_f32_u8(vld1q_u8(pb.add(i * 16)));
+            acc = vfmaq_f32(acc, va, vb);
+        }
+        f64::from(vaddvq_f32(acc))
+    };
+    for i in (chunks * 4)..len {
+        let y = f32::from_le_bytes(raw_b[i * 4..i * 4 + 4].try_into().unwrap());
+        sum += f64::from(a[i]) * f64::from(y);
+    }
+    sum
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+#[inline]
+fn simd_dot_le(a: &[f32], raw_b: &[u8]) -> f64 {
+    dot_product_le(a, raw_b)
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+fn simd_l2_sq_le(a: &[f32], raw_b: &[u8]) -> f64 {
+    use std::arch::aarch64::*;
+    let len = a.len();
+    let chunks = len / 4;
+    let mut sum = 0.0f64;
+    // SAFETY: `chunks * 4 <= len` and `raw_b.len() == len * 4`; `vld1q_u8` requires only 1-byte alignment.
+    unsafe {
+        let mut acc = vdupq_n_f32(0.0);
+        let pa = a.as_ptr();
+        let pb = raw_b.as_ptr();
+        for i in 0..chunks {
+            let va = vld1q_f32(pa.add(i * 4));
+            let vb = vreinterpretq_f32_u8(vld1q_u8(pb.add(i * 16)));
+            let diff = vsubq_f32(va, vb);
+            acc = vfmaq_f32(acc, diff, diff);
+        }
+        sum += vaddvq_f32(acc) as f64;
+    }
+    for i in (chunks * 4)..len {
+        let y = f32::from_le_bytes(raw_b[i * 4..i * 4 + 4].try_into().unwrap());
+        let d = (a[i] - y) as f64;
+        sum += d * d;
+    }
+    sum
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+#[inline]
+fn simd_l2_sq_le(a: &[f32], raw_b: &[u8]) -> f64 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let (ca, ra) = a.as_chunks::<4>();
+    let (cb, rb) = raw_b.as_chunks::<16>();
+    for (x, y) in ca.iter().zip(cb.iter()) {
+        let d0 = x[0] - f32::from_le_bytes([y[0], y[1], y[2], y[3]]);
+        let d1 = x[1] - f32::from_le_bytes([y[4], y[5], y[6], y[7]]);
+        let d2 = x[2] - f32::from_le_bytes([y[8], y[9], y[10], y[11]]);
+        let d3 = x[3] - f32::from_le_bytes([y[12], y[13], y[14], y[15]]);
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
+    }
+    let mut sum = (s0 + s1 + s2 + s3) as f64;
+    for (&x, b) in ra.iter().zip(rb.as_chunks::<4>().0) {
+        let d = (x - f32::from_le_bytes(*b)) as f64;
+        sum += d * d;
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+fn simd_cosine_parts_le(a: &[f32], raw_b: &[u8]) -> (f64, f64, f64) {
+    use std::arch::aarch64::*;
+    let len = a.len();
+    let chunks = len / 4;
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    // SAFETY: `chunks * 4 <= len` and `raw_b.len() == len * 4`; `vld1q_u8` requires only 1-byte alignment.
+    unsafe {
+        let mut vdot = vdupq_n_f32(0.0);
+        let mut vna = vdupq_n_f32(0.0);
+        let mut vnb = vdupq_n_f32(0.0);
+        let pa = a.as_ptr();
+        let pb = raw_b.as_ptr();
+        for i in 0..chunks {
+            let va = vld1q_f32(pa.add(i * 4));
+            let vb = vreinterpretq_f32_u8(vld1q_u8(pb.add(i * 16)));
+            vdot = vfmaq_f32(vdot, va, vb);
+            vna = vfmaq_f32(vna, va, va);
+            vnb = vfmaq_f32(vnb, vb, vb);
+        }
+        dot += vaddvq_f32(vdot) as f64;
+        na += vaddvq_f32(vna) as f64;
+        nb += vaddvq_f32(vnb) as f64;
+    }
+    for i in (chunks * 4)..len {
+        let xf = a[i] as f64;
+        let yf = f32::from_le_bytes(raw_b[i * 4..i * 4 + 4].try_into().unwrap()) as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    (dot, na, nb)
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+#[inline]
+fn simd_cosine_parts_le(a: &[f32], raw_b: &[u8]) -> (f64, f64, f64) {
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&x, b) in a.iter().zip(raw_b.as_chunks::<4>().0) {
+        let xf = x as f64;
+        let yf = f32::from_le_bytes(*b) as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    (dot, na, nb)
+}
+
 /// A view with the operations of an unfinished batch on top.
 struct BatchOverlayView<'a, V: KvView + ?Sized> {
     base: &'a V,
@@ -1366,5 +1571,58 @@ mod tests {
         let left = store.read_branch("main").unwrap();
         let left = left.kv_scan_prefix(&gin_index_prefix(1, 2)).unwrap();
         assert_eq!(left.len(), 2, "the rows nil and new from before");
+    }
+
+    #[test]
+    fn vector_distance_le_bytes_matches_vector_distance_bit_exact() {
+        for dim in [1, 3, 4, 7, 15, 128, 768, 1536] {
+            let a: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.37).sin() * 10.0).collect();
+            let b: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.71).cos() * 10.0).collect();
+            // Pad by 1..=3 leading bytes to test unaligned byte slices.
+            let mut raw = vec![0xAAu8; 3 + dim * 4];
+            for offset in 0..4 {
+                let slice = &mut raw[offset..offset + dim * 4];
+                for (dst, &v) in slice.as_chunks_mut::<4>().0.iter_mut().zip(&b) {
+                    dst.copy_from_slice(&v.to_le_bytes());
+                }
+                for metric in [
+                    VectorMetric::L2,
+                    VectorMetric::Cosine,
+                    VectorMetric::InnerProduct,
+                ] {
+                    let want = vector_distance(&a, &b, metric).unwrap();
+                    let got = vector_distance_le_bytes(&a, slice, metric).unwrap();
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "dim={dim} offset={offset} metric={metric:?}"
+                    );
+                }
+            }
+        }
+        // Extreme scales that trigger the f64 fallback path.
+        for (a, b) in [
+            (
+                vec![1e20f32, -1e20, 1e20, 0.0, 1e20],
+                vec![-1e20f32, 1e20, 0.0, 1e20, -1e20],
+            ),
+            (vec![1e-20f32; 5], vec![2e-20f32; 5]),
+            (vec![0.0f32; 8], vec![0.0f32; 8]),
+        ] {
+            let mut raw = Vec::with_capacity(b.len() * 4);
+            for &v in &b {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            for metric in [
+                VectorMetric::L2,
+                VectorMetric::Cosine,
+                VectorMetric::InnerProduct,
+            ] {
+                let want = vector_distance(&a, &b, metric).unwrap();
+                let got = vector_distance_le_bytes(&a, &raw, metric).unwrap();
+                assert_eq!(got.to_bits(), want.to_bits(), "extreme metric={metric:?}");
+            }
+        }
+        assert!(vector_distance_le_bytes(&[1.0, 2.0], &[0u8; 4], VectorMetric::L2).is_err());
     }
 }
