@@ -1,7 +1,7 @@
 {
   "name": "@kvist/demo-simple",
   "private": true,
-  "version": "0.3.3",
+  "version": "0.3.4",
   "type": "module",
   "dependencies": {
     "@kvist/live": "workspace:*",
