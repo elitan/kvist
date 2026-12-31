@@ -1898,3 +1898,304 @@ fn streaming_window_over_group_by_correctness_and_edge_cases() {
         .unwrap_err();
     assert_eq!(cancel_err.sqlstate(), "57P01");
 }
+
+#[test]
+fn streaming_rollup_percentile_and_distinct_string_agg() {
+    let mut s = seed_session();
+    s.execute_sql(
+        "CREATE TYPE p_status AS ENUM ('draft', 'paid', 'archived');
+         CREATE TABLE metrics (
+             id INT PRIMARY KEY,
+             curr TEXT,
+             st p_status,
+             amt INT,
+             amt_f FLOAT8,
+             amt_n NUMERIC,
+             iv INTERVAL,
+             tag TEXT
+         );
+         INSERT INTO metrics SELECT
+             i,
+             CASE WHEN i % 23 = 0 THEN NULL ELSE CASE i % 4 WHEN 0 THEN 'USD' WHEN 1 THEN 'EUR' WHEN 2 THEN 'GBP' ELSE 'SEK' END END,
+             CASE i % 4
+                 WHEN 0 THEN 'draft'::p_status
+                 WHEN 1 THEN 'paid'::p_status
+                 WHEN 2 THEN 'archived'::p_status
+                 ELSE NULL
+             END,
+             CASE WHEN i % 11 = 0 THEN NULL ELSE (i * 37) % 5000 END,
+             CASE WHEN i % 13 = 0 THEN NULL WHEN i % 97 = 0 THEN 'NaN'::float8 ELSE ((i * 19) % 400) * 0.25::float8 END,
+             CASE WHEN i % 17 = 0 THEN NULL ELSE ((i * 13) % 300) * 0.5::numeric END,
+             CASE WHEN i % 19 = 0 THEN NULL ELSE ((i % 30) * interval '10 minutes') END,
+             CASE WHEN i % 7 = 0 THEN NULL ELSE 't' || (i % 5) END
+         FROM generate_series(1, 2600) i;",
+    )
+    .unwrap();
+
+    // 1. Queries that MUST stream (ROLLUP, CUBE, GROUPING SETS, percentile_cont/disc, string_agg DISTINCT ORDER BY).
+    let must_stream = [
+        // Strategy 1: finest-set rollup (ROLLUP, CUBE, GROUPING SETS with full set)
+        "SELECT curr, st, GROUPING(curr, st) AS g, count(*), sum(amt), avg(amt), min(amt), max(amt)
+         FROM metrics
+         GROUP BY ROLLUP(curr, st)
+         ORDER BY g, curr NULLS LAST, st NULLS LAST",
+        "SELECT curr, st, GROUPING(curr, st) AS g, count(*), sum(amt_n), avg(amt_n)
+         FROM metrics
+         GROUP BY CUBE(curr, st)
+         ORDER BY g, curr NULLS LAST, st NULLS LAST",
+        "SELECT curr, st, GROUPING(curr, st) AS g, count(*), sum(amt)
+         FROM metrics
+         GROUP BY GROUPING SETS ((curr, st), (curr), (st), ())
+         HAVING count(*) > 50
+         ORDER BY g, curr NULLS LAST, st NULLS LAST",
+        "SELECT curr, st, GROUPING(curr, st) AS g, count(*)
+         FROM metrics
+         GROUP BY DISTINCT ROLLUP(curr, st), ROLLUP(curr)
+         ORDER BY g, curr NULLS LAST, st NULLS LAST",
+        // Non-column grouping expressions + window over ROLLUP
+        "SELECT amt % 5 AS b, GROUPING(amt % 5) AS g, count(*), sum(amt),
+                rank() OVER (PARTITION BY GROUPING(amt % 5) ORDER BY sum(amt) DESC) AS rnk
+         FROM metrics
+         WHERE amt IS NOT NULL
+         GROUP BY ROLLUP(amt % 5)
+         ORDER BY g, b NULLS LAST",
+        // Strategy 2: disjoint GROUPING SETS, GROUP BY (), float sum/DISTINCT in ROLLUP
+        "SELECT curr, st, GROUPING(curr, st) AS g, count(*), sum(amt)
+         FROM metrics
+         GROUP BY GROUPING SETS ((curr), (st))
+         ORDER BY g, curr NULLS LAST, st NULLS LAST",
+        "SELECT count(*), sum(amt) FROM metrics GROUP BY ()",
+        "SELECT curr, GROUPING(curr) AS g, count(DISTINCT tag), sum(amt_f)
+         FROM metrics
+         WHERE amt_f = amt_f
+         GROUP BY ROLLUP(curr)
+         ORDER BY g, curr NULLS LAST",
+        // Empty table semantics for ROLLUP vs disjoint GROUPING SETS
+        "SELECT k, GROUPING(k), count(*), sum(v) FROM empty_t GROUP BY ROLLUP(k)",
+        "SELECT k, t, count(*) FROM empty_t GROUP BY GROUPING SETS ((k), (t))",
+        // percentile_cont / percentile_disc (global + GROUP BY + ASC/DESC + array + interval + NaN + empty)
+        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amt),
+                percentile_cont(0.99) WITHIN GROUP (ORDER BY amt),
+                percentile_cont(0.0) WITHIN GROUP (ORDER BY amt),
+                percentile_cont(1.0) WITHIN GROUP (ORDER BY amt)
+         FROM metrics",
+        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amt DESC),
+                percentile_cont(0.99) WITHIN GROUP (ORDER BY amt DESC)
+         FROM metrics",
+        "SELECT percentile_cont(ARRAY[0.25, 0.5, 0.75, 0.99]) WITHIN GROUP (ORDER BY amt)
+         FROM metrics",
+        "SELECT curr,
+                percentile_cont(0.5) WITHIN GROUP (ORDER BY amt),
+                percentile_cont(0.99) WITHIN GROUP (ORDER BY amt)
+         FROM metrics
+         GROUP BY curr
+         ORDER BY curr NULLS LAST",
+        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amt_f),
+                percentile_cont(0.9) WITHIN GROUP (ORDER BY amt_f),
+                percentile_cont(0.5) WITHIN GROUP (ORDER BY amt_n),
+                percentile_cont(0.5) WITHIN GROUP (ORDER BY iv)
+         FROM metrics",
+        "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY amt),
+                percentile_disc(0.99) WITHIN GROUP (ORDER BY amt DESC),
+                percentile_disc(0.5) WITHIN GROUP (ORDER BY tag),
+                percentile_disc(ARRAY[0.1, 0.5, 0.9]) WITHIN GROUP (ORDER BY amt)
+         FROM metrics",
+        "SELECT curr, percentile_disc(0.5) WITHIN GROUP (ORDER BY amt)
+         FROM metrics
+         GROUP BY curr
+         HAVING count(*) > 50
+         ORDER BY curr NULLS LAST",
+        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY v),
+                percentile_cont(ARRAY[0.5, 0.9]) WITHIN GROUP (ORDER BY v),
+                percentile_disc(0.5) WITHIN GROUP (ORDER BY v),
+                percentile_cont(NULL) WITHIN GROUP (ORDER BY v)
+         FROM empty_t",
+        // string_agg(DISTINCT ... ORDER BY ...) & array_agg(DISTINCT ... ORDER BY ...)
+        "SELECT string_agg(DISTINCT curr, ',' ORDER BY curr),
+                string_agg(DISTINCT curr, '|' ORDER BY curr DESC),
+                array_agg(DISTINCT tag ORDER BY tag NULLS FIRST),
+                array_agg(DISTINCT tag ORDER BY tag DESC NULLS LAST)
+         FROM metrics",
+        "SELECT curr,
+                string_agg(DISTINCT tag, ',' ORDER BY tag),
+                array_agg(DISTINCT tag ORDER BY tag DESC)
+         FROM metrics
+         GROUP BY curr
+         ORDER BY curr NULLS LAST",
+        "SELECT string_agg(DISTINCT t, ',' ORDER BY t) FROM empty_t",
+    ];
+    for sql in must_stream {
+        STREAMING_AGG_HITS.set(0);
+        let multi = run_snapshot(&mut s, sql);
+        assert!(
+            STREAMING_AGG_HITS.get() > 0,
+            "expected streaming path to run for: {sql}"
+        );
+        let lone = kvist_store::with_single_scan_thread(|| run_snapshot(&mut s, sql));
+        DISABLE_STREAMING_AGG.set(true);
+        let general = run_snapshot(&mut s, sql);
+        DISABLE_STREAMING_AGG.set(false);
+        assert_eq!(lone, multi, "1-thread vs multi-thread mismatch: {sql}");
+        assert_eq!(multi, general, "streaming vs general mismatch: {sql}");
+    }
+
+    // 2. Enum ordering in percentile_disc and string_agg(DISTINCT ... ORDER BY enum):
+    // falls back cleanly and matches exact enum declaration order (draft < paid < archived).
+    for sql in [
+        "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY st) FROM metrics",
+        "SELECT string_agg(DISTINCT st::text, ',' ORDER BY st::text) FROM metrics",
+        "SELECT string_agg(DISTINCT st, ',' ORDER BY st) FROM metrics",
+    ] {
+        assert_matches_general(&mut s, sql);
+    }
+    let enum_str = run_snapshot(
+        &mut s,
+        "SELECT string_agg(DISTINCT st, ',' ORDER BY st) FROM metrics",
+    )
+    .unwrap()
+    .1;
+    assert_eq!(enum_str, vec![vec!["draft,paid,archived"]]);
+
+    // 3. Out-of-range percentile fraction -> 22003 (on both non-empty and empty tables).
+    for bad in [
+        "SELECT percentile_cont(-0.1) WITHIN GROUP (ORDER BY amt) FROM metrics",
+        "SELECT percentile_cont(1.1) WITHIN GROUP (ORDER BY amt) FROM metrics",
+        "SELECT percentile_disc(1.5) WITHIN GROUP (ORDER BY v) FROM empty_t",
+    ] {
+        assert_eq!(run_snapshot(&mut s, bad), Err("22003"));
+    }
+
+    // 4. Parameterized percentile fraction & open transaction visibility.
+    let p_stmt = crate::parser::parse_one(
+        "SELECT curr, percentile_cont($1) WITHIN GROUP (ORDER BY amt)
+         FROM metrics GROUP BY curr ORDER BY curr NULLS LAST",
+    )
+    .unwrap();
+    let p_params = [Value::Float64(0.75)];
+    STREAMING_AGG_HITS.set(0);
+    let p_st = s.execute_stmt(&p_stmt, &p_params).unwrap().rows;
+    assert!(STREAMING_AGG_HITS.get() > 0);
+    DISABLE_STREAMING_AGG.set(true);
+    let p_gen = s.execute_stmt(&p_stmt, &p_params).unwrap().rows;
+    DISABLE_STREAMING_AGG.set(false);
+    assert_eq!(p_st, p_gen);
+
+    s.execute_sql(
+        "BEGIN;
+         INSERT INTO metrics VALUES (9999, 'JPY', 'paid', 99999, 99.5, 99.5, interval '1 day', 'tx');
+         DELETE FROM metrics WHERE id <= 10;",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT curr, GROUPING(curr), count(*), sum(amt) FROM metrics GROUP BY ROLLUP(curr) ORDER BY 2, 1 NULLS LAST",
+        "SELECT percentile_cont(0.99) WITHIN GROUP (ORDER BY amt) FROM metrics",
+        "SELECT string_agg(DISTINCT curr, ',' ORDER BY curr) FROM metrics",
+    ] {
+        assert_matches_general(&mut s, sql);
+    }
+    s.execute_sql("ROLLBACK").unwrap();
+
+    // 5. Memory tracker accounting: tight work_mem = '64kB' trips 53200 cleanly with 0 leaked
+    //    bytes across percentile_*, ROLLUP (including min/max heap bytes), and DISTINCT aggregates
+    //    (ordered & unordered, global & grouped).
+    s.execute_sql(
+        "CREATE TABLE big_mem (id INT PRIMARY KEY, grp INT, big TEXT, jb JSONB);
+         INSERT INTO big_mem SELECT
+             i,
+             i % 4,
+             i::text || '_' || repeat('x', 2048),
+             jsonb_build_object('id', i, 'pad', repeat('y', 1024))
+         FROM generate_series(1, 500) i;",
+    )
+    .unwrap();
+    let global = Arc::new(crate::memory::GlobalMemoryBudget::new(64 * 1024 * 1024));
+    let mut ms = Session::new(s.store().clone(), "main").with_memory_budget(Arc::clone(&global));
+    ms.execute_sql("SET work_mem = '64kB'").unwrap();
+    for oom_sql in [
+        "SELECT percentile_cont(0.25) WITHIN GROUP (ORDER BY amt),
+                percentile_cont(0.50) WITHIN GROUP (ORDER BY amt),
+                percentile_cont(0.75) WITHIN GROUP (ORDER BY amt),
+                percentile_cont(0.99) WITHIN GROUP (ORDER BY amt)
+         FROM metrics",
+        "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY jb) FROM big_mem",
+        "SELECT id, curr, count(*) FROM metrics GROUP BY ROLLUP(id, curr)",
+        "SELECT id % 120, min(big), max(big) FROM big_mem GROUP BY ROLLUP(id % 120)",
+        "SELECT string_agg(DISTINCT big, ',' ORDER BY big) FROM big_mem",
+        "SELECT string_agg(DISTINCT big, ',') FROM big_mem",
+        "SELECT array_agg(DISTINCT big ORDER BY big) FROM big_mem",
+        "SELECT count(DISTINCT big) FROM big_mem",
+        "SELECT grp, string_agg(DISTINCT big, ',' ORDER BY big) FROM big_mem GROUP BY grp",
+        "SELECT grp, string_agg(DISTINCT big, ',') FROM big_mem GROUP BY grp",
+        "SELECT grp, array_agg(DISTINCT big ORDER BY big) FROM big_mem GROUP BY grp",
+        "SELECT grp, count(DISTINCT big) FROM big_mem GROUP BY grp",
+    ] {
+        let err = run_snapshot(&mut ms, oom_sql);
+        assert_eq!(err, Err("53200"), "expected 53200 for: {oom_sql}");
+        assert_eq!(
+            global.used_bytes(),
+            0,
+            "memory leaked after 53200 for: {oom_sql}"
+        );
+    }
+
+    // 6. RLS + time-travel `kvist.as_of_commit` after RLS is enabled.
+    s.execute_sql(
+        "CREATE TABLE rls_m (id INT PRIMARY KEY, owner TEXT, grp TEXT, v INT);
+         INSERT INTO rls_m VALUES (1, 'alice', 'a', 10), (2, 'alice', 'b', 20), (3, 'bob', 'a', 900);",
+    )
+    .unwrap();
+    let before_rls = s
+        .execute_sql("SELECT kvist_current_commit()")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows[0][0]
+        .to_pg_text();
+    s.execute_sql(
+        "ALTER TABLE rls_m ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_alice_m ON rls_m FOR SELECT TO alice USING (owner = 'alice');",
+    )
+    .unwrap();
+    s.execute_sql(&format!(
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL kvist.as_of_commit = '{before_rls}';"
+    ))
+    .unwrap();
+    assert_eq!(
+        run_snapshot(
+            &mut s,
+            "SELECT grp, GROUPING(grp), sum(v) FROM rls_m GROUP BY ROLLUP(grp) ORDER BY 2, 1 NULLS LAST"
+        )
+        .unwrap()
+        .1,
+        vec![vec!["a", "0", "10"], vec!["b", "0", "20"], vec!["NULL", "1", "30"]]
+    );
+    assert_eq!(
+        run_snapshot(
+            &mut s,
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY v) FROM rls_m"
+        )
+        .unwrap()
+        .1,
+        vec![vec!["15.0"]]
+    );
+    s.execute_sql("COMMIT;").unwrap();
+
+    // 7. Inline NeedsOffload propagates unchanged.
+    {
+        let _guard = kvist_store::enter_inline_guard();
+        let res = s.execute_sql(
+            "SELECT curr, st, count(*), sum(amt) FROM metrics GROUP BY ROLLUP(curr, st)",
+        );
+        assert!(
+            matches!(res, Err(ref e) if e.is_needs_offload()),
+            "expected NeedsOffload under inline guard, got {res:?}"
+        );
+    }
+
+    // 8. Cancellation aborts promptly (57P01).
+    s.interrupt.terminate();
+    let err = s
+        .execute_sql("SELECT curr, st, count(*) FROM metrics GROUP BY ROLLUP(curr, st)")
+        .unwrap_err();
+    assert_eq!(err.sqlstate(), "57P01");
+}

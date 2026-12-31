@@ -136,6 +136,7 @@ impl Totals {
         row: &[Value],
         env: &RowEnv<'_>,
         strict_size: bool,
+        track_size: bool,
     ) -> SqlResult<(usize, usize)> {
         if let Some(filter) = of.filter.as_deref()
             && !eval_agg_filter(filter, row, env)?
@@ -168,13 +169,17 @@ impl Totals {
                     _ => {
                         let is_avg = matches!(of.what, What::Ints { is_avg: true });
                         self.promote_to_any(is_avg);
-                        return self.add(group, of, row, env, strict_size);
+                        return self.add(group, of, row, env, strict_size, track_size);
                     }
                 }
             }
             Self::Any(all) => {
                 let state = &mut all[group];
-                let before = held_by(state, strict_size)?;
+                let before = if track_size {
+                    held_by(state, strict_size)?
+                } else {
+                    0
+                };
                 match &of.arg {
                     None => state.update(&Value::Int64(1))?,
                     Some((Some(CompiledExpr::Col(c)), _)) => state.update(row[*c].loaded()?)?,
@@ -183,14 +188,17 @@ impl Totals {
                         None => state.update(&value_of(arg, row, env)?)?,
                     },
                 }
-                return Ok((held_by(state, strict_size)?, before));
+                if track_size {
+                    return Ok((held_by(state, strict_size)?, before));
+                }
             }
         }
         Ok((0, 0))
     }
 
-    /// Add group `from` of `other`, which comes later in the table. Returns how much memory both had
-    /// allocated that is free now.
+    /// Add group `from` of `other`, which comes later in the table. Returns `(after, before)`
+    /// allocated bytes across the merged states so `Groups::allocated` tracks both growth and
+    /// shrinkage accurately.
     fn merge(
         &mut self,
         group: usize,
@@ -198,7 +206,7 @@ impl Totals {
         from: usize,
         of: &Aggregate,
         strict_size: bool,
-    ) -> SqlResult<usize> {
+    ) -> SqlResult<(usize, usize)> {
         if let What::Ints { is_avg } = of.what {
             match (&*self, &*other) {
                 (Self::Ints(_), Self::Any(_)) => self.promote_to_any(is_avg),
@@ -219,11 +227,11 @@ impl Totals {
                 let other = std::mem::replace(&mut other[from], AggState::CountStar(0));
                 let before = held_by(&all[group], strict_size)? + held_by(&other, strict_size)?;
                 all[group].merge(other)?;
-                return Ok(before.saturating_sub(held_by(&all[group], strict_size)?));
+                return Ok((held_by(&all[group], strict_size)?, before));
             }
             _ => return Err(SqlError::internal("these are not the same aggregates")),
         }
-        Ok(0)
+        Ok((0, 0))
     }
 
     /// The state of `call` for a group.
@@ -254,15 +262,15 @@ fn eval_agg_filter(filter: &Check, row: &[Value], env: &RowEnv<'_>) -> SqlResult
     super::stream::holds(filter.0.as_ref(), &filter.1, row, env)
 }
 
-/// What the state of an aggregate has allocated. Only `min` and `max` keep a value that may be large.
+/// What the state of an aggregate has allocated.
 fn held_by(state: &AggState, strict: bool) -> SqlResult<usize> {
     match state {
         AggState::Min(Some(v)) | AggState::Max(Some(v)) => match allocated(v) {
             Some(bytes) => Ok(bytes),
-            None if !strict => Ok(0),
+            None if !strict => Ok(state.allocated_bytes()),
             None => Err(SqlError::internal("the size of this value is not known")),
         },
-        _ => Ok(0),
+        _ => Ok(state.allocated_bytes()),
     }
 }
 
@@ -446,6 +454,7 @@ impl GroupMemory {
 }
 
 trait GroupTracker {
+    const TRACKS: bool;
     fn on_growth(&mut self, groups: &Groups) -> SqlResult<()>;
     fn on_alloc(&mut self, groups: &Groups) -> SqlResult<()>;
 }
@@ -453,6 +462,7 @@ trait GroupTracker {
 struct NoTrack;
 
 impl GroupTracker for NoTrack {
+    const TRACKS: bool = false;
     #[inline(always)]
     fn on_growth(&mut self, _groups: &Groups) -> SqlResult<()> {
         Ok(())
@@ -465,6 +475,7 @@ impl GroupTracker for NoTrack {
 }
 
 impl GroupTracker for GroupMemory {
+    const TRACKS: bool = true;
     #[inline(always)]
     fn on_growth(&mut self, groups: &Groups) -> SqlResult<()> {
         if groups.len >= self.next_sync_len || groups.allocated >= self.next_sync_alloc {
@@ -994,9 +1005,10 @@ impl Groups {
         strict_size: bool,
         tracker: &mut T,
     ) -> SqlResult<()> {
+        let track_size = strict_size || T::TRACKS;
         let mut grew = false;
         for (totals, of) in self.totals.iter_mut().zip(aggregates) {
-            let (more, less) = totals.add(group, of, row, env, strict_size)?;
+            let (more, less) = totals.add(group, of, row, env, strict_size, track_size)?;
             if more != 0 || less != 0 {
                 self.allocated = self.allocated.saturating_add(more).saturating_sub(less);
                 grew |= more != 0;
@@ -1231,8 +1243,8 @@ impl Groups {
                 .zip(&mut other.totals)
                 .zip(aggregates)
             {
-                let freed = totals.merge(group, other, from, of, strict_size)?;
-                self.allocated = self.allocated.saturating_sub(freed);
+                let (after, before) = totals.merge(group, other, from, of, strict_size)?;
+                self.allocated = self.allocated.saturating_add(after).saturating_sub(before);
             }
         }
         Ok(())
@@ -2339,7 +2351,7 @@ pub(super) fn streaming_aggregate_of(
             is_avg: is_call(call, "avg"),
         }
     } else {
-        What::Any(make_agg_state(call, env))
+        What::Any(make_streaming_agg_state(call, env))
     };
     Aggregate {
         arg,

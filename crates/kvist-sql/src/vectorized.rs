@@ -902,13 +902,26 @@ pub(crate) fn joined_row(left: &[Value], right: &[Value]) -> Vec<Value> {
     row
 }
 
+/// State for `agg(DISTINCT x)` (boxed inside [`AggState`] so the enum stays small and cache-tight
+/// for common global aggregates like `count`, `sum`, `avg`, `min`, `max`).
+#[derive(Debug, Clone)]
+pub struct DistinctAgg {
+    seen: HashSet<HashableValue>,
+    values: Vec<Value>,
+    inner: AggState,
+    /// Optional `(asc, nulls_first)` for streaming `agg(DISTINCT x ORDER BY x ...)`.
+    order: Option<(bool, Option<bool>)>,
+    /// Heap bytes owned by entries in `seen` and `values`, maintained in O(1).
+    heap_bytes: usize,
+}
+
 /// Stateful accumulator for vectorized hash aggregation.
 #[derive(Debug, Clone)]
 pub enum AggState {
     CountStar(i64),
     Count {
         count: i64,
-        distinct: Option<HashSet<HashableValue>>,
+        distinct: Option<Box<(HashSet<HashableValue>, usize)>>,
     },
     Sum(Total),
     Avg(Total),
@@ -920,9 +933,13 @@ pub enum AggState {
         op: BinaryOp,
         value: Option<i64>,
     },
-    Percentile(Percentile),
-    Mode(Mode),
-    ArrayAgg(Vec<Value>),
+    Percentile(Box<Percentile>),
+    Mode(Box<Mode>),
+    ArrayAgg {
+        values: Vec<Value>,
+        /// Heap bytes owned by elements inside `values`, maintained in O(1).
+        heap_bytes: usize,
+    },
     JsonAgg(Vec<serde_json::Value>),
     JsonObjectAgg {
         map: serde_json::Map<String, serde_json::Value>,
@@ -936,26 +953,28 @@ pub enum AggState {
         delim: String,
     },
     /// `agg(DISTINCT x)`: hands each distinct value to `inner` once.
-    Distinct {
-        seen: HashSet<HashableValue>,
-        values: Vec<Value>,
-        inner: Box<AggState>,
-    },
+    Distinct(Box<DistinctAgg>),
 }
+
+// Keep `AggState` no larger than `Total` (96 B, 16-byte aligned) + discriminant = 112 B,
+// matching `main` (112 B) so adding fields to cold variants cannot silently bloat global aggs.
+const _: () = assert!(std::mem::size_of::<AggState>() <= 112);
 
 impl AggState {
     pub fn new(name: &str, distinct: bool, delim: Option<String>) -> Option<Self> {
         if distinct && name != "count" {
-            return Some(Self::Distinct {
+            return Some(Self::Distinct(Box::new(DistinctAgg {
                 seen: HashSet::new(),
                 values: Vec::new(),
-                inner: Box::new(Self::new(name, false, delim)?),
-            });
+                inner: Self::new(name, false, delim)?,
+                order: None,
+                heap_bytes: 0,
+            })));
         }
         match name {
             "count" => Some(Self::Count {
                 count: 0,
-                distinct: distinct.then(HashSet::new),
+                distinct: distinct.then(|| Box::new((HashSet::new(), 0))),
             }),
             "sum" => Some(Self::Sum(Total::default())),
             "avg" => Some(Self::Avg(Total::default())),
@@ -966,10 +985,13 @@ impl AggState {
             "bit_and" => Some(Self::bits(BinaryOp::BitAnd)),
             "bit_or" => Some(Self::bits(BinaryOp::BitOr)),
             "bit_xor" => Some(Self::bits(BinaryOp::BitXor)),
-            "percentile_cont" => Some(Self::Percentile(Percentile::new(true))),
-            "percentile_disc" => Some(Self::Percentile(Percentile::new(false))),
-            "mode" => Some(Self::Mode(Mode::default())),
-            "array_agg" => Some(Self::ArrayAgg(Vec::new())),
+            "percentile_cont" => Some(Self::Percentile(Box::new(Percentile::new(true)))),
+            "percentile_disc" => Some(Self::Percentile(Box::new(Percentile::new(false)))),
+            "mode" => Some(Self::Mode(Box::default())),
+            "array_agg" => Some(Self::ArrayAgg {
+                values: Vec::new(),
+                heap_bytes: 0,
+            }),
             "json_agg" | "jsonb_agg" => Some(Self::JsonAgg(Vec::new())),
             "json_object_agg" | "jsonb_object_agg" => Some(Self::JsonObjectAgg {
                 map: serde_json::Map::new(),
@@ -983,6 +1005,58 @@ impl AggState {
         }
     }
 
+    /// True if this aggregate's memory usage grows with input rows (and must be tracked against
+    /// `work_mem` even for global ungrouped scans).
+    pub fn grows_with_rows(&self) -> bool {
+        matches!(
+            self,
+            Self::Percentile(_)
+                | Self::Distinct(_)
+                | Self::Count {
+                    distinct: Some(_),
+                    ..
+                }
+                | Self::ArrayAgg { .. }
+                | Self::StringAgg { .. }
+                | Self::JsonAgg(_)
+                | Self::JsonObjectAgg { .. }
+        )
+    }
+
+    /// O(1) estimate of heap bytes currently owned by this aggregate state.
+    pub fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Count {
+                distinct: Some(d), ..
+            } => {
+                std::mem::size_of::<(HashSet<HashableValue>, usize)>()
+                    + d.0.capacity() * (std::mem::size_of::<HashableValue>() + 8)
+                    + d.1
+            }
+            Self::Min(Some(v)) | Self::Max(Some(v)) => value_heap_bytes(v),
+            Self::Percentile(p) => std::mem::size_of::<Percentile>() + p.allocated_bytes(),
+            Self::ArrayAgg { values, heap_bytes } => {
+                values.capacity() * std::mem::size_of::<Value>() + *heap_bytes
+            }
+            Self::StringAgg { text: Some(t), .. } => t.capacity(),
+            Self::Distinct(d) => {
+                std::mem::size_of::<DistinctAgg>()
+                    + d.seen.capacity() * (std::mem::size_of::<HashableValue>() + 8)
+                    + d.values.capacity() * std::mem::size_of::<Value>()
+                    + d.heap_bytes
+                    + d.inner.allocated_bytes()
+            }
+            Self::JsonAgg(items) => items.capacity() * std::mem::size_of::<serde_json::Value>(),
+            Self::JsonObjectAgg { map } => {
+                map.len()
+                    * (std::mem::size_of::<String>()
+                        + std::mem::size_of::<serde_json::Value>()
+                        + 16)
+            }
+            _ => 0,
+        }
+    }
+
     fn bits(op: BinaryOp) -> Self {
         Self::Bits { op, value: None }
     }
@@ -991,6 +1065,21 @@ impl AggState {
     pub fn set_fraction(&mut self, fraction: Value) {
         if let Self::Percentile(p) = self {
             p.fraction = fraction;
+        }
+    }
+
+    /// Configure `Percentile` for unsorted streaming input with `asc` direction.
+    pub fn set_percentile_streaming(&mut self, asc: bool) {
+        if let Self::Percentile(p) = self {
+            p.asc = asc;
+            p.sorted = false;
+        }
+    }
+
+    /// Configure `AggState::Distinct` to sort its deduplicated values at finalize time.
+    pub fn set_distinct_order(&mut self, asc: bool, nulls_first: Option<bool>) {
+        if let Self::Distinct(d) = self {
+            d.order = Some((asc, nulls_first));
         }
     }
 
@@ -1019,10 +1108,11 @@ impl AggState {
                     add_text(text, skip, &separator, &first.to_pg_text())?;
                 }
             }
-            Self::Distinct { seen, inner, .. } => {
+            Self::Distinct(d) => {
                 let pair = [first, second].map(HashableValue::from_value);
-                if seen.insert(HashableValue::List(pair.into())) {
-                    inner.update_pair(first, second)?;
+                if d.seen.insert(HashableValue::List(pair.into())) {
+                    d.heap_bytes += value_heap_bytes(first) + value_heap_bytes(second);
+                    d.inner.update_pair(first, second)?;
                 }
             }
             _ => {}
@@ -1030,16 +1120,15 @@ impl AggState {
         Ok(())
     }
 
+    #[inline]
     pub fn update(&mut self, val: &Value) -> SqlResult<()> {
         match self {
             Self::CountStar(c) => *c += 1,
-            Self::Count { count, distinct } => {
+            Self::Count {
+                count,
+                distinct: None,
+            } => {
                 if !val.is_null() {
-                    if let Some(set) = distinct
-                        && !set.insert(HashableValue::from_value(val))
-                    {
-                        return Ok(());
-                    }
                     *count += 1;
                 }
             }
@@ -1070,18 +1159,40 @@ impl AggState {
                     add_bits(*op, value, *n);
                 }
             }
+            _ => self.update_cold(val)?,
+        }
+        Ok(())
+    }
+
+    /// Cold/heap-growing aggregate arms kept out-of-line so `AggState::update` stays small and
+    /// inlineable in the hot global streaming loop.
+    #[cold]
+    #[inline(never)]
+    fn update_cold(&mut self, val: &Value) -> SqlResult<()> {
+        match self {
+            Self::Count {
+                count,
+                distinct: Some(d),
+            } => {
+                if !val.is_null() && d.0.insert(HashableValue::from_value(val)) {
+                    d.1 += value_heap_bytes(val);
+                    *count += 1;
+                }
+            }
             Self::Percentile(p) => p.add(val)?,
             Self::Mode(m) => m.add(val),
-            Self::ArrayAgg(v) => v.push(val.clone()),
+            Self::ArrayAgg { values, heap_bytes } => {
+                *heap_bytes += value_heap_bytes(val);
+                values.push(val.clone());
+            }
             Self::JsonAgg(items) => items.push(crate::eval::value_to_json(val.clone())),
-            Self::Distinct {
-                seen,
-                values,
-                inner,
-            } => {
-                if seen.insert(HashableValue::from_value(val)) {
-                    values.push(val.clone());
-                    inner.update(val)?;
+            Self::Distinct(d) => {
+                if d.seen.insert(HashableValue::from_value(val)) {
+                    d.heap_bytes += 2 * value_heap_bytes(val);
+                    d.values.push(val.clone());
+                    if d.order.is_none() {
+                        d.inner.update(val)?;
+                    }
                 }
             }
             Self::JsonObjectAgg { .. } => {}
@@ -1090,6 +1201,7 @@ impl AggState {
                     add_text(text, skip, delim, &val.to_pg_text())?;
                 }
             }
+            _ => unreachable!("handled in AggState::update"),
         }
         Ok(())
     }
@@ -1122,8 +1234,15 @@ impl AggState {
                 },
             ) => {
                 if let (Some(sa), Some(sb)) = (da, db) {
-                    sa.extend(sb);
-                    *a = sa.len() as i64;
+                    for item in sb.0 {
+                        let extra =
+                            crate::memory::estimate_group_key_bytes(std::slice::from_ref(&item))
+                                .saturating_sub(std::mem::size_of::<HashableValue>());
+                        if sa.0.insert(item) {
+                            sa.1 += extra;
+                        }
+                    }
+                    *a = sa.0.len() as i64;
                 } else {
                     *a += b;
                 }
@@ -1144,10 +1263,23 @@ impl AggState {
             (Self::Bits { op, value }, Self::Bits { value: Some(n), .. }) => {
                 add_bits(*op, value, n);
             }
-            (Self::ArrayAgg(a), Self::ArrayAgg(b)) => a.extend(b),
+            (Self::Percentile(a), Self::Percentile(b)) => a.merge(*b),
+            (
+                Self::ArrayAgg {
+                    values: a,
+                    heap_bytes: ha,
+                },
+                Self::ArrayAgg {
+                    values: b,
+                    heap_bytes: hb,
+                },
+            ) => {
+                *ha += hb;
+                a.extend(b);
+            }
             (Self::JsonAgg(a), Self::JsonAgg(b)) => a.extend(b),
-            (a @ Self::Distinct { .. }, Self::Distinct { values, .. }) => {
-                values.iter().try_for_each(|v| a.update(v))?;
+            (a @ Self::Distinct(_), Self::Distinct(b)) => {
+                b.values.iter().try_for_each(|v| a.update(v))?;
             }
             (Self::JsonObjectAgg { map: a }, Self::JsonObjectAgg { map: b }) => a.extend(b),
             (
@@ -1175,13 +1307,27 @@ impl AggState {
             Self::Sum(total) => total.sum()?,
             Self::Avg(total) => total.avg()?,
             Self::Min(v) | Self::Max(v) => v.unwrap_or(Value::Null),
-            Self::Distinct { inner, .. } => inner.finalize()?,
+            Self::Distinct(d) => {
+                let DistinctAgg {
+                    mut values,
+                    mut inner,
+                    order,
+                    ..
+                } = *d;
+                if let Some((asc, nulls_first)) = order {
+                    values.sort_by(|a, b| compare_distinct_order(a, b, asc, nulls_first));
+                    for v in &values {
+                        inner.update(v)?;
+                    }
+                }
+                inner.finalize()?
+            }
             Self::BoolAnd(b) | Self::BoolOr(b) => b.map(Value::Bool).unwrap_or(Value::Null),
             Self::Bits { value, .. } => value.map_or(Value::Null, Value::Int64),
             Self::Percentile(p) => p.finish()?,
             Self::Mode(m) => m.finish(),
-            Self::ArrayAgg(v) if v.is_empty() => Value::Null,
-            Self::ArrayAgg(v) => Value::array(v)?,
+            Self::ArrayAgg { values, .. } if values.is_empty() => Value::Null,
+            Self::ArrayAgg { values, .. } => Value::array(values)?,
             Self::JsonAgg(items) => {
                 if items.is_empty() {
                     Value::Null
@@ -1210,13 +1356,25 @@ impl AggState {
             Self::Sum(total) => total.sum()?,
             Self::Avg(total) => total.avg()?,
             Self::Min(v) | Self::Max(v) => v.clone().unwrap_or(Value::Null),
-            Self::Distinct { inner, .. } => inner.finalize_ref()?,
+            Self::Distinct(d) => {
+                if let Some((asc, nulls_first)) = d.order {
+                    let mut sorted = d.values.clone();
+                    sorted.sort_by(|a, b| compare_distinct_order(a, b, asc, nulls_first));
+                    let mut copy = d.inner.clone();
+                    for v in &sorted {
+                        copy.update(v)?;
+                    }
+                    copy.finalize()?
+                } else {
+                    d.inner.finalize_ref()?
+                }
+            }
             Self::BoolAnd(b) | Self::BoolOr(b) => b.map(Value::Bool).unwrap_or(Value::Null),
             Self::Bits { value, .. } => value.map_or(Value::Null, Value::Int64),
-            Self::Percentile(p) => p.clone().finish()?,
-            Self::Mode(m) => m.clone().finish(),
-            Self::ArrayAgg(v) if v.is_empty() => Value::Null,
-            Self::ArrayAgg(v) => Value::array(v.clone())?,
+            Self::Percentile(p) => (**p).clone().finish()?,
+            Self::Mode(m) => (**m).clone().finish(),
+            Self::ArrayAgg { values, .. } if values.is_empty() => Value::Null,
+            Self::ArrayAgg { values, .. } => Value::array(values.clone())?,
             Self::JsonAgg(items) => {
                 if items.is_empty() {
                     Value::Null
@@ -1285,21 +1443,113 @@ impl Mode {
     }
 }
 
-/// The state of `percentile_cont` and `percentile_disc`. Gets its values in order.
+/// Heap bytes owned by a `Value` across all heap-allocated variants (`Text`, `Bytea`, `Numeric`,
+/// `Vector`, `Jsonb`, `Array`, `Row`, `TsVector`, `TsQuery`, `Spatial`).
+#[inline]
+fn value_heap_bytes(val: &Value) -> usize {
+    crate::memory::estimate_value_bytes(val).saturating_sub(std::mem::size_of::<Value>())
+}
+
+/// The state of `percentile_cont` and `percentile_disc`.
+///
+/// Fed in sorted order by the general path (`sorted == true`), or unsorted by the streaming path
+/// (`sorted == false`, using O(N) `select_nth_unstable_by` on compact `f64`/`i64` buffers).
 #[derive(Debug, Clone)]
 pub struct Percentile {
     /// Between two values, take one in between.
     is_continuous: bool,
+    /// `true` for `ASC`, `false` for `DESC`. Only used when `sorted == false`.
+    asc: bool,
+    /// `true` when input values arrived already sorted.
+    sorted: bool,
     fraction: Value,
+    floats: Vec<f64>,
+    ints: Vec<i64>,
     values: Vec<Value>,
+    /// Heap bytes owned by `Value::Text`/`Value::Bytea` inside `values`, maintained in O(1).
+    values_heap_bytes: usize,
+}
+
+fn cmp_pg_f64(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+    }
+}
+
+fn compare_distinct_order(
+    a: &Value,
+    b: &Value,
+    asc: bool,
+    nulls_first: Option<bool>,
+) -> std::cmp::Ordering {
+    let nf = nulls_first.unwrap_or(!asc);
+    match (a.is_null(), b.is_null()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => {
+            if nf {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        }
+        (false, true) => {
+            if nf {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }
+        }
+        (false, false) => {
+            let o = a.cmp_sql(b).unwrap_or(std::cmp::Ordering::Equal);
+            if asc { o } else { o.reverse() }
+        }
+    }
 }
 
 impl Percentile {
     fn new(is_continuous: bool) -> Self {
         Self {
             is_continuous,
+            asc: true,
+            sorted: true,
             fraction: Value::Null,
+            floats: Vec::new(),
+            ints: Vec::new(),
             values: Vec::new(),
+            values_heap_bytes: 0,
+        }
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        self.floats.capacity() * std::mem::size_of::<f64>()
+            + self.ints.capacity() * std::mem::size_of::<i64>()
+            + self.values.capacity() * std::mem::size_of::<Value>()
+            + self.values_heap_bytes
+    }
+
+    fn push_value(&mut self, val: Value) {
+        self.values_heap_bytes += value_heap_bytes(&val);
+        self.values.push(val);
+    }
+
+    fn len(&self) -> usize {
+        self.floats.len() + self.ints.len() + self.values.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn promote_to_values(&mut self) {
+        if !self.floats.is_empty() {
+            self.values
+                .extend(self.floats.drain(..).map(Value::Float64));
+        }
+        if !self.ints.is_empty() {
+            self.values.extend(self.ints.drain(..).map(Value::Int64));
         }
     }
 
@@ -1307,22 +1557,126 @@ impl Percentile {
         if val.is_null() {
             return Ok(());
         }
-        self.values.push(match val {
-            Value::Interval(_) => val.clone(),
-            v if self.is_continuous => v.cast_to(&DataType::Float8)?,
-            v => v.clone(),
-        });
+        if self.is_continuous {
+            if self.values.is_empty() {
+                match val {
+                    Value::Int64(n) => {
+                        self.floats.push(*n as f64);
+                        return Ok(());
+                    }
+                    Value::Float64(f) => {
+                        self.floats.push(*f);
+                        return Ok(());
+                    }
+                    Value::Numeric(n) => {
+                        let f = n.to_f64();
+                        if n.is_finite() && (f.is_infinite() || (f == 0.0 && !n.is_zero())) {
+                            return Err(SqlError::out_of_range("double precision"));
+                        }
+                        self.floats.push(f);
+                        return Ok(());
+                    }
+                    Value::Interval(_) => {
+                        self.promote_to_values();
+                        self.push_value(val.clone());
+                        return Ok(());
+                    }
+                    other => match other.cast_to(&DataType::Float8)? {
+                        Value::Float64(f) => {
+                            self.floats.push(f);
+                            return Ok(());
+                        }
+                        v => {
+                            self.promote_to_values();
+                            self.push_value(v);
+                            return Ok(());
+                        }
+                    },
+                }
+            }
+            let v = match val {
+                Value::Interval(_) => val.clone(),
+                v => v.cast_to(&DataType::Float8)?,
+            };
+            self.push_value(v);
+            return Ok(());
+        }
+        if self.values.is_empty()
+            && let Value::Int64(n) = val
+        {
+            self.ints.push(*n);
+            return Ok(());
+        }
+        if !self.ints.is_empty() {
+            self.promote_to_values();
+        }
+        self.push_value(val.clone());
         Ok(())
     }
 
-    fn finish(&self) -> SqlResult<Value> {
-        self.at(&self.fraction)
+    fn merge(&mut self, mut other: Self) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            self.floats = other.floats;
+            self.ints = other.ints;
+            self.values = other.values;
+            self.values_heap_bytes = other.values_heap_bytes;
+            self.sorted = false;
+            return;
+        }
+        self.sorted = false;
+        if !self.values.is_empty() || !other.values.is_empty() {
+            self.promote_to_values();
+            other.promote_to_values();
+            self.values_heap_bytes += other.values_heap_bytes;
+            self.values.extend(other.values);
+        } else if !self.floats.is_empty() || !other.floats.is_empty() {
+            self.floats.extend(other.floats);
+        } else {
+            self.ints.extend(other.ints);
+        }
     }
 
-    fn at(&self, fraction: &Value) -> SqlResult<Value> {
+    fn sort_all(&mut self) {
+        if self.sorted {
+            return;
+        }
+        let asc = self.asc;
+        if !self.floats.is_empty() {
+            self.floats.sort_unstable_by(|a, b| {
+                let o = cmp_pg_f64(*a, *b);
+                if asc { o } else { o.reverse() }
+            });
+        }
+        if !self.ints.is_empty() {
+            if asc {
+                self.ints.sort_unstable();
+            } else {
+                self.ints.sort_unstable_by(|a, b| b.cmp(a));
+            }
+        }
+        if !self.values.is_empty() {
+            self.values.sort_unstable_by(|a, b| {
+                let o = a.cmp_sql(b).unwrap_or(std::cmp::Ordering::Equal);
+                if asc { o } else { o.reverse() }
+            });
+        }
+        self.sorted = true;
+    }
+
+    fn finish(mut self) -> SqlResult<Value> {
+        let fraction = std::mem::replace(&mut self.fraction, Value::Null);
+        self.at(&fraction)
+    }
+
+    fn at(&mut self, fraction: &Value) -> SqlResult<Value> {
         let f = match fraction {
-            Value::Array(_) if self.values.is_empty() => return Ok(Value::Null),
+            Value::Array(_) if self.is_empty() => return Ok(Value::Null),
             Value::Array(items) => {
+                // Multiple fractions: sort once, then index in O(1) each.
+                self.sort_all();
                 let items: SqlResult<Vec<Value>> = items.iter().map(|f| self.at(f)).collect();
                 return Value::array(items?);
             }
@@ -1341,17 +1695,63 @@ impl Percentile {
                 message,
             });
         }
-        let Some(last) = self.values.len().checked_sub(1) else {
+        let len = self.len();
+        let Some(last) = len.checked_sub(1) else {
             return Ok(Value::Null);
         };
+        let asc = self.asc;
         if !self.is_continuous {
-            let row = (f * self.values.len() as f64).ceil() as usize;
-            return Ok(self.values[row.saturating_sub(1).min(last)].clone());
+            let row = (f * len as f64).ceil() as usize;
+            let idx = row.saturating_sub(1).min(last);
+            if !self.ints.is_empty() {
+                let v = if self.sorted {
+                    self.ints[idx]
+                } else {
+                    *self
+                        .ints
+                        .select_nth_unstable_by(idx, |a, b| if asc { a.cmp(b) } else { b.cmp(a) })
+                        .1
+                };
+                return Ok(Value::Int64(v));
+            }
+            if !self.sorted {
+                self.values.select_nth_unstable_by(idx, |a, b| {
+                    let o = a.cmp_sql(b).unwrap_or(std::cmp::Ordering::Equal);
+                    if asc { o } else { o.reverse() }
+                });
+            }
+            return Ok(self.values[idx].clone());
         }
         let place = f * last as f64;
         let low = place.floor() as usize;
         let high = (place.ceil() as usize).min(last);
         let rest = place - low as f64;
+        if !self.floats.is_empty() {
+            let (a, b) = if self.sorted {
+                (self.floats[low], self.floats[high])
+            } else {
+                let cmp = |x: &f64, y: &f64| {
+                    let o = cmp_pg_f64(*x, *y);
+                    if asc { o } else { o.reverse() }
+                };
+                let (_, pivot, right) = self.floats.select_nth_unstable_by(low, cmp);
+                let a = *pivot;
+                let b = if high == low {
+                    a
+                } else {
+                    *right.iter().min_by(|x, y| cmp(x, y)).unwrap()
+                };
+                (a, b)
+            };
+            return Ok(Value::Float64(if low == high {
+                a
+            } else {
+                a + rest * (b - a)
+            }));
+        }
+        if !self.sorted {
+            self.sort_all();
+        }
         Ok(match (&self.values[low], &self.values[high]) {
             (v, _) if low == high => v.clone(),
             (Value::Float64(a), Value::Float64(b)) => Value::Float64(a + rest * (b - a)),
