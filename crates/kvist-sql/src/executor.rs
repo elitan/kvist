@@ -8749,10 +8749,13 @@ impl Session {
         {
             return Ok(None);
         }
-        let check_agg_expr = |expr: &Expr| -> bool {
+        let check_agg_expr = |expr: &Expr, allow_window: bool| -> bool {
             let mut aggs = Vec::new();
             collect_aggregates(expr, &mut aggs);
-            if contains_grouping(expr) || contains_window(expr) || contains_srf(expr) {
+            if contains_grouping(expr)
+                || (!allow_window && contains_window(expr))
+                || contains_srf(expr)
+            {
                 return false;
             }
             for a in &aggs {
@@ -8773,11 +8776,15 @@ impl Session {
             }
             true
         };
+        let mut has_windows = false;
         for item in &sel.projection {
             match item {
                 SelectItem::Expr { expr, .. } => {
-                    if !check_agg_expr(expr) {
+                    if !check_agg_expr(expr, is_agg) {
                         return Ok(None);
+                    }
+                    if is_agg && contains_window(expr) {
+                        has_windows = true;
                     }
                     if is_plain_distinct && contains_subquery(expr) {
                         return Ok(None);
@@ -8787,7 +8794,7 @@ impl Session {
             }
         }
         if let Some(h) = &sel.having
-            && !check_agg_expr(h)
+            && !check_agg_expr(h, false)
         {
             return Ok(None);
         }
@@ -9163,6 +9170,7 @@ impl Session {
             kept,
             mask,
             is_plain_distinct,
+            has_windows,
             sel: resolved,
         }))
     }
@@ -9640,10 +9648,29 @@ impl Session {
                 }
             };
 
-            let agg_results: Vec<Value> = states
-                .into_iter()
-                .map(AggState::finalize)
-                .collect::<SqlResult<_>>()?;
+            let agg_results: Vec<Value> = if agg.has_windows {
+                let row = vec![Value::Null; schema.columns.len()];
+                let calls = (&agg_exprs[..], agg_exprs.len());
+                let from = (&col_bindings[..], &col_types[..]);
+                let (cols, rows) = self.rows_of_groups(
+                    sel,
+                    calls,
+                    from,
+                    None,
+                    std::iter::once(Ok((row, states))),
+                    params,
+                    ctes,
+                )?;
+                #[cfg(test)]
+                streaming_agg_tests::STREAMING_AGG_HITS
+                    .set(streaming_agg_tests::STREAMING_AGG_HITS.get() + 1);
+                return Ok(Some((cols, apply_distinct(sel, rows)?)));
+            } else {
+                states
+                    .into_iter()
+                    .map(AggState::finalize)
+                    .collect::<SqlResult<_>>()?
+            };
             let mut ext_names = col_bindings.clone();
             let mut ext_types = col_types.clone();
             let mut ext_vals = vec![Value::Null; schema.columns.len()];
@@ -9971,6 +9998,29 @@ impl Session {
                 (groups, Some(merged_mem))
             }
         };
+
+        if agg.has_windows {
+            let mut values = groups.take_values().into_iter();
+            let width = agg.kept.len();
+            let rows = (0..groups.len).map(|group| {
+                let row: Vec<Value> = values.by_ref().take(width).collect();
+                let states = groups
+                    .totals
+                    .iter_mut()
+                    .zip(agg_exprs.iter())
+                    .map(|(totals, call)| totals.take(group, call))
+                    .collect();
+                Ok((row, states))
+            });
+            let calls = (&agg_exprs[..], agg_exprs.len());
+            let from = (&col_bindings[..], &col_types[..]);
+            let (cols, rows) =
+                self.rows_of_groups(sel, calls, from, Some(&agg.kept), rows, params, ctes)?;
+            #[cfg(test)]
+            streaming_agg_tests::STREAMING_AGG_HITS
+                .set(streaming_agg_tests::STREAMING_AGG_HITS.get() + 1);
+            return Ok(Some((cols, apply_distinct(sel, rows)?)));
+        }
 
         let items: Vec<Expr> = (sel.projection.iter())
             .filter_map(|item| match item {
@@ -14450,6 +14500,8 @@ impl Session {
             .having
             .as_ref()
             .map(|h| rewrite_aggregates(h, &agg_exprs[..own_aggs]));
+        let mut ext_mem = MemoryReservation::new();
+        let tracking = memory::is_tracking_active();
         let mut ext_rows = Vec::with_capacity(groups.size_hint().0);
         for group in groups {
             self.interrupt.tick()?;
@@ -14469,6 +14521,9 @@ impl Session {
                 && self.eval_expr_full(h, &env, ctes)?.as_bool()? != Some(true)
             {
                 continue;
+            }
+            if tracking {
+                ext_mem.try_grow_row(&row)?;
             }
             ext_rows.push(row);
         }
@@ -15525,6 +15580,8 @@ struct StreamingAgg<'a> {
     mask: Vec<bool>,
     /// True for `SELECT DISTINCT ...` without aggregates or `GROUP BY`.
     is_plain_distinct: bool,
+    /// True when the projection contains window functions evaluated over post-group rows.
+    has_windows: bool,
 }
 
 enum AggSource {
@@ -18190,11 +18247,26 @@ fn contains_subquery(expr: &Expr) -> bool {
         Expr::AnyAll { expr, right, .. } => contains_subquery(expr) || contains_subquery(right),
         Expr::Subscript { expr, index } => contains_subquery(expr) || contains_subquery(index),
         Expr::Function {
-            name, args, filter, ..
+            name,
+            args,
+            filter,
+            over,
+            ..
         } => {
             is_session_function(name)
                 || args.iter().any(contains_subquery)
                 || filter.as_deref().is_some_and(contains_subquery)
+                || over.as_ref().is_some_and(|w| {
+                    w.partition_by.iter().any(contains_subquery)
+                        || w.order_by.iter().any(|ob| contains_subquery(&ob.expr))
+                        || w.frame.iter().flat_map(|fr| [&fr.start, &fr.end]).any(|b| {
+                            matches!(
+                                b,
+                                FrameBound::Preceding(e) | FrameBound::Following(e)
+                                    if contains_subquery(e)
+                            )
+                        })
+                })
         }
         Expr::Binary { left, right, .. } => contains_subquery(left) || contains_subquery(right),
         Expr::Cast {

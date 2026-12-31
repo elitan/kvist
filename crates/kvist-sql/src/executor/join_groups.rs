@@ -1520,8 +1520,8 @@ impl Session {
             }
         }
         own_exprs.extend(&sel.having);
-        let is_other = |e: &&Expr| contains_window(e) || contains_srf(e) || contains_subquery(e);
-        if own_exprs.iter().any(is_other) {
+        let is_other = |e: &&Expr| contains_srf(e) || contains_subquery(e);
+        if own_exprs.iter().any(is_other) || sel.having.as_ref().is_some_and(contains_window) {
             return Ok(None);
         }
 

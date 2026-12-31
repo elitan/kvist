@@ -362,7 +362,7 @@ fn only_some_queries_are_grouped_here() {
             format!("SELECT string_agg(big.t, ',') IS NULL FROM big JOIN mid {on}"),
         ),
         (
-            false,
+            true,
             format!(
                 "SELECT mid.t, rank() OVER (ORDER BY count(*)) FROM big JOIN mid {on} GROUP BY 1"
             ),
@@ -1776,5 +1776,131 @@ fn join_groups_with_filter_and_rls_as_of() {
         .rows;
     assert_eq!(GROUPED.get(), 0, "as_of_commit must leave join_groups path");
     assert_eq!(rows, vec![vec![Value::Int64(0)]]);
+    s.execute_sql("COMMIT;").unwrap();
+}
+
+#[test]
+fn join_groups_window_over_group_by_and_rls_as_of() {
+    let mut s = Session::new(store(), "main");
+    s.execute_sql(
+        "SET statement_timeout = '30s';
+         CREATE TYPE jw_status AS ENUM ('draft', 'paid', 'archived');
+         CREATE TABLE jw_users (
+             id INT PRIMARY KEY,
+             acct INT,
+             region TEXT
+         );
+         INSERT INTO jw_users SELECT
+             i,
+             CASE WHEN i % 25 = 0 THEN NULL ELSE i % 15 END,
+             CASE i % 3 WHEN 0 THEN 'eu' WHEN 1 THEN 'us' ELSE NULL END
+         FROM generate_series(1, 300) i;
+         CREATE TABLE jw_orders (
+             id INT PRIMARY KEY,
+             user_id INT,
+             st jw_status,
+             cents INT
+         );
+         INSERT INTO jw_orders SELECT
+             i,
+             CASE WHEN i % 40 = 0 THEN 99999 ELSE 1 + (i % 300) END,
+             CASE i % 4
+                 WHEN 0 THEN 'draft'::jw_status
+                 WHEN 1 THEN 'paid'::jw_status
+                 WHEN 2 THEN 'archived'::jw_status
+                 ELSE NULL
+             END,
+             CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 50) - 5 END
+         FROM generate_series(1, 3000) i;",
+    )
+    .unwrap();
+
+    let queries = [
+        // Classic window over joined GROUP BY + ORDER BY window result + LIMIT
+        "SELECT u.acct, sum(o.cents) AS total,
+                rank() OVER (ORDER BY sum(o.cents) DESC) AS rnk
+         FROM jw_orders o JOIN jw_users u ON u.id = o.user_id
+         GROUP BY u.acct
+         ORDER BY rnk, u.acct NULLS LAST
+         LIMIT 5",
+        // Multiple windows + HAVING + grouping column only in OVER
+        "SELECT u.region, sum(o.cents) AS total,
+                rank() OVER (PARTITION BY u.region ORDER BY sum(o.cents) DESC) AS reg_rnk,
+                sum(sum(o.cents)) OVER () AS grand_total
+         FROM jw_orders o JOIN jw_users u ON u.id = o.user_id
+         GROUP BY u.region, u.acct
+         HAVING count(*) > 5
+         ORDER BY u.region NULLS LAST, reg_rnk, total DESC NULLS LAST",
+        // DISTINCT + window over joined GROUP BY
+        "SELECT DISTINCT rank() OVER (ORDER BY count(*) DESC) AS rnk
+         FROM jw_orders o JOIN jw_users u ON u.id = o.user_id
+         GROUP BY u.acct
+         ORDER BY rnk",
+        // Enum ordering in OVER (ORDER BY o.st DESC) + LEFT JOIN
+        "SELECT o.st, count(u.id), rank() OVER (ORDER BY o.st DESC NULLS LAST) AS rnk
+         FROM jw_orders o LEFT JOIN jw_users u ON u.id = o.user_id
+         GROUP BY o.st
+         ORDER BY rnk",
+    ];
+    for sql in queries {
+        let (grouped, res) = compare(&mut s, sql);
+        assert!(grouped, "expected try_join_groups to run for: {sql}");
+        assert!(res.is_ok(), "unexpected error for {sql}: {res:?}");
+    }
+
+    // Window in HAVING must fall back and raise 42803.
+    let (grouped, err) = compare(
+        &mut s,
+        "SELECT u.acct, sum(o.cents)
+         FROM jw_orders o JOIN jw_users u ON u.id = o.user_id
+         GROUP BY u.acct
+         HAVING rank() OVER (ORDER BY sum(o.cents) DESC) = 1",
+    );
+    assert!(!grouped);
+    assert!(err.is_err());
+
+    // Tight work_mem = '64kB' on joined GROUP BY + window must return 53200 with 0 leaked bytes.
+    let global = Arc::new(crate::memory::GlobalMemoryBudget::new(64 * 1024 * 1024));
+    let mut ms = Session::new(s.store().clone(), "main").with_memory_budget(Arc::clone(&global));
+    ms.execute_sql("SET work_mem = '64kB'").unwrap();
+    let oom = ms.execute_sql(
+        "SELECT o.id, sum(o.cents), rank() OVER (ORDER BY sum(o.cents) DESC)
+         FROM jw_orders o JOIN jw_users u ON u.id = o.user_id
+         GROUP BY o.id",
+    );
+    assert_eq!(oom.unwrap_err().sqlstate(), "53200");
+    assert_eq!(global.used_bytes(), 0);
+
+    // Time-travel `kvist.as_of_commit` must NOT bypass RLS enabled after the pinned commit.
+    let before_rls = s
+        .execute_sql("SELECT kvist_current_commit()")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows[0][0]
+        .to_pg_text();
+    s.execute_sql(
+        "ALTER TABLE jw_users ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_eu ON jw_users FOR SELECT TO alice USING (region = 'eu');",
+    )
+    .unwrap();
+    s.execute_sql(&format!(
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL kvist.as_of_commit = '{before_rls}';"
+    ))
+    .unwrap();
+    GROUPED.set(0);
+    let rows = s
+        .execute_sql(
+            "SELECT u.region, count(*), rank() OVER (ORDER BY count(*) DESC)
+             FROM jw_orders o JOIN jw_users u ON u.id = o.user_id
+             GROUP BY u.region",
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows;
+    assert_eq!(GROUPED.get(), 0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], Value::Text("eu".into()));
     s.execute_sql("COMMIT;").unwrap();
 }
