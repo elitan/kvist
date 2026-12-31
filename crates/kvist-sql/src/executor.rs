@@ -3142,7 +3142,7 @@ impl Session {
         if crate::catalog_index::FORCE_FULL_CATALOG_SCAN.get() {
             return Ok(None);
         }
-        if self.is_as_of_pinned() || self.is_tracking_reads() {
+        if self.is_historical_read() || self.is_tracking_reads() {
             return Ok(None);
         }
         let tbl_start = self.scope_physical_key(PREFIX_CAT_TABLE);

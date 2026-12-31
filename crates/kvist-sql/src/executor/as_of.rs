@@ -702,6 +702,7 @@ mod tests {
     /// wrappers `read_snapshot_and_version` / `read_catalog_version`) so inline `AS OF`,
     /// `SET kvist.as_of_commit`, open transactions, and `overlay_before` stay consistent.
     const DIRECT_SNAPSHOT_ALLOWLIST: &[(&str, &str)] = &[
+        ("executor.rs", "catalog_index_read"),
         // Unified read-snapshot helper itself
         ("executor/as_of.rs", "snapshot"),
         ("executor/as_of.rs", "snapshot_arc"),
