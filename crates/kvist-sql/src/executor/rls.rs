@@ -27,53 +27,110 @@ pub(super) fn force_old_rls_eval() -> bool {
     }
 }
 
+/// Whether evaluating `e` can raise a SQL runtime error (division by zero, overflow, invalid cast,
+/// dynamic LIKE pattern error).
+pub(super) fn compiled_may_error(e: &CompiledExpr) -> bool {
+    match e {
+        CompiledExpr::Col(_) | CompiledExpr::Lit(_) => false,
+        CompiledExpr::Add(_, _)
+        | CompiledExpr::Sub(_, _)
+        | CompiledExpr::Mul(_, _)
+        | CompiledExpr::Div(_, _)
+        | CompiledExpr::Neg(_)
+        | CompiledExpr::Cast(_, _)
+        | CompiledExpr::LikeDynamic { .. } => true,
+        CompiledExpr::Eq(a, b)
+        | CompiledExpr::NotEq(a, b)
+        | CompiledExpr::Lt(a, b)
+        | CompiledExpr::LtEq(a, b)
+        | CompiledExpr::Gt(a, b)
+        | CompiledExpr::GtEq(a, b)
+        | CompiledExpr::And(a, b)
+        | CompiledExpr::Or(a, b) => compiled_may_error(a) || compiled_may_error(b),
+        CompiledExpr::Not(a)
+        | CompiledExpr::IsNull { expr: a, .. }
+        | CompiledExpr::InSet { expr: a, .. }
+        | CompiledExpr::Like { expr: a, .. } => compiled_may_error(a),
+        CompiledExpr::Between {
+            expr, low, high, ..
+        } => compiled_may_error(expr) || compiled_may_error(low) || compiled_may_error(high),
+        CompiledExpr::InList { expr, list, .. } => {
+            compiled_may_error(expr) || list.iter().any(compiled_may_error)
+        }
+        CompiledExpr::Case {
+            operand,
+            when_then,
+            else_result,
+        } => {
+            operand.as_ref().is_some_and(|e| compiled_may_error(e))
+                || when_then
+                    .iter()
+                    .any(|(w, t)| compiled_may_error(w) || compiled_may_error(t))
+                || else_result.as_ref().is_some_and(|e| compiled_may_error(e))
+        }
+    }
+}
+
 /// Whether `expr` can be evaluated via `CompiledExpr::eval_bool` with identical error behavior
 /// to SQL 3-valued `eval_val()?.as_bool()? == Some(true)`. Only differs when `AND` has a fallible
 /// RHS (since `eval_bool` short-circuits on `NULL` LHS).
-fn can_use_fast_bool(expr: &CompiledExpr) -> bool {
-    fn may_error(e: &CompiledExpr) -> bool {
+pub(super) fn can_use_fast_bool(expr: &CompiledExpr) -> bool {
+    match expr {
+        CompiledExpr::And(a, b) => {
+            !compiled_may_error(b) && can_use_fast_bool(a) && can_use_fast_bool(b)
+        }
+        CompiledExpr::Or(a, b) => can_use_fast_bool(a) && can_use_fast_bool(b),
+        _ => true,
+    }
+}
+
+/// Whether splitting an RLS AST `AND` into separate conjuncts or evaluating it via `eval_bool`
+/// could drop a runtime error when the LHS evaluates to `NULL` (e.g. `i4 = 1 AND (1 / div = 1)`).
+pub(super) fn rls_and_may_lose_error(expr: &Expr) -> bool {
+    fn expr_may_error(e: &Expr) -> bool {
         match e {
-            CompiledExpr::Col(_) | CompiledExpr::Lit(_) => false,
-            CompiledExpr::Add(_, _)
-            | CompiledExpr::Sub(_, _)
-            | CompiledExpr::Mul(_, _)
-            | CompiledExpr::Div(_, _)
-            | CompiledExpr::Neg(_)
-            | CompiledExpr::Cast(_, _)
-            | CompiledExpr::LikeDynamic { .. } => true,
-            CompiledExpr::Eq(a, b)
-            | CompiledExpr::NotEq(a, b)
-            | CompiledExpr::Lt(a, b)
-            | CompiledExpr::LtEq(a, b)
-            | CompiledExpr::Gt(a, b)
-            | CompiledExpr::GtEq(a, b)
-            | CompiledExpr::And(a, b)
-            | CompiledExpr::Or(a, b) => may_error(a) || may_error(b),
-            CompiledExpr::Not(a)
-            | CompiledExpr::IsNull { expr: a, .. }
-            | CompiledExpr::InSet { expr: a, .. }
-            | CompiledExpr::Like { expr: a, .. } => may_error(a),
-            CompiledExpr::Between {
+            Expr::Identifier(_) | Expr::CompoundIdent(_) | Expr::Literal(_) | Expr::Param(_) => {
+                false
+            }
+            Expr::IsNull { expr, .. }
+            | Expr::Unary {
+                op: UnaryOp::Not,
+                expr,
+            } => expr_may_error(expr),
+            Expr::Binary {
+                left,
+                op:
+                    BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::Lt
+                    | BinaryOp::Lte
+                    | BinaryOp::Gt
+                    | BinaryOp::Gte
+                    | BinaryOp::And
+                    | BinaryOp::Or,
+                right,
+            } => expr_may_error(left) || expr_may_error(right),
+            Expr::Between {
                 expr, low, high, ..
-            } => may_error(expr) || may_error(low) || may_error(high),
-            CompiledExpr::InList { expr, list, .. } => {
-                may_error(expr) || list.iter().any(may_error)
+            } => expr_may_error(expr) || expr_may_error(low) || expr_may_error(high),
+            Expr::InList { expr, list, .. } => {
+                expr_may_error(expr) || list.iter().any(expr_may_error)
             }
-            CompiledExpr::Case {
-                operand,
-                when_then,
-                else_result,
-            } => {
-                operand.as_ref().is_some_and(|e| may_error(e))
-                    || when_then.iter().any(|(w, t)| may_error(w) || may_error(t))
-                    || else_result.as_ref().is_some_and(|e| may_error(e))
-            }
+            _ => true,
         }
     }
     match expr {
-        CompiledExpr::And(a, b) => !may_error(b) && can_use_fast_bool(a) && can_use_fast_bool(b),
-        CompiledExpr::Or(a, b) => can_use_fast_bool(a) && can_use_fast_bool(b),
-        _ => true,
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => expr_may_error(right) || rls_and_may_lose_error(left) || rls_and_may_lose_error(right),
+        Expr::Binary {
+            left,
+            op: BinaryOp::Or,
+            right,
+        } => rls_and_may_lose_error(left) || rls_and_may_lose_error(right),
+        _ => false,
     }
 }
 
