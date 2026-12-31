@@ -355,6 +355,10 @@ struct Asked<'a> {
     offer: Option<&'a Offer>,
     /// Set if the scan has checked all of the `WHERE` that it got.
     where_done: Cell<bool>,
+    /// Set if the scan already ran `resolve_condition` on the whole `WHERE`.
+    where_resolved: Cell<bool>,
+    /// True when the query reads zero columns from this table outside `WHERE` (e.g. `SELECT 1`).
+    skip_row_fetch: bool,
     /// The select list, if there is nothing left to do but this.
     select: Option<&'a [SelectItem]>,
     /// Set if that is done as well: the rows only have the columns that it selects.
@@ -9930,22 +9934,52 @@ impl Session {
     ///
     /// This only plans it, for [`Self::run_streaming_agg`] and `EXPLAIN`. `None` if the general path
     /// has to run it.
-    fn plan_streaming_agg<'a>(
+    fn plan_streaming_agg<'a, 'outer>(
         &self,
         sel: &'a SelectStmt,
+        outer: &'outer [OuterRow],
         params: &[Value],
         ctes: &CteMap,
         // Not for `EXPLAIN`, see `with_known_values`.
         run: bool,
+    ) -> SqlResult<Option<(StreamingAgg<'a>, OuterReads<'outer>)>> {
+        let reads = OuterReads::default();
+        match self.plan_streaming_agg_inner(sel, outer, params, ctes, run, &reads)? {
+            Some(agg) => Ok(Some((agg, reads))),
+            None => {
+                reads.not_used();
+                Ok(None)
+            }
+        }
+    }
+
+    fn plan_streaming_agg_inner<'a, 'outer>(
+        &self,
+        sel: &'a SelectStmt,
+        outer: &'outer [OuterRow],
+        params: &[Value],
+        ctes: &CteMap,
+        run: bool,
+        reads: &OuterReads<'outer>,
     ) -> SqlResult<Option<StreamingAgg<'a>>> {
         #[cfg(test)]
         if streaming_agg_tests::DISABLE_STREAMING_AGG.get() {
             return Ok(None);
         }
+        let correlated = !outer.is_empty();
         let is_agg = has_aggregates(sel);
         let is_plain_distinct = !is_agg && sel.distinct && sel.distinct_on.is_empty();
-        if !self.outer().is_empty()
-            || self.read_all_columns.get()
+        if correlated
+            && (!run
+                || !is_agg
+                || !sel.group_by.is_empty()
+                || sel.where_clause.is_none()
+                || self.is_as_of_pinned()
+                || !self.may_use_outer(outer))
+        {
+            return Ok(None);
+        }
+        if self.read_all_columns.get()
             || (!is_agg && !is_plain_distinct)
             || !sel.is_plain_group_by()
             || self.is_tracking_reads()
@@ -9957,11 +9991,13 @@ impl Session {
         {
             return Ok(None);
         }
-        let check_agg_expr = |expr: &Expr, allow_window: bool| -> bool {
+        let mut has_corr_count = false;
+        let mut corr_minmax_args: Vec<&Expr> = Vec::new();
+        let mut check_agg_expr = |expr: &'a Expr, allow_window: bool| -> bool {
             let mut aggs = Vec::new();
             collect_aggregates(expr, &mut aggs);
             if contains_grouping(expr)
-                || (!allow_window && contains_window(expr))
+                || ((!allow_window || correlated) && contains_window(expr))
                 || contains_srf(expr)
             {
                 return false;
@@ -9974,6 +10010,7 @@ impl Session {
                     name,
                     args,
                     distinct,
+                    filter,
                     order_by,
                     ..
                 } = a
@@ -9999,7 +10036,32 @@ impl Session {
                             return false;
                         }
                     }
+                    // Correlated subqueries only use `IndexCount` or index-end `min`/`max` here.
+                    if correlated {
+                        match l.as_str() {
+                            "count" if filter.is_none() && !*distinct => {
+                                has_corr_count = true;
+                            }
+                            "min" | "max" if filter.is_none() && args.len() == 1 => {}
+                            _ => return false,
+                        }
+                    }
                 }
+            }
+            if correlated {
+                fn collect_minmax_args<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+                    match expr {
+                        Expr::Function { name, args, .. }
+                            if (name.eq_ignore_ascii_case("min")
+                                || name.eq_ignore_ascii_case("max"))
+                                && args.len() == 1 =>
+                        {
+                            out.push(&args[0]);
+                        }
+                        _ => select::for_each_child(expr, &mut |c| collect_minmax_args(c, out)),
+                    }
+                }
+                collect_minmax_args(expr, &mut corr_minmax_args);
             }
             true
         };
@@ -10047,6 +10109,29 @@ impl Session {
         };
         if schema.is_unpopulated_matview() {
             return Ok(None);
+        }
+        // For correlated `min`/`max`, bail before RLS/AST resolution if no PK or B-Tree index
+        // contains the target column (neither `IndexCount` nor `Ends` can match).
+        if correlated && !corr_minmax_args.is_empty() {
+            if has_corr_count {
+                return Ok(None);
+            }
+            for arg in &corr_minmax_args {
+                let Some(col) = extract_col_for_scan(arg, &schema, alias.as_deref())
+                    .and_then(|n| schema.col_index(n))
+                else {
+                    return Ok(None);
+                };
+                let indexed = schema.primary_key.contains(&col)
+                    || schema.indexes.iter().any(|i| {
+                        i.method == IndexMethod::BTree
+                            && !i.is_expression_index()
+                            && i.columns.contains(&col)
+                    });
+                if !indexed {
+                    return Ok(None);
+                }
+            }
         }
 
         let qual = alias.clone().unwrap_or_else(|| schema.name.clone());
@@ -10098,7 +10183,7 @@ impl Session {
                 session: self,
                 names: &col_bindings,
                 types: &col_types,
-                outer: &[],
+                outer,
                 params,
                 ctes: Some(ctes),
                 allow_subquery_eval: run,
@@ -10106,7 +10191,7 @@ impl Session {
             };
             let split = rls::split_where_for_rls(sel.where_clause.as_ref(), &ctx)?;
             if split.has_barrier_user
-                && (!run || !sel.where_clause.as_ref().is_some_and(has_real_subquery))
+                && (correlated || !run || !sel.where_clause.as_ref().is_some_and(has_real_subquery))
             {
                 return Ok(None);
             }
@@ -10176,7 +10261,18 @@ impl Session {
                 let fold_user = |wc: &Expr| -> SqlResult<Expr> {
                     let user_res =
                         self.resolve_condition(wc, "WHERE", &col_bindings, &col_types, ctes)?;
-                    let user_idx = self.condition_for_indexes((&schema, &qual), &user_res, params);
+                    let bound = if correlated {
+                        Cow::Owned(bind_outer_refs(
+                            &user_res,
+                            &schema,
+                            alias.as_deref(),
+                            outer,
+                            reads,
+                        ))
+                    } else {
+                        user_res
+                    };
+                    let user_idx = self.condition_for_indexes((&schema, &qual), &bound, params);
                     Ok(self.fold_stable_session(&user_idx, params).into_owned())
                 };
                 let user_folded = effective_user_where.map(fold_user).transpose()?;
@@ -10213,7 +10309,7 @@ impl Session {
                 };
                 let own_where = resolved_where.as_deref();
                 let known = match own_where {
-                    Some(wc) if has_real_subquery(wc) => {
+                    Some(wc) if !correlated && has_real_subquery(wc) => {
                         let target = Target {
                             table: &schema,
                             alias: alias.as_deref(),
@@ -10225,7 +10321,12 @@ impl Session {
                     _ => None,
                 };
                 let for_indexes = |c: &Expr| -> Expr {
-                    let c = self.condition_for_indexes((&schema, &qual), c, params);
+                    let bound = if correlated {
+                        Cow::Owned(bind_outer_refs(c, &schema, alias.as_deref(), outer, reads))
+                    } else {
+                        Cow::Borrowed(c)
+                    };
+                    let c = self.condition_for_indexes((&schema, &qual), &bound, params);
                     match self.fold_stable_session(&c, params) {
                         Cow::Borrowed(_) => c.into_owned(),
                         Cow::Owned(folded) => folded,
@@ -10251,148 +10352,177 @@ impl Session {
         let count_only = !has_subquery
             && !has_barrier_user
             && index_count::is_count_only_agg(&schema, alias, plan_filter, &agg_exprs, &group_by);
-        let mut source = self.plan_agg_source(&schema, alias, plan_filter, count_only, params)?;
         let mut mask = vec![false; schema.columns.len()];
-        let set_checks = if has_subquery {
-            // Only materialize subquery sets when the non-subquery predicates still leave a large
-            // table/PK-range scan. If another index or narrow PK range already found few rows
-            // (e.g. `id <= 25 AND x IN (SELECT ...)`), defer to `scan_table` + `in_lookup`.
-            let Some(AggSource::Scan(plan, (from, to))) = &source else {
+        let (source, set_checks, ends) = if correlated {
+            if has_subquery || has_barrier_user {
                 return Ok(None);
+            }
+            let ic = if count_only {
+                filter
+                    .map(|f| index_count::plan_index_count(&planning, &schema, alias, f))
+                    .transpose()?
+                    .flatten()
+                    .map(AggSource::IndexCount)
+            } else {
+                None
             };
-            let range_rows = rough_size(&view, from.as_deref(), to.as_deref(), FEW_PENDING_WRITES)?;
-            if range_rows < parallel_filter::MIN_ROWS {
-                return Ok(None);
-            }
-            let wc = filter.expect("has_subquery implies filter is Some");
-            let mut conjuncts = Vec::new();
-            split_and_conjuncts(wc, &mut conjuncts);
-            let all = conjuncts.len();
-            let ordered = self.try_compile_conditions_guarded(
-                conjuncts,
-                &col_bindings,
-                params,
-                ctes,
-                barrier_prefix,
-            )?;
-            let mut checks = Vec::with_capacity(all);
-            for (_, c) in ordered {
-                let Some(check) = known_sets::Check::new(c, &col_bindings, params, true) else {
-                    return Ok(None);
-                };
-                if check.has_exists() {
-                    return Ok(None);
-                }
-                checks.push(check);
-            }
-            let checks =
-                self.with_known_sets(&schema, checks, (&col_bindings, &col_types), params, ctes)?;
-            if checks.len() < all {
-                return Ok(None);
-            }
-            let mut resolved_checks = Vec::with_capacity(all);
-            for check in checks {
-                let Some(rc) = known_sets::ResolvedCheck::from_check(check) else {
-                    return Ok(None);
-                };
-                rc.mark_columns(&col_bindings, &mut mask);
-                resolved_checks.push(rc);
-            }
-            // If any top-level AND conjunct is an empty positive `IN`/`= ANY` subquery and no
-            // preceding conjunct can error (outside SERIALIZABLE/read-tracking so SSI ranges stay
-            // exact), zero outer rows can match: short-circuit to `ScanPlan::NoRows` instead of
-            // scanning the whole table just to reject every row.
-            let is_serializable =
-                (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
-            let empty_in_no_rows = !is_serializable
-                && !self.is_tracking_reads()
-                && resolved_checks.len() == 1
-                && matches!(
-                    &resolved_checks[0],
-                    known_sets::ResolvedCheck::Set {
-                        negated: false,
-                        known,
-                    } if known.found.is_none()
-                        && known.conditions.is_empty()
-                        && known
-                            .keys
-                            .iter()
-                            .all(|(c, _)| matches!(c, Some(CompiledExpr::Col(_))))
-                );
-            if empty_in_no_rows {
-                source = Some(AggSource::Lookup(
-                    ScanPlan::NoRows {
-                        table: schema.name.clone(),
-                    },
-                    Expr::Literal(Value::Bool(false)),
-                ));
-            } else if rls_pred.is_none() {
-                // Under RLS, leakproof `IN (SELECT ...)` subqueries were already rewritten into
-                // `plan_where` by `split_where_for_rls` and planned by `plan_agg_source` (matching
-                // `scan_table`, which also skips `plan_known_keys` when `rls_active`).
-                // Under SERIALIZABLE keep `plan_known_keys` uncapped so narrow key ranges stay
-                // narrow and never widen SSI conflict tracking to the whole table.
-                let found = if is_serializable {
-                    self.plan_known_keys(
-                        (&schema, &qual),
-                        Some(plan),
-                        filter,
-                        None,
-                        None,
-                        params,
-                        ctes,
-                    )?
-                } else {
-                    let caps = (
-                        (range_rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS),
-                        (range_rows / STREAMED_ROWS_PER_INDEX_ROW).max(FEW_LOOKUPS),
-                    );
-                    self.plan_known_keys_capped(
-                        (&schema, &qual),
-                        Some(plan),
-                        filter,
-                        caps,
-                        params,
-                        ctes,
-                    )?
-                };
-                if let Some((key_plan, keys)) = found {
-                    source = Some(AggSource::Lookup(key_plan, keys));
-                }
-            }
-            Some(resolved_checks)
+            let ends = if ic.is_none() {
+                self.plan_ends((&schema, alias), filter, barrier_prefix, &agg_exprs, None)?
+            } else {
+                None
+            };
+            (ic, None, ends)
         } else {
-            None
-        };
-        if let Some(own) = known.as_ref().and(own_where_for_known.as_ref()).map(|c| {
-            let c = self.condition_for_indexes((&schema, &qual), c, params);
-            match self.fold_stable_session(&c, params) {
-                Cow::Borrowed(_) => c,
-                Cow::Owned(folded) => Cow::Owned(folded),
-            }
-        }) && let Some(AggSource::Scan(plan, _) | AggSource::Lookup(plan, _)) = &source
-        {
-            // The general path can use an index for the other conditions.
-            let own = plan_table_scan(&planning, &schema, alias, Some(&own), &[], None)?;
-            if !matches!(own, ScanPlan::SeqScan { .. })
-                && !self.is_worth_values(&planning, &schema, plan, &own)?
+            let mut source =
+                self.plan_agg_source(&schema, alias, plan_filter, count_only, params)?;
+            let set_checks = if has_subquery {
+                // Only materialize subquery sets when the non-subquery predicates still leave a large
+                // table/PK-range scan. If another index or narrow PK range already found few rows
+                // (e.g. `id <= 25 AND x IN (SELECT ...)`), defer to `scan_table` + `in_lookup`.
+                let Some(AggSource::Scan(plan, (from, to))) = &source else {
+                    return Ok(None);
+                };
+                let range_rows =
+                    rough_size(&view, from.as_deref(), to.as_deref(), FEW_PENDING_WRITES)?;
+                if range_rows < parallel_filter::MIN_ROWS {
+                    return Ok(None);
+                }
+                let wc = filter.expect("has_subquery implies filter is Some");
+                let mut conjuncts = Vec::new();
+                split_and_conjuncts(wc, &mut conjuncts);
+                let all = conjuncts.len();
+                let ordered = self.try_compile_conditions_guarded(
+                    conjuncts,
+                    &col_bindings,
+                    params,
+                    ctes,
+                    barrier_prefix,
+                )?;
+                let mut checks = Vec::with_capacity(all);
+                for (_, c) in ordered {
+                    let Some(check) = known_sets::Check::new(c, &col_bindings, params, true) else {
+                        return Ok(None);
+                    };
+                    if check.has_exists() {
+                        return Ok(None);
+                    }
+                    checks.push(check);
+                }
+                let checks = self.with_known_sets(
+                    &schema,
+                    checks,
+                    (&col_bindings, &col_types),
+                    params,
+                    ctes,
+                )?;
+                if checks.len() < all {
+                    return Ok(None);
+                }
+                let mut resolved_checks = Vec::with_capacity(all);
+                for check in checks {
+                    let Some(rc) = known_sets::ResolvedCheck::from_check(check) else {
+                        return Ok(None);
+                    };
+                    rc.mark_columns(&col_bindings, &mut mask);
+                    resolved_checks.push(rc);
+                }
+                // If any top-level AND conjunct is an empty positive `IN`/`= ANY` subquery and no
+                // preceding conjunct can error (outside SERIALIZABLE/read-tracking so SSI ranges stay
+                // exact), zero outer rows can match: short-circuit to `ScanPlan::NoRows` instead of
+                // scanning the whole table just to reject every row.
+                let is_serializable = (self.tx.as_ref())
+                    .is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
+                let empty_in_no_rows = !is_serializable
+                    && !self.is_tracking_reads()
+                    && resolved_checks.len() == 1
+                    && matches!(
+                        &resolved_checks[0],
+                        known_sets::ResolvedCheck::Set {
+                            negated: false,
+                            known,
+                        } if known.found.is_none()
+                            && known.conditions.is_empty()
+                            && known
+                                .keys
+                                .iter()
+                                .all(|(c, _)| matches!(c, Some(CompiledExpr::Col(_))))
+                    );
+                if empty_in_no_rows {
+                    source = Some(AggSource::Lookup(
+                        ScanPlan::NoRows {
+                            table: schema.name.clone(),
+                        },
+                        Expr::Literal(Value::Bool(false)),
+                    ));
+                } else if rls_pred.is_none() {
+                    // Under RLS, leakproof `IN (SELECT ...)` subqueries were already rewritten into
+                    // `plan_where` by `split_where_for_rls` and planned by `plan_agg_source` (matching
+                    // `scan_table`, which also skips `plan_known_keys` when `rls_active`).
+                    // Under SERIALIZABLE keep `plan_known_keys` uncapped so narrow key ranges stay
+                    // narrow and never widen SSI conflict tracking to the whole table.
+                    let found = if is_serializable {
+                        self.plan_known_keys(
+                            (&schema, &qual),
+                            Some(plan),
+                            filter,
+                            None,
+                            None,
+                            params,
+                            ctes,
+                        )?
+                    } else {
+                        let caps = (
+                            (range_rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS),
+                            (range_rows / STREAMED_ROWS_PER_INDEX_ROW).max(FEW_LOOKUPS),
+                        );
+                        self.plan_known_keys_capped(
+                            (&schema, &qual),
+                            Some(plan),
+                            filter,
+                            caps,
+                            params,
+                            ctes,
+                        )?
+                    };
+                    if let Some((key_plan, keys)) = found {
+                        source = Some(AggSource::Lookup(key_plan, keys));
+                    }
+                }
+                Some(resolved_checks)
+            } else {
+                None
+            };
+            if let Some(own) = known.as_ref().and(own_where_for_known.as_ref()).map(|c| {
+                let c = self.condition_for_indexes((&schema, &qual), c, params);
+                match self.fold_stable_session(&c, params) {
+                    Cow::Borrowed(_) => c,
+                    Cow::Owned(folded) => Cow::Owned(folded),
+                }
+            }) && let Some(AggSource::Scan(plan, _) | AggSource::Lookup(plan, _)) = &source
             {
-                source = None;
+                // The general path can use an index for the other conditions.
+                let own = plan_table_scan(&planning, &schema, alias, Some(&own), &[], None)?;
+                if !matches!(own, ScanPlan::SeqScan { .. })
+                    && !self.is_worth_values(&planning, &schema, plan, &own)?
+                {
+                    source = None;
+                }
             }
-        }
-        let ends = match group_by.is_empty()
-            && !has_subquery
-            && !has_barrier_user
-            && !matches!(source, Some(AggSource::IndexCount(_)))
-        {
-            true => self.plan_ends(
-                (&schema, alias),
-                plan_filter,
-                barrier_prefix,
-                &agg_exprs,
-                source.as_ref(),
-            )?,
-            false => None,
+            let ends = match group_by.is_empty()
+                && !has_subquery
+                && !has_barrier_user
+                && !matches!(source, Some(AggSource::IndexCount(_)))
+            {
+                true => self.plan_ends(
+                    (&schema, alias),
+                    plan_filter,
+                    barrier_prefix,
+                    &agg_exprs,
+                    source.as_ref(),
+                )?,
+                false => None,
+            };
+            (source, set_checks, ends)
         };
         if source.is_none() && ends.is_none() {
             return Ok(None);
@@ -10907,6 +11037,22 @@ impl Session {
     fn run_streaming_agg(
         &self,
         agg: &StreamingAgg<'_>,
+        outer_reads: OuterReads<'_>,
+        params: &[Value],
+        ctes: &CteMap,
+        distinct_limit: Option<usize>,
+    ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
+        let res = self.run_streaming_agg_inner(agg, params, ctes, distinct_limit)?;
+        if res.is_none() {
+            outer_reads.not_used();
+        }
+        Ok(res)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn run_streaming_agg_inner(
+        &self,
+        agg: &StreamingAgg<'_>,
         params: &[Value],
         ctes: &CteMap,
         distinct_limit: Option<usize>,
@@ -10970,23 +11116,45 @@ impl Session {
                 None => None,
             };
             let states = match (at_ends, &agg.source) {
-                (Some(states), _) => states,
+                (Some((states, seen)), _) => {
+                    if !outer.is_empty() {
+                        let view = self.base_view()?;
+                        self.count_read(&view, schema.id, Some(seen))?;
+                    }
+                    states
+                }
                 (None, None) => return Ok(None),
                 (None, Some(AggSource::IndexCount(ic))) => {
                     let mut total: i64 = 0;
                     for range in &ic.ranges {
-                        let counts = self.fold_keyed_range(
-                            range.clone(),
-                            None,
-                            None,
-                            1,
-                            || 0i64,
-                            |n, _, _| {
-                                *n += 1;
-                                Ok(())
-                            },
-                        )?;
+                        let counts = if ic.est_entries < 4_096 {
+                            self.fold_key_range_until_seq(
+                                range.clone(),
+                                None,
+                                || 0i64,
+                                |n, _| {
+                                    *n += 1;
+                                    Ok(true)
+                                },
+                            )?
+                        } else {
+                            self.fold_keyed_range(
+                                range.clone(),
+                                None,
+                                None,
+                                1,
+                                || 0i64,
+                                |n, _, _| {
+                                    *n += 1;
+                                    Ok(())
+                                },
+                            )?
+                        };
                         total += counts.into_iter().sum::<i64>();
+                    }
+                    if !outer.is_empty() {
+                        let view = self.base_view()?;
+                        self.count_read(&view, schema.id, Some(total as usize))?;
                     }
                     let mut states = init_states;
                     for st in &mut states {
@@ -11954,8 +12122,8 @@ impl Session {
         });
         if outer_aggs.is_empty()
             && !(makes_set && !has_aggregates(sel))
-            && let Some(agg) = self.plan_streaming_agg(sel, params, ctes, true)?
-            && let Some(res) = self.run_streaming_agg(&agg, params, ctes, distinct_limit)?
+            && let Some((agg, reads)) = self.plan_streaming_agg(sel, &outer, params, ctes, true)?
+            && let Some(res) = self.run_streaming_agg(&agg, reads, params, ctes, distinct_limit)?
         {
             return Ok(res);
         }
@@ -11996,6 +12164,7 @@ impl Session {
         let mut used_conjuncts = vec![false; conjuncts.len()];
 
         let is_selected = Cell::new(false);
+        let where_resolved = Cell::new(false);
         // 1. Scan FROM + JOINs (with single-table predicate pushdown for Inner joins!)
         let (col_bindings, col_types, rows) = if sel.from.is_empty() {
             (Vec::new(), Vec::new(), vec![Vec::new()])
@@ -12017,9 +12186,31 @@ impl Session {
             let commas = self.leading_commas(&sel.joins);
             // Of a product, the first rows only need the first rows of each table.
             let table_limit = join_limit.before(&sel.joins[commas..], &used_conjuncts);
+            let skip_row_fetch = sel.joins.is_empty()
+                && order_by.is_empty()
+                && outer_aggs.is_empty()
+                && !has_aggregates(sel)
+                && !sel.distinct
+                && sel.distinct_on.is_empty()
+                && sel.group_by.is_empty()
+                && sel.having.is_none()
+                && !self.needs_ctid.get()
+                && !self.read_all_columns.get()
+                && !sel.projection.is_empty()
+                && sel.projection.iter().all(|item| {
+                    matches!(
+                        item,
+                        SelectItem::Expr {
+                            expr: Expr::Literal(_),
+                            ..
+                        }
+                    )
+                });
             let asked = Asked {
                 offer: offer.filter(|_| sel.joins.is_empty()),
                 where_done: Cell::new(false),
+                where_resolved: Cell::new(false),
+                skip_row_fetch,
                 select: (makes_set
                     && sel.joins.is_empty()
                     && order_by.is_empty()
@@ -12102,6 +12293,7 @@ impl Session {
                 used_conjuncts.fill(true);
             }
             is_selected.set(asked.is_selected.get());
+            where_resolved.set(asked.where_resolved.get());
 
             if let Some(early) = early.as_ref().filter(|_| commas > 0) {
                 let mut tables = vec![(names, types, cur_rows)];
@@ -12287,6 +12479,10 @@ impl Session {
         // 2. Apply any remaining (unpushed) WHERE conjuncts (compiled when possible!)
         let mut remaining_preds = Vec::new();
         for (e, used) in conjuncts.iter().zip(&used_conjuncts) {
+            // Single-table scans that already resolved and proved WHERE need not resolve it again.
+            if *used && sel.joins.is_empty() && where_resolved.get() {
+                continue;
+            }
             // Those that a join has used have to be valid, too.
             let e = self.resolve_condition(e, "WHERE", &col_bindings, &col_types, ctes)?;
             if !used {
@@ -13639,6 +13835,11 @@ impl Session {
             None
         };
         let own_where = rls_combined_idx.as_ref().or(resolved_other.as_deref());
+        if let Some(asked) = asked
+            && !barrier_split
+        {
+            asked.where_resolved.set(true);
+        }
         let limit_hint = limit_hint.filter(|_| {
             !barrier_split && {
                 !self.limit_depends_on_time(own_where, order_by, (tbl, alias), params)
@@ -13741,8 +13942,30 @@ impl Session {
         }
         // If the plan alone tells which rows it reads, it can be compared.
         let bound_plan = (reads.are_news() && base.decides_rows()).then(|| format!("{base:?}"));
+        let tracks_reads = self.is_tracking_reads()
+            || (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
+        let allow_exists = limit.is_some()
+            && !by_position
+            && !barrier_split
+            && !tracks_reads
+            && match wc {
+                Some(w) if ordered::expr_has_exists(w) => self.all_exists_read_only(w)?,
+                _ => false,
+            };
         let mut ordered = if !by_position {
-            plan_ordered_scan(Some(&planning), tbl, alias, wc, order_by, limit, &base)?
+            if allow_exists {
+                ordered::plan_ordered_scan_with_exists(
+                    Some(&planning),
+                    tbl,
+                    alias,
+                    wc,
+                    order_by,
+                    limit,
+                    &base,
+                )?
+            } else {
+                plan_ordered_scan(Some(&planning), tbl, alias, wc, order_by, limit, &base)?
+            }
         } else {
             None
         };
@@ -13823,14 +14046,29 @@ impl Session {
                 },
             )?,
         };
-        let tracks_reads = self.is_tracking_reads()
-            || (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
+        let allow_skip_row_fetch = !rls_active
+            && !by_position
+            && !tracks_reads
+            && !self.needs_ctid.get()
+            && !self.read_all_columns.get()
+            && asked.is_some_and(|a| a.skip_row_fetch);
         let walked = match &ordered {
             _ if barrier_split || first_part.is_some() || few.is_some() => None,
             // Rows that are read before a walk gives up count as read, too.
             Some(scan) if !tracks_reads || scan.other.is_none() || scan.starts_at_lookup() => self
                 .try_plan(|| {
-                    ordered::run(self, scan, row_view, tbl, alias, wc, params, barrier_prefix)
+                    ordered::run(
+                        self,
+                        scan,
+                        row_view,
+                        tbl,
+                        alias,
+                        wc,
+                        params,
+                        ctes,
+                        barrier_prefix,
+                        allow_skip_row_fetch,
+                    )
                 })?,
             _ => None,
         };
@@ -14026,7 +14264,24 @@ impl Session {
                             is_selected = found.is_selected;
                             found.rows
                         } else {
-                            run_table_scan(
+                            let scan_cover = if !by_position
+                                && !barrier_split
+                                && known_keys.is_none()
+                                && known_where.is_none()
+                            {
+                                wc.and_then(|w| {
+                                    index_count::scan_covers_where(
+                                        &base,
+                                        tbl,
+                                        alias,
+                                        w,
+                                        &RowEnv::empty(params, &self.branch),
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            let mut rows = run_table_scan(
                                 base,
                                 row_view,
                                 tbl,
@@ -14037,19 +14292,44 @@ impl Session {
                                 &self.branch,
                                 &self.interrupt,
                                 &mut was_full_scan,
-                            )?
+                            )?;
+                            if let Some(cover) = scan_cover
+                                && !was_full_scan
+                            {
+                                if let index_count::WhereCover::VerifyCols(checks) = cover {
+                                    rows.retain(|(_, row)| {
+                                        checks.iter().all(|(c, want)| {
+                                            row.get(*c).is_some_and(|v| {
+                                                !v.is_null()
+                                                    && v.cmp_sql(want)
+                                                        == Some(std::cmp::Ordering::Equal)
+                                            })
+                                        })
+                                    });
+                                }
+                                where_done = true;
+                            }
+                            rows
                         };
                         self.count_read(view, tbl.id, (!was_full_scan).then_some(rows.len()))?;
-                        // Outer values that only take part in WHERE are looked up when it runs. Here those
-                        // count that may decide what to read from the index.
-                        let own =
-                            || plan(planned_where, own_order_by).map(|own| format!("{own:?}"));
-                        if was_full_scan
-                            || bound_plan.is_some_and(|b| own().is_ok_and(|own| own == b))
-                        {
-                            reads.not_used();
+                        if where_done && !barrier_split && !was_full_scan {
+                            if rows.is_empty() {
+                                reads.chose_rows();
+                            } else {
+                                drop(reads);
+                            }
                         } else {
-                            reads.chose_rows();
+                            // Outer values that only take part in WHERE are looked up when it runs. Here those
+                            // count that may decide what to read from the index.
+                            let own =
+                                || plan(planned_where, own_order_by).map(|own| format!("{own:?}"));
+                            if was_full_scan
+                                || bound_plan.is_some_and(|b| own().is_ok_and(|own| own == b))
+                            {
+                                reads.not_used();
+                            } else {
+                                reads.chose_rows();
+                            }
                         }
                         rows
                     }
@@ -16301,6 +16581,148 @@ impl Session {
                 .collect()
         };
 
+        if group_by.is_empty() {
+            // Single-group aggregation (no GROUP BY): skip HashMap/GroupKey hashing per row.
+            let sample_row = rows
+                .first()
+                .cloned()
+                .unwrap_or_else(|| vec![Value::Null; col_bindings.len()]);
+            let states = if let Some(ca) = &compiled_aggs {
+                let mut states: Vec<AggState> = agg_exprs
+                    .iter()
+                    .map(|ae| make_agg_state(ae, &empty_env))
+                    .collect();
+                for r in rows {
+                    self.interrupt.tick()?;
+                    for (st, ac) in states.iter_mut().zip(ca.iter()) {
+                        match ac {
+                            None => st.update(&Value::Int64(1))?,
+                            Some(ce) => {
+                                if let Some(n) = ce.eval_i64(r) {
+                                    st.update(&Value::Int64(n))?;
+                                } else {
+                                    let av = ce.eval_val(r)?;
+                                    st.update(&av)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                states
+            } else {
+                let mut states = Vec::with_capacity(agg_exprs.len());
+                for ae in &agg_exprs {
+                    let mut st = make_agg_state(ae, &empty_env);
+                    let is_pair = takes_pairs(ae, &empty_env);
+                    if let Expr::Function {
+                        args,
+                        filter,
+                        order_by,
+                        ..
+                    } = ae
+                    {
+                        let ordered_indices: Option<Vec<usize>> = if order_by.is_empty() {
+                            None
+                        } else {
+                            let mut keyed: Vec<(Vec<Value>, usize)> =
+                                Vec::with_capacity(rows.len());
+                            for (ri, r) in rows.iter().enumerate() {
+                                self.interrupt.tick()?;
+                                let env = RowEnv {
+                                    col_names: col_bindings,
+                                    values: r,
+                                    types: col_types,
+                                    params,
+                                    active_branch: &self.branch,
+                                    outer: &outer,
+                                };
+                                let mut ks = Vec::with_capacity(order_by.len());
+                                for ob in order_by {
+                                    ks.push(self.eval_expr_full(&ob.expr, &env, ctes)?);
+                                }
+                                keyed.push((ks, ri));
+                            }
+                            kvist_store::check_inline_time()?;
+                            keyed.sort_by(|(ka, _), (kb, _)| {
+                                for (i, ob) in order_by.iter().enumerate() {
+                                    let cmp = compare_order_values(
+                                        &ka[i],
+                                        &kb[i],
+                                        ob.asc,
+                                        ob.nulls_first,
+                                    );
+                                    if cmp != Ordering::Equal {
+                                        return cmp;
+                                    }
+                                }
+                                Ordering::Equal
+                            });
+                            Some(keyed.into_iter().map(|(_, ri)| ri).collect())
+                        };
+                        let mut eval_row = |r: &[Value]| -> SqlResult<()> {
+                            self.interrupt.tick()?;
+                            let env = RowEnv {
+                                col_names: col_bindings,
+                                values: r,
+                                types: col_types,
+                                params,
+                                active_branch: &self.branch,
+                                outer: &outer,
+                            };
+                            if let Some(fexpr) = filter
+                                && self.eval_expr_full(fexpr, &env, ctes)?.as_bool()? != Some(true)
+                            {
+                                return Ok(());
+                            }
+                            if is_pair {
+                                let kv = self.eval_expr_full(&args[0], &env, ctes)?;
+                                let vv = self.eval_expr_full(&args[1], &env, ctes)?;
+                                st.update_pair(&kv, &vv)?;
+                            } else if matches!(args.first(), Some(Expr::Wildcard) | None) {
+                                st.update(&Value::Int64(1))?;
+                            } else {
+                                let av = self.eval_expr_full(&args[0], &env, ctes)?;
+                                st.update(&av)?;
+                            }
+                            Ok(())
+                        };
+                        if let Some(indices) = ordered_indices {
+                            for ri in indices {
+                                eval_row(&rows[ri])?;
+                            }
+                        } else {
+                            for r in rows {
+                                eval_row(r)?;
+                            }
+                        }
+                    }
+                    if let Some(fraction) = fraction_argument(ae) {
+                        let env = RowEnv {
+                            col_names: col_bindings,
+                            values: &sample_row,
+                            types: col_types,
+                            params,
+                            active_branch: &self.branch,
+                            outer: &outer,
+                        };
+                        st.set_fraction(self.eval_expr_full(fraction, &env, ctes)?);
+                    }
+                    states.push(st);
+                }
+                states
+            };
+            let from = (col_bindings, col_types);
+            return self.rows_of_groups(
+                sel,
+                (&agg_exprs, own_aggs),
+                from,
+                None,
+                std::iter::once(Ok((sample_row, states))),
+                params,
+                ctes,
+            );
+        }
+
         // Group rows into hash buckets (chunked 1,024-row vectorized pass)
         let track_mem = memory::is_tracking_active();
         let mut group_mem = MemoryReservation::new();
@@ -17540,13 +17962,18 @@ impl Session {
                     },
                     aggregate: &|sel| {
                         // Not if it would fail.
-                        let agg = match self.plan_streaming_agg(sel, params, &CteMap::new(), false)
-                        {
+                        let agg = match self.plan_streaming_agg(
+                            sel,
+                            &[],
+                            params,
+                            &CteMap::new(),
+                            false,
+                        ) {
                             Ok(a) => a,
                             Err(e) if e.is_needs_offload() => return Err(e),
                             Err(_) => None,
                         };
-                        Ok(agg.and_then(|agg| match (agg.ends, agg.source) {
+                        Ok(agg.and_then(|(agg, _)| match (agg.ends, agg.source) {
                             (Some(ends), _) => Some(ends.describe()),
                             (_, Some(AggSource::IndexCount(ic))) => Some(ic.description),
                             (_, Some(AggSource::Scan(plan, _) | AggSource::Lookup(plan, _))) => {

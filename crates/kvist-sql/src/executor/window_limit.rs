@@ -460,10 +460,11 @@ impl Session {
             group_by_distinct: false,
             having: None,
         };
-        let Some(agg) = self.plan_streaming_agg(&agg_sel, params, ctes, true)? else {
+        let Some((agg, reads)) = self.plan_streaming_agg(&agg_sel, &[], params, ctes, true)? else {
             return Ok(None);
         };
-        let Some((agg_cols, mut agg_rows)) = self.run_streaming_agg(&agg, params, ctes, None)?
+        let Some((agg_cols, mut agg_rows)) =
+            self.run_streaming_agg(&agg, reads, params, ctes, None)?
         else {
             return Ok(None);
         };

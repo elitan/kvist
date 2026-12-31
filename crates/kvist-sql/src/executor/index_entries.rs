@@ -354,6 +354,10 @@ fn has_case_bool_op(c: &CompiledExpr) -> bool {
                         .any(|(w, t)| has_and_or(w) || has_and_or(t))
                     || else_result.as_deref().is_some_and(has_and_or)
             }
+            CompiledExpr::JsonBuildObject(pairs) => pairs.iter().any(|(k, v)| {
+                matches!(k, crate::compiled::JsonObjectKey::Dynamic(ke) if has_and_or(ke))
+                    || has_and_or(v)
+            }),
             CompiledExpr::Col(_) | CompiledExpr::Lit(_) => false,
         }
     }
@@ -401,6 +405,10 @@ fn has_case_bool_op(c: &CompiledExpr) -> bool {
         CompiledExpr::InList { expr, list, .. } => {
             has_case_bool_op(expr) || list.iter().any(has_case_bool_op)
         }
+        CompiledExpr::JsonBuildObject(pairs) => pairs.iter().any(|(k, v)| {
+            matches!(k, crate::compiled::JsonObjectKey::Dynamic(ke) if has_case_bool_op(ke))
+                || has_case_bool_op(v)
+        }),
         CompiledExpr::Col(_) | CompiledExpr::Lit(_) => false,
     }
 }

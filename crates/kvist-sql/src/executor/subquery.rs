@@ -846,6 +846,82 @@ impl Session {
         Ok(is_read_only)
     }
 
+    /// True iff `query` and all views it reads are repeatable: read-only, no row locks, and no
+    /// volatile or side-effecting calls (`pg_notify`, `pg_sleep`, `random`, UDFs, etc.).
+    fn is_repeatable_with_views(&self, query: &Query) -> SqlResult<bool> {
+        let mut seen = HashSet::new();
+        let mut queries = vec![query.clone()];
+        while let Some(query) = queries.pop() {
+            if !query
+                .with
+                .iter()
+                .all(|c| matches!(c.body, CteBody::Query(_)))
+            {
+                return Ok(false);
+            }
+            let Some(reads) = crate::ast::reads_if_repeatable(&query) else {
+                return Ok(false);
+            };
+            for (schema, name, as_of) in reads {
+                if as_of {
+                    return Ok(false);
+                }
+                if let Some(view) = self.find_view(schema.as_deref(), &name)?
+                    && seen.insert((view.schema, view.name))
+                {
+                    queries.push(view.query);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// True iff `expr` has no volatile/side-effecting calls, no non-`EXISTS` subqueries, and every
+    /// `EXISTS` subquery (including views it reads) is repeatable without side effects.
+    pub(super) fn all_exists_read_only(&self, expr: &Expr) -> SqlResult<bool> {
+        match expr {
+            Expr::Exists { subquery, .. } => self.is_repeatable_with_views(subquery),
+            Expr::Subquery(_) | Expr::InSubquery { .. } => Ok(false),
+            Expr::Function { name, .. } => {
+                let bare = name.rsplit('.').next().unwrap_or(name);
+                if crate::builtins::is_volatile_builtin(bare) || !crate::builtins::is_builtin(name)
+                {
+                    return Ok(false);
+                }
+                let mut ok = true;
+                let mut err = None;
+                select::for_each_child(expr, &mut |child| {
+                    if ok && err.is_none() {
+                        match self.all_exists_read_only(child) {
+                            Ok(v) => ok = v,
+                            Err(e) => err = Some(e),
+                        }
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                Ok(ok)
+            }
+            _ => {
+                let mut ok = true;
+                let mut err = None;
+                select::for_each_child(expr, &mut |child| {
+                    if ok && err.is_none() {
+                        match self.all_exists_read_only(child) {
+                            Ok(v) => ok = v,
+                            Err(e) => err = Some(e),
+                        }
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                Ok(ok)
+            }
+        }
+    }
+
     /// What is known about the subquery of an `EXISTS`. `None` if its result is known, or if it is
     /// the same for every row.
     pub(super) fn exists_state(&self, sq: &Query, ctes: &CteMap) -> SqlResult<Option<Exists>> {
@@ -871,13 +947,41 @@ impl Session {
         if sq.limit.is_some() || sq.locking.is_some() {
             return None;
         }
+        let names_exist = self.names_exist.get();
         let mut subqueries = self.subqueries.borrow_mut();
         let first_row = &mut subqueries.get_mut(&sq.id)?.first_row;
         let query = first_row.get_or_insert_with(|| {
-            Arc::new(Query {
-                limit: Some(Expr::Literal(Value::Int64(1))),
-                ..sq.clone()
-            })
+            let mut q = sq.clone();
+            q.limit = Some(Expr::Literal(Value::Int64(1)));
+            // Replace trivially infallible projections (e.g. `SELECT *` or `SELECT col`) with
+            // `SELECT 1` so index-only `EXISTS` does not fetch table rows just for projection.
+            if q.order_by.is_empty()
+                && q.offset.is_none()
+                && let SetExpr::Select(sel) = &mut q.body
+                && !sel.from.is_empty()
+                && !sel.distinct
+                && sel.distinct_on.is_empty()
+                && sel.group_by.is_empty()
+                && sel.having.is_none()
+                && sel.joins.is_empty()
+                && !has_aggregates(sel)
+                && sel.projection.iter().all(|item| match item {
+                    SelectItem::Wildcard => true,
+                    SelectItem::QualifiedWildcard(_) => names_exist,
+                    SelectItem::Expr { expr, .. } => match expr {
+                        Expr::Literal(_) => true,
+                        Expr::Identifier(_) => names_exist,
+                        Expr::CompoundIdent(parts) => names_exist && parts.len() <= 2,
+                        _ => false,
+                    },
+                })
+            {
+                sel.projection = vec![SelectItem::Expr {
+                    expr: Expr::Literal(Value::Int64(1)),
+                    alias: None,
+                }];
+            }
+            Arc::new(q)
         });
         Some(Arc::clone(query))
     }
@@ -1571,6 +1675,116 @@ mod tests {
             assert_eq!(res.rows.len(), rows, "{sql}");
             let kept = s.subqueries.borrow().len();
             assert!(kept <= 1, "{sql}: {kept} results kept");
+        }
+    }
+    /// Correlated `IndexCount`, index-end `min`/`max`, and `NOT EXISTS` in `ordered::run` avoid
+    /// full table scans and match the general path (`DISABLE_STREAMING_AGG`) on every query.
+    #[test]
+    fn correlated_index_count_ends_and_ordered_exists_reads_and_offload() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE users (id INT PRIMARY KEY);
+             INSERT INTO users SELECT g FROM generate_series(1, 500) g;
+             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, created_at INT);
+             INSERT INTO orders
+               SELECT (u.id - 1) * 20 + n, u.id, 1000 + n
+               FROM users u, generate_series(1, 20) n
+               WHERE u.id % 10 <> 0;
+             CREATE INDEX idx_orders_user ON orders (user_id);
+             CREATE INDEX idx_orders_user_created ON orders (user_id, created_at);
+             ANALYZE users; ANALYZE orders;",
+        )
+        .unwrap();
+
+        // 1. Correlated `max(created_at)` via `Ends` reads ~1 row per user instead of 20, and
+        // matches `DISABLE_STREAMING_AGG`.
+        let max_sql = "SELECT u.id, (SELECT max(o.created_at) FROM orders o WHERE o.user_id = u.id)
+                       FROM users u WHERE u.id <= 50 ORDER BY u.id";
+        READS.take();
+        let fast_max = s.execute_sql(max_sql).unwrap();
+        let (max_rows_read, max_full_scans) = READS.take();
+        assert!(
+            max_full_scans.is_empty(),
+            "unexpected full scan: {max_full_scans:?}"
+        );
+        // 50 users (PK range) + <= 1 row per user in `Ends` = ~100 total (without Ends: >950).
+        assert!(
+            max_rows_read < 200,
+            "correlated max(created_at) read {max_rows_read} rows, expected Ends fast path"
+        );
+        streaming_agg_tests::DISABLE_STREAMING_AGG.set(true);
+        let slow_max = s.execute_sql(max_sql).unwrap();
+        streaming_agg_tests::DISABLE_STREAMING_AGG.set(false);
+        assert_eq!(fast_max[0].rows, slow_max[0].rows);
+
+        // 2. Correlated `count(*)` matches `DISABLE_STREAMING_AGG`.
+        let count_sql = "SELECT u.id, (SELECT count(*) FROM orders o WHERE o.user_id = u.id)
+                         FROM users u WHERE u.id <= 50 ORDER BY u.id";
+        let fast_cnt = s.execute_sql(count_sql).unwrap();
+        streaming_agg_tests::DISABLE_STREAMING_AGG.set(true);
+        let slow_cnt = s.execute_sql(count_sql).unwrap();
+        streaming_agg_tests::DISABLE_STREAMING_AGG.set(false);
+        assert_eq!(fast_cnt[0].rows, slow_cnt[0].rows);
+
+        // 3. `NOT EXISTS ... ORDER BY u.id LIMIT 10` stops early in `ordered::run` without full
+        // scanning `users` or `orders` (without PR 1 it full-scans both).
+        let not_exists_sql =
+            "SELECT u.id FROM users u WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id)
+             ORDER BY u.id LIMIT 10";
+        READS.take();
+        let ne_res = s.execute_sql(not_exists_sql).unwrap();
+        let (ne_rows, ne_full_scans) = READS.take();
+        assert_eq!(ne_res[0].rows.len(), 10);
+        assert_eq!(ne_res[0].rows[0][0], Value::Int64(10));
+        assert_eq!(ne_res[0].rows[9][0], Value::Int64(100));
+        assert!(
+            ne_full_scans.is_empty(),
+            "NOT EXISTS + ORDER BY LIMIT full-scanned tables: {ne_full_scans:?}"
+        );
+        assert!(
+            ne_rows < 250,
+            "NOT EXISTS + ORDER BY LIMIT read {ne_rows} rows (expected ~100 users + ~90 probes)"
+        );
+
+        // 3b. Zero-match `NOT EXISTS ... LIMIT 20` bails out early (64 misses, not 640) before
+        // falling back so zero-match scans stay within the 5% bar.
+        let zero_match_sql = "SELECT u.id FROM users u
+             WHERE u.id % 10 <> 0
+               AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id)
+             ORDER BY u.id LIMIT 20";
+        READS.take();
+        let zm_res = s.execute_sql(zero_match_sql).unwrap();
+        let (zm_rows, _) = READS.take();
+        assert!(zm_res[0].rows.is_empty());
+        // `ordered::run` tries 65 rows (~65 outer + ~65 single-row inner probes = ~130) then gives
+        // up and falls back to hashed/full scan (~500 outer + 0 per-row probes). Without the
+        // growing waste cap it probed 640+ rows.
+        assert!(
+            zm_rows < 300,
+            "zero-match NOT EXISTS probed too many rows before giving up: {zm_rows}"
+        );
+
+        // 4. `NeedsOffload` propagates unchanged through correlated IndexCount, Ends, and
+        // ordered EXISTS without poisoning session state.
+        for sql in [count_sql, max_sql, not_exists_sql] {
+            let stmt = parse_one(sql).unwrap();
+            let baseline = s.execute_stmt(&stmt, &[]).unwrap();
+            let mut bailed = false;
+            for every in 1..=25u64 {
+                let _fault = kvist_store::enter_thread_inline_fault_inject(every);
+                let _guard = kvist_store::enter_inline_guard();
+                let res = s.execute_stmt(&stmt, &[]);
+                drop(_guard);
+                drop(_fault);
+                if res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                    bailed = true;
+                } else {
+                    assert_eq!(res.unwrap().rows, baseline.rows, "{sql} every={every}");
+                }
+            }
+            assert!(bailed, "expected NeedsOffload bail on {sql}");
+            // Session stays clean after bailout.
+            assert_eq!(s.execute_stmt(&stmt, &[]).unwrap().rows, baseline.rows);
         }
     }
 }

@@ -132,15 +132,17 @@ impl Session {
     }
 
     /// Add the rows that `ends` finds to the aggregates in `states`. `None` if all rows have to be
-    /// read.
+    /// read. Also returns the number of rows seen across walks.
     pub(super) fn read_ends(
         &self,
         ends: &Ends,
         table: &TableSchema,
         params: &[Value],
         mut states: Vec<AggState>,
-    ) -> SqlResult<Option<Vec<AggState>>> {
+    ) -> SqlResult<Option<(Vec<AggState>, usize)>> {
+        let empty_ctes = CteMap::new();
         self.try_plan(|| {
+            let mut total_seen = 0usize;
             for ((walk, column), state) in ends.walks.iter().zip(&mut states) {
                 let (alias, filter) = (ends.alias.as_deref(), ends.filter.as_ref());
                 let walked = self.with_scan_view(|view| {
@@ -152,17 +154,20 @@ impl Session {
                         alias,
                         filter,
                         params,
+                        &empty_ctes,
                         ends.barrier_prefix,
+                        false,
                     )
                 })?;
                 let Some(walked) = walked else {
                     return Ok(None);
                 };
+                total_seen += walked.seen;
                 for (_, row) in &walked.rows {
                     state.update(&row[*column])?;
                 }
             }
-            Ok(Some(states))
+            Ok(Some((states, total_seen)))
         })
     }
 }

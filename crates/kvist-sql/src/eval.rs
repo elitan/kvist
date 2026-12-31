@@ -2218,7 +2218,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                     Value::Null => {
                         return bad_key(format!("argument {}: key must not be null", i * 2 + 1));
                     }
-                    Value::Array(_) | Value::Jsonb(_) => {
+                    Value::Array(_) | Value::Jsonb(_) | Value::Row(_) => {
                         let problem = "key value must be scalar, not array, composite, or json";
                         return bad_key(problem.into());
                     }

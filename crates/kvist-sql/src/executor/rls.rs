@@ -38,7 +38,8 @@ pub(super) fn compiled_may_error(e: &CompiledExpr) -> bool {
         | CompiledExpr::Div(_, _)
         | CompiledExpr::Neg(_)
         | CompiledExpr::Cast(_, _)
-        | CompiledExpr::LikeDynamic { .. } => true,
+        | CompiledExpr::LikeDynamic { .. }
+        | CompiledExpr::JsonBuildObject(_) => true,
         CompiledExpr::Eq(a, b)
         | CompiledExpr::NotEq(a, b)
         | CompiledExpr::Lt(a, b)
