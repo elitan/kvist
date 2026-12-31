@@ -33,6 +33,7 @@ use kvist_sql::catalog::{
 use kvist_sql::stats::{TableStats, load_table_stats};
 use kvist_sql::{Interrupt, Session, SqlError};
 use kvist_store::{CommitId, KvistStore, StoreError, next_prefix};
+use kvist_wire::is_internal_mask_branch;
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
@@ -374,7 +375,9 @@ async fn run_worker(
         let now = Instant::now();
         let mut due_branches = Vec::new();
         for branch in branches {
-            if branch.name.starts_with(RESTORE_STAGE_PREFIX) {
+            if branch.name.starts_with(RESTORE_STAGE_PREFIX)
+                || is_internal_mask_branch(&branch.name)
+            {
                 tracker.seen_heads.insert(branch.id, branch.head);
                 continue;
             }
