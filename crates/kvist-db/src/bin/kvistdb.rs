@@ -18,8 +18,8 @@ use kvist_db::handoff::{
     DataDirLock, Inherited, Socket, StopSignals, Upgrades, check_store, share,
 };
 use kvist_db::{
-    AutoAnalyzeConfig, AutoAnalyzer, HaCoordinator, HaCoordinatorConfig, HaRole, KvistDb,
-    NodeEndpoint,
+    AutoAnalyzeConfig, AutoAnalyzer, GlobalMemoryBudget, HaCoordinator, HaCoordinatorConfig,
+    HaRole, KvistDb, NodeEndpoint, QueryAdmission,
 };
 use kvist_store::{HistoryPolicy, KvistStore, StoreConfig, TieredRetention};
 use kvist_wire::{
@@ -178,7 +178,11 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
     }
 
     let db = KvistDb::open_with_config(&data_dir, config)?;
-    let mut server = PgWireServer::new(db.store().clone());
+    let admission = Arc::new(QueryAdmission::default());
+    let memory_budget = Arc::new(GlobalMemoryBudget::unlimited());
+    let mut server = PgWireServer::new(db.store().clone())
+        .with_admission(Arc::clone(&admission))
+        .with_memory_budget(Arc::clone(&memory_budget));
     if let Some(tls) = tls {
         server = server.with_tls(tls);
     }
@@ -204,7 +208,10 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
         Some(addr) => {
             let http = HaHttpServer::bind(addr, None, opts.admin_token)
                 .await
-                .map_err(|e| format!("cannot listen on HTTP {addr}: {e}"))?;
+                .map_err(|e| format!("cannot listen on HTTP {addr}: {e}"))?
+                .with_store(db.store().clone())
+                .with_admission(Arc::clone(&admission))
+                .with_memory_budget(Arc::clone(&memory_budget));
             let http_bound = http.local_addr()?;
             println!("HTTP health endpoint listening on http://{http_bound}/healthz");
             let (tx, rx) = watch::channel(false);
@@ -419,9 +426,13 @@ async fn serve_ha(
         coord: Arc::clone(&coord),
         default_branch: "main".to_string(),
     });
+    let admission = Arc::new(QueryAdmission::default());
+    let memory_budget = Arc::new(GlobalMemoryBudget::unlimited());
     let mut server = PgWireServer::with_resolver(resolver)
         .with_session_epoch(session_epoch_rx)
-        .with_commit_durability(coord.clone());
+        .with_commit_durability(coord.clone())
+        .with_admission(Arc::clone(&admission))
+        .with_memory_budget(Arc::clone(&memory_budget));
     if let Some(tls) = tls {
         server = server.with_tls(tls);
     }
@@ -438,7 +449,9 @@ async fn serve_ha(
         Some(addr) => {
             let http = HaHttpServer::bind(addr, Some(Arc::clone(&coord)), admin_token)
                 .await
-                .map_err(|e| format!("cannot listen on HTTP {addr}: {e}"))?;
+                .map_err(|e| format!("cannot listen on HTTP {addr}: {e}"))?
+                .with_admission(Arc::clone(&admission))
+                .with_memory_budget(Arc::clone(&memory_budget));
             let http_bound = http.local_addr()?;
             println!("HTTP health & HA endpoint listening on http://{http_bound}/ha/status");
             let (tx, rx) = watch::channel(false);
