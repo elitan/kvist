@@ -1539,7 +1539,9 @@ impl InlineAstBudget {
                     && self.check_expr(stop)
                     && step.as_ref().is_none_or(|e| self.check_expr(e))
             }
-            TableFactor::Unnest { exprs, .. } => exprs.iter().all(|e| self.check_expr(e)),
+            TableFactor::Unnest { exprs, is_call, .. } => {
+                !*is_call && exprs.iter().all(|e| self.check_expr(e))
+            }
         }
     }
 
@@ -1548,6 +1550,9 @@ impl InlineAstBudget {
             return false;
         }
         match expr {
+            Expr::Function {
+                name, function_id, ..
+            } if function_id.is_some() || !is_builtin(name) => return false,
             Expr::InList { list, .. } if list.len() > Self::MAX_IN_LIST => return false,
             Expr::Literal(Value::Text(s)) if s.len() > Self::MAX_LITERAL_BYTES => return false,
             Expr::Literal(Value::Bytea(b)) if b.len() > Self::MAX_LITERAL_BYTES => return false,

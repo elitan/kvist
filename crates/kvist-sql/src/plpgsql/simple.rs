@@ -361,26 +361,27 @@ pub(super) fn resolve_simple(
     if !is_simple_expr(expr) {
         return None;
     }
+    if !needs_resolve(expr) {
+        return Some(prepare_borrowed(expr, params, param_types));
+    }
     let mut resolved = expr.clone();
-    if needs_resolve(&resolved) {
-        let param_cell = RefCell::new(param_types.to_vec());
-        let subquery = |_: &Query, _: &TypeEnv<'_>| Vec::new();
-        let env = TypeEnv {
-            names: &[],
-            types: &[],
-            outer: &[],
-            parent: None,
-            params: &param_cell,
-            subquery: &subquery,
-            functions: &NoUserFunctions,
-            shown: None,
-        };
-        if resolve(&mut resolved, &env).is_err() {
-            return None;
-        }
-        if !is_simple_expr(&resolved) {
-            return None;
-        }
+    let param_cell = RefCell::new(param_types.to_vec());
+    let subquery = |_: &Query, _: &TypeEnv<'_>| Vec::new();
+    let env = TypeEnv {
+        names: &[],
+        types: &[],
+        outer: &[],
+        parent: None,
+        params: &param_cell,
+        subquery: &subquery,
+        functions: &NoUserFunctions,
+        shown: None,
+    };
+    if resolve(&mut resolved, &env).is_err() {
+        return None;
+    }
+    if !is_simple_expr(&resolved) {
+        return None;
     }
     Some(prepare(resolved, params, param_types))
 }
@@ -479,35 +480,48 @@ fn build_fast_expr(
     }
 }
 
-fn prepare(expr: Expr, params: &[Reference], param_types: &[Option<DataType>]) -> PreparedExpr {
-    if let Expr::Function { name, args, .. } = &expr
+fn prepare_fast(
+    expr: &Expr,
+    params: &[Reference],
+    param_types: &[Option<DataType>],
+) -> Option<PreparedExpr> {
+    if let Expr::Function { name, args, .. } = expr
         && args.is_empty()
         && matches!(
             name.to_ascii_lowercase().as_str(),
             "now" | "transaction_timestamp" | "statement_timestamp"
         )
     {
-        return PreparedExpr::Now;
+        return Some(PreparedExpr::Now);
     }
-    let (inner, narrow) = match as_narrow(&expr) {
+    let (inner, narrow) = match as_narrow(expr) {
         Some((inner, ty)) => (inner, Some(ty)),
-        None => (&expr, None),
+        None => (expr, None),
     };
     if let Expr::Binary { left, op, right } = inner
         && is_fast_binary_op(*op)
         && let (Some(l), Some(r)) = (as_atom(left, params), as_atom(right, params))
     {
-        return PreparedExpr::Binary {
+        return Some(PreparedExpr::Binary {
             left: l,
             op: *op,
             right: r,
             narrow,
-        };
+        });
     }
-    if let Some(fast) = build_fast_expr(&expr, params, param_types) {
-        return PreparedExpr::Fast(fast);
-    }
-    PreparedExpr::Expr(expr)
+    build_fast_expr(expr, params, param_types).map(PreparedExpr::Fast)
+}
+
+fn prepare_borrowed(
+    expr: &Expr,
+    params: &[Reference],
+    param_types: &[Option<DataType>],
+) -> PreparedExpr {
+    prepare_fast(expr, params, param_types).unwrap_or_else(|| PreparedExpr::Expr(expr.clone()))
+}
+
+fn prepare(expr: Expr, params: &[Reference], param_types: &[Option<DataType>]) -> PreparedExpr {
+    prepare_fast(&expr, params, param_types).unwrap_or(PreparedExpr::Expr(expr))
 }
 
 #[cfg(test)]

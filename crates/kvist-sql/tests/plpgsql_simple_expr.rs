@@ -763,3 +763,33 @@ fn enum_cast_resolves_by_search_path_and_checks_arrays_and_composites() {
     );
     assert_eq!(code(&mut s, "SELECT f_comp_enum('(alice,bad)')"), "22P02");
 }
+
+/// Queries that call user-defined functions skip inline Tokio-worker attempts directly instead
+/// of scanning the table inline and bailing at `call_function` (`NeedsOffload`).
+#[test]
+fn user_function_queries_skip_inline_attempt() {
+    for sql in [
+        "SELECT f_small(id) FROM small_kv WHERE id = 1",
+        "SELECT f_small(1)",
+        "SELECT public.f_small(1)",
+        "SELECT * FROM my_srf(1)",
+        "SELECT id FROM small_kv WHERE f_small(id) > 0",
+    ] {
+        let stmts = kvist_sql::parse_sql(sql).unwrap();
+        assert!(
+            !kvist_sql::Session::stmt_can_try_inline(&stmts[0]),
+            "{sql} should offload directly without an inline bail"
+        );
+    }
+    for sql in [
+        "SELECT id FROM small_kv WHERE id = 1",
+        "SELECT lower(name), abs(id) FROM small_kv WHERE id = 1",
+        "SELECT * FROM unnest(ARRAY[1, 2, 3])",
+    ] {
+        let stmts = kvist_sql::parse_sql(sql).unwrap();
+        assert!(
+            kvist_sql::Session::stmt_can_try_inline(&stmts[0]),
+            "{sql} should remain inline-eligible"
+        );
+    }
+}

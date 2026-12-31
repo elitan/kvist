@@ -287,10 +287,14 @@ impl<'a, 'h> Frame<'a, 'h> {
     fn call(&mut self, args: Vec<Value>) -> SqlResult<Returned> {
         self.step()?;
         let function = self.function;
-        for variable in function.inputs.iter().chain(&function.outputs) {
+        for variable in &function.outputs {
             self.reset(*variable)?;
         }
         for (variable, value) in function.inputs.iter().zip(args) {
+            let var = &function.variables[*variable];
+            if !matches!(var.ty, TypeSpec::Scalar(ScalarType { name: None, .. })) {
+                self.slots[*variable].ty = self.resolve_type(&var.ty)?;
+            }
             self.set(*variable, Datum::Value(value))?;
         }
         self.set_found(false);
@@ -321,8 +325,21 @@ impl<'a, 'h> Frame<'a, 'h> {
         let Returns::One(ty) = &function.returns else {
             return Err(SqlError::internal("unexpected return type"));
         };
-        let ty = self.resolve_type(ty)?;
         let result = std::mem::replace(&mut self.result, Datum::Unassigned);
+        if let (
+            TypeSpec::Scalar(ScalarType {
+                data_type,
+                precision: None,
+                scale: None,
+                name: None,
+            }),
+            Datum::Value(v),
+        ) = (ty, &result)
+            && matches_plain_scalar(data_type, v)
+        {
+            return Ok(result.into());
+        }
+        let ty = self.resolve_type(ty)?;
         Ok(coerce(self.host, result, &ty, false)?.into())
     }
 
@@ -543,24 +560,10 @@ impl<'a, 'h> Frame<'a, 'h> {
             }),
             Datum::Value(v),
         ) = (&slot.ty, &value)
+            && matches_plain_scalar(data_type, v)
         {
-            let fits = match (data_type, v) {
-                (DataType::Int8, Value::Int64(_))
-                | (DataType::Bool, Value::Bool(_))
-                | (DataType::Float8, Value::Float64(_))
-                | (DataType::Text, Value::Text(_))
-                | (DataType::Timestamptz, Value::Timestamp(_))
-                | (DataType::Timestamp, Value::LocalTimestamp(_))
-                | (DataType::Date, Value::Date(_))
-                | (DataType::Jsonb, Value::Jsonb(_)) => true,
-                (DataType::Int4, Value::Int64(n)) => i32::try_from(*n).is_ok(),
-                (DataType::Int2, Value::Int64(n)) => i16::try_from(*n).is_ok(),
-                _ => false,
-            };
-            if fits {
-                slot.value = value;
-                return Ok(());
-            }
+            slot.value = value;
+            return Ok(());
         }
         let value = coerce(self.host, value, &slot.ty, true)?;
         if known.not_null && value.is_null() {
@@ -3000,6 +3003,23 @@ fn params(
         params.types.push(ty);
     }
     Ok(params)
+}
+
+#[inline]
+fn matches_plain_scalar(data_type: &DataType, v: &Value) -> bool {
+    match (data_type, v) {
+        (DataType::Int8, Value::Int64(_))
+        | (DataType::Bool, Value::Bool(_))
+        | (DataType::Float8, Value::Float64(_))
+        | (DataType::Text, Value::Text(_))
+        | (DataType::Timestamptz, Value::Timestamp(_))
+        | (DataType::Timestamp, Value::LocalTimestamp(_))
+        | (DataType::Date, Value::Date(_))
+        | (DataType::Jsonb, Value::Jsonb(_)) => true,
+        (DataType::Int4, Value::Int64(n)) => i32::try_from(*n).is_ok(),
+        (DataType::Int2, Value::Int64(n)) => i16::try_from(*n).is_ok(),
+        _ => false,
+    }
 }
 
 #[inline]

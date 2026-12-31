@@ -2545,13 +2545,13 @@ fn call(target: Target<'_>, function: &UserFunction, values: Vec<Value>) -> SqlR
         session.statement.borrow_mut().before = before;
     }
     let result = result?;
-    let outputs: Vec<&FunctionArg> = function
-        .schema
-        .args
-        .iter()
-        .filter(|a| a.is_output())
-        .collect();
-    if !outputs.is_empty() {
+    if function.schema.args.iter().any(|a| a.is_output()) {
+        let outputs: Vec<&FunctionArg> = function
+            .schema
+            .args
+            .iter()
+            .filter(|a| a.is_output())
+            .collect();
         return match result {
             Returned::Value(v) if outputs.len() == 1 => {
                 let v = check_function_type_domain(target.session(), v, &outputs[0].ty)?;
@@ -2907,6 +2907,18 @@ impl Target<'_> {
                 .unwrap_or_else(|| session.time_zone()),
         }
     }
+    /// Sync the thread-local time zone with this target when a fork, deferred `set_config`, or
+    /// `with_functions_in_utc` may have moved it away from the statement's default.
+    #[inline]
+    fn sync_time_zone(&self) {
+        let session = self.session();
+        if session.functions_in_utc.get()
+            || matches!(self, Self::Fork(_))
+            || session.has_dynamic_time_zone()
+        {
+            time_zone::switch_to(self.effective_time_zone());
+        }
+    }
 }
 
 struct Host<'a> {
@@ -2925,14 +2937,14 @@ struct Host<'a> {
 
 impl Drop for Host<'_> {
     fn drop(&mut self) {
-        time_zone::switch_to(self.target.effective_time_zone());
+        self.target.sync_time_zone();
     }
 }
 
 impl<'a> Host<'a> {
     #[cfg_attr(debug_assertions, inline(never))]
     fn start(target: Target<'a>, options: &FunctionOptions) -> SqlResult<Self> {
-        time_zone::switch_to(target.effective_time_zone());
+        target.sync_time_zone();
         let mut host = Self {
             target,
             settings: Vec::new(),
@@ -3100,7 +3112,7 @@ impl<'a> Host<'a> {
         match &self.target {
             Target::Shared(session) if session.fork.borrow().is_none() => {
                 let result = shared(session);
-                time_zone::switch_to(self.target.effective_time_zone());
+                self.target.sync_time_zone();
                 result
             }
             _ => self.change(fork),
