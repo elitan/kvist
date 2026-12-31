@@ -241,6 +241,7 @@ async fn branch_from_a_commit_and_list_history() {
             at: None,
             at_commit: Some(commit),
             ttl_secs: None,
+            mask_sql: None,
         };
         send_command(&srv.dir, &cmd)
     };

@@ -55,6 +55,20 @@ kvistdb branch reset feature --from dev -- npm run migrate
 
 The command runs with `DATABASE_URL` and `KVIST_BRANCH` set, and its exit code is passed on. Passing a command after `--` refuses `main` and other protected branches.
 
+## Post-clone data masking
+
+Scrub PII or secrets automatically before a cloned or reset branch becomes usable:
+
+```sh
+kvistdb --post-clone-sql-file mask.sql
+kvistdb branch create dev --mask-file extra-mask.sql
+kvistdb branch reset dev --mask-file extra-mask.sql
+```
+
+- **Server-wide mandatory hook:** start `kvistdb` with `--post-clone-sql-file <PATH>` (or set `KVIST_POST_CLONE_SQL_FILE`). The file is loaded and syntax-checked once at startup (readable regular file, non-empty, up to 1 MiB; file edits require a server restart) and runs on every `branch create` (including `--at`) and every `branch reset`. Clients cannot bypass it.
+- **Per-command hook:** pass `--mask-sql <SQL>` or `--mask-file <PATH>` (mutually exclusive) on `branch create` or `branch reset`. If the server also has `--post-clone-sql-file`, the server-wide script runs first and the per-command script runs second.
+- **Execution & fail-closed atomic staging:** masking runs against the default database (`postgres`) with `row_security = off` on a private internal staging branch that cannot be listed or opened over PostgreSQL wire connections. Only after all masking statements succeed is the target branch published atomically without unmasked ancestor history. Because parent ancestry is severed to block `AS OF` time travel to unmasked rows, 3-way `branch diff --sql` falls back to 2-way diff with a warning, and `--max-branch-bytes` counts the masked branch's live tree rather than only delta from `main`. If any statement fails, the staging branch is deleted immediately: a failed `create` leaves no branch behind, and a failed `reset` leaves the existing branch untouched.
+
 ## A branch for every git branch
 
 Run this in a git repository or worktree. It creates a database branch for the git branch you are on, or uses the one that is there already, and prints its connection string:

@@ -88,12 +88,24 @@ impl Backend for Local {
         at: Option<&str>,
         ttl: Option<Duration>,
     ) -> Result<Branch, String> {
+        self.create_with_mask(name, from, at, ttl, None)
+    }
+
+    fn create_with_mask(
+        &self,
+        name: &str,
+        from: Option<&str>,
+        at: Option<&str>,
+        ttl: Option<Duration>,
+        mask_sql: Option<&str>,
+    ) -> Result<Branch, String> {
         let _url: String = self.send(&BranchCommand::Create {
             name: name.into(),
             from: from.unwrap_or(MAIN).into(),
             at: at.map(Into::into),
             at_commit: None,
             ttl_secs: ttl.map(|t| t.as_secs()),
+            mask_sql: mask_sql.map(Into::into),
         })?;
         self.details(name)
     }
@@ -111,9 +123,19 @@ impl Backend for Local {
     }
 
     fn reset(&self, name: &str, from: Option<&str>) -> Result<Branch, String> {
+        self.reset_with_mask(name, from, None)
+    }
+
+    fn reset_with_mask(
+        &self,
+        name: &str,
+        from: Option<&str>,
+        mask_sql: Option<&str>,
+    ) -> Result<Branch, String> {
         let _message: String = self.send(&BranchCommand::Reset {
             name: name.into(),
             from: from.unwrap_or(MAIN).into(),
+            mask_sql: mask_sql.map(Into::into),
         })?;
         self.details(name)
     }

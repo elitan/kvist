@@ -316,6 +316,7 @@ pub(super) fn reset_and_exec(
     backend: &dyn Backend,
     name: &str,
     from: Option<&str>,
+    mask_sql: Option<&str>,
     command: &ChildCommand,
     json: bool,
 ) -> Result<ResetExecReport, String> {
@@ -334,7 +335,7 @@ pub(super) fn reset_and_exec(
         .block_on(async { Signals::new() })
         .map_err(|e| e.to_string())?;
 
-    let mut branch = backend.reset(&existing.name, from)?;
+    let mut branch = backend.reset_with_mask(&existing.name, from, mask_sql)?;
     let from_name = from
         .map(str::to_string)
         .or_else(|| branch.parent.clone())

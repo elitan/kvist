@@ -239,6 +239,19 @@ fn max_copy_bytes() -> usize {
 
 static NEXT_BACKEND_PID: AtomicI32 = AtomicI32::new(1000);
 
+/// Prefix for internal fail-closed post-clone masking staging branches.
+/// External PG-wire clients and normal branch commands must never see or connect to these.
+pub const MASK_STAGE_BRANCH_PREFIX: &str = "__kvist_mask_";
+
+/// Returns `true` if `branch` is an internal post-clone masking staging branch.
+#[inline]
+pub fn is_internal_mask_branch(branch: &str) -> bool {
+    branch
+        .trim()
+        .get(..MASK_STAGE_BRANCH_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MASK_STAGE_BRANCH_PREFIX))
+}
+
 /// Pluggable route resolver so either a single `KvistStore` or multi-project Kvist server
 /// can serve PostgreSQL wire connections directly without an external Postgres process.
 pub trait StoreResolver: Send + Sync + 'static {
@@ -268,6 +281,9 @@ impl StoreResolver for SingleStoreResolver {
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.default_branch)
             .to_string();
+        if is_internal_mask_branch(&branch) {
+            return Err(format!("branch \"{branch}\" not found"));
+        }
         // Verify branch exists
         self.store
             .branch_head(&branch)
@@ -298,6 +314,9 @@ impl StoreResolver for PinnedBranchResolver {
             && !tok.eq_ignore_ascii_case(&self.branch)
         {
             return Err(format!("branch \"{tok}\" not permitted on this listener"));
+        }
+        if is_internal_mask_branch(&self.branch) {
+            return Err(format!("branch \"{}\" not found", self.branch));
         }
         match self.store.branch_id(&self.branch) {
             Some(id) if id == self.expected_branch_id => {
@@ -3366,9 +3385,12 @@ async fn log_in(
     let login_epoch = epoch_rx.as_mut().map(|rx| *rx.borrow_and_update());
     let resolved = resolver
         .resolve(&database, &user, route_token.as_deref())
-        .map(|(store, branch)| {
+        .and_then(|(store, branch)| {
+            if is_internal_mask_branch(&branch) {
+                return Err(format!("branch \"{branch}\" not found"));
+            }
             let id = store.branch_id(&branch);
-            (store, branch, id)
+            Ok((store, branch, id))
         });
 
     // Optional SCRAM-SHA-256 authentication challenge-response (RFC 5802 / PostgreSQL wire standard)
