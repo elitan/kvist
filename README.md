@@ -25,7 +25,7 @@
   <a href="#docs">Docs</a>
 </p>
 
-https://github.com/user-attachments/assets/a9b88ee4-426f-4358-81d9-6d080127ee7c
+https://github.com/user-attachments/assets/3e74de3b-6986-4dd3-bfbc-39f2dc056b0c
 
 Agents do better work with real data, but one bad command can ruin it. If they all share one test database, they also break each other's work.
 
