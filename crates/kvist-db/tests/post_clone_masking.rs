@@ -1,5 +1,6 @@
 //! End-to-end integration tests for fail-closed post-clone data masking hooks (Issue #103).
 
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -725,4 +726,425 @@ async fn staging_branches_are_blocked_on_pgwire_hidden_in_admin_and_swept_on_sta
     assert_eq!(rows[0].rows[0][0], kvist_db::Value::Int64(1));
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_row_level_security_table_is_masked_completely() {
+    let mask_file = temp_file(
+        "rls-force",
+        "UPDATE rls_deny SET email = 'scrubbed-' || id::text || '@masked.example';\n\
+         DELETE FROM rls_restrictive;",
+    );
+    let srv = Server::start(
+        "mask-rls",
+        &["--post-clone-sql-file", mask_file.to_str().unwrap()],
+    );
+    let main = connect(&srv.branch(&["url", "main"])).await.unwrap();
+    main.batch_execute(
+        "CREATE TABLE rls_deny (id INT PRIMARY KEY, email TEXT NOT NULL);
+         INSERT INTO rls_deny VALUES (1, 'alice@secret.corp'), (2, 'bob@secret.corp');
+         ALTER TABLE rls_deny ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE rls_deny FORCE ROW LEVEL SECURITY;
+
+         CREATE TABLE rls_restrictive (id INT PRIMARY KEY, token TEXT NOT NULL);
+         INSERT INTO rls_restrictive VALUES (1, 'tok_a'), (2, 'tok_b');
+         ALTER TABLE rls_restrictive ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE rls_restrictive FORCE ROW LEVEL SECURITY;
+         CREATE POLICY deny_all ON rls_restrictive AS RESTRICTIVE FOR ALL USING (false) WITH CHECK (false);",
+    )
+    .await
+    .unwrap();
+
+    // Sanity check: under default `row_security = on`, FORCE RLS hides rows even for superuser.
+    let hidden_count: i64 = main
+        .query_one("SELECT COUNT(*) FROM rls_deny", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(hidden_count, 0);
+
+    // Clone with server-wide masking hook: must bypass FORCE RLS and scrub every row.
+    let dev = connect(&srv.branch(&["create", "dev"])).await.unwrap();
+    dev.batch_execute("SET row_security = off").await.unwrap();
+    let emails: Vec<String> = dev
+        .query("SELECT email FROM rls_deny ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(
+        emails,
+        ["scrubbed-1@masked.example", "scrubbed-2@masked.example"]
+    );
+    let rem_tokens: i64 = dev
+        .query_one("SELECT COUNT(*) FROM rls_restrictive", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(rem_tokens, 0);
+
+    // Main still has unmasked rows when inspecting with `row_security = off`.
+    main.batch_execute("SET row_security = off").await.unwrap();
+    let main_emails: Vec<String> = main
+        .query("SELECT email FROM rls_deny ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(main_emails, ["alice@secret.corp", "bob@secret.corp"]);
+
+    // Per-command `--mask-sql` on reset also bypasses FORCE RLS.
+    srv.branch(&[
+        "reset",
+        "dev",
+        "--mask-sql",
+        "UPDATE rls_deny SET email = 'reset-' || id::text || '@masked.example';",
+    ]);
+    let dev2 = connect(&srv.branch(&["url", "dev"])).await.unwrap();
+    dev2.batch_execute("SET row_security = off").await.unwrap();
+    let reset_emails: Vec<String> = dev2
+        .query("SELECT email FROM rls_deny ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(
+        reset_emails,
+        ["reset-1@masked.example", "reset-2@masked.example"]
+    );
+
+    let _ = std::fs::remove_file(&mask_file);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejects_comment_only_syntax_invalid_copy_and_ha_combinations() {
+    let comment_file = temp_file("comment-only", "-- nothing executable here\n/* nope */\n");
+    let semi_file = temp_file("semi-only", " ; ; ; ");
+    let syntax_file = temp_file("bad-syntax", "UPDAT users SET email = 'x';");
+    let copy_in_file = temp_file("copy-in", "COPY users FROM STDIN;");
+    let copy_out_file = temp_file("copy-out", "COPY users TO STDOUT;");
+    let valid_file = temp_file("valid-ha", "DELETE FROM sessions;");
+
+    // 1. Server startup rejects comment-only, semicolon-only, syntax-invalid, and COPY scripts.
+    let bad_dir = std::env::temp_dir().join(format!("kv-mask-reject-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bad_dir);
+    for (label, path) in [
+        ("comment-only", &comment_file),
+        ("semicolon-only", &semi_file),
+        ("syntax-invalid", &syntax_file),
+        ("copy-in", &copy_in_file),
+        ("copy-out", &copy_out_file),
+    ] {
+        let out = Command::new(BIN)
+            .args(["--listen", "127.0.0.1:0", "--data-dir"])
+            .arg(&bad_dir)
+            .arg("--post-clone-sql-file")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "startup must reject {label} --post-clone-sql-file"
+        );
+    }
+
+    // 2. HA mode rejects `--post-clone-sql-file` and `KVIST_POST_CLONE_SQL_FILE`.
+    let ha_flag_out = Command::new(BIN)
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--data-dir",
+            bad_dir.to_str().unwrap(),
+            "--ha-node-id",
+            "node-a",
+            "--ha-cluster-id",
+            "cluster-1",
+            "--ha-config-store",
+            "file:///tmp/kvist-ha-unused",
+            "--post-clone-sql-file",
+            valid_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!ha_flag_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&ha_flag_out.stderr).contains("HA mode"),
+        "expected HA rejection, got: {}",
+        String::from_utf8_lossy(&ha_flag_out.stderr)
+    );
+
+    let ha_env_out = Command::new(BIN)
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--data-dir",
+            bad_dir.to_str().unwrap(),
+            "--ha-node-id",
+            "node-a",
+            "--ha-cluster-id",
+            "cluster-1",
+            "--ha-config-store",
+            "file:///tmp/kvist-ha-unused",
+        ])
+        .env(POST_CLONE_SQL_FILE_VAR, &valid_file)
+        .output()
+        .unwrap();
+    assert!(!ha_env_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&ha_env_out.stderr).contains("HA mode"),
+        "expected HA env rejection, got: {}",
+        String::from_utf8_lossy(&ha_env_out.stderr)
+    );
+
+    // 3. Per-command `--mask-sql` and `--mask-file` also reject comment-only, semicolon-only,
+    // syntax-invalid, and COPY scripts without creating any branch.
+    let srv = Server::start("mask-val", &[]);
+    let main = connect(&srv.branch(&["url", "main"])).await.unwrap();
+    seed_pii(&main).await;
+
+    for bad_sql in [
+        "-- comment only",
+        ";;;",
+        "NOT VALID SQL",
+        "COPY users FROM STDIN;",
+        "COPY users TO STDOUT;",
+    ] {
+        let out = srv.try_branch(&["create", "should_not_exist", "--mask-sql", bad_sql]);
+        assert!(!out.status.success(), "--mask-sql `{bad_sql}` must fail");
+    }
+    for bad_file in [
+        &comment_file,
+        &semi_file,
+        &syntax_file,
+        &copy_in_file,
+        &copy_out_file,
+    ] {
+        let out = srv.try_branch(&[
+            "create",
+            "should_not_exist",
+            "--mask-file",
+            bad_file.to_str().unwrap(),
+        ]);
+        assert!(
+            !out.status.success(),
+            "--mask-file {} must fail",
+            bad_file.display()
+        );
+    }
+    assert_eq!(srv.branch(&["list"]), "main");
+
+    for f in [
+        &comment_file,
+        &semi_file,
+        &syntax_file,
+        &copy_in_file,
+        &copy_out_file,
+        &valid_file,
+    ] {
+        let _ = std::fs::remove_file(f);
+    }
+    let _ = std::fs::remove_dir_all(&bad_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_branch_and_client_mask_cannot_bypass_server_wide_masking() {
+    let mask_file = temp_file(
+        "bypass-srv",
+        "UPDATE users SET email = 'srv@masked.example', api_token = 'srv_redacted';\n\
+         DELETE FROM sessions;",
+    );
+    let srv = Server::start(
+        "mask-bypass",
+        &["--post-clone-sql-file", mask_file.to_str().unwrap()],
+    );
+    let main = connect(&srv.branch(&["url", "main"])).await.unwrap();
+    seed_pii(&main).await;
+    let main_commit: i64 = main
+        .query_one("SELECT kvist_current_commit()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let unmasked_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 1. Child branch cloned from a masked branch cannot time-travel back to unmasked `main`.
+    srv.branch(&["create", "parent_masked"]);
+    let child_url = srv.branch(&["create", "grandchild", "--from", "parent_masked"]);
+    let grandchild = connect(&child_url).await.unwrap();
+    let pin = format!("SET kvist.as_of_commit = {main_commit}");
+    assert!(
+        grandchild.batch_execute(&pin).await.is_err(),
+        "grandchild branch must not reach unmasked main commit"
+    );
+    let as_of_query = format!("SELECT email FROM users AS OF '{unmasked_ts}'");
+    let as_of_emails: Vec<String> = grandchild
+        .query(&as_of_query, &[])
+        .await
+        .map(|rows| rows.iter().map(|r| r.get(0)).collect())
+        .unwrap_or_default();
+    assert!(
+        !as_of_emails.iter().any(|e| e.contains("secret.corp")),
+        "inline AS OF on grandchild must never return unmasked main rows: {as_of_emails:?}"
+    );
+
+    // 2. Client `--mask-sql` with `ROLLBACK;` cannot undo mandatory server-wide masking.
+    let rb_url = srv.branch(&["create", "after_rollback", "--mask-sql", "ROLLBACK;"]);
+    let rb_client = connect(&rb_url).await.unwrap();
+    let emails: Vec<String> = rb_client
+        .query("SELECT email FROM users ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(emails, ["srv@masked.example", "srv@masked.example"]);
+
+    // 3. Client `--mask-sql` with `DO $$ ... $$` runs after server-wide masking on masked data.
+    let do_url = srv.branch(&[
+        "create",
+        "after_do",
+        "--mask-sql",
+        "DO $$ BEGIN UPDATE users SET name = 'FromDo'; END $$;",
+    ]);
+    let do_client = connect(&do_url).await.unwrap();
+    let rows: Vec<(String, String)> = do_client
+        .query("SELECT name, email FROM users ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("FromDo".into(), "srv@masked.example".into()),
+            ("FromDo".into(), "srv@masked.example".into()),
+        ]
+    );
+
+    // 4. Client `--mask-sql` attempting inline `AS OF` cannot copy unmasked `main` rows back.
+    let inline_as_of_sql = format!(
+        "CREATE TABLE leaked (email TEXT); \
+         INSERT INTO leaked SELECT email FROM users AS OF '{unmasked_ts}';"
+    );
+    let leak_out = srv.try_branch(&["create", "inline_as_of", "--mask-sql", &inline_as_of_sql]);
+    if leak_out.status.success() {
+        let leak_url = String::from_utf8(leak_out.stdout).unwrap();
+        let leak_client = connect(leak_url.trim()).await.unwrap();
+        let leaked: Vec<String> = leak_client
+            .query("SELECT email FROM leaked", &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert!(
+            !leaked.iter().any(|e| e.contains("secret.corp")),
+            "inline AS OF in --mask-sql must never leak unmasked main rows: {leaked:?}"
+        );
+    }
+
+    let _ = std::fs::remove_file(&mask_file);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_sync_exec_and_mcp_invoke_server_wide_masking() {
+    let mask_file = temp_file(
+        "clients-srv",
+        "UPDATE users SET email = 'client-masked-' || id::text || '@example.com';\n\
+         DELETE FROM sessions;",
+    );
+    let srv = Server::start(
+        "mask-clients",
+        &["--post-clone-sql-file", mask_file.to_str().unwrap()],
+    );
+    let main = connect(&srv.branch(&["url", "main"])).await.unwrap();
+    seed_pii(&main).await;
+
+    // 1. `kvistdb branch sync --name synced_branch` creates a masked branch.
+    let sync_url = srv.branch(&["sync", "--name", "synced_branch"]);
+    let synced = connect(&sync_url).await.unwrap();
+    let email: String = synced
+        .query_one("SELECT email FROM users WHERE id = 1", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(email, "client-masked-1@example.com");
+
+    // 2. `kvistdb branch exec exec_branch -- ...` creates a masked branch.
+    let exec_out = Command::new(BIN)
+        .args([
+            "branch",
+            "exec",
+            "exec_branch",
+            "--data-dir",
+            srv.dir.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            "test -n \"$DATABASE_URL\" && test \"$KVIST_BRANCH\" = exec_branch",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exec_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let exec_client = connect(&srv.branch(&["url", "exec_branch"])).await.unwrap();
+    let exec_email: String = exec_client
+        .query_one("SELECT email FROM users WHERE id = 1", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(exec_email, "client-masked-1@example.com");
+
+    // 3. `kvistdb mcp` (`create_branch` and `reset_branch`) invokes server-wide masking.
+    let mut mcp = Command::new(BIN)
+        .args(["mcp", "--data-dir"])
+        .arg(&srv.dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = mcp.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"create_branch","arguments":{{"name":"mcp_branch"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"reset_branch","arguments":{{"name":"mcp_branch"}}}}}}"#
+        )
+        .unwrap();
+    }
+    let mcp_out = mcp.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    let mcp_stdout = String::from_utf8(mcp_out.stdout).unwrap();
+    assert!(
+        !mcp_stdout.contains("\"isError\":true"),
+        "MCP tool calls failed: {mcp_stdout}"
+    );
+
+    let mcp_client = connect(&srv.branch(&["url", "mcp_branch"])).await.unwrap();
+    let mcp_email: String = mcp_client
+        .query_one("SELECT email FROM users WHERE id = 1", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(mcp_email, "client-masked-1@example.com");
+    let mcp_sess: i64 = mcp_client
+        .query_one("SELECT COUNT(*) FROM sessions", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(mcp_sess, 0);
+
+    let _ = std::fs::remove_file(&mask_file);
 }

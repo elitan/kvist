@@ -247,6 +247,7 @@ pub const MASK_STAGE_BRANCH_PREFIX: &str = "__kvist_mask_";
 #[inline]
 pub fn is_internal_mask_branch(branch: &str) -> bool {
     branch
+        .trim()
         .get(..MASK_STAGE_BRANCH_PREFIX.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MASK_STAGE_BRANCH_PREFIX))
 }

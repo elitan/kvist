@@ -406,21 +406,56 @@ fn expiry_from_ttl(ttl_secs: u64) -> Result<u64, String> {
         .ok_or_else(|| "that time limit is too long".into())
 }
 
+/// Parse and validate a post-clone data masking SQL script.
+///
+/// Rejects empty, comment/semicolon-only, syntactically invalid, and `COPY` scripts.
+fn parse_and_validate_mask_sql(sql: &str, source_label: &str) -> Result<Vec<Statement>, String> {
+    if sql.trim().is_empty() {
+        return Err(format!("masking SQL ({source_label}) is empty"));
+    }
+    let stmts = parse_sql(sql)
+        .map_err(|e| format!("post-clone masking SQL ({source_label}) failed to parse: {e}"))?;
+    if !stmts.iter().any(|s| !matches!(s, Statement::Empty)) {
+        return Err(format!(
+            "post-clone masking SQL ({source_label}) contains no executable SQL statements"
+        ));
+    }
+    for stmt in &stmts {
+        if matches!(
+            stmt,
+            Statement::CopyFromStdin { .. } | Statement::CopyToStdout { .. }
+        ) {
+            return Err(format!(
+                "post-clone masking SQL ({source_label}) does not support COPY statements"
+            ));
+        }
+    }
+    Ok(stmts)
+}
+
 /// Load and validate a post-clone data masking SQL file.
 ///
-/// Enforces that `path` is a readable regular file, valid UTF-8, non-empty (not just whitespace),
-/// and at most `max_bytes` bytes.
+/// Opens with `O_NONBLOCK` on Unix and inspects the opened descriptor to avoid `metadata()` ->
+/// `open()` races. Enforces that `path` is a readable regular file, valid UTF-8, at most
+/// `max_bytes` bytes, syntactically valid SQL, and contains at least one executable non-`COPY`
+/// statement.
 pub fn load_mask_sql_file(path: &Path, max_bytes: usize) -> Result<String, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("cannot read masking SQL file {}: {e}", path.display()))?;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    open.custom_flags(libc::O_NONBLOCK);
+    let file = open
+        .open(path)
+        .map_err(|e| format!("cannot open masking SQL file {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect masking SQL file {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!(
             "masking SQL path {} is not a regular file",
             path.display()
         ));
     }
-    let file = File::open(path)
-        .map_err(|e| format!("cannot open masking SQL file {}: {e}", path.display()))?;
     let mut raw = Vec::new();
     let limit = (max_bytes as u64).saturating_add(1);
     file.take(limit)
@@ -438,9 +473,7 @@ pub fn load_mask_sql_file(path: &Path, max_bytes: usize) -> Result<String, Strin
             path.display()
         )
     })?;
-    if sql.trim().is_empty() {
-        return Err(format!("masking SQL file {} is empty", path.display()));
-    }
+    parse_and_validate_mask_sql(&sql, &path.display().to_string())?;
     Ok(sql)
 }
 
@@ -454,11 +487,15 @@ pub fn validate_client_mask_sql(sql: &str) -> Result<(), String> {
             "masking SQL exceeds maximum size of {MAX_CLIENT_MASK_SQL_BYTES} bytes"
         ));
     }
+    parse_and_validate_mask_sql(sql, "--mask-sql")?;
     Ok(())
 }
 
 /// Delete any orphaned internal post-clone masking staging branches left behind by a crash.
 pub fn sweep_orphaned_mask_branches(store: &KvistStore) {
+    if store.is_in_recovery() {
+        return;
+    }
     for branch in store.list_branches() {
         if is_internal_mask_branch(&branch.name) {
             match store.delete_branch(&branch.name) {
@@ -539,9 +576,22 @@ fn run_mask_sql_script(
     sql: &str,
     source_label: &str,
 ) -> Result<(), String> {
-    let stmts = parse_sql(sql)
-        .map_err(|e| format!("post-clone masking SQL ({source_label}) failed to parse: {e}"))?;
+    let stmts = parse_and_validate_mask_sql(sql, source_label)?;
     let mut session = Session::new(store.clone(), staging_branch);
+    // Superuser masking must bypass `FORCE ROW LEVEL SECURITY` so restrictive/default-deny RLS
+    // policies cannot cause `UPDATE`/`DELETE` statements to silently match 0 rows and publish PII.
+    session
+        .execute_stmt(
+            &Statement::Set {
+                name: "row_security".into(),
+                value: "off".into(),
+                is_local: false,
+            },
+            &[],
+        )
+        .map_err(|e| {
+            format!("post-clone masking SQL ({source_label}) failed to disable row_security: {e}")
+        })?;
     let several = stmts.len() > 1;
     for stmt in &stmts {
         let controls_transaction = matches!(

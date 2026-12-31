@@ -126,6 +126,12 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
         Some((cert, key)) => Some(load_tls_acceptor(cert, key)?),
         None => None,
     };
+    if opts.ha.is_some() && opts.post_clone_sql_file.is_some() {
+        return Err(
+            "--post-clone-sql-file (or KVIST_POST_CLONE_SQL_FILE) is not supported with HA mode"
+                .into(),
+        );
+    }
     let post_clone_sql = match &opts.post_clone_sql_file {
         Some(path) => Some(load_mask_sql_file(path, MAX_POST_CLONE_SQL_BYTES)?),
         None => None,

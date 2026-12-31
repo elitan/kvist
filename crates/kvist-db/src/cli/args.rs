@@ -1205,6 +1205,13 @@ pub fn parse_args(
             None
         };
 
+        if ha.is_some() && post_clone_sql_file.is_some() {
+            return Err(
+                "--post-clone-sql-file (or KVIST_POST_CLONE_SQL_FILE) is not supported with HA mode"
+                    .into(),
+            );
+        }
+
         return Ok(Command::Serve(ServeOptions {
             data_dir: data_dir.unwrap_or_else(|| default_data_dir(env("HOME"))),
             listen: listen.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5432))),
@@ -1969,6 +1976,7 @@ mod tests {
             "--mask-sql SELECT",
             "--mask-file mask.sql",
             "--post-clone-sql-file",
+            "--ha-node-id node-a --ha-cluster-id prod --ha-config-store file:///tmp/ha --post-clone-sql-file mask.sql",
             "branch create dev --mask-sql",
             "branch create dev --mask-file",
         ] {
