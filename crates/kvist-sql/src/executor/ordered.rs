@@ -1462,12 +1462,19 @@ pub(super) fn run(
     }
 
     let cover = if barrier_prefix == 0 && !scan.has_range() {
-        where_clause.and_then(|wc| {
+        let eq_cols: Option<Vec<usize>> = scan.key[..scan.eq.len()]
+            .iter()
+            .map(|slot| match slot {
+                KeySlot::Column(col) => Some(*col),
+                KeySlot::Expr { .. } => None,
+            })
+            .collect();
+        where_clause.zip(eq_cols).and_then(|(wc, cols)| {
             index_count::ordered_eq_covers_where(
                 schema,
                 alias,
                 scan.index.as_ref().map(|(_, id)| *id),
-                &scan.key[..scan.eq.len()],
+                &cols,
                 &scan.eq,
                 wc,
                 &env,
