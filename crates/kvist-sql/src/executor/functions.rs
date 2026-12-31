@@ -2378,7 +2378,7 @@ impl Session {
         let savepoint = tx.savepoint(String::new(), Vec::new());
         tx.savepoints.push(savepoint);
         // `f` may move on to newer commits, but the statement has already read its rows.
-        let snapshot = (Arc::clone(&tx.snapshot), tx.cat_ver);
+        let snapshot = tx.save_snapshot_state();
         let outer = self.outer_scope.take();
         let types = self.param_types.take();
         let subqueries = self.subqueries.take();
@@ -2391,7 +2391,7 @@ impl Session {
         let result = f(self);
 
         let done = self.tx.as_mut().and_then(|tx| {
-            (tx.snapshot, tx.cat_ver) = snapshot;
+            tx.restore_snapshot_state(snapshot);
             tx.savepoints.pop()
         });
         self.inserting.set(inserting);
@@ -2928,7 +2928,7 @@ struct Host<'a> {
     /// Only such functions may write, and see what others commit while they run.
     is_volatile: bool,
     /// What the caller sees, if the function can move on to a newer commit.
-    callers_snapshot: Option<(Arc<ReadSnapshot>, u64)>,
+    callers_snapshot: Option<TxSnapshotState>,
 }
 
 impl Drop for Host<'_> {
@@ -2950,7 +2950,7 @@ impl<'a> Host<'a> {
             callers_snapshot: None,
         };
         if host.is_volatile {
-            host.callers_snapshot = Some(host.target.session().visible_snapshot()?);
+            host.callers_snapshot = Some(host.target.session().visible_snapshot_state()?);
         }
         if !options.settings.is_empty() {
             host.apply_option_settings(&options.settings)?;
@@ -3045,18 +3045,20 @@ impl<'a> Host<'a> {
         }
     }
 
-    fn go_back_to(&mut self, before: (Arc<ReadSnapshot>, u64)) {
+    fn go_back_to(&mut self, before: TxSnapshotState) {
         // The function itself may have moved to another time.
         let go_back = |session: &mut Session| {
             if !session.is_as_of_pinned()
                 && let Some(tx) = &mut session.tx
             {
-                (tx.snapshot, tx.cat_ver) = before.clone();
+                tx.restore_snapshot_state(before.clone());
             }
         };
         match &mut self.target {
             Target::Fork(session) => go_back(session),
-            Target::Shared(session) if session.tx.is_none() => session.see_for_now(before),
+            Target::Shared(session) if session.tx.is_none() => {
+                session.see_for_now((before.snapshot, before.cat_ver))
+            }
             Target::Shared(session) => {
                 if let Some(fork) = &mut *session.fork.borrow_mut() {
                     go_back(fork);
@@ -3262,6 +3264,9 @@ impl PlPgSqlHost for Host<'_> {
             (fork.store).advisory_unlock_xact(fork.lock_owner, &sp.advisory_locks);
             fork.restore_setting_entries(settings);
             fork.schema_cache.get_mut().1.clear();
+            if let Some(tx) = fork.tx.as_mut() {
+                tx.sync_concurrent_survivors(&fork.store, &fork.interrupt)?;
+            }
             Ok(())
         })
     }
@@ -3315,6 +3320,7 @@ impl TxState {
             local_settings: self.local_settings.clone(),
             rollback_settings: self.rollback_settings.clone(),
             overlay: self.overlay.clone(),
+            parent_deleted_ranges: self.all_range_deletes(),
             schema_deps: self.schema_deps.clone(),
             held_locks: self.held_locks.share(),
             channel_actions: self.channel_actions.clone(),
@@ -3358,6 +3364,24 @@ impl Session {
                     && self.default_isolation_level() == IsolationLevel::ReadCommitted
             }
         })
+    }
+
+    /// What a function that runs now sees, with its catalog version and concurrent survivors.
+    fn visible_snapshot_state(&self) -> SqlResult<TxSnapshotState> {
+        if let Some(fork) = &*self.fork.borrow() {
+            return fork.visible_snapshot_state();
+        }
+        match &self.tx {
+            Some(tx) => Ok(tx.save_snapshot_state()),
+            None => {
+                let (snapshot, cat_ver) = self.visible_snapshot()?;
+                Ok(TxSnapshotState {
+                    snapshot,
+                    cat_ver,
+                    concurrent_survivors: BTreeSet::new(),
+                })
+            }
+        }
     }
 
     /// What a function that runs now sees, with its catalog version.
@@ -3759,6 +3783,9 @@ impl Session {
         tx.overlay = done.overlay;
         tx.staged.extend(done.staged);
         tx.held_locks.extend_new(done.held_locks);
+        if tx.overlay.has_deleted_ranges() {
+            tx.sync_concurrent_survivors(&self.store, &self.interrupt)?;
+        }
         if done.has_xact_advisory_locks.get() {
             tx.has_xact_advisory_locks.set(true);
         }

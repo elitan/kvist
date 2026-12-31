@@ -18,8 +18,8 @@ use crate::catalog::*;
 use crate::catalog_lookup::{CatalogLookup, Directory};
 use crate::columns::{LazyFilter, RowColumnsView, UsedNames};
 use crate::commit::{
-    Effects, EmptyChildRef, LockSet, MAX_LOCKS, ValidCheck, WriteSet, diff_key, merge_counters,
-    preserve_survivors,
+    Effects, EmptyChildRef, LockSet, MAX_LOCKS, RangeSurvivors, ValidCheck, WriteSet, diff_key,
+    merge_counters, preserve_survivors,
 };
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::composite::{RowType, eval_field};
@@ -439,6 +439,23 @@ struct ConstraintSnapshot {
     deferred_fks: Vec<DeferredFkCheck>,
 }
 
+/// Snapshot, catalog version, and matching `concurrent_survivors` set for a transaction.
+/// Bundled together so saving and restoring a transaction's view can never desynchronize them.
+#[derive(Clone)]
+pub(super) struct TxSnapshotState {
+    pub(super) snapshot: Arc<ReadSnapshot>,
+    pub(super) cat_ver: u64,
+    pub(super) concurrent_survivors: BTreeSet<Vec<u8>>,
+}
+
+/// Range deletes inherited by a function/DO fork from its enclosing transaction.
+#[derive(Clone)]
+struct StagedRangeDelete {
+    snapshot: Arc<ReadSnapshot>,
+    preserve_concurrent_inserts: bool,
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
 /// Active MVCC explicit transaction state with read-your-own-writes overlay, savepoints,
 /// per-row locks for `READ COMMITTED` EvalPlanQual concurrency, and read-set / range-set
 /// tracking for full Serializable Snapshot Isolation (SSI) & Convex-style reactive queries!
@@ -470,6 +487,10 @@ struct TxState {
     overlay: Overlay,
     /// One entry per writing statement, re-checked against the branch head at `COMMIT`.
     staged: Vec<WriteSet>,
+    /// Range deletes staged in an outer transaction before a function/DO fork was created.
+    /// Needed so a fork's `refresh_snapshot` and `rollback_subtransaction` compute exact
+    /// concurrent survivors.
+    parent_deleted_ranges: Vec<StagedRangeDelete>,
     /// Raw catalog entries of the tables written to, as first seen.
     schema_deps: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     savepoints: Vec<Savepoint>,
@@ -559,6 +580,7 @@ impl TxState {
             rollback_settings: Vec::new(),
             overlay: Overlay::new(),
             staged: Vec::new(),
+            parent_deleted_ranges: Vec::new(),
             schema_deps: BTreeMap::new(),
             savepoints: Vec::new(),
             held_locks: LockSet::default(),
@@ -625,6 +647,151 @@ impl TxState {
                 }
             }
         }
+    }
+
+    /// Snapshot of all staged range deletes (parent + own) for a forked function/DO session.
+    fn all_range_deletes(&self) -> Vec<StagedRangeDelete> {
+        let mut out = self.parent_deleted_ranges.clone();
+        for ws in &self.staged {
+            if !ws.deleted_ranges().is_empty() {
+                out.push(StagedRangeDelete {
+                    snapshot: Arc::clone(ws.snapshot()),
+                    preserve_concurrent_inserts: ws.preserves_concurrent_inserts(),
+                    ranges: ws.deleted_ranges().to_vec(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Compute keys inside `DeleteRange`s that were inserted concurrently after each `DELETE`'s
+    /// snapshot and are still live at `head` (read-only so `NeedsOffload` mutates nothing).
+    /// Streams differences without reading overflow values and tracks key memory in `work_mem`.
+    fn compute_concurrent_survivors(
+        &self,
+        store: &KvistStore,
+        head: &ReadSnapshot,
+        interrupt: &Interrupt,
+    ) -> SqlResult<BTreeSet<Vec<u8>>> {
+        if !self.overlay.has_deleted_ranges() {
+            return Ok(BTreeSet::new());
+        }
+        let mut total_range_sets = self.parent_deleted_ranges.len();
+        let mut any_preserves = self
+            .parent_deleted_ranges
+            .iter()
+            .any(|p| p.preserve_concurrent_inserts);
+        for ws in &self.staged {
+            if !ws.deleted_ranges().is_empty() {
+                total_range_sets += 1;
+                any_preserves |= ws.preserves_concurrent_inserts();
+            }
+        }
+        if total_range_sets == 0 || !any_preserves {
+            return Ok(BTreeSet::new());
+        }
+        let head_cid = head.commit_id();
+        let mut mem = MemoryReservation::new();
+        let mut seen = 0usize;
+        let mut candidates = BTreeSet::new();
+        let mut collect_from =
+            |snap: &ReadSnapshot, ranges: &[(Vec<u8>, Vec<u8>)]| -> SqlResult<()> {
+                if snap.commit_id() == head_cid {
+                    return Ok(());
+                }
+                for (start, end) in ranges {
+                    let range = kvist_store::DiffRange {
+                        start: Some(start.as_slice()),
+                        end: Some(end.as_slice()),
+                    };
+                    store.for_each_difference::<SqlError>(snap, head, range, |d| {
+                        seen += 1;
+                        if seen.is_multiple_of(1024) {
+                            interrupt.tick()?;
+                        }
+                        if d.old.is_none() && !candidates.contains(d.key) {
+                            mem.try_grow_with(|| d.key.len() + 48)?;
+                            candidates.insert(d.key.to_vec());
+                        }
+                        Ok(true)
+                    })?;
+                }
+                Ok(())
+            };
+        for parent in &self.parent_deleted_ranges {
+            if parent.preserve_concurrent_inserts {
+                collect_from(&parent.snapshot, &parent.ranges)?;
+            }
+        }
+        for ws in &self.staged {
+            if ws.preserves_concurrent_inserts() {
+                collect_from(ws.snapshot(), ws.deleted_ranges())?;
+            }
+        }
+        if candidates.is_empty() || total_range_sets == 1 {
+            return Ok(candidates);
+        }
+        let mut keep = BTreeSet::new();
+        for key in candidates {
+            seen += 1;
+            if seen.is_multiple_of(1024) {
+                interrupt.tick()?;
+            }
+            let mut deleted_by_any = false;
+            for parent in &self.parent_deleted_ranges {
+                let after = parent
+                    .ranges
+                    .partition_point(|(s, _)| s.as_slice() <= key.as_slice());
+                let covers = after > 0 && key.as_slice() < parent.ranges[after - 1].1.as_slice();
+                if covers
+                    && (!parent.preserve_concurrent_inserts
+                        || parent.snapshot.contains_key(&key)?)
+                {
+                    deleted_by_any = true;
+                    break;
+                }
+            }
+            if !deleted_by_any {
+                for ws in &self.staged {
+                    if ws.deleted_ranges_contain(&key)
+                        && (!ws.preserves_concurrent_inserts()
+                            || ws.snapshot().contains_key(&key)?)
+                    {
+                        deleted_by_any = true;
+                        break;
+                    }
+                }
+            }
+            if !deleted_by_any {
+                keep.insert(key);
+            }
+        }
+        Ok(keep)
+    }
+
+    pub(super) fn save_snapshot_state(&self) -> TxSnapshotState {
+        TxSnapshotState {
+            snapshot: Arc::clone(&self.snapshot),
+            cat_ver: self.cat_ver,
+            concurrent_survivors: self.overlay.concurrent_survivors().clone(),
+        }
+    }
+
+    pub(super) fn restore_snapshot_state(&mut self, state: TxSnapshotState) {
+        self.snapshot = state.snapshot;
+        self.cat_ver = state.cat_ver;
+        self.overlay
+            .set_concurrent_survivors(state.concurrent_survivors);
+    }
+
+    fn sync_concurrent_survivors(
+        &mut self,
+        store: &KvistStore,
+        interrupt: &Interrupt,
+    ) -> SqlResult<()> {
+        let survivors = self.compute_concurrent_survivors(store, &self.snapshot, interrupt)?;
+        self.overlay.set_concurrent_survivors(survivors);
+        Ok(())
     }
 
     /// Serializable transactions track every row and index read. Catalog entries are covered by
@@ -2822,8 +2989,11 @@ impl Session {
         }
         let (snap, ver) = self.open_read_snapshot()?;
         if let Some(tx) = self.tx.as_mut() {
-            tx.snapshot = snap;
-            tx.cat_ver = ver;
+            tx.restore_snapshot_state(TxSnapshotState {
+                snapshot: snap,
+                cat_ver: ver,
+                concurrent_survivors: BTreeSet::new(),
+            });
         }
         Ok(())
     }
@@ -4122,6 +4292,38 @@ impl Session {
         )
     }
 
+    /// Run `f` inside an active [`QueryMemoryBudget`] scope if one is not already bound on this
+    /// thread (reusing the session's cached budget when possible). Used by `stage_commit` and
+    /// `ROLLBACK TO SAVEPOINT`, which bypass `run_statement`.
+    pub(super) fn with_query_memory<T>(
+        &mut self,
+        interrupt_gen: u64,
+        f: impl FnOnce(&mut Self) -> SqlResult<T>,
+    ) -> SqlResult<T> {
+        if memory::current_query().is_some() {
+            return f(self);
+        }
+        let enforced_work_mem = self.enforced_work_mem_bytes()?;
+        let global_cap_active = self.memory_budget.as_ref().is_some_and(|g| {
+            g.limit_bytes() > 0
+                || (self.limits.tier == BranchTier::Standard && g.standard_tier().limit_bytes() > 0)
+        });
+        let tracking_active = enforced_work_mem > 0 || global_cap_active;
+        let mem_guard = if tracking_active {
+            let query_budget = self.take_query_memory_budget(enforced_work_mem, interrupt_gen);
+            Some(memory::enter_query(query_budget))
+        } else if memory::is_tracking_active() {
+            Some(memory::enter_inactive())
+        } else {
+            None
+        };
+        let res = f(self);
+        if let Some(returned) = mem_guard.and_then(memory::MemoryScopeGuard::finish) {
+            self.return_query_memory_budget(returned);
+        }
+        res
+    }
+
     /// Cache an unshared zero-charged `QueryMemoryBudget` back onto the session for reuse.
     fn return_query_memory_budget(&mut self, budget: Arc<QueryMemoryBudget>) {
         if Arc::strong_count(&budget) == 1
@@ -4313,8 +4515,12 @@ impl Session {
         {
             let (snap, ver) = self.store.read_branch_versioned(&self.branch)?;
             tx.check_fits(&self.store, &snap, ver, &self.interrupt)?;
-            tx.snapshot = Arc::new(snap);
-            tx.cat_ver = ver;
+            let survivors = tx.compute_concurrent_survivors(&self.store, &snap, &self.interrupt)?;
+            tx.restore_snapshot_state(TxSnapshotState {
+                snapshot: Arc::new(snap),
+                cat_ver: ver,
+                concurrent_survivors: survivors,
+            });
         }
         Ok(())
     }
@@ -4670,9 +4876,40 @@ impl Session {
                 if as_of_changed {
                     let (snap, ver) = self.open_read_snapshot()?;
                     if let Some(tx) = self.tx.as_mut() {
-                        tx.snapshot = snap;
-                        tx.cat_ver = ver;
+                        tx.restore_snapshot_state(TxSnapshotState {
+                            snapshot: snap,
+                            cat_ver: ver,
+                            concurrent_survivors: BTreeSet::new(),
+                        });
                     }
+                }
+                let needs_survivors = self
+                    .tx
+                    .as_ref()
+                    .is_some_and(|tx| tx.overlay.has_deleted_ranges());
+                if needs_survivors {
+                    let res = (|| -> SqlResult<()> {
+                        let interrupt_gen = self.start_interrupt()?;
+                        let r = self.with_query_memory(interrupt_gen, |s| {
+                            if let Some(tx) = s.tx.as_mut() {
+                                tx.sync_concurrent_survivors(&s.store, &s.interrupt)?;
+                            }
+                            Ok(())
+                        });
+                        self.interrupt.finish();
+                        r
+                    })();
+                    if let Err(e) = res {
+                        if let Some(tx) = self.tx.as_mut() {
+                            tx.overlay.set_concurrent_survivors(BTreeSet::new());
+                        }
+                        if !e.is_needs_offload() {
+                            self.fail_transaction();
+                        }
+                        return Err(e);
+                    }
+                } else if let Some(tx) = self.tx.as_mut() {
+                    tx.overlay.set_concurrent_survivors(BTreeSet::new());
                 }
                 Ok(QueryResult::empty("ROLLBACK"))
             }
@@ -4824,16 +5061,26 @@ impl Session {
         let why = Arc::<StopReason>::default();
         let mut committed_cat_ops: Option<Vec<crate::catalog_index::CatalogOp>> = None;
         let mut committed_old_ver = 0u64;
+        let mut mem = MemoryReservation::new();
         let committed = self.store.stage_commit(
             wb.stop_if(self.must_stop(&why)),
             |head, ops| {
+                mem.clear();
                 let now = self.catalog_version();
                 if cat_ver.is_some_and(|v| v != now) {
                     return Err(SqlError::serialization_failure());
                 }
+                let mut survivors = RangeSurvivors::default();
                 for ws in &tx.staged {
                     if ws.is_blocked(&locker)
-                        || !ws.still_valid(&self.store, head, now, &self.interrupt)?
+                        || ws.still_valid_collecting(
+                            &self.store,
+                            head,
+                            now,
+                            &self.interrupt,
+                            true,
+                            &mut survivors,
+                        )? != ValidCheck::Valid
                     {
                         return Err(SqlError::serialization_failure());
                     }
@@ -4846,6 +5093,7 @@ impl Session {
                 if tx.read_conflict(&self.store, head, &read_ranges)? {
                     return Err(SqlError::serialization_failure());
                 }
+                preserve_survivors(&tx.staged, &mut survivors, ops, &self.interrupt, &mut mem)?;
                 if WriteSet::leaves_duplicates(&tx.staged, head, ops)? {
                     return Err(SqlError::serialization_failure());
                 }
@@ -5700,15 +5948,24 @@ impl Session {
         );
         let why = Arc::<StopReason>::default();
         let mut committed_cat_ops: Option<Vec<crate::catalog_index::CatalogOp>> = None;
+        let mut mem = MemoryReservation::new();
         let res = store.stage_commit(
             (batch.for_branch_id(self.branch_id)).stop_if(self.must_stop(&why)),
             |head, ops| {
-                let mut survivors = Vec::new();
+                mem.clear();
+                let mut survivors = RangeSurvivors::default();
                 if self.catalog_version() != cat_ver || ws.is_blocked(&locker) {
                     retry.set(true);
                     return Err(SqlError::serialization_failure());
                 }
-                match ws.still_valid_collecting(store, head, cat_ver, interrupt, &mut survivors)? {
+                match ws.still_valid_collecting(
+                    store,
+                    head,
+                    cat_ver,
+                    interrupt,
+                    false,
+                    &mut survivors,
+                )? {
                     ValidCheck::Valid => {}
                     ValidCheck::Conflict => {
                         retry.set(true);
@@ -5720,7 +5977,13 @@ impl Session {
                         return Err(SqlError::serialization_failure());
                     }
                 }
-                preserve_survivors(std::slice::from_ref(&ws), &mut survivors, ops)?;
+                preserve_survivors(
+                    std::slice::from_ref(&ws),
+                    &mut survivors,
+                    ops,
+                    interrupt,
+                    &mut mem,
+                )?;
                 merge_counters(head, ops)?;
                 committed_cat_ops = crate::catalog_index::extract_catalog_ops(db_prefix, ops)?;
                 Ok(())
@@ -5865,9 +6128,13 @@ impl Session {
                 (self.store).set_row_changing(locker.branch_id, key, locker.owner, true);
             }
         }
+        let has_range = !ws.deleted_ranges().is_empty();
         let replaced = &mut self.statement.get_mut().replaced;
         tx.overlay.apply_batch_into(batch, replaced);
         tx.staged.push(ws);
+        if has_range {
+            tx.sync_concurrent_survivors(&self.store, &self.interrupt)?;
+        }
         Ok(())
     }
 
@@ -7033,6 +7300,16 @@ impl Session {
             let (head, ver) = self.store.read_branch_versioned(&self.branch)?;
             tx.check_fits(&self.store, &head, ver, &self.interrupt)?;
             let head = Arc::new(head);
+            let overlay_for_head = if tx.overlay.has_deleted_ranges() {
+                let survivors =
+                    tx.compute_concurrent_survivors(&self.store, &head, &self.interrupt)?;
+                let mut ov = tx.overlay.clone();
+                ov.set_concurrent_survivors(survivors);
+                Some(ov)
+            } else {
+                None
+            };
+            let overlay = overlay_for_head.as_ref().unwrap_or(&tx.overlay);
             // Reads for a check are not those of the transaction.
             let newest = TxState::new(
                 IsolationLevel::ReadCommitted,
@@ -7043,7 +7320,7 @@ impl Session {
             let view = BaseView {
                 source: BaseSource::Tx(TxView {
                     tx: &newest,
-                    overlay: &tx.overlay,
+                    overlay,
                 }),
                 prefix: &self.db_prefix,
             };
@@ -7051,7 +7328,7 @@ impl Session {
             let tables = DeferredCheckView {
                 session: self,
                 head: &head,
-                overlay: &tx.overlay,
+                overlay,
                 view: &view,
             };
             let mut effects = Effects::default();
@@ -7108,6 +7385,16 @@ impl Session {
             let (head, ver) = self.store.read_branch_versioned(&self.branch)?;
             tx.check_fits(&self.store, &head, ver, &self.interrupt)?;
             let head = Arc::new(head);
+            let overlay_for_head = if tx.overlay.has_deleted_ranges() {
+                let survivors =
+                    tx.compute_concurrent_survivors(&self.store, &head, &self.interrupt)?;
+                let mut ov = tx.overlay.clone();
+                ov.set_concurrent_survivors(survivors);
+                Some(ov)
+            } else {
+                None
+            };
+            let overlay = overlay_for_head.as_ref().unwrap_or(&tx.overlay);
             // Reads for a check are not those of the transaction.
             let newest = TxState::new(
                 IsolationLevel::ReadCommitted,
@@ -7118,7 +7405,7 @@ impl Session {
             let view = BaseView {
                 source: BaseSource::Tx(TxView {
                     tx: &newest,
-                    overlay: &tx.overlay,
+                    overlay,
                 }),
                 prefix: &self.db_prefix,
             };
@@ -7612,7 +7899,14 @@ impl Session {
                     self.retry.set(true);
                     return Err(SqlError::serialization_failure());
                 }
-                tx.snapshot = Arc::new(snap);
+                let survivors =
+                    tx.compute_concurrent_survivors(&self.store, &snap, &self.interrupt)?;
+                let cat_ver = tx.cat_ver;
+                tx.restore_snapshot_state(TxSnapshotState {
+                    snapshot: Arc::new(snap),
+                    cat_ver,
+                    concurrent_survivors: survivors,
+                });
             }
         } else if !self.statement_locks.contains_key(&lock_key) {
             self.statement_locks.clear_rows();
@@ -7900,8 +8194,7 @@ impl Session {
             reads_target,
         )?;
 
-        if self.tx.is_none()
-            && del.with.is_empty()
+        if del.with.is_empty()
             && ctes.is_empty()
             && del.where_clause.is_none()
             && del.using.is_empty()
@@ -7912,6 +8205,12 @@ impl Session {
             && !self.is_tracking_reads()
             && self.overlay_before().is_none()
             && self.fork.borrow().is_none()
+            && !self.is_fork
+            && self.trigger_depth.get() == 0
+            && self
+                .tx
+                .as_ref()
+                .is_none_or(|tx| !tx.implicit && !tx.own_statement)
             && let Some(result) = self.try_delete_all_range(&schema)?
         {
             return Ok(result);
@@ -7980,15 +8279,15 @@ impl Session {
         Ok(result)
     }
 
-    /// Fast path for top-level autocommit unqualified `DELETE FROM t` with > `MAX_LOCKS` rows:
-    /// counts visible row keys without decoding values and deletes row/index prefixes via O(height)
+    /// Fast path for top-level unqualified `DELETE FROM t` (autocommit or explicit transaction,
+    /// including `DO`/`CALL` inside an explicit transaction) with > `MAX_LOCKS` rows: counts
+    /// visible row keys without decoding values and deletes row/index prefixes via O(height)
     /// `KvOp::DeleteRange`, preserving MVCC conflict checks and concurrently inserted rows.
-    /// Explicit transactions, functions, triggers, DO blocks, CTEs, and multi-statement/pipeline
-    /// transactions stay on the per-key path so no subsequent statement reads a range-deleted
-    /// overlay with concurrent survivors.
+    /// Functions (in forked sessions), triggers, CTEs, and implicit/single-statement transactions
+    /// (`DO`/`CALL` outside an explicit transaction, multi-statement/pipeline batches) stay on the
+    /// per-key path.
     fn try_delete_all_range(&mut self, schema: &TableSchema) -> SqlResult<Option<QueryResult>> {
-        if self.tx.is_some()
-            || self.skip_delete_all_range.get()
+        if self.skip_delete_all_range.get()
             || force_per_key_delete_range()
             || self.is_as_of_pinned()
             || self.is_read_only_tx()
@@ -8010,15 +8309,24 @@ impl Session {
         let end = next_prefix(&start);
         let phys_start = self.scope_physical_key(&start);
         let phys_end = end.as_ref().map(|e| self.scope_physical_key(e));
-        let snap = self.statement_snapshot()?.0;
-        let count = snap
-            .count_in_range((Some(&phys_start), phys_end.as_deref()), || {
-                self.interrupt.tick()
-            })
-            .map_err(|e| match e {
-                Ok(store_err) => SqlError::from(store_err),
-                Err(sql_err) => sql_err,
-            })?;
+        let count = match &self.tx {
+            Some(tx) => tx.overlay.count_with(
+                &tx.snapshot,
+                Some(&phys_start),
+                phys_end.as_deref(),
+                &self.interrupt,
+            )?,
+            None => {
+                let snap = self.statement_snapshot()?.0;
+                snap.count_in_range((Some(&phys_start), phys_end.as_deref()), || {
+                    self.interrupt.tick()
+                })
+                .map_err(|e| match e {
+                    Ok(store_err) => SqlError::from(store_err),
+                    Err(sql_err) => sql_err,
+                })?
+            }
+        };
         if count > 0 && count <= delete_all_range_min_rows() {
             return Ok(None);
         }
@@ -8027,6 +8335,9 @@ impl Session {
             return Ok(None);
         }
         if count == 0 {
+            if let Some(tx) = &self.tx {
+                tx.record_range(Some(&phys_start), phys_end.as_deref());
+            }
             return Ok(Some(affected_rows("DELETE", 0)));
         }
         let children = self.referencing_tables()(schema)?;
@@ -8037,17 +8348,32 @@ impl Session {
                 // Self-referential FK: a concurrent INSERT could reference a deleted row.
                 return Ok(None);
             }
+            // If any referencing FK is currently DEFERRED in an explicit transaction, fall back to
+            // the per-key path so `ParentKeys` deferred checks and re-inserts before COMMIT match
+            // PostgreSQL semantics (including when a child row exists or is inserted later).
+            if self.tx.is_some()
+                && child
+                    .foreign_keys
+                    .iter()
+                    .any(|fk| fk.references(schema) && self.is_fk_deferred(child, fk))
+            {
+                return Ok(None);
+            }
             if self.table_has_rows(child.id)? {
                 return Ok(None);
             }
             effects.catalog.push(child.catalog_key());
             let decoder = RowDecoder::new(child);
+            let parent_arc = Arc::new(schema.clone());
             for fk in &child.foreign_keys {
                 if fk.references(schema) {
+                    let ref_columns = crate::foreign_keys::referenced_columns(fk, schema)?;
                     empty_children.push(EmptyChildRef {
                         table_id: child.id,
                         decoder: decoder.clone(),
                         columns: fk.columns.clone(),
+                        parent: Arc::clone(&parent_arc),
+                        ref_columns,
                     });
                 }
             }
@@ -8058,8 +8384,11 @@ impl Session {
         effects.rekeyed.push(schema.id);
         effects.empty_children = empty_children;
         effects.preserve_concurrent_inserts = true;
-        effects.all_changes_distinct = true;
+        effects.all_changes_distinct = self.has_clean_tx();
         self.commit_or_stage(wb, effects)?;
+        if let Some(tx) = &self.tx {
+            tx.record_range(Some(&phys_start), phys_end.as_deref());
+        }
         Ok(Some(affected_rows("DELETE", count)))
     }
 

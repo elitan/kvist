@@ -173,7 +173,10 @@ impl Session {
     /// May prepared statements skip `execute_stmt`?
     pub fn allows_fast_path(&self) -> bool {
         let plain_tx = self.tx.as_ref().is_none_or(|tx| {
-            !tx.aborted && tx.isolation == IsolationLevel::ReadCommitted && !tx.track_reads
+            !tx.aborted
+                && tx.isolation == IsolationLevel::ReadCommitted
+                && !tx.track_reads
+                && !tx.overlay.has_deleted_ranges()
         });
         plain_tx
             && !self.is_historical_read()
@@ -394,8 +397,12 @@ impl Session {
                 let rollback_settings = std::mem::take(&mut tx.rollback_settings);
                 let channel_actions = std::mem::take(&mut tx.channel_actions);
                 let r = started
-                    .and_then(|_| self.interrupt.check())
-                    .and_then(|()| self.commit_state(&mut tx, "sql tx commit", None))
+                    .and_then(|interrupt_gen| {
+                        self.interrupt.check()?;
+                        self.with_query_memory(interrupt_gen, |s| {
+                            s.commit_state(&mut tx, "sql tx commit", None)
+                        })
+                    })
                     .map(|staged| ("COMMIT", staged));
                 if r.is_ok() {
                     self.restore_setting_entries(local_settings);

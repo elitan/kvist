@@ -1351,6 +1351,19 @@ pub fn btree_for_each_range<E>(
     })
 }
 
+/// Zero-copy streaming prefix scan of keys only in `[start, end)` without reading overflow
+/// values. Return `Ok(false)` from `f` to stop early.
+pub fn btree_for_each_key_in_range<E>(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    f: &mut impl FnMut(&[u8]) -> std::result::Result<bool, E>,
+) -> std::result::Result<bool, std::result::Result<StoreError, E>> {
+    btree_visit_range(io, cache, root, start, end, &mut |k, _| f(k).map_err(Err))
+}
+
 /// [`btree_for_each_range`] from the other end, in descending key order.
 pub fn btree_for_each_range_rev<E>(
     io: &dyn StorageIo,
