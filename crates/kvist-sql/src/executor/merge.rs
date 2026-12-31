@@ -507,6 +507,7 @@ impl Session {
         }
 
         self.settle_pending_unique(&mut writes)?;
+        self.settle_pending_fks(&mut writes);
         if functions::any_user_call(&resolved_returning) {
             self.flush(&mut writes)?;
         }

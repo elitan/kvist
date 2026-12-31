@@ -1110,11 +1110,14 @@ pub(crate) fn resolve_constraints(
                 def.push_str(&format!(" {}", column_list(t, &fk.on_delete_columns)));
             }
         }
+        def.push_str(deferrability_clause(fk.deferrable, fk.initially_deferred));
         if !fk.validated {
             def.push_str(" NOT VALID");
         }
         let index = parent.and_then(|rt| referenced_index(rt, &key));
         out.push(ResolvedConstraint {
+            condeferrable: fk.deferrable,
+            condeferred: fk.initially_deferred,
             convalidated: fk.validated,
             conindid: index.map_or(0, |index| index.oid),
             confrelid: parent.map_or(0, |rt| table_oid(rt.id)),
@@ -1518,8 +1521,14 @@ pub(crate) fn resolve_virtual_table(
                             idx.is_some_and(|i| i.initially_deferred),
                         )
                     });
-                    let foreign = (t.foreign_keys.iter())
-                        .map(|fk| (fk.constraint_name(&t.name), "FOREIGN KEY", false, false));
+                    let foreign = (t.foreign_keys.iter()).map(|fk| {
+                        (
+                            fk.constraint_name(&t.name),
+                            "FOREIGN KEY",
+                            fk.deferrable,
+                            fk.initially_deferred,
+                        )
+                    });
                     let checks = (0..t.check_constraints.len())
                         .map(|i| (t.check_constraint_name(i), "CHECK", false, false));
                     let all = (primary.into_iter())

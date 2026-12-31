@@ -954,6 +954,10 @@ pub enum TableConstraint {
         on_update: ForeignKeyAction,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         not_valid: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deferrable: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        initially_deferred: bool,
     },
     Check {
         name: Option<String>,
@@ -1033,6 +1037,11 @@ pub enum AlterTableAction {
         cascade: bool,
     },
     ValidateConstraint(String),
+    AlterConstraint {
+        name: String,
+        deferrable: bool,
+        initially_deferred: bool,
+    },
     RenameConstraint {
         old: String,
         new: String,
@@ -1179,6 +1188,7 @@ impl AlterTableAction {
             | Self::AlterColumnDropIdentity { .. }
             | Self::AlterColumnDropExpression { .. }
             | Self::Nothing
+            | Self::AlterConstraint { .. }
             | Self::RenameConstraint { .. }
             | Self::SetTriggerEnabled { .. }
             | Self::EnableRowLevelSecurity

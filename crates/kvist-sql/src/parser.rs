@@ -1036,6 +1036,8 @@ struct ForeignKeyActions {
     on_delete_columns: Vec<String>,
     on_update: ForeignKeyAction,
     not_valid: bool,
+    deferrable: bool,
+    initially_deferred: bool,
 }
 
 impl Parser {
@@ -3306,6 +3308,8 @@ impl Parser {
                 on_delete_columns: actions.on_delete_columns,
                 on_update: actions.on_update,
                 not_valid: actions.not_valid,
+                deferrable: actions.deferrable,
+                initially_deferred: actions.initially_deferred,
             })
         } else if self.eat_kw("CHECK") {
             self.expect(&Token::LParen)?;
@@ -3407,9 +3411,7 @@ impl Parser {
         Ok(not_valid)
     }
 
-    /// `[ON DELETE action] [ON UPDATE action] [DEFERRABLE ...] [NOT VALID]`. Foreign keys are
-    /// always checked at the end of each statement, so a deferred one may only fail earlier than
-    /// asked for.
+    /// `[ON DELETE action] [ON UPDATE action] [[NOT] DEFERRABLE] [INITIALLY DEFERRED | IMMEDIATE] [NOT VALID]`.
     fn parse_fk_actions(&mut self) -> SqlResult<ForeignKeyActions> {
         let mut actions = ForeignKeyActions::default();
         while self.eat_kw("ON") {
@@ -3450,23 +3452,10 @@ impl Parser {
                 actions.on_update = action;
             }
         }
-        loop {
-            if (self.is_kw("NOT") && self.is_kw_at(1, "DEFERRABLE")) || self.is_kw("DEFERRABLE") {
-                let _ = self.eat_kw("NOT");
-                self.next();
-            } else if self.eat_kw("INITIALLY") {
-                let _ = self.eat_kw("DEFERRED") || self.eat_kw("IMMEDIATE");
-            } else if self.is_kw("NOT") && self.is_kw_at(1, "VALID") {
-                self.next();
-                self.next();
-                if actions.not_valid {
-                    return Err(SqlError::syntax("multiple NOT VALID specifications"));
-                }
-                actions.not_valid = true;
-            } else {
-                break;
-            }
-        }
+        let (deferrable, initially_deferred, not_valid) = self.parse_constraint_attrs()?;
+        actions.deferrable = deferrable;
+        actions.initially_deferred = initially_deferred;
+        actions.not_valid = not_valid;
         Ok(actions)
     }
 
@@ -3581,8 +3570,10 @@ impl Parser {
                     None
                 };
                 let actions = self.parse_fk_actions()?;
-                let is_simple =
-                    named.is_none() && actions.on_delete_columns.is_empty() && !actions.not_valid;
+                let is_simple = named.is_none()
+                    && actions.on_delete_columns.is_empty()
+                    && !actions.not_valid
+                    && !actions.deferrable;
                 if is_simple && col.references.is_none() {
                     col.references = Some(ForeignKeyRef {
                         schema,
@@ -3602,6 +3593,8 @@ impl Parser {
                         on_delete_columns: actions.on_delete_columns,
                         on_update: actions.on_update,
                         not_valid: actions.not_valid,
+                        deferrable: actions.deferrable,
+                        initially_deferred: actions.initially_deferred,
                     });
                 }
             } else if self.eat_kw("GENERATED") {
@@ -4247,6 +4240,20 @@ impl Parser {
             });
         }
         if self.eat_kw("ALTER") {
+            if self.eat_kw("CONSTRAINT") {
+                let name = self.parse_ident()?;
+                let (deferrable, initially_deferred, not_valid) = self.parse_constraint_attrs()?;
+                if not_valid {
+                    return Err(SqlError::syntax(
+                        "NOT VALID is not allowed in ALTER CONSTRAINT",
+                    ));
+                }
+                return Ok(AlterTableAction::AlterConstraint {
+                    name,
+                    deferrable,
+                    initially_deferred,
+                });
+            }
             let _ = self.eat_kw("COLUMN");
             let col_name = self.parse_ident()?;
             let sets_identity = [

@@ -12,7 +12,10 @@ use super::functions::{modified_by_function, table_changed_by_function};
 use super::levels::for_each_column;
 use super::writes::{Row, Step, Upsert, Writes};
 use super::*;
-use crate::foreign_keys::{Cascade, ChildKeyMatcher, ChildMatch, ChildRow, cascade};
+use crate::foreign_keys::{
+    Cascade, ChildKeyMatcher, ChildMatch, ChildRow, DeferredFkCheck, cascade,
+    check_references_or_defer,
+};
 use crate::parser::select_all;
 use crate::pg_catalog::{table_oid, view_oid};
 use crate::plpgsql::{TriggerCall, TriggerEvent, TriggerLevel, TriggerTime};
@@ -693,6 +696,7 @@ impl Session {
     pub(super) fn flush(&mut self, writes: &mut Writes<'_>) -> SqlResult<()> {
         writes.flush_hnsw(&self.interrupt)?;
         if writes.batch.is_empty() && writes.effects.locked.is_empty() {
+            self.apply_rekeyed_fks(writes);
             return Ok(());
         }
         let mut effects = Effects::on(writes.schema);
@@ -700,7 +704,9 @@ impl Session {
         let effects = std::mem::replace(&mut writes.effects, effects);
         let next = WriteBatch::new(&self.branch).with_message(&writes.message);
         let batch = std::mem::replace(&mut writes.batch, next);
-        self.commit_or_stage(batch, effects)
+        self.commit_or_stage(batch, effects)?;
+        self.apply_rekeyed_fks(writes);
+        Ok(())
     }
 
     /// The same when no row is left. What the rows depend on counts even if there are none.
@@ -907,15 +913,21 @@ impl Session {
     pub(super) fn follow_keys_with_triggers(&mut self, writes: &mut Writes<'_>) -> SqlResult<()> {
         self.flush(writes)?;
         let changes = std::mem::take(&mut writes.changes);
-        let mut tables = OneByOne { session: self };
+        let mut tables = OneByOne {
+            session: self,
+            pending_fks: &mut writes.pending_fks,
+            rekeyed_children: &mut writes.rekeyed_children,
+        };
         cascade(&mut tables, &mut writes.effects, writes.schema, changes)?;
         let base = self.base_view()?;
-        check_references(
+        check_references_or_defer(
             &base,
             &mut writes.effects,
             writes.schema,
             &writes.written,
             &self.interrupt,
+            |t, fk| self.is_fk_deferred(t, fk),
+            |chk| writes.pending_fks.push(chk),
         )
     }
 
@@ -938,9 +950,19 @@ impl Session {
 /// Changes child tables like a statement of its own would.
 struct OneByOne<'a> {
     session: &'a mut Session,
+    pending_fks: &'a mut Vec<DeferredFkCheck>,
+    rekeyed_children: &'a mut Vec<(u32, Vec<u8>, Vec<u8>)>,
 }
 
 impl Cascade for OneByOne<'_> {
+    fn is_fk_deferred(&self, child: &TableSchema, fk: &ForeignKeyConstraint) -> bool {
+        self.session.is_fk_deferred(child, fk)
+    }
+
+    fn defer_fk(&mut self, check: DeferredFkCheck) {
+        self.pending_fks.push(check);
+    }
+
     fn interrupt(&self) -> &Interrupt {
         &self.session.interrupt
     }
@@ -997,6 +1019,9 @@ impl Cascade for OneByOne<'_> {
         session.in_cascade(true, |s| {
             s.change_rows(&mut writes, triggers.as_deref(), &events[0], rows)
         })?;
+        for (old_k, new_k) in writes.rekeyed.drain(..) {
+            self.rekeyed_children.push((child.id, old_k, new_k));
+        }
         let changes = writes.all_changes.take().unwrap_or_default();
         session.enqueue(&triggers, events.into(), writes.fired.take(), true);
         // What it wrote is not in these effects.

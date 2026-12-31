@@ -439,6 +439,7 @@ impl Session {
                 || tx.overlay.has_deleted_ranges()
                 || tx.overlay.pending_bytes() > MAX_INLINE_COMMIT_OVERLAY_BYTES
                 || !tx.deferred_unique.is_empty()
+                || !tx.deferred_fks.is_empty()
         })
     }
 

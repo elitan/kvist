@@ -2372,6 +2372,7 @@ impl Session {
                 constraints_all: tx.constraints_all,
                 constraint_modes: tx.constraint_modes.clone(),
                 deferred_unique: tx.deferred_unique.clone(),
+                deferred_fks: tx.deferred_fks.clone(),
             });
         // It notes what `f` replaces.
         let savepoint = tx.savepoint(String::new(), Vec::new());
@@ -3203,6 +3204,7 @@ impl PlPgSqlHost for Host<'_> {
             tx.constraints_all = sp.constraints_all;
             tx.constraint_modes = sp.constraint_modes;
             tx.deferred_unique = sp.deferred_unique;
+            tx.deferred_fks = sp.deferred_fks;
             tx.read_only = sp.read_only;
             tx.local_settings = sp.local_settings;
             tx.aborted = false;
@@ -3246,6 +3248,7 @@ impl TxState {
             constraints_all: self.constraints_all,
             constraint_modes: self.constraint_modes.clone(),
             deferred_unique: self.deferred_unique.clone(),
+            deferred_fks: self.deferred_fks.clone(),
         }
     }
 
@@ -3266,6 +3269,7 @@ impl TxState {
             constraints_all: self.constraints_all,
             constraint_modes: self.constraint_modes.clone(),
             deferred_unique: self.deferred_unique.clone(),
+            deferred_fks: self.deferred_fks.clone(),
             own_statement: self.own_statement,
             one_snapshot: self.one_snapshot,
             ..Self::new(self.isolation, self.read_only, snapshot, self.track_reads)
@@ -3710,6 +3714,7 @@ impl Session {
             constraints_all: std::mem::replace(&mut tx.constraints_all, done.constraints_all),
             constraint_modes: std::mem::replace(&mut tx.constraint_modes, done.constraint_modes),
             deferred_unique: std::mem::replace(&mut tx.deferred_unique, done.deferred_unique),
+            deferred_fks: std::mem::replace(&mut tx.deferred_fks, done.deferred_fks),
         };
         if self.settings != before.settings {
             self.schema_cache.get_mut().1.clear();
@@ -3904,8 +3909,9 @@ pub(super) struct BeforeFunctions {
     rollback_settings: Vec<(String, Option<String>)>,
     settings: Settings,
     constraints_all: Option<bool>,
-    constraint_modes: Vec<(u32, u32, bool)>,
+    constraint_modes: Vec<(ConstraintTarget, bool)>,
     deferred_unique: Vec<DeferredUniqueCheck>,
+    deferred_fks: Vec<DeferredFkCheck>,
 }
 
 impl Session {
@@ -3920,6 +3926,7 @@ impl Session {
             tx.constraints_all = before.constraints_all;
             tx.constraint_modes = before.constraint_modes;
             tx.deferred_unique = before.deferred_unique;
+            tx.deferred_fks = before.deferred_fks;
             self.settings = before.settings;
             self.schema_cache.get_mut().1.clear();
         }
