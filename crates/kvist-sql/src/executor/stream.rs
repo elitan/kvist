@@ -926,16 +926,7 @@ impl Session {
         start: Option<&[u8]>,
         end: Option<&[u8]>,
     ) -> SqlResult<Option<Arc<ReadSnapshot>>> {
-        if let Some(snap) = self.as_of_snap() {
-            return Ok(Some(snap));
-        }
-        let Some(tx) = &self.tx else {
-            return self.current_view_snapshot();
-        };
-        let notes_reads = tx.track_reads || tx.isolation == IsolationLevel::Serializable;
-        // The rows that the transaction wrote itself are not in the snapshot.
-        let has_changes = || tx.overlay.has_changes_in(start, end);
-        Ok((!notes_reads && !has_changes()).then(|| Arc::clone(&tx.snapshot)))
+        Ok(self.read_source()?.plain_snapshot_arc(start, end))
     }
 
     /// The rows for a scan that may end within one part. If it does not, this fails and leaves the

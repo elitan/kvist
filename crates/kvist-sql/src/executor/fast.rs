@@ -344,13 +344,10 @@ impl Session {
             if s.is_read_only_tx() {
                 return Err(read_only_error());
             }
-            let cat_ver = match &mut s.tx {
-                Some(tx) => {
-                    tx.used = true;
-                    tx.cat_ver
-                }
-                None => s.statement_snapshot()?.1,
-            };
+            if let Some(tx) = &mut s.tx {
+                tx.used = true;
+            }
+            let cat_ver = s.read_catalog_version()?;
             if cat_ver != table.catalog_ver {
                 return Ok(None);
             }

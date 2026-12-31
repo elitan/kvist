@@ -3029,10 +3029,7 @@ impl Session {
             return Ok(Some(found));
         }
         // Miss: load from the snapshot and cache under the version that snapshot belongs to.
-        let ver = match &self.tx {
-            Some(tx) => tx.cat_ver,
-            None => self.statement_snapshot()?.1,
-        };
+        let ver = self.read_catalog_version()?;
         // `None` if the name stands for a view, so the cache never has a table that is hidden by one.
         let Some(schema) = load(&self.base_view()?)? else {
             return Ok(None);
@@ -3315,7 +3312,7 @@ impl Session {
             }
             if tx.cat_ver == NO_CATALOG_VERSION {
                 let base = BaseView {
-                    source: BaseSource::Snapshot(Arc::clone(&tx.snapshot)),
+                    source: BaseSource::Snapshot(self.read_source()?.snapshot_arc()),
                     prefix: &self.db_prefix,
                 };
                 return Ok(crate::stats::load_table_stats(&base, table_id)?.map(Arc::new));
@@ -3353,13 +3350,7 @@ impl Session {
                 return Ok(out);
             }
         }
-        let (ver, snap) = match &self.tx {
-            Some(tx) => (tx.cat_ver, Arc::clone(&tx.snapshot)),
-            None => {
-                let (snap, ver) = self.statement_snapshot()?;
-                (ver, snap)
-            }
-        };
+        let (snap, ver) = self.read_snapshot_and_version()?;
         let base = BaseView {
             source: BaseSource::Snapshot(snap),
             prefix: &self.db_prefix,
@@ -3390,10 +3381,7 @@ impl Session {
         if !self.has_catalog_version() {
             return load();
         }
-        let ver = match &self.tx {
-            Some(tx) => tx.cat_ver,
-            None => self.statement_snapshot()?.1,
-        };
+        let ver = self.read_catalog_version()?;
         if let Some((v, refs)) = &*self.references_cache.borrow()
             && *v == ver
         {
@@ -5442,27 +5430,20 @@ impl Session {
     }
 
     fn current_view_snapshot(&self) -> SqlResult<Option<Arc<ReadSnapshot>>> {
-        if let Some(snap) = self.as_of_snap() {
-            return Ok(Some(snap));
-        }
-        if self.tx.is_some() {
-            Ok(None)
-        } else {
-            Ok(Some(self.statement_snapshot()?.0))
+        match self.read_source()? {
+            as_of::ReadSource::Snapshot(snap) => Ok(Some(snap)),
+            as_of::ReadSource::Tx { .. } => Ok(None),
         }
     }
 
     /// What the running statement reads, without tracking.
     fn base_view(&self) -> SqlResult<BaseView<'_>> {
+        let source = match self.read_source()? {
+            as_of::ReadSource::Snapshot(snap) => BaseSource::Snapshot(snap),
+            as_of::ReadSource::Tx { tx, .. } => BaseSource::Tx(tx.view()),
+        };
         Ok(BaseView {
-            source: if let Some(snap) = self.as_of_snap() {
-                BaseSource::Snapshot(snap)
-            } else {
-                match &self.tx {
-                    Some(tx) => BaseSource::Tx(tx.view()),
-                    None => BaseSource::Snapshot(self.statement_snapshot()?.0),
-                }
-            },
+            source,
             prefix: &self.db_prefix,
         })
     }
@@ -5585,22 +5566,12 @@ impl Session {
         let shorten = shorten.as_ref().map(|s| s as &Shorten<'_>);
         let [start, end] = [start, end].map(|k| k.map(|k| self.scope_physical_key(&k)));
         let range = (start.as_deref(), end.as_deref());
-        let as_of = self.as_of_snap();
-        let parts = match (&as_of, &self.tx) {
-            (None, Some(tx)) => {
-                tx.record_range(range.0, range.1);
-                let before = self.overlay_before();
-                let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                overlay.fold_rows_until(&tx.snapshot, range, shorten, 1, true, init, fold)?
-            }
-            _ => {
-                let snap = match as_of {
-                    Some(snap) => snap,
-                    None => self.statement_snapshot()?.0,
-                };
-                Overlay::new().fold_rows_until(&snap, range, shorten, 1, true, init, fold)?
-            }
-        };
+        let source = self.read_source()?;
+        source.record_range(range.0, range.1);
+        let empty = Overlay::new();
+        let overlay = source.overlay().unwrap_or(&empty);
+        let parts =
+            overlay.fold_rows_until(source.snapshot(), range, shorten, 1, true, init, fold)?;
         // A short scan may not hit `interrupt.tick()`'s check threshold.
         self.interrupt.check()?;
         Ok(parts)
@@ -5631,46 +5602,30 @@ impl Session {
         let range = (start.as_deref(), end.as_deref());
         let single_core =
             self.limits.tier == BranchTier::Standard && self.interrupt.is_protected_active();
-        let owned_snap = if snapshot.is_none() {
-            self.as_of_snap()
+        let parts = if let Some(snap) = snapshot {
+            Overlay::new().fold_rows_until(
+                snap,
+                range,
+                shorten,
+                row_cost,
+                single_core,
+                init,
+                fold,
+            )?
         } else {
-            None
-        };
-        let parts = match (snapshot, &owned_snap, &self.tx) {
-            (None, None, Some(tx)) => {
-                tx.record_range(range.0, range.1);
-                let before = self.overlay_before();
-                let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                overlay.fold_rows_until(
-                    &tx.snapshot,
-                    range,
-                    shorten,
-                    row_cost,
-                    single_core,
-                    init,
-                    fold,
-                )?
-            }
-            _ => {
-                let stmt_snap;
-                let snap: &ReadSnapshot = if let Some(s) = snapshot {
-                    s
-                } else if let Some(s) = &owned_snap {
-                    s
-                } else {
-                    stmt_snap = self.statement_snapshot()?.0;
-                    &stmt_snap
-                };
-                Overlay::new().fold_rows_until(
-                    snap,
-                    range,
-                    shorten,
-                    row_cost,
-                    single_core,
-                    init,
-                    fold,
-                )?
-            }
+            let source = self.read_source()?;
+            source.record_range(range.0, range.1);
+            let empty = Overlay::new();
+            let overlay = source.overlay().unwrap_or(&empty);
+            overlay.fold_rows_until(
+                source.snapshot(),
+                range,
+                shorten,
+                row_cost,
+                single_core,
+                init,
+                fold,
+            )?
         };
         // A thread with fewer rows than `WORK_PER_CHECK / WORK_PER_ROW` did not look.
         self.interrupt.check()?;
@@ -5703,40 +5658,20 @@ impl Session {
         let range = (start.as_deref(), end.as_deref());
         let single_core =
             self.limits.tier == BranchTier::Standard && self.interrupt.is_protected_active();
-        let as_of = self.as_of_snap();
-        let out = match (&as_of, &self.tx) {
-            (None, Some(tx)) => {
-                tx.record_range(range.0, range.1);
-                let before = self.overlay_before();
-                let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                overlay.fold_rows_merged(
-                    &tx.snapshot,
-                    range,
-                    shorten,
-                    row_cost,
-                    single_core,
-                    init,
-                    fold,
-                    merge,
-                )?
-            }
-            _ => {
-                let snap = match as_of {
-                    Some(snap) => snap,
-                    None => self.statement_snapshot()?.0,
-                };
-                Overlay::new().fold_rows_merged(
-                    &snap,
-                    range,
-                    shorten,
-                    row_cost,
-                    single_core,
-                    init,
-                    fold,
-                    merge,
-                )?
-            }
-        };
+        let source = self.read_source()?;
+        source.record_range(range.0, range.1);
+        let empty = Overlay::new();
+        let overlay = source.overlay().unwrap_or(&empty);
+        let out = overlay.fold_rows_merged(
+            source.snapshot(),
+            range,
+            shorten,
+            row_cost,
+            single_core,
+            init,
+            fold,
+            merge,
+        )?;
         self.interrupt.check()?;
         Ok(out)
     }
@@ -5770,25 +5705,12 @@ impl Session {
         let start = self.scope_physical_key(&start);
         let end = end.map(|k| self.scope_physical_key(&k));
         let range = (Some(start.as_slice()), end.as_deref());
-        let (snap, range_overlay) = if let Some(snap) = self.as_of_snap() {
-            (snap, Overlay::new().snapshot_range(range.0, range.1))
-        } else {
-            match &self.tx {
-                Some(tx) => {
-                    tx.record_range(range.0, range.1);
-                    let before = self.overlay_before();
-                    let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                    (
-                        Arc::clone(&tx.snapshot),
-                        overlay.snapshot_range(range.0, range.1),
-                    )
-                }
-                None => (
-                    self.statement_snapshot()?.0,
-                    Overlay::new().snapshot_range(range.0, range.1),
-                ),
-            }
-        };
+        let source = self.read_source()?;
+        source.record_range(range.0, range.1);
+        let empty = Overlay::new();
+        let overlay = source.overlay().unwrap_or(&empty);
+        let range_overlay = overlay.snapshot_range(range.0, range.1);
+        let snap = source.snapshot_arc();
         range_overlay.for_each_in_range(&snap, shorten, |k, raw| {
             self.interrupt.tick()?;
             f(&k[db_prefix..], raw)
@@ -5845,17 +5767,8 @@ impl Session {
         if !self.in_statement {
             return Ok(Arc::default());
         }
-        let (commit, version) = if let Some(snap) = self.as_of_snap() {
-            (snap.commit_id(), NO_CATALOG_VERSION)
-        } else {
-            match &self.tx {
-                Some(tx) => (tx.snapshot.commit_id(), tx.cat_ver),
-                None => {
-                    let (snapshot, version) = self.statement_snapshot()?;
-                    (snapshot.commit_id(), version)
-                }
-            }
-        };
+        let (snap, version) = self.read_snapshot_and_version()?;
+        let commit = snap.commit_id();
         let has_version = self.has_catalog_version();
         let mut st = self.statement.borrow_mut();
         let source = if has_version {
@@ -5883,20 +5796,18 @@ impl Session {
 
     /// Read from the whole store, across databases.
     fn with_root_view<T, F: FnOnce(&dyn KvView) -> SqlResult<T>>(&self, f: F) -> SqlResult<T> {
-        if let Some(snap) = self.as_of_snap() {
-            return f(&*snap);
-        }
-        if let Some(tx) = &self.tx {
-            return f(&tx.view());
-        }
-        let snap = self.statement_snapshot()?.0;
-        if self.track_reads {
-            f(&TrackingSnapshotView {
-                snap: &snap,
-                read_set: &self.last_read_set,
-            })
-        } else {
-            f(&*snap)
+        match self.read_source()? {
+            as_of::ReadSource::Snapshot(snap) => {
+                if self.track_reads && !self.has_as_of_override() {
+                    f(&TrackingSnapshotView {
+                        snap: &snap,
+                        read_set: &self.last_read_set,
+                    })
+                } else {
+                    f(&*snap)
+                }
+            }
+            as_of::ReadSource::Tx { tx, .. } => f(&tx.view()),
         }
     }
 

@@ -786,3 +786,96 @@ fn as_of_sequences_views_and_function_errors_stay_consistent() {
     assert_eq!(rows(&mut s, "SELECT v FROM t"), "20");
     assert_eq!(rows(&mut s, &format!("SELECT v FROM t AS OF '{t1}'")), "10");
 }
+
+#[test]
+fn as_of_ordered_join_and_exists_limit_respect_historical_snapshot() {
+    let st = store();
+    let mut s = sess(&st);
+    // Rows 1..=99 are inactive at t1 so the unordered first try gets 0 hits, and rows 100..=2000
+    // have > UNORDERED_MAX_FEW_KEYS active matches, guaranteeing `stream_first_with_key_filter`.
+    run(
+        &mut s,
+        "CREATE TABLE big_a (id INT PRIMARY KEY, k INT NOT NULL, label TEXT NOT NULL);
+         CREATE TABLE big_b (id INT PRIMARY KEY, k INT NOT NULL, active BOOL NOT NULL);
+         CREATE INDEX idx_big_b_k ON big_b (k);
+         INSERT INTO big_a SELECT g, g, 'old_' || g FROM generate_series(1, 3000) g;
+         INSERT INTO big_b SELECT g, g, (g >= 100) FROM generate_series(1, 1000) g;",
+    );
+    pause();
+    let t1 = rows(&mut s, "SELECT now()");
+    let c1 = rows(&mut s, "SELECT kvist_current_commit()");
+    pause();
+
+    // Mutate after t1 so today's labels and active flags differ from t1.
+    run(
+        &mut s,
+        "UPDATE big_a SET label = 'new_' || id WHERE id <= 250;
+         UPDATE big_b SET active = false WHERE k <= 120;",
+    );
+
+    let join_sql = format!(
+        "SELECT a.id, a.label FROM big_a AS OF '{t1}' a \
+         JOIN big_b AS OF '{t1}' b ON b.k = a.k \
+         WHERE b.active LIMIT 5"
+    );
+    let exists_sql = format!(
+        "SELECT a.id, a.label FROM big_a AS OF '{t1}' a \
+         WHERE EXISTS (SELECT 1 FROM big_b AS OF '{t1}' b WHERE b.k = a.k AND b.active) \
+         LIMIT 5"
+    );
+    let expected = "100|old_100\n101|old_101\n102|old_102\n103|old_103\n104|old_104";
+
+    // 1. Autocommit: must return historical `old_*` labels and rows active at t1.
+    assert_eq!(rows(&mut s, &join_sql), expected, "autocommit JOIN LIMIT");
+    assert_eq!(
+        rows(&mut s, &exists_sql),
+        expected,
+        "autocommit EXISTS LIMIT"
+    );
+
+    // 2. Open transaction with uncommitted changes: must NOT see uncommitted rows.
+    run(&mut s, "BEGIN;");
+    run(
+        &mut s,
+        "UPDATE big_a SET label = 'uncommitted_' || id WHERE id <= 200;
+         INSERT INTO big_a VALUES (9999, 9999, 'uncommitted_9999');
+         INSERT INTO big_b VALUES (9999, 9999, true);",
+    );
+    assert_eq!(
+        rows(&mut s, &join_sql),
+        expected,
+        "open tx uncommitted JOIN LIMIT"
+    );
+    assert_eq!(
+        rows(&mut s, &exists_sql),
+        expected,
+        "open tx uncommitted EXISTS LIMIT"
+    );
+    run(&mut s, "ROLLBACK;");
+
+    // 3. Pinned session (`SET kvist.as_of_commit`) matches identically in autocommit and tx.
+    let mut pinned = sess(&st);
+    run(&mut pinned, &format!("SET kvist.as_of_commit = {c1};"));
+    let plain_join = "SELECT a.id, a.label FROM big_a a \
+                      JOIN big_b b ON b.k = a.k WHERE b.active LIMIT 5";
+    let plain_exists = "SELECT a.id, a.label FROM big_a a \
+                        WHERE EXISTS (SELECT 1 FROM big_b b WHERE b.k = a.k AND b.active) LIMIT 5";
+    assert_eq!(rows(&mut pinned, plain_join), expected, "pinned JOIN LIMIT");
+    assert_eq!(
+        rows(&mut pinned, plain_exists),
+        expected,
+        "pinned EXISTS LIMIT"
+    );
+    run(&mut pinned, "BEGIN;");
+    assert_eq!(
+        rows(&mut pinned, plain_join),
+        expected,
+        "pinned tx JOIN LIMIT"
+    );
+    assert_eq!(
+        rows(&mut pinned, plain_exists),
+        expected,
+        "pinned tx EXISTS LIMIT"
+    );
+    run(&mut pinned, "ROLLBACK;");
+}

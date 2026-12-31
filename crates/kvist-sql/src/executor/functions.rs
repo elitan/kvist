@@ -352,10 +352,7 @@ impl Session {
         let _as_of = self.suspend_as_of_snap();
         // Live queries have to know that they depend on the functions.
         let version = match self.has_catalog_version() && !self.is_tracking_reads() {
-            true => Some(match &self.tx {
-                Some(tx) => tx.cat_ver,
-                None => self.statement_snapshot()?.1,
-            }),
+            true => Some(self.read_catalog_version()?),
             false => None,
         };
         if let Some((known, functions)) = &*self.functions_cache.borrow()

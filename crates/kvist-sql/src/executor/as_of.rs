@@ -401,7 +401,143 @@ impl Drop for CallSuspendGuard<'_> {
     }
 }
 
+/// Where the running statement reads committed (or historical) rows and uncommitted overlay writes.
+///
+/// Every direct snapshot reader in the executor goes through [`Session::read_source`] (or its thin
+/// wrappers [`Session::read_snapshot_and_version`] and [`Session::read_catalog_version`]) so inline
+/// `AS OF`, `SET kvist.as_of_commit`, open transactions, and `overlay_before` stay in lockstep.
+pub(super) enum ReadSource<'a> {
+    /// A fixed snapshot with no transaction overlay (inline `AS OF`, autocommit, or pinned commit).
+    Snapshot(Arc<ReadSnapshot>),
+    /// An open transaction's base snapshot plus the overlay visible to the running statement.
+    Tx {
+        tx: &'a TxState,
+        before: Option<Arc<Overlay>>,
+    },
+}
+
+impl<'a> ReadSource<'a> {
+    pub(super) fn snapshot(&self) -> &ReadSnapshot {
+        match self {
+            Self::Snapshot(snap) => snap,
+            Self::Tx { tx, .. } => &tx.snapshot,
+        }
+    }
+
+    pub(super) fn snapshot_arc(&self) -> Arc<ReadSnapshot> {
+        match self {
+            Self::Snapshot(snap) => Arc::clone(snap),
+            Self::Tx { tx, .. } => Arc::clone(&tx.snapshot),
+        }
+    }
+
+    pub(super) fn overlay(&self) -> Option<&Overlay> {
+        match self {
+            Self::Snapshot(_) => None,
+            Self::Tx { tx, before } => Some(before.as_deref().unwrap_or(&tx.overlay)),
+        }
+    }
+
+    pub(super) fn record_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) {
+        if let Self::Tx { tx, .. } = self {
+            tx.record_range(start, end);
+        }
+    }
+
+    pub(super) fn for_each_in_range<F>(
+        &self,
+        range: (Option<&[u8]>, Option<&[u8]>),
+        shorten: Option<&Shorten<'_>>,
+        visit: F,
+    ) -> SqlResult<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> SqlResult<bool>,
+    {
+        match self {
+            Self::Snapshot(snap) => snap
+                .for_each_in_range(range, false, shorten, visit)
+                .map_err(stream::scan_error),
+            Self::Tx { tx, before } => {
+                let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                overlay.for_each_in_range(&tx.snapshot, range, shorten, visit)
+            }
+        }
+    }
+
+    /// Snapshot to stream `[start, end)` directly from when neither read tracking nor uncommitted
+    /// transaction writes in that range need to be observed.
+    pub(super) fn plain_snapshot_arc(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+    ) -> Option<Arc<ReadSnapshot>> {
+        match self {
+            Self::Snapshot(snap) => Some(Arc::clone(snap)),
+            Self::Tx { tx, before } => {
+                let notes_reads = tx.track_reads || tx.isolation == IsolationLevel::Serializable;
+                let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                let has_changes = || overlay.has_changes_in(start, end);
+                (!notes_reads && !has_changes()).then(|| Arc::clone(&tx.snapshot))
+            }
+        }
+    }
+}
+
+struct MutAsOfGuard<'a> {
+    session: &'a mut Session,
+    prev: Option<Arc<ReadSnapshot>>,
+}
+
+impl Drop for MutAsOfGuard<'_> {
+    fn drop(&mut self) {
+        self.session.statement.get_mut().as_of_snap = self.prev.take();
+    }
+}
+
 impl Session {
+    /// The single source of truth for which snapshot (and transaction overlay, if any) the running
+    /// statement reads from.
+    ///
+    /// Precedence:
+    /// 1. Scoped inline `AS OF` snapshot (`as_of_snap`), which ignores `self.tx`.
+    /// 2. Open transaction (`self.tx`, with `overlay_before` when hiding own writes).
+    /// 3. Autocommit statement snapshot (`statement_snapshot`), which honours `kvist.as_of_commit`.
+    pub(super) fn read_source(&self) -> SqlResult<ReadSource<'_>> {
+        if let Some(snap) = self.as_of_snap() {
+            return Ok(ReadSource::Snapshot(snap));
+        }
+        if let Some(tx) = &self.tx {
+            return Ok(ReadSource::Tx {
+                tx,
+                before: self.overlay_before(),
+            });
+        }
+        Ok(ReadSource::Snapshot(self.statement_snapshot()?.0))
+    }
+
+    /// Snapshot and catalog version that the running statement reads from.
+    pub(super) fn read_snapshot_and_version(&self) -> SqlResult<(Arc<ReadSnapshot>, u64)> {
+        if let Some(snap) = self.as_of_snap() {
+            return Ok((snap, NO_CATALOG_VERSION));
+        }
+        match &self.tx {
+            Some(tx) => Ok((Arc::clone(&tx.snapshot), tx.cat_ver)),
+            None => self.statement_snapshot(),
+        }
+    }
+
+    /// Catalog version for the running statement (`NO_CATALOG_VERSION` when reading an `AS OF`
+    /// override or a pinned commit).
+    pub(super) fn read_catalog_version(&self) -> SqlResult<u64> {
+        if self.has_as_of_override() {
+            return Ok(NO_CATALOG_VERSION);
+        }
+        match &self.tx {
+            Some(tx) => Ok(tx.cat_ver),
+            None => Ok(self.statement_snapshot()?.1),
+        }
+    }
+
     #[inline(never)]
     fn resume_after_call(
         &self,
@@ -481,9 +617,11 @@ impl Session {
         f: impl FnOnce(&mut Self) -> SqlResult<T>,
     ) -> SqlResult<T> {
         let prev = self.statement.get_mut().as_of_snap.replace(snap);
-        let res = f(self);
-        self.statement.get_mut().as_of_snap = prev;
-        res
+        let guard = MutAsOfGuard {
+            session: self,
+            prev,
+        };
+        f(guard.session)
     }
 
     /// Fast-rejects ordinary root queries without cloning `transitions`, then delegates to
@@ -548,5 +686,139 @@ impl Session {
             snap,
             query: stripped,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    /// Non-read-path sites that legitimately access `statement_snapshot()` or `tx.snapshot`
+    /// directly (snapshot lifecycle, writes, locks, `TxView`, function forks, and the unified
+    /// `read_source` helper itself).
+    ///
+    /// Every query/scan/catalog reader must go through [`super::Session::read_source`] (or its
+    /// wrappers `read_snapshot_and_version` / `read_catalog_version`) so inline `AS OF`,
+    /// `SET kvist.as_of_commit`, open transactions, and `overlay_before` stay consistent.
+    const DIRECT_SNAPSHOT_ALLOWLIST: &[(&str, &str)] = &[
+        // Unified read-snapshot helper itself
+        ("executor/as_of.rs", "snapshot"),
+        ("executor/as_of.rs", "snapshot_arc"),
+        ("executor/as_of.rs", "for_each_in_range"),
+        ("executor/as_of.rs", "plain_snapshot_arc"),
+        ("executor/as_of.rs", "read_source"),
+        ("executor/as_of.rs", "read_snapshot_and_version"),
+        ("executor/as_of.rs", "read_catalog_version"),
+        // TxView adapter (implements KvView over an open TxState)
+        ("executor.rs", "kv_get"),
+        ("executor.rs", "kv_get_with"),
+        ("executor.rs", "kv_range_limit"),
+        ("executor.rs", "kv_range_rev_limit"),
+        ("executor.rs", "kv_get_columns"),
+        ("executor.rs", "kv_range_columns"),
+        ("executor.rs", "kv_range_rev_columns"),
+        ("executor.rs", "kv_estimate_range"),
+        ("executor.rs", "kv_read_ahead"),
+        ("executor.rs", "kv_rough_size"),
+        // Session snapshot/transaction lifecycle, locking, and DML write paths
+        ("executor.rs", "active_commit_id"),
+        ("executor.rs", "pin_commit"),
+        ("executor.rs", "snapshot_current_read_set"),
+        ("executor.rs", "statement_snapshot"),
+        ("executor.rs", "refresh_snapshot"),
+        ("executor.rs", "run_stmt"),
+        ("executor.rs", "run_in_own_tx"),
+        ("executor.rs", "write_inner"),
+        ("executor.rs", "stage"),
+        ("executor.rs", "seen_snapshot"),
+        ("executor.rs", "try_fast_pk_update"),
+        ("executor.rs", "try_delete_all_range"),
+        ("executor.rs", "exec_locking_query"),
+        // Function fork/savepoint lifecycle (runs with as_of_snap suspended)
+        ("executor/functions.rs", "interrupted"),
+        ("executor/functions.rs", "go_back_to"),
+        ("executor/functions.rs", "visible_snapshot"),
+        // DDL / DML write-only validation and table locking
+        ("executor/ddl.rs", "validate_foreign_keys"),
+        ("executor/writes.rs", "scan_child_rows"),
+        ("executor/table_locks.rs", "keep_out_writers"),
+    ];
+
+    fn scan_file(rel: &str, source: &str, found: &mut BTreeSet<(String, String)>) {
+        let mut current_fn = String::from("<module>");
+        let lines: Vec<&str> = source.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if *line == "#[cfg(test)]"
+                && lines
+                    .get(i + 1)
+                    .is_some_and(|next| next.starts_with("mod ") && next.ends_with('{'))
+            {
+                break;
+            }
+            let trimmed = line.trim();
+            let code = trimmed.split("//").next().unwrap_or("");
+            if let Some(after_fn) = code.split("fn ").nth(1)
+                && (code.starts_with("fn ")
+                    || code.starts_with("pub fn ")
+                    || code.starts_with("pub(super) fn ")
+                    || code.starts_with("pub(crate) fn ")
+                    || code.starts_with("async fn ")
+                    || code.starts_with("pub async fn "))
+            {
+                let name: String = after_fn
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    current_fn = name;
+                }
+            }
+            if code.contains("statement_snapshot(") || code.contains("tx.snapshot") {
+                found.insert((rel.to_string(), current_fn.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn no_unchecked_direct_snapshot_reads() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = BTreeSet::new();
+
+        let exec_rs = std::fs::read_to_string(src_dir.join("executor.rs")).unwrap();
+        scan_file("executor.rs", &exec_rs, &mut found);
+
+        for entry in std::fs::read_dir(src_dir.join("executor")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let fname = path.file_name().unwrap().to_str().unwrap();
+            if fname.ends_with("_tests.rs") {
+                continue;
+            }
+            let rel = format!("executor/{fname}");
+            let text = std::fs::read_to_string(&path).unwrap();
+            scan_file(&rel, &text, &mut found);
+        }
+
+        let allowed: BTreeSet<(String, String)> = DIRECT_SNAPSHOT_ALLOWLIST
+            .iter()
+            .map(|(f, n)| ((*f).to_string(), (*n).to_string()))
+            .collect();
+
+        let unexpected: Vec<_> = found.difference(&allowed).collect();
+        assert!(
+            unexpected.is_empty(),
+            "Direct `statement_snapshot()` or `tx.snapshot` reads outside `Session::read_source()` \
+             found in {unexpected:?}. Use `self.read_source()` so inline `AS OF`, `SET kvist.as_of_commit`, \
+             open transactions, and `overlay_before` stay in sync."
+        );
+
+        let stale: Vec<_> = allowed.difference(&found).collect();
+        assert!(
+            stale.is_empty(),
+            "Stale entries in DIRECT_SNAPSHOT_ALLOWLIST: {stale:?}"
+        );
     }
 }
