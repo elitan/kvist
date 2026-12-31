@@ -349,15 +349,7 @@ fn compile(schema: &FunctionSchema) -> SqlResult<Function> {
 
 impl Session {
     pub(super) fn functions(&self) -> SqlResult<Arc<Functions>> {
-        let prev_as_of = self.take_as_of_snap();
-        let res = self.functions_inner();
-        if let Some(snap) = prev_as_of {
-            self.restore_as_of_snap(snap);
-        }
-        res
-    }
-
-    fn functions_inner(&self) -> SqlResult<Arc<Functions>> {
+        let _as_of = self.suspend_as_of_snap();
         // Live queries have to know that they depend on the functions.
         let version = match self.has_catalog_version() && !self.is_tracking_reads() {
             true => Some(match &self.tx {
@@ -2530,7 +2522,11 @@ fn call(target: Target<'_>, function: &UserFunction, values: Vec<Value>) -> SqlR
     }
     // It sees what the running statement has written so far. Others see what the statement sees.
     // Inline `AS OF` is suspended inside user-defined functions so they read today's data.
-    let suspended = session.suspend_for_call(matches!(&target, Target::Shared(_)), is_volatile);
+    let shared = match &target {
+        Target::Shared(session) => Some(*session),
+        Target::Fork(_) => None,
+    };
+    let _call_guard = super::as_of::CallSuspendGuard::enter(shared, is_volatile);
     // Only the trigger function itself can read its transition tables.
     let transitions = session.transitions.take();
     let mut target = target;
@@ -2544,7 +2540,7 @@ fn call(target: Target<'_>, function: &UserFunction, values: Vec<Value>) -> SqlR
         host.finish(result)
     })();
     target.session().transitions.replace(transitions);
-    target.session().resume_after_call(suspended);
+    drop(_call_guard);
     let result = result?;
     let outputs: Vec<&FunctionArg> = function
         .schema
@@ -3662,6 +3658,7 @@ impl Session {
             self.session_advisory_locks
                 .set(fork.session_advisory_locks.get());
         }
+        self.statement.borrow_mut().head_rls_cache = None;
         self.fork.replace(Some(fork));
     }
 

@@ -2861,9 +2861,15 @@ impl Session {
         head_ver: u64,
         tbl: &TableSchema,
     ) -> SqlResult<Option<TableSchema>> {
+        let fork = self.fork.borrow();
+        let overlay = fork
+            .as_deref()
+            .and_then(|f| f.tx.as_ref())
+            .or(self.tx.as_ref())
+            .map(|tx| &tx.overlay);
         let name_key =
             self.scope_physical_key(&table_catalog_key_in_schema(&tbl.schema, &tbl.name));
-        let by_name = match self.tx.as_ref().map(|tx| tx.overlay.lookup(&name_key)) {
+        let by_name = match overlay.map(|ov| ov.lookup(&name_key)) {
             Some(OverlayLookup::Put(raw)) => Some(crate::catalog::read_table(raw)?),
             Some(OverlayLookup::Deleted) => None,
             Some(OverlayLookup::Unchanged) | None => {
@@ -2873,12 +2879,12 @@ impl Session {
         if by_name.as_ref().is_some_and(|h| h.id == tbl.id) {
             return Ok(by_name);
         }
-        if let Some(tx) = &self.tx
-            && !tx.overlay.is_empty()
+        if let Some(ov) = overlay
+            && !ov.is_empty()
         {
             let start = self.scope_physical_key(PREFIX_CAT_TABLE);
             let end = next_prefix(&start);
-            for (_, raw) in tx.overlay.pending_puts_in(&start, end.as_deref()) {
+            for (_, raw) in ov.pending_puts_in(&start, end.as_deref()) {
                 let head = crate::catalog::read_table(raw)?;
                 if head.id == tbl.id {
                     return Ok(Some(head));
@@ -2920,11 +2926,9 @@ impl Session {
         };
         if let Some((schema, name)) = target {
             let key = self.scope_physical_key(&table_catalog_key_in_schema(&schema, &name));
-            let deleted = self
-                .tx
-                .as_ref()
-                .is_some_and(|tx| matches!(tx.overlay.lookup(&key), OverlayLookup::Deleted));
-            if !deleted && let Some(head) = load_table_in_schema(head_view, &schema, &name)? {
+            let overwritten =
+                overlay.is_some_and(|ov| !matches!(ov.lookup(&key), OverlayLookup::Unchanged));
+            if !overwritten && let Some(head) = load_table_in_schema(head_view, &schema, &name)? {
                 return Ok(Some(head));
             }
         }
@@ -2935,7 +2939,7 @@ impl Session {
     /// time-travel reads (`kvist.as_of_commit` or inline `AS OF`) cannot bypass RLS enabled,
     /// forced, or tightened after the historical snapshot.
     pub(super) fn with_head_rls(&self, tbl: Arc<TableSchema>) -> SqlResult<Arc<TableSchema>> {
-        let use_cache = self.in_statement && !self.has_staged_ddl();
+        let use_cache = self.in_statement && !self.has_staged_ddl() && self.fork.borrow().is_none();
         let cache_key = use_cache.then(|| (tbl.id, tbl.schema.clone(), tbl.name.clone()));
         let head_tbl = if let Some(key) = &cache_key
             && let Some(cached) = self
@@ -3237,7 +3241,7 @@ impl Session {
     /// `schema_cache` + `stats_cache`. Returns `None` if unanalyzed, inside a transaction, or not
     /// cached (so the caller falls back to `plain_table` + `rough_rows`).
     fn fast_table_row_count(&self, tf: &TableFactor, ctes: &CteMap) -> Option<u64> {
-        if self.tx.is_some() || self.is_as_of_pinned() {
+        if self.tx.is_some() || self.is_historical_read() {
             return None;
         }
         let TableFactor::Table {
@@ -12038,6 +12042,7 @@ impl Session {
                 };
                 // Versioned SQL Views (`CREATE VIEW`)
                 if let Some(Named::View(vs)) = relation {
+                    let _as_of = self.suspend_as_of_snap();
                     let vs = self.with_offsets(*vs)?;
                     let depth = self.view_depth.get();
                     // A few levels can fill the stack of a debug build.
@@ -12074,6 +12079,7 @@ impl Session {
                 }
 
                 let Some(Named::Table(mut tbl)) = relation else {
+                    let _as_of = self.suspend_as_of_snap();
                     let Some(seq) = self.lookup_sequence(schema.as_deref(), name)? else {
                         return Err(SqlError::undefined_table(name));
                     };
@@ -12455,6 +12461,7 @@ impl Session {
                     params,
                     columns: columns_view.as_ref().map(|v| &v.columns),
                     snapshot,
+                    is_as_of,
                 },
             )?,
         };

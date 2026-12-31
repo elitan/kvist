@@ -364,44 +364,58 @@ pub(super) struct PinnedAsOf {
     pub(super) query: Query,
 }
 
-/// Statement snapshot overrides temporarily suspended during a user-defined function call.
-pub(super) struct SuspendedCallState {
+/// RAII guard suspending statement snapshot overrides during a user-defined function call
+/// and invalidating cached HEAD RLS state on exit (including unwinds).
+pub(super) struct CallSuspendGuard<'a> {
+    session: Option<&'a Session>,
     before: Option<Arc<Overlay>>,
     as_of_snap: Option<Arc<ReadSnapshot>>,
 }
 
-impl Session {
+impl<'a> CallSuspendGuard<'a> {
     #[inline(never)]
-    pub(super) fn suspend_for_call(
-        &self,
-        is_shared: bool,
-        is_volatile: bool,
-    ) -> SuspendedCallState {
-        if !is_shared {
-            return SuspendedCallState {
+    pub(super) fn enter(session: Option<&'a Session>, is_volatile: bool) -> Self {
+        let Some(s) = session else {
+            return Self {
+                session: None,
                 before: None,
                 as_of_snap: None,
             };
-        }
-        let mut st = self.statement.borrow_mut();
-        SuspendedCallState {
-            before: if is_volatile { st.before.take() } else { None },
-            as_of_snap: st.as_of_snap.take(),
+        };
+        let mut st = s.statement.borrow_mut();
+        let before = if is_volatile { st.before.take() } else { None };
+        let as_of_snap = st.as_of_snap.take();
+        Self {
+            session: Some(s),
+            before,
+            as_of_snap,
         }
     }
+}
 
+impl Drop for CallSuspendGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = self.session {
+            s.resume_after_call(self.before.take(), self.as_of_snap.take());
+        }
+    }
+}
+
+impl Session {
     #[inline(never)]
-    pub(super) fn resume_after_call(&self, state: SuspendedCallState) {
-        if state.before.is_none() && state.as_of_snap.is_none() {
-            return;
-        }
+    fn resume_after_call(
+        &self,
+        before: Option<Arc<Overlay>>,
+        as_of_snap: Option<Arc<ReadSnapshot>>,
+    ) {
         let mut st = self.statement.borrow_mut();
-        if state.before.is_some() {
-            st.before = state.before;
+        if before.is_some() {
+            st.before = before;
         }
-        if state.as_of_snap.is_some() {
-            st.as_of_snap = state.as_of_snap;
+        if as_of_snap.is_some() {
+            st.as_of_snap = as_of_snap;
         }
+        st.head_rls_cache = None;
     }
 
     pub(super) fn as_of_snap(&self) -> Option<Arc<ReadSnapshot>> {
@@ -457,18 +471,6 @@ impl Session {
             prev,
             changed: true,
         }
-    }
-
-    #[inline(never)]
-    pub(super) fn take_as_of_snap(&self) -> Option<Arc<ReadSnapshot>> {
-        self.statement.borrow().as_of_snap.as_ref()?;
-        self.statement.borrow_mut().as_of_snap.take()
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn restore_as_of_snap(&self, snap: Arc<ReadSnapshot>) {
-        self.statement.borrow_mut().as_of_snap = Some(snap);
     }
 
     #[cold]

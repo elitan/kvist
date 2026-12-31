@@ -52,6 +52,9 @@ pub(super) fn is_key_order(
 pub(super) struct Offer {
     /// What has to take over. The statement has failed then.
     taken: OnceCell<Box<RowStream>>,
+    /// Scoped inline `AS OF` snapshot active when `taken` was created, so `start_stream`
+    /// resolves historical table and enum definitions against the same commit.
+    as_of_snap: OnceCell<Arc<ReadSnapshot>>,
     /// What is left of a join, if the result of the statement is its first part.
     pub(super) rest_of_join: OnceCell<RowStream>,
 }
@@ -739,6 +742,8 @@ pub(super) struct FirstPart<'a> {
     pub(super) columns: Option<&'a Columns<'a>>,
     /// What the statement reads, unless that is the transaction.
     pub(super) snapshot: Option<&'a Arc<ReadSnapshot>>,
+    /// True when this scan reads a historical `AS OF` snapshot.
+    pub(super) is_as_of: bool,
 }
 
 /// Does this read an index, but return the rows in the order of the table?
@@ -876,7 +881,14 @@ impl Session {
         let Some(stream) = offer.taken.into_inner() else {
             return Ok((res?, offer.rest_of_join.into_inner()));
         };
-        match self.start_stream(*stream, query, params)? {
+        let started = {
+            let _as_of = offer
+                .as_of_snap
+                .into_inner()
+                .map(|snap| self.push_as_of_snap(snap));
+            self.start_stream(*stream, query, params)?
+        };
+        match started {
             Some(started) => Ok(started),
             None => Ok((run(self, None)?, None)),
         }
@@ -1127,6 +1139,12 @@ impl Session {
         snapshot: Arc<ReadSnapshot>,
         source: Source,
     ) -> SqlResult<Option<KeyedRows>> {
+        if let Some(snap) = self
+            .as_of_snap()
+            .or_else(|| scan.is_as_of.then(|| Arc::clone(&snapshot)))
+        {
+            let _ = offer.as_of_snap.set(snap);
+        }
         let mut stream = self.new_stream(
             scan.table,
             (source, snapshot),

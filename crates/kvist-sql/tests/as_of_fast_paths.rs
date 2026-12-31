@@ -540,3 +540,249 @@ fn caches_stats_prepared_relative_times_and_pruned_history() {
         "expected history pruned error, got: {err}"
     );
 }
+
+#[test]
+fn as_of_cache_invalidation_after_function_ddl() {
+    for in_tx in [false, true] {
+        // 1. Enabling row security inside a volatile function mid-statement.
+        let st = store();
+        let mut s = sess(&st);
+        run(
+            &mut s,
+            "CREATE TABLE items_pol (id INT PRIMARY KEY, ok BOOL NOT NULL);
+             INSERT INTO items_pol VALUES (1, true), (2, false);
+             CREATE FUNCTION update_policy() RETURNS BIGINT LANGUAGE plpgsql SECURITY DEFINER AS $$
+             BEGIN
+                 ALTER TABLE items_pol ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY p_ok ON items_pol FOR SELECT TO reader USING (ok);
+                 RETURN 1;
+             END $$;",
+        );
+        pause();
+        let t1 = rows(&mut s, "SELECT now()");
+        pause();
+
+        let mut reader = sess(&st);
+        run(&mut reader, "SET ROLE reader;");
+        if in_tx {
+            run(&mut reader, "BEGIN;");
+        }
+        assert_eq!(
+            rows(
+                &mut reader,
+                &format!(
+                    "SELECT count(*) FROM items_pol AS OF '{t1}' \
+                     UNION ALL SELECT update_policy() \
+                     UNION ALL SELECT count(*) FROM items_pol AS OF '{t1}'"
+                ),
+            ),
+            "2\n1\n1",
+            "in_tx={in_tx} enable policy"
+        );
+        if in_tx {
+            run(&mut reader, "ROLLBACK;");
+        }
+
+        // 2. Replacing an existing policy inside a volatile function mid-statement.
+        let st2 = store();
+        let mut s2 = sess(&st2);
+        run(
+            &mut s2,
+            "CREATE TABLE items_pol2 (id INT PRIMARY KEY, ok BOOL NOT NULL);
+             INSERT INTO items_pol2 VALUES (1, true), (2, false);
+             ALTER TABLE items_pol2 ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p_all ON items_pol2 FOR SELECT TO reader USING (true);
+             CREATE FUNCTION narrow_policy() RETURNS BIGINT LANGUAGE plpgsql SECURITY DEFINER AS $$
+             BEGIN
+                 DROP POLICY p_all ON items_pol2;
+                 CREATE POLICY p_ok ON items_pol2 FOR SELECT TO reader USING (ok);
+                 RETURN 1;
+             END $$;",
+        );
+        pause();
+        let t2 = rows(&mut s2, "SELECT now()");
+        pause();
+
+        let mut reader2 = sess(&st2);
+        run(&mut reader2, "SET ROLE reader;");
+        if in_tx {
+            run(&mut reader2, "BEGIN;");
+        }
+        assert_eq!(
+            rows(
+                &mut reader2,
+                &format!(
+                    "SELECT count(*) FROM items_pol2 AS OF '{t2}' \
+                     UNION ALL SELECT narrow_policy() \
+                     UNION ALL SELECT count(*) FROM items_pol2 AS OF '{t2}'"
+                ),
+            ),
+            "2\n1\n1",
+            "in_tx={in_tx} narrow policy"
+        );
+        if in_tx {
+            run(&mut reader2, "ROLLBACK;");
+        }
+    }
+}
+
+#[test]
+fn as_of_execute_in_parts_preserves_historical_enum_order() {
+    let st = store();
+    let mut s = sess(&st);
+    // Note: `'high' < 'low'` lexicographically, but `'high' > 'low'` in enum order.
+    run(
+        &mut s,
+        "CREATE TYPE prio AS ENUM ('low', 'high');
+         CREATE TABLE big_enum2 (id INT PRIMARY KEY, p prio NOT NULL, pad TEXT NOT NULL);
+         INSERT INTO big_enum2
+         SELECT i, CASE WHEN i % 2 = 0 THEN 'high'::prio ELSE 'low'::prio END, repeat('x', 2500)
+         FROM generate_series(1, 2000) i;",
+    );
+    pause();
+    let t1 = rows(&mut s, "SELECT now()");
+    pause();
+
+    // Drop the table and enum (and recreate enum with reversed order) after `t1`.
+    run(
+        &mut s,
+        "DROP TABLE big_enum2;
+         DROP TYPE prio;
+         CREATE TYPE prio AS ENUM ('high', 'low');",
+    );
+
+    let sql = format!("SELECT id, p > 'low', pad FROM big_enum2 AS OF '{t1}' ORDER BY id");
+    let stmt = parse_one(&sql).unwrap();
+    assert!(s.can_stream(&stmt));
+    let (first, rest) = s
+        .execute_in_parts(&stmt, &[], Vec::new(), |_| Ok(()))
+        .unwrap();
+    let mut all_rows = first.rows;
+    if let Some((mut stream, _wait)) = rest {
+        loop {
+            let part = s.next_rows(&mut stream).unwrap();
+            if part.is_empty() {
+                break;
+            }
+            all_rows.extend(part);
+        }
+    }
+    assert_eq!(all_rows.len(), 2000);
+    for (idx, row) in all_rows.iter().enumerate() {
+        let id = (idx + 1) as i64;
+        assert_eq!(row[0], Value::Int64(id));
+        assert_eq!(
+            row[1],
+            Value::Bool(id % 2 == 0),
+            "row id={id} must use historical enum order ('high' > 'low')"
+        );
+    }
+}
+
+#[test]
+fn as_of_sequences_views_and_function_errors_stay_consistent() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id SERIAL PRIMARY KEY, v INT NOT NULL);
+         CREATE TABLE u (id INT PRIMARY KEY);
+         INSERT INTO t (v) VALUES (10);
+         INSERT INTO u VALUES (1);
+         CREATE VIEW v_t AS SELECT id, v FROM t;
+         CREATE SEQUENCE seq_a START 10;
+         SELECT nextval('seq_a');",
+    );
+    pause();
+    let t1 = rows(&mut s, "SELECT now()");
+    pause();
+
+    // Mutate table, replace view, advance seq_a, and create seq_b after `t1`.
+    run(
+        &mut s,
+        "UPDATE t SET v = 20 WHERE id = 1;
+         CREATE OR REPLACE VIEW v_t AS SELECT id, v * 10 AS v FROM t;
+         SELECT nextval('seq_a');
+         CREATE SEQUENCE seq_b START 100;
+         SELECT nextval('seq_b');",
+    );
+
+    // Sequences: uniform AS OF and mixed AS OF agree (live sequence state & catalog).
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT pg_sequence_last_value('seq_a') FROM t AS OF '{t1}'")
+        ),
+        "11"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT pg_sequence_last_value('seq_a') FROM t AS OF '{t1}' JOIN u ON u.id = t.id"
+            )
+        ),
+        "11"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT nextval('seq_b') FROM t AS OF '{t1}'")
+        ),
+        "101"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT nextval('seq_b') FROM t AS OF '{t1}' JOIN u ON u.id = t.id")
+        ),
+        "102"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT last_value FROM seq_a AS OF '{t1}'")
+        ),
+        "11"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT pg_get_serial_sequence('t', 'id') FROM t AS OF '{t1}'")
+        ),
+        rows(
+            &mut s,
+            &format!(
+                "SELECT pg_get_serial_sequence('t', 'id') FROM t AS OF '{t1}' JOIN u ON u.id = t.id"
+            )
+        )
+    );
+
+    // Views: uniform AS OF and mixed AS OF agree (historical view definition, today's base table).
+    assert_eq!(
+        rows(&mut s, &format!("SELECT id, v FROM v_t AS OF '{t1}'")),
+        "1|20"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT v_t.id, v_t.v FROM v_t AS OF '{t1}' JOIN u ON u.id = v_t.id")
+        ),
+        "1|20"
+    );
+
+    // Raising an error inside a user function during inline AS OF leaves session snapshot clean.
+    run(
+        &mut s,
+        "CREATE FUNCTION fail_fn() RETURNS INT LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'boom';
+         END $$;",
+    );
+    assert!(
+        s.execute_sql(&format!("SELECT count(*), fail_fn() FROM t AS OF '{t1}'"))
+            .is_err()
+    );
+    assert_eq!(rows(&mut s, "SELECT v FROM t"), "20");
+    assert_eq!(rows(&mut s, &format!("SELECT v FROM t AS OF '{t1}'")), "10");
+}

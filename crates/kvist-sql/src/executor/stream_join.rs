@@ -1161,6 +1161,7 @@ impl Session {
                 params,
                 columns: None,
                 snapshot: snapshot.as_ref(),
+                is_as_of: self.has_as_of_override(),
             };
             let env = &RowEnv::empty(params, &self.branch);
             let stats_lookup = self.stats_lookup();
