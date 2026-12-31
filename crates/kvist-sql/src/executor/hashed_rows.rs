@@ -2,7 +2,7 @@
 //!
 //! They are made once and only read after that, so several threads can share them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use foldhash::fast::RandomState as FastHasher;
@@ -10,14 +10,24 @@ use foldhash::fast::RandomState as FastHasher;
 use super::*;
 
 pub(super) type FastMap<K, V> = HashMap<K, V, FastHasher>;
+pub(super) type FastSet<K> = HashSet<K, FastHasher>;
 
 pub(super) fn new_fast_map<K, V>(cap: usize) -> FastMap<K, V> {
     HashMap::with_capacity_and_hasher(cap, FastHasher::default())
 }
 
+pub(super) fn new_fast_set<K>(cap: usize) -> FastSet<K> {
+    HashSet::with_capacity_and_hasher(cap, FastHasher::default())
+}
+
 /// Estimated bucket-array size of a hashbrown-backed `HashMap`.
 pub(super) fn map_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
     (map.capacity() + map.capacity() / 7) * (size_of::<(K, V)>() + 1)
+}
+
+/// Estimated bucket-array size of a hashbrown-backed `HashSet`.
+pub(super) fn set_bytes<K, S>(set: &HashSet<K, S>) -> usize {
+    (set.capacity() + set.capacity() / 7) * (size_of::<K>() + 1)
 }
 
 /// What the hash tables of joins may take.

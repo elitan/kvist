@@ -86,6 +86,9 @@ use crate::vectorized::{
 #[cfg(test)]
 mod add_column_tests;
 mod analyze;
+mod anti_join;
+#[cfg(test)]
+mod anti_join_tests;
 mod any_of;
 #[cfg(test)]
 mod catalog_filter_tests;
@@ -10442,8 +10445,28 @@ impl Session {
                 let can_filter = join.join_type == JoinType::Inner
                     && !has_later_right_or_full
                     && !join.has_using();
+                let pre_read = read.take(join_idx + 1);
+                if pre_read.is_none()
+                    && join.join_type == JoinType::Left
+                    && !has_later_right_or_full
+                    && !join.has_using()
+                    && early.as_ref().is_none_or(|e| e.budget.is_none())
+                    && let Some(anti) = self.try_streaming_anti_join(
+                        (&names, &types, &cur_rows),
+                        join,
+                        &sel.joins[join_idx + 1..],
+                        &conjuncts,
+                        &mut used_conjuncts,
+                        join_limit,
+                        params,
+                        ctes,
+                    )?
+                {
+                    (names, types, cur_rows) = anti;
+                    continue;
+                }
                 let left = [(names, types, cur_rows)];
-                let (rnames, rtypes, rrows) = match read.take(join_idx + 1) {
+                let (rnames, rtypes, rrows) = match pre_read {
                     Some(right) => right,
                     None => self.scan_joined_table(
                         &left,
@@ -10935,6 +10958,27 @@ impl Session {
         let (lwidth, rwidth) = (names.len(), rnames.len());
         let names = [names, rnames].concat();
         let types = [types, rtypes].concat();
+        if join.join_type == JoinType::Left
+            && using_cols.is_empty()
+            && where_.drop_rows
+            && added.failed.is_none()
+            && !keys.is_empty()
+            && let Some(anti_rows) = self.try_hash_anti_join(
+                (&names[..lwidth], &names[lwidth..]),
+                (&names, &types),
+                (&cur_rows, &rrows),
+                &keys,
+                &residual_on,
+                join,
+                &mut where_,
+                params,
+                ctes,
+            )?
+        {
+            #[cfg(test)]
+            joins::MOST_ROWS.set(joins::MOST_ROWS.get().max(anti_rows.len()));
+            return Ok((names, types, anti_rows));
+        }
         let eff_join_type = if join.join_type == JoinType::Cross && !keys.is_empty() {
             JoinType::Inner
         } else {
