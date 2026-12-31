@@ -785,6 +785,15 @@ pub(crate) fn plan_ordered_scan(
         }
         // It looks for values of several columns, and a walk has no use for any of them.
         ScanPlan::AnyOf(any) => (Err(any.cost), Vec::new()),
+        ScanPlan::GinJsonbScan { est, .. } | ScanPlan::GinTextScan { est, .. } => {
+            let Some(est) = *est else {
+                return Ok(None);
+            };
+            if !gin_ordered_worth_trying(est, limit) {
+                return Ok(None);
+            }
+            (Err(est.cost), Vec::new())
+        }
         _ => return Ok(None),
     };
     if order_by.is_empty() {
@@ -883,6 +892,20 @@ pub(crate) fn plan_ordered_scan(
         });
     }
     Ok(Some(best))
+}
+
+/// True when an ordered walk over an `ORDER BY` index is likely to find `limit` matches faster
+/// than running the GIN scan. Rare matches stay on GIN without wasting rows.
+fn gin_ordered_worth_trying(est: crate::multimodal::GinCost, limit: usize) -> bool {
+    let limit = limit as u64;
+    if est.cost < MIN_FOUND as u64 || est.est_rows == 0 || limit > est.cost / 8 {
+        return false;
+    }
+    let lhs = (limit as u128)
+        .saturating_mul(est.table_rows as u128)
+        .saturating_mul(2);
+    let rhs = (est.est_rows as u128).saturating_mul(est.cost as u128);
+    lhs <= rhs
 }
 
 /// Match `ORDER BY` with the key of `scan`. False if the key is of no use for it.

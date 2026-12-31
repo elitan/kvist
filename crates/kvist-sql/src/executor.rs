@@ -48,12 +48,14 @@ use crate::memory::{
 #[cfg(test)]
 use crate::multimodal::record_hnsw_batch_spill;
 use crate::multimodal::{
-    HnswBatch, HnswBuilder, HnswSearch, VectorMetric, add_fts_changes_from, fts_bm25_search,
-    fts_delete_doc, fts_docs_of_totals, fts_index_prefix, fts_insert_doc, gin_delete_doc,
-    gin_delete_lexemes, gin_entry_row_key, gin_index_prefix, gin_insert_doc, gin_insert_lexemes,
-    gin_search_contains, gin_search_trigrams, gin_search_tsquery, hnsw_delete,
-    hnsw_force_graph_insert, hnsw_force_row_by_row, hnsw_index_prefix, hnsw_insert,
-    hnsw_search_width, trigram_keys,
+    GinCursor, HnswBatch, HnswBuilder, HnswSearch, VectorMetric, add_fts_changes_from,
+    fts_bm25_search, fts_delete_doc, fts_docs_of_totals, fts_index_prefix, fts_insert_doc,
+    gin_delete_doc, gin_delete_lexemes, gin_entry_row_key, gin_index_prefix, gin_insert_doc,
+    gin_insert_lexemes, gin_search_contains_ranked_with_interrupt,
+    gin_search_contains_small_tokens, gin_search_contains_small_with_interrupt,
+    gin_search_contains_with_interrupt, gin_search_trigrams,
+    gin_search_tsquery_with_estimates_with_interrupt, hnsw_delete, hnsw_force_graph_insert,
+    hnsw_force_row_by_row, hnsw_index_prefix, hnsw_insert, hnsw_search_width, trigram_keys,
 };
 use crate::numeric::PgNumeric;
 use crate::old_keys::{
@@ -9873,13 +9875,10 @@ impl Session {
         let size = rough_size(&view, from, to, FEW_PENDING_WRITES)?;
         let planning = planning((size / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS));
         let lookup = plan_table_scan(&planning, table, alias, Some(filter), &[], None)?;
-        // Leave GIN / trigram index scans to the general path so aggregates keep using them.
-        if matches!(
-            lookup,
-            ScanPlan::GinTrigramScan { .. }
-                | ScanPlan::GinJsonbScan { .. }
-                | ScanPlan::GinTextScan { .. }
-        ) {
+        // Leave GIN / trigram index scans to the general path unless the GIN plan is selective
+        // enough to fold directly in AggSource::Lookup (avoiding a second full plan_table_scan in
+        // scan_table!).
+        if matches!(lookup, ScanPlan::GinTrigramScan { .. }) {
             return Ok(None);
         }
         let is_cheap = || {
@@ -9890,6 +9889,16 @@ impl Session {
             ScanPlan::KeyLookup(_) | ScanPlan::NoRows { .. } => true,
             ScanPlan::PkLookup { .. } | ScanPlan::IndexScan { .. } | ScanPlan::AnyOf(_) => {
                 is_cheap()
+            }
+            ScanPlan::GinJsonbScan { est: Some(_), .. }
+            | ScanPlan::GinTextScan { est: Some(_), .. } => {
+                if !is_cheap() {
+                    return Ok(None);
+                }
+                true
+            }
+            ScanPlan::GinJsonbScan { est: None, .. } | ScanPlan::GinTextScan { est: None, .. } => {
+                return Ok(None);
             }
             // The estimate does not know how many keys of older versions there are.
             ScanPlan::IndexRangeScan {
@@ -12348,6 +12357,212 @@ impl Session {
         }
     }
 
+    /// Stream GIN JSONB or FTS postings in small batches and stop as soon as `limit` rows pass
+    /// `where_clause` (only used when there is no `ORDER BY` and no post-barrier RLS split).
+    #[allow(clippy::too_many_arguments)]
+    fn scan_gin_limit(
+        &self,
+        plan: &ScanPlan,
+        view: &dyn KvView,
+        schema: &TableSchema,
+        names: &[(Option<String>, String)],
+        types: &[DataType],
+        where_clause: Option<&Expr>,
+        limit: usize,
+        params: &[Value],
+        outer: &[OuterRow],
+        ctes: &CteMap,
+        barrier_prefix: usize,
+    ) -> SqlResult<Option<ordered::Walked>> {
+        if limit == 0 {
+            return Ok(Some(ordered::Walked {
+                rows: Vec::new(),
+                seen: 0,
+                full_scan: false,
+            }));
+        }
+        // When planning already pre-fetched all candidate keys for a rare token (<= FEW_LOOKUPS)
+        // or skipped cost-based streaming on a small table (`est: None`), let the standard
+        // `run_table_scan` + `filter_rows` path handle it directly without cursor setup overhead.
+        if matches!(
+            plan,
+            ScanPlan::GinJsonbScan {
+                prefetched_keys: Some(_),
+                ..
+            } | ScanPlan::GinJsonbScan { est: None, .. }
+                | ScanPlan::GinTextScan {
+                    prefetched_keys: Some(_),
+                    ..
+                }
+                | ScanPlan::GinTextScan { est: None, .. }
+        ) {
+            return Ok(None);
+        }
+        let eval_env = RowEnv::empty(params, &self.branch);
+        let page_hint = limit.clamp(16, 64);
+        let exact_postings = match plan {
+            ScanPlan::GinJsonbScan { est, .. } | ScanPlan::GinTextScan { est, .. } => {
+                est.is_none_or(|e| e.exact_postings)
+            }
+            _ => false,
+        };
+        let mut cursor = match plan {
+            ScanPlan::GinJsonbScan {
+                index_id,
+                needle_expr,
+                ranked_tokens,
+                ..
+            } => {
+                if !ranked_tokens.is_empty() {
+                    GinCursor::for_contains_ranked(schema.id, *index_id, ranked_tokens, page_hint)
+                } else {
+                    let needle_val =
+                        eval_expr(needle_expr, &eval_env)?.cast_to(&DataType::Jsonb)?;
+                    let Value::Jsonb(needle_json) = needle_val else {
+                        return Ok(Some(ordered::Walked {
+                            rows: Vec::new(),
+                            seen: 0,
+                            full_scan: false,
+                        }));
+                    };
+                    let Some(c) = GinCursor::for_contains(
+                        view,
+                        schema.id,
+                        *index_id,
+                        &needle_json,
+                        page_hint,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    c
+                }
+            }
+            ScanPlan::GinTextScan {
+                index_id,
+                query_expr,
+                term_estimates,
+                ..
+            } => {
+                let Value::TsQuery(query) =
+                    eval_expr(query_expr, &eval_env)?.cast_to(&DataType::TsQuery)?
+                else {
+                    return Ok(Some(ordered::Walked {
+                        rows: Vec::new(),
+                        seen: 0,
+                        full_scan: false,
+                    }));
+                };
+                let ests = (!term_estimates.is_empty()).then_some(term_estimates.as_slice());
+                let Some(c) = GinCursor::for_tsquery_with_estimates(
+                    view, schema.id, *index_id, &query, ests, page_hint,
+                )?
+                else {
+                    return Ok(None);
+                };
+                c
+            }
+            _ => return Ok(None),
+        };
+
+        let mut conjuncts = Vec::new();
+        if let Some(wc) = where_clause {
+            split_and_conjuncts(wc, &mut conjuncts);
+        }
+        let conditions =
+            self.compile_conditions_guarded(conjuncts, names, params, Some(ctes), barrier_prefix);
+        let mut mask = if exact_postings {
+            // Exact GIN postings almost always pass `WHERE`, so decode each row once instead of
+            // partial-decoding the JSONB/text column and decoding the whole row again on acceptance.
+            None
+        } else {
+            Some(vec![false; names.len()])
+        };
+        for (compiled, _) in &conditions {
+            mask = mask.zip(compiled.as_ref()).map(|(mut mask, c)| {
+                c.mark_cols(&mut mask);
+                mask
+            });
+        }
+        if mask.as_ref().is_some_and(|m| m.iter().all(|&b| b)) {
+            mask = None;
+        }
+        let max_col = mask
+            .as_ref()
+            .map_or(0, |m| m.iter().rposition(|&b| b).map_or(0, |i| i + 1));
+
+        let rows_dec = RowDecoder::new(schema);
+        let mut row_buf = row_not_loaded(schema.id, names.len());
+        let mut out = Vec::with_capacity(limit.min(64));
+        let mut scan_mem = MemoryReservation::new();
+        let mut batch = Vec::new();
+        let mut ahead = ReadAhead::default();
+        let mut seen = 0usize;
+        let mut batch_size = limit.clamp(1, 64);
+
+        loop {
+            self.interrupt.check()?;
+            batch.clear();
+            let want = batch_size.max(limit.saturating_sub(out.len()).min(256));
+            let has_more = cursor.next_batch(view, want, &self.interrupt, &mut batch)?;
+            let matched_before = out.len();
+            for i in 0..batch.len() {
+                self.interrupt.tick()?;
+                ahead.before(view, batch[i..].iter().map(Vec::as_slice));
+                let Some(raw) = view.kv_get(&batch[i])? else {
+                    continue;
+                };
+                seen += 1;
+                let accepted = if conditions.is_empty() {
+                    rows_dec.decode(&raw)?
+                } else {
+                    if let Some(m) = &mask {
+                        rows_dec.decode_into_mask(&raw, m, max_col, &mut row_buf)?;
+                    } else {
+                        row_buf = rows_dec.decode(&raw)?;
+                    }
+                    let row_env = RowEnv {
+                        col_names: names,
+                        values: &row_buf,
+                        types,
+                        params,
+                        active_branch: &self.branch,
+                        outer,
+                    };
+                    if !self.all_true(&conditions, &row_env, ctes)? {
+                        continue;
+                    }
+                    if mask.is_some() {
+                        rows_dec.decode(&raw)?
+                    } else {
+                        std::mem::take(&mut row_buf)
+                    }
+                };
+                let rk = std::mem::take(&mut batch[i]);
+                scan_mem.try_grow_with(|| rk.len() + estimate_row_bytes(&accepted))?;
+                out.push((rk, accepted));
+                if out.len() >= limit {
+                    return Ok(Some(ordered::Walked {
+                        rows: out,
+                        seen,
+                        full_scan: false,
+                    }));
+                }
+            }
+            if !has_more {
+                break;
+            }
+            if out.len() == matched_before {
+                batch_size = batch_size.saturating_mul(2).min(256);
+            }
+        }
+        Ok(Some(ordered::Walked {
+            rows: out,
+            seen,
+            full_scan: false,
+        }))
+    }
+
     /// With a primary key, `ctid` is the position in a full scan. If the query uses it, the scan must
     /// return all rows in the order of their keys, or else the same row would have several.
     fn has_positional_ctid(&self, table: &TableSchema, name: &str) -> bool {
@@ -12710,6 +12925,35 @@ impl Session {
                     ordered::run(self, scan, row_view, tbl, alias, wc, params, barrier_prefix)
                 })?,
             _ => None,
+        };
+        let walked = if walked.is_none()
+            && first_part.is_none()
+            && few.is_none()
+            && !barrier_split
+            && !rls_needs_eval
+            && !tracks_reads
+            && order_by.is_empty()
+            && mode == ScanMode::Any
+            && let Some(cap) = limit
+            && matches!(
+                &base,
+                ScanPlan::GinJsonbScan { .. } | ScanPlan::GinTextScan { .. }
+            ) {
+            self.scan_gin_limit(
+                &base,
+                row_view,
+                tbl,
+                &names,
+                &types,
+                wc,
+                cap,
+                params,
+                &outer,
+                ctes,
+                barrier_prefix,
+            )?
+        } else {
+            walked
         };
         let mut where_done = walked.is_some();
         let mut rls_checked_by_matching = false;
@@ -16778,34 +17022,93 @@ fn run_table_scan(
         ScanPlan::GinJsonbScan {
             index_id,
             needle_expr,
+            est,
+            ranked_tokens,
+            prefetched_keys,
             ..
         } => {
-            let needle_val = eval_expr(&needle_expr, &env)?.cast_to(&DataType::Jsonb)?;
-            let Value::Jsonb(needle_json) = needle_val else {
-                return Ok(Vec::new());
-            };
-            if let Some(row_keys) = gin_search_contains(view, schema.id, index_id, &needle_json)? {
+            if let Some(row_keys) = prefetched_keys {
+                read_rows(view, &rows, row_keys, interrupt)
+            } else if est.is_none() {
+                let row_keys = if !ranked_tokens.is_empty() {
+                    Some(gin_search_contains_small_tokens(
+                        view,
+                        schema.id,
+                        index_id,
+                        &ranked_tokens,
+                        interrupt,
+                    )?)
+                } else {
+                    let needle_val = eval_expr(&needle_expr, &env)?.cast_to(&DataType::Jsonb)?;
+                    let Value::Jsonb(needle_json) = needle_val else {
+                        return Ok(Vec::new());
+                    };
+                    gin_search_contains_small_with_interrupt(
+                        view,
+                        schema.id,
+                        index_id,
+                        &needle_json,
+                        interrupt,
+                    )?
+                };
+                if let Some(row_keys) = row_keys {
+                    read_rows(view, &rows, row_keys, interrupt)
+                } else {
+                    *was_full_scan = true;
+                    all_rows(view, schema, interrupt)
+                }
+            } else if !ranked_tokens.is_empty() {
+                let row_keys = gin_search_contains_ranked_with_interrupt(
+                    view,
+                    schema.id,
+                    index_id,
+                    &ranked_tokens,
+                    interrupt,
+                )?;
                 read_rows(view, &rows, row_keys, interrupt)
             } else {
-                *was_full_scan = true;
-                all_rows(view, schema, interrupt)
+                let needle_val = eval_expr(&needle_expr, &env)?.cast_to(&DataType::Jsonb)?;
+                let Value::Jsonb(needle_json) = needle_val else {
+                    return Ok(Vec::new());
+                };
+                if let Some(row_keys) = gin_search_contains_with_interrupt(
+                    view,
+                    schema.id,
+                    index_id,
+                    &needle_json,
+                    interrupt,
+                )? {
+                    read_rows(view, &rows, row_keys, interrupt)
+                } else {
+                    *was_full_scan = true;
+                    all_rows(view, schema, interrupt)
+                }
             }
         }
         ScanPlan::GinTextScan {
             index_id,
             query_expr,
+            term_estimates,
+            prefetched_keys,
             ..
         } => {
-            let Value::TsQuery(query) =
-                eval_expr(&query_expr, &env)?.cast_to(&DataType::TsQuery)?
-            else {
-                return Ok(Vec::new());
-            };
-            match gin_search_tsquery(view, schema.id, index_id, &query)? {
-                Some(row_keys) => read_rows(view, &rows, row_keys, interrupt),
-                None => {
-                    *was_full_scan = true;
-                    all_rows(view, schema, interrupt)
+            if let Some(row_keys) = prefetched_keys {
+                read_rows(view, &rows, row_keys, interrupt)
+            } else {
+                let Value::TsQuery(query) =
+                    eval_expr(&query_expr, &env)?.cast_to(&DataType::TsQuery)?
+                else {
+                    return Ok(Vec::new());
+                };
+                let ests = (!term_estimates.is_empty()).then_some(term_estimates.as_slice());
+                match gin_search_tsquery_with_estimates_with_interrupt(
+                    view, schema.id, index_id, &query, ests, interrupt,
+                )? {
+                    Some(row_keys) => read_rows(view, &rows, row_keys, interrupt),
+                    None => {
+                        *was_full_scan = true;
+                        all_rows(view, schema, interrupt)
+                    }
                 }
             }
         }
