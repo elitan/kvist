@@ -12469,8 +12469,7 @@ impl Session {
         if let Some(wc) = where_clause {
             split_and_conjuncts(wc, &mut conjuncts);
         }
-        let conditions =
-            self.compile_conditions_guarded(conjuncts, names, params, Some(ctes), barrier_prefix);
+        let conditions = self.compile_conditions_guarded(conjuncts, names, params, barrier_prefix);
         let mut mask = if exact_postings {
             // Exact GIN postings almost always pass `WHERE`, so decode each row once instead of
             // partial-decoding the JSONB/text column and decoding the whole row again on acceptance.
