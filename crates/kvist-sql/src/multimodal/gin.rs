@@ -22,10 +22,17 @@ use super::{
     extract_gin_tokens, gin_index_prefix, gin_token_prefix, indexed_part, stored_gin_tokens,
 };
 
+/// Minimum table row count before GIN cost-based planning (`kv_rough_size` per token, ordered
+/// fallback, SeqScan comparison) is worth its per-query planning probes. Below this threshold,
+/// GIN stays directly on the index and streams postings without planning-time `kv_rough_size`.
+pub const GIN_COST_MIN_TABLE_ROWS: u64 = 2000;
 /// Minimum sequential page size once a cursor advances past its initial page.
 const MIN_SEQ_PAGE: usize = 32;
 /// Maximum posting entries fetched per `kv_range_limit` call.
 const MAX_POSTING_PAGE: usize = 512;
+/// Maximum total postings across all tokens for a single-pass in-memory scan to beat repeated
+/// `kv_range_limit` B-tree seeks during multi-token intersection.
+const SMALL_INTERSECT_LIMIT: u64 = 256;
 /// Pre-computed FTS term selectivity estimate `(word, is_prefix, rough_postings)`.
 pub type TsQueryTermEstimate = (String, bool, u64);
 /// Ratio above which a secondary cursor in an intersection switches to single-key probe seeks.
@@ -87,6 +94,84 @@ fn json_token_rough_size<V: KvView + ?Sized>(
     Ok(total)
 }
 
+/// Returns `Some(postings)` if the entire posting list for `pref` fits within `cap` entries
+/// (one `kv_range_limit` call), or `None` if more than `cap` postings exist.
+fn fetch_small_prefix<V: KvView + ?Sized>(
+    view: &V,
+    pref: &[u8],
+    cap: usize,
+) -> SqlResult<Option<Vec<Vec<u8>>>> {
+    let end = next_prefix(pref);
+    let entries = view.kv_range_limit(Some(pref), end.as_deref(), Some(cap + 1))?;
+    if entries.len() > cap {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for (k, _) in entries {
+        let rk = &k[pref.len()..];
+        if !rk.is_empty() {
+            out.push(rk.to_vec());
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Try to fetch all postings for a single JSONB token in one bounded B-tree scan per stored form
+/// (`<= cap` entries total). Used during planning so rare tokens pay one B-tree lookup instead of
+/// `kv_rough_size` + a second B-tree lookup at execution!
+fn fetch_small_json_token<V: KvView + ?Sized>(
+    view: &V,
+    table_id: u32,
+    index_id: u32,
+    token: &str,
+    cap: usize,
+) -> SqlResult<Option<Vec<Vec<u8>>>> {
+    let forms = stored_gin_tokens(token);
+    if forms.len() == 1 {
+        let pref = gin_token_prefix(table_id, index_id, &forms[0]);
+        if pref.len() > MAX_KEY_LEN {
+            return Ok(Some(Vec::new()));
+        }
+        return fetch_small_prefix(view, &pref, cap);
+    }
+    let mut out = Vec::new();
+    for tok in forms {
+        let pref = gin_token_prefix(table_id, index_id, &tok);
+        if pref.len() > MAX_KEY_LEN {
+            continue;
+        }
+        let rem = cap.saturating_sub(out.len());
+        let Some(part) = fetch_small_prefix(view, &pref, rem)? else {
+            return Ok(None);
+        };
+        out.extend(part);
+    }
+    if out.len() > 1 {
+        out.sort_unstable();
+        out.dedup();
+    }
+    Ok(Some(out))
+}
+
+/// Result of planning a GIN JSONB `@>` predicate: either pre-fetched rare row keys (zero second
+/// B-tree descent at execution) or a cost estimate + rarest-first ranked tokens.
+pub struct GinContainsPlan {
+    pub estimate: GinEstimate,
+    pub ranked_tokens: Vec<(u64, String)>,
+    /// Pre-fetched sorted deduplicated `row_key`s when a single-token needle is rare
+    /// (`<= FEW_LOOKUPS`), avoiding a redundant B-tree lookup at execution.
+    pub prefetched_keys: Option<Vec<Vec<u8>>>,
+}
+
+/// Result of planning a GIN FTS `@@` predicate.
+pub struct GinTextPlan {
+    pub estimate: GinEstimate,
+    pub term_estimates: Vec<TsQueryTermEstimate>,
+    /// Pre-fetched sorted deduplicated `row_key`s when a single exact term is rare
+    /// (`<= FEW_LOOKUPS`), avoiding a redundant B-tree lookup at execution.
+    pub prefetched_keys: Option<Vec<Vec<u8>>>,
+}
+
 fn combine_and_estimates(token_counts: &[u64], table_rows: u64, exact_postings: bool) -> GinCost {
     let rarest = token_counts.iter().copied().min().unwrap_or(0);
     if rarest == 0 {
@@ -125,6 +210,8 @@ fn combine_and_estimates(token_counts: &[u64], table_rows: u64, exact_postings: 
 
 /// Estimate the selectivity and lookup-equivalent cost of `col @> needle` using `kv_rough_size`,
 /// returning tokens ranked rarest-first so execution can reuse the estimates without re-querying.
+/// For a single rare token (`<= FEW_LOOKUPS`), pre-fetches the posting list directly so execution
+/// does zero extra B-tree descents.
 pub fn gin_estimate_contains_ranked<V: KvView + ?Sized>(
     view: &V,
     table_id: u32,
@@ -132,16 +219,45 @@ pub fn gin_estimate_contains_ranked<V: KvView + ?Sized>(
     needle: &serde_json::Value,
     table_rows: &mut dyn FnMut() -> SqlResult<u64>,
     far: usize,
-) -> SqlResult<(GinEstimate, Vec<(u64, String)>)> {
+) -> SqlResult<GinContainsPlan> {
     let mut tokens = Vec::new();
     extract_gin_tokens(needle, "", &mut tokens);
     tokens.sort();
     tokens.dedup();
     if tokens.is_empty() || json_number::is_scalar(needle) {
-        return Ok((GinEstimate::FullScan, Vec::new()));
+        return Ok(GinContainsPlan {
+            estimate: GinEstimate::FullScan,
+            ranked_tokens: Vec::new(),
+            prefetched_keys: None,
+        });
     }
     if tokens.len() == 1 {
         let tok = tokens.pop().unwrap();
+        // When the view does not track read sets, probe up to FEW_LOOKUPS+1 entries directly:
+        // rare tokens (0..=16 hits) finish in ONE B-tree descent total instead of kv_rough_size
+        // + a second execution scan!
+        if !view.tracks_reads()
+            && let Some(keys) = fetch_small_json_token(
+                view,
+                table_id,
+                index_id,
+                &tok,
+                crate::key_lookup::FEW_LOOKUPS as usize,
+            )?
+        {
+            let count = keys.len() as u64;
+            let cost = GinCost {
+                table_rows: count,
+                est_rows: count,
+                cost: count,
+                exact_postings: true,
+            };
+            return Ok(GinContainsPlan {
+                estimate: GinEstimate::Indexed(cost),
+                ranked_tokens: vec![(count, tok)],
+                prefetched_keys: Some(keys),
+            });
+        }
         let count = json_token_rough_size(view, table_id, index_id, &tok, far)?;
         let rows = if count <= crate::key_lookup::FEW_LOOKUPS {
             count
@@ -154,7 +270,11 @@ pub fn gin_estimate_contains_ranked<V: KvView + ?Sized>(
             cost: count,
             exact_postings: true,
         };
-        return Ok((GinEstimate::Indexed(cost), vec![(count, tok)]));
+        return Ok(GinContainsPlan {
+            estimate: GinEstimate::Indexed(cost),
+            ranked_tokens: vec![(count, tok)],
+            prefetched_keys: None,
+        });
     }
     let rows = table_rows()?;
     let mut ranked = Vec::with_capacity(tokens.len());
@@ -165,10 +285,11 @@ pub fn gin_estimate_contains_ranked<V: KvView + ?Sized>(
         ranked.push((c, tok));
     }
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    Ok((
-        GinEstimate::Indexed(combine_and_estimates(&counts, rows, true)),
-        ranked,
-    ))
+    Ok(GinContainsPlan {
+        estimate: GinEstimate::Indexed(combine_and_estimates(&counts, rows, true)),
+        ranked_tokens: ranked,
+        prefetched_keys: None,
+    })
 }
 
 /// Estimate the selectivity and lookup-equivalent cost of `col @> needle` using `kv_rough_size`.
@@ -181,7 +302,7 @@ pub fn gin_estimate_contains<V: KvView + ?Sized>(
     far: usize,
 ) -> SqlResult<GinEstimate> {
     let mut rows = || Ok(table_rows);
-    Ok(gin_estimate_contains_ranked(view, table_id, index_id, needle, &mut rows, far)?.0)
+    Ok(gin_estimate_contains_ranked(view, table_id, index_id, needle, &mut rows, far)?.estimate)
 }
 
 fn tsquery_term_prefix(index_prefix: &[u8], term: &tsearch::Term) -> Vec<u8> {
@@ -317,6 +438,8 @@ fn estimate_tsquery_node<V: KvView + ?Sized>(
 
 /// Estimate the selectivity and lookup-equivalent cost of `tsv @@ query` using `kv_rough_size`,
 /// returning per-term estimates so execution does not re-probe `kv_rough_size`.
+/// For a single rare exact term (`<= FEW_LOOKUPS`), pre-fetches the posting list directly so
+/// execution does zero extra B-tree descents.
 pub fn gin_estimate_tsquery_ranked<V: KvView + ?Sized>(
     view: &V,
     table_id: u32,
@@ -324,13 +447,35 @@ pub fn gin_estimate_tsquery_ranked<V: KvView + ?Sized>(
     query: &TsQuery,
     table_rows: &mut dyn FnMut() -> SqlResult<u64>,
     far: usize,
-) -> SqlResult<(GinEstimate, Vec<TsQueryTermEstimate>)> {
+) -> SqlResult<GinTextPlan> {
     let Some(root) = query.root() else {
-        return Ok((GinEstimate::Empty, Vec::new()));
+        return Ok(GinTextPlan {
+            estimate: GinEstimate::Empty,
+            term_estimates: Vec::new(),
+            prefetched_keys: Some(Vec::new()),
+        });
     };
     let index_prefix = gin_index_prefix(table_id, index_id);
     if let tsearch::Node::Term(term) = root {
         let prefix = tsquery_term_prefix(&index_prefix, term);
+        if !term.prefix
+            && !view.tracks_reads()
+            && let Some(keys) =
+                fetch_small_prefix(view, &prefix, crate::key_lookup::FEW_LOOKUPS as usize)?
+        {
+            let size = keys.len() as u64;
+            let cost = GinCost {
+                table_rows: size,
+                est_rows: size,
+                cost: size,
+                exact_postings: term.weights == 0,
+            };
+            return Ok(GinTextPlan {
+                estimate: GinEstimate::Indexed(cost),
+                term_estimates: vec![(term.word.clone(), term.prefix, size)],
+                prefetched_keys: Some(keys),
+            });
+        }
         let end = next_prefix(&prefix);
         let size = view_rough_size(view, Some(&prefix), end.as_deref(), far)?;
         let rows = if size <= crate::key_lookup::FEW_LOOKUPS {
@@ -344,10 +489,11 @@ pub fn gin_estimate_tsquery_ranked<V: KvView + ?Sized>(
             cost: size,
             exact_postings: term.weights == 0,
         };
-        return Ok((
-            GinEstimate::Indexed(cost),
-            vec![(term.word.clone(), term.prefix, size)],
-        ));
+        return Ok(GinTextPlan {
+            estimate: GinEstimate::Indexed(cost),
+            term_estimates: vec![(term.word.clone(), term.prefix, size)],
+            prefetched_keys: None,
+        });
     }
     let rows = table_rows()?;
     let mut term_estimates = Vec::new();
@@ -356,7 +502,11 @@ pub fn gin_estimate_tsquery_ranked<V: KvView + ?Sized>(
             Some(cost) => GinEstimate::Indexed(cost),
             None => GinEstimate::FullScan,
         };
-    Ok((est, term_estimates))
+    Ok(GinTextPlan {
+        estimate: est,
+        term_estimates,
+        prefetched_keys: None,
+    })
 }
 
 /// Estimate the selectivity and lookup-equivalent cost of `tsv @@ query` using `kv_rough_size`.
@@ -369,7 +519,7 @@ pub fn gin_estimate_tsquery<V: KvView + ?Sized>(
     far: usize,
 ) -> SqlResult<GinEstimate> {
     let mut rows = || Ok(table_rows);
-    Ok(gin_estimate_tsquery_ranked(view, table_id, index_id, query, &mut rows, far)?.0)
+    Ok(gin_estimate_tsquery_ranked(view, table_id, index_id, query, &mut rows, far)?.estimate)
 }
 
 // ============================================================================
@@ -1108,8 +1258,15 @@ impl GinCursor {
                 done: false,
             };
         }
-        let seek_page = page_hint.clamp(64, MAX_POSTING_PAGE);
         let rarest = ranked[0].0;
+        let max_est = ranked.last().map_or(0, |(e, _)| *e);
+        // When all token posting lists are small (e.g. a 1,000-row table), fetch each token in one
+        // page so leapfrog intersection resolves in memory without extra B-tree refills.
+        let seek_page = if max_est <= SMALL_INTERSECT_LIMIT {
+            MAX_POSTING_PAGE
+        } else {
+            page_hint.clamp(64, MAX_POSTING_PAGE)
+        };
         let probe_cutoff = rarest.saturating_mul(PROBE_RATIO).max(PROBE_MIN_SIZE);
         let mut streams = Vec::with_capacity(ranked.len());
         for (idx, (est, tok)) in ranked.iter().enumerate() {
@@ -1161,6 +1318,40 @@ impl GinCursor {
         Ok(Some(Self::for_contains_ranked(
             table_id, index_id, &ranked, page_hint,
         )))
+    }
+
+    /// Build a streaming cursor for `col @> needle` on a small table without calling
+    /// `kv_rough_size`: each token's full posting list fits in a single `MAX_POSTING_PAGE` read,
+    /// so leapfrog intersection resolves in memory in one B-tree scan per token.
+    pub fn for_contains_small(
+        table_id: u32,
+        index_id: u32,
+        needle: &serde_json::Value,
+    ) -> Option<Self> {
+        let mut tokens = Vec::new();
+        extract_gin_tokens(needle, "", &mut tokens);
+        tokens.sort();
+        tokens.dedup();
+        if tokens.is_empty() || json_number::is_scalar(needle) {
+            return None;
+        }
+        if tokens.len() == 1 {
+            let stream = json_token_stream(table_id, index_id, &tokens[0], MAX_POSTING_PAGE);
+            return Some(Self {
+                stream,
+                started: false,
+                done: false,
+            });
+        }
+        let streams = tokens
+            .iter()
+            .map(|tok| json_token_stream(table_id, index_id, tok, MAX_POSTING_PAGE))
+            .collect();
+        Some(Self {
+            stream: PostingStream::Intersect(IntersectStream::new(streams)),
+            started: false,
+            done: false,
+        })
     }
 
     /// Build a streaming cursor for `tsv @@ query`, optionally reusing per-term `kv_rough_size`
@@ -1451,8 +1642,8 @@ mod tests {
             stats: None,
         };
         for sql in [
-            "SELECT id FROM t WHERE payload @> '{\"a\":1}' LIMIT 5",
-            "SELECT id FROM t WHERE tsv @@ to_tsquery('english', 'hello') LIMIT 5",
+            "SELECT id FROM t WHERE payload @> '{\"a\":1,\"b\":2}' LIMIT 5",
+            "SELECT id FROM t WHERE tsv @@ to_tsquery('english', 'hello & world') LIMIT 5",
         ] {
             let Statement::Query(q) = parse_one(sql).unwrap() else {
                 panic!("expected query");

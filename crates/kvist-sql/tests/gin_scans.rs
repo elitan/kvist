@@ -722,6 +722,19 @@ fn gin_cursor_read_bounds_needs_offload_and_memory() {
             .unwrap_err()
             .is_needs_offload()
     );
+    // Single-token rare pre-fetch also propagates NeedsOffload from kv_range_limit.
+    let single_needle = serde_json::json!({"rare": "hit"});
+    let single_tsq = TsQuery::parse("rareword").unwrap();
+    assert!(
+        gin_estimate_contains(&offload_range, tbl.id, json_idx, &single_needle, 2000, 256)
+            .unwrap_err()
+            .is_needs_offload()
+    );
+    assert!(
+        gin_estimate_tsquery(&offload_range, tbl.id, tsv_idx, &single_tsq, 2000, 256)
+            .unwrap_err()
+            .is_needs_offload()
+    );
     assert!(
         gin_search_contains(&offload_rough, tbl.id, json_idx, &needle)
             .unwrap_err()
@@ -928,4 +941,145 @@ fn gin_review_regressions_array_type_invalid_conjunct_nested_prefix_and_batch_ca
     );
     // Every even row (1000 rows) has payment/payroll/paycheck.
     assert_eq!(all_keys.len(), 1000);
+}
+
+#[test]
+fn gin_plan_never_reused_across_params_correlated_lateral_and_plpgsql_loop() {
+    let store = test_store();
+    let mut s = Session::new(store, "main");
+    s.execute_sql(
+        "CREATE TABLE docs (id INT PRIMARY KEY, payload JSONB NOT NULL, tsv TSVECTOR NOT NULL);
+         INSERT INTO docs VALUES
+           (1, '{\"k\":\"alpha\",\"n\":1}', to_tsvector('english', 'apple banana')),
+           (2, '{\"k\":\"beta\",\"n\":2}',  to_tsvector('english', 'cherry date')),
+           (3, '{\"k\":\"gamma\",\"n\":3}', to_tsvector('english', 'elderberry fig')),
+           (4, '{\"k\":\"alpha\",\"n\":4}', to_tsvector('english', 'apple cherry'));
+         CREATE INDEX idx_docs_p ON docs USING gin (payload);
+         CREATE INDEX idx_docs_t ON docs USING gin (tsv);
+         CREATE TABLE needles (id INT PRIMARY KEY, j JSONB NOT NULL, q TEXT NOT NULL);
+         INSERT INTO needles VALUES
+           (1, '{\"k\":\"alpha\"}', 'apple'),
+           (2, '{\"k\":\"beta\"}',  'date'),
+           (3, '{\"k\":\"gamma\"}', 'fig'),
+           (4, '{\"k\":\"missing\"}', 'nope');",
+    )
+    .unwrap();
+
+    // 1. Prepared statements (`Statement` parsed once, executed repeatedly via `execute_stmt`
+    //    with different `$1` values for JSONB, JSONB+LIMIT, and FTS).
+    let p_json =
+        kvist_sql::parser::parse_one("SELECT id FROM docs WHERE payload @> $1 ORDER BY id")
+            .unwrap();
+    let p_json_lim =
+        kvist_sql::parser::parse_one("SELECT id FROM docs WHERE payload @> $1 LIMIT 10").unwrap();
+    let p_fts = kvist_sql::parser::parse_one(
+        "SELECT id FROM docs WHERE tsv @@ to_tsquery('english', $1) ORDER BY id",
+    )
+    .unwrap();
+    let run_prep =
+        |s: &mut Session, stmt: &kvist_sql::ast::Statement, p: Value| -> Vec<Vec<String>> {
+            s.execute_stmt(stmt, &[p])
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r.into_iter().map(|v| v.to_pg_text()).collect())
+                .collect()
+        };
+    assert_eq!(
+        run_prep(&mut s, &p_json, Value::Text("{\"k\":\"alpha\"}".into())),
+        vec![vec!["1"], vec!["4"]]
+    );
+    assert_eq!(
+        run_prep(&mut s, &p_json, Value::Text("{\"k\":\"beta\"}".into())),
+        vec![vec!["2"]]
+    );
+    assert_eq!(
+        run_prep(&mut s, &p_json, Value::Text("{\"k\":\"missing\"}".into())),
+        Vec::<Vec<String>>::new()
+    );
+    assert_eq!(
+        run_prep(&mut s, &p_json_lim, Value::Text("{\"k\":\"gamma\"}".into())),
+        vec![vec!["3"]]
+    );
+    assert_eq!(
+        run_prep(&mut s, &p_json_lim, Value::Text("{\"k\":\"beta\"}".into())),
+        vec![vec!["2"]]
+    );
+    assert_eq!(
+        run_prep(&mut s, &p_fts, Value::Text("apple".into())),
+        vec![vec!["1"], vec!["4"]]
+    );
+    assert_eq!(
+        run_prep(&mut s, &p_fts, Value::Text("date".into())),
+        vec![vec!["2"]]
+    );
+    assert_eq!(
+        run_prep(&mut s, &p_fts, Value::Text("fig".into())),
+        vec![vec!["3"]]
+    );
+
+    // 2. Correlated subquery where the needle comes from the outer row.
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT n.id, (SELECT count(*) FROM docs d WHERE d.payload @> n.j),
+                    (SELECT count(*) FROM docs d WHERE d.tsv @@ to_tsquery('english', n.q))
+             FROM needles n ORDER BY n.id"
+        ),
+        vec![
+            vec!["1", "2", "2"],
+            vec!["2", "1", "1"],
+            vec!["3", "1", "1"],
+            vec!["4", "0", "0"],
+        ]
+    );
+
+    // 3. LATERAL join where the needle comes from the outer row.
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT n.id, l.did FROM needles n
+             LEFT JOIN LATERAL (
+               SELECT d.id AS did FROM docs d WHERE d.payload @> n.j ORDER BY d.id LIMIT 5
+             ) l ON true
+             ORDER BY n.id, l.did"
+        ),
+        vec![
+            vec!["1", "1"],
+            vec!["1", "4"],
+            vec!["2", "2"],
+            vec!["3", "3"],
+            vec!["4", ""],
+        ]
+    );
+
+    // 4. Query inside a PL/pgSQL FOR loop with changing loop variable.
+    s.execute_sql(
+        "CREATE FUNCTION count_in_loop() RETURNS TABLE(nid INT, jcnt BIGINT, fcnt BIGINT) AS $$
+         DECLARE
+           rec RECORD;
+           jc BIGINT;
+           fc BIGINT;
+         BEGIN
+           FOR rec IN SELECT id, j, q FROM needles ORDER BY id LOOP
+             SELECT count(*) INTO jc FROM docs WHERE payload @> rec.j;
+             SELECT count(*) INTO fc FROM docs WHERE tsv @@ to_tsquery('english', rec.q);
+             nid := rec.id;
+             jcnt := jc;
+             fcnt := fc;
+             RETURN NEXT;
+           END LOOP;
+         END;
+         $$ LANGUAGE plpgsql;",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&mut s, "SELECT * FROM count_in_loop() ORDER BY nid"),
+        vec![
+            vec!["1", "2", "2"],
+            vec!["2", "1", "1"],
+            vec!["3", "1", "1"],
+            vec!["4", "0", "0"],
+        ]
+    );
 }

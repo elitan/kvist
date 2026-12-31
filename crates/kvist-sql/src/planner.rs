@@ -34,8 +34,8 @@ use crate::key_lookup::{
     is_rounded,
 };
 use crate::multimodal::{
-    GinCost, GinEstimate, TsQueryTermEstimate, VectorMetric, gin_estimate_contains_ranked,
-    gin_estimate_tsquery_ranked,
+    GIN_COST_MIN_TABLE_ROWS, GinContainsPlan, GinCost, GinEstimate, GinTextPlan,
+    TsQueryTermEstimate, VectorMetric, gin_estimate_contains_ranked, gin_estimate_tsquery_ranked,
 };
 use crate::partial_index::{has_entries_for_all, lists_all};
 use crate::range_scan::cheapest_scan;
@@ -165,6 +165,9 @@ pub enum ScanPlan {
         est: Option<GinCost>,
         /// Tokens ranked rarest-first at plan time; reused by execution without re-probing.
         ranked_tokens: Vec<(u64, String)>,
+        /// Pre-fetched sorted row keys for a single rare token (`<= FEW_LOOKUPS`), avoiding a
+        /// second B-tree descent at execution.
+        prefetched_keys: Option<Vec<Vec<u8>>>,
     },
     GinTextScan {
         table: String,
@@ -174,6 +177,8 @@ pub enum ScanPlan {
         est: Option<GinCost>,
         /// Per-term `(word, prefix, est)` counts captured at plan time.
         term_estimates: Vec<TsQueryTermEstimate>,
+        /// Pre-fetched sorted row keys for a single rare exact term (`<= FEW_LOOKUPS`).
+        prefetched_keys: Option<Vec<Vec<u8>>>,
     },
     GinTrigramScan {
         table: String,
@@ -707,7 +712,15 @@ fn plan_by_rules_inner(
     // 5. CoW GIN JSONB `@>` and text search `@@` index lookups. When `planning` is available,
     // estimate posting counts with `kv_rough_size` so we pick the rarest GIN predicate and skip
     // non-narrowing ones (`{}`, `[]`, top-level scalars, `!term`).
-    if let Some(plan) = plan_gin_scan(planning, env, schema, alias, where_clause, &gin_preds)? {
+    if let Some(plan) = plan_gin_scan(
+        planning,
+        env,
+        schema,
+        alias,
+        where_clause,
+        order_by,
+        &gin_preds,
+    )? {
         return Ok(plan);
     }
 
@@ -1701,6 +1714,7 @@ fn plan_gin_scan(
     schema: &TableSchema,
     alias: Option<&str>,
     where_clause: Option<&Expr>,
+    order_by: &[OrderByExpr],
     gin_preds: &[(&str, &Expr)],
 ) -> SqlResult<Option<ScanPlan>> {
     enum RawGin<'a> {
@@ -1744,36 +1758,62 @@ fn plan_gin_scan(
         |idx: &IndexSchema,
          needle_expr: &Expr,
          est: Option<GinCost>,
-         ranked_tokens: Vec<(u64, String)>| ScanPlan::GinJsonbScan {
+         ranked_tokens: Vec<(u64, String)>,
+         prefetched_keys: Option<Vec<Vec<u8>>>| ScanPlan::GinJsonbScan {
             table: schema.name.clone(),
             index_name: idx.name.clone(),
             index_id: idx.id,
             needle_expr: needle_expr.clone(),
             est,
             ranked_tokens,
+            prefetched_keys,
         };
     let make_text_plan =
         |idx: &IndexSchema,
          query_expr: &Expr,
          est: Option<GinCost>,
-         term_estimates: Vec<TsQueryTermEstimate>| ScanPlan::GinTextScan {
+         term_estimates: Vec<TsQueryTermEstimate>,
+         prefetched_keys: Option<Vec<Vec<u8>>>| ScanPlan::GinTextScan {
             table: schema.name.clone(),
             index_name: idx.name.clone(),
             index_id: idx.id,
             query_expr: query_expr.clone(),
             est,
             term_estimates,
+            prefetched_keys,
         };
     let make_unknown_plan = |cand: &RawGin<'_>| match cand {
-        RawGin::Jsonb(idx, needle_expr) => make_jsonb_plan(idx, needle_expr, None, Vec::new()),
-        RawGin::Text(idx, query_expr) => make_text_plan(idx, query_expr, None, Vec::new()),
+        RawGin::Jsonb(idx, needle_expr) => {
+            make_jsonb_plan(idx, needle_expr, None, Vec::new(), None)
+        }
+        RawGin::Text(idx, query_expr) => make_text_plan(idx, query_expr, None, Vec::new(), None),
     };
 
     let Some(planning) = planning else {
         return Ok(Some(make_unknown_plan(&raw[0])));
     };
 
-    let cached_table_rows = Cell::new(None);
+    let stats_rows = planning.table_stats(schema.id)?.map(|s| s.row_count);
+    // Small tables with cached stats (< 2,000 rows) and a single GIN candidate without `ORDER BY`
+    // skip all `kv_rough_size` planning probes completely (`est: None`), matching pre-PR overhead
+    // (0 B-tree planning probes) while still streaming `LIMIT` in `scan_gin_limit`.
+    if raw.len() == 1
+        && order_by.is_empty()
+        && !matches!(
+            where_clause,
+            Some(Expr::Binary {
+                op: BinaryOp::And,
+                ..
+            })
+        )
+        && stats_rows.is_some_and(|r| r < GIN_COST_MIN_TABLE_ROWS)
+        && planning.view.kv_pending_writes(None, None, 1) == 0
+    {
+        return Ok(Some(make_unknown_plan(&raw[0])));
+    }
+
+    let cached_table_rows =
+        Cell::new(stats_rows.filter(|_| planning.view.kv_pending_writes(None, None, 1) == 0));
     let mut table_rows_fn = || -> SqlResult<u64> {
         if let Some(rows) = cached_table_rows.get() {
             return Ok(rows);
@@ -1794,7 +1834,7 @@ fn plan_gin_scan(
     let mut best_known: Option<(u64, ScanPlan)> = None;
     let mut first_unknown: Option<ScanPlan> = None;
     for cand in &raw {
-        let (est, ranked_tokens, term_estimates) = match cand {
+        let (est, ranked_tokens, term_estimates, prefetched_keys) = match cand {
             RawGin::Jsonb(idx, needle_expr) => {
                 let val =
                     match eval_expr(needle_expr, env).and_then(|v| v.cast_to(&DataType::Jsonb)) {
@@ -1815,7 +1855,11 @@ fn plan_gin_scan(
                     };
                 match val {
                     Value::Jsonb(j) => {
-                        let (e, ranked) = gin_estimate_contains_ranked(
+                        let GinContainsPlan {
+                            estimate,
+                            ranked_tokens,
+                            prefetched_keys,
+                        } = gin_estimate_contains_ranked(
                             planning.view,
                             schema.id,
                             idx.id,
@@ -1823,9 +1867,9 @@ fn plan_gin_scan(
                             &mut table_rows_fn,
                             crate::key_lookup::FEW_PENDING_WRITES,
                         )?;
-                        (e, ranked, Vec::new())
+                        (estimate, ranked_tokens, Vec::new(), prefetched_keys)
                     }
-                    _ => (GinEstimate::Empty, Vec::new(), Vec::new()),
+                    _ => (GinEstimate::Empty, Vec::new(), Vec::new(), Some(Vec::new())),
                 }
             }
             RawGin::Text(idx, query_expr) => {
@@ -1846,7 +1890,11 @@ fn plan_gin_scan(
                     };
                 match val {
                     Value::TsQuery(q) => {
-                        let (e, ests) = gin_estimate_tsquery_ranked(
+                        let GinTextPlan {
+                            estimate,
+                            term_estimates,
+                            prefetched_keys,
+                        } = gin_estimate_tsquery_ranked(
                             planning.view,
                             schema.id,
                             idx.id,
@@ -1854,18 +1902,18 @@ fn plan_gin_scan(
                             &mut table_rows_fn,
                             crate::key_lookup::FEW_PENDING_WRITES,
                         )?;
-                        (e, Vec::new(), ests)
+                        (estimate, Vec::new(), term_estimates, prefetched_keys)
                     }
-                    _ => (GinEstimate::Empty, Vec::new(), Vec::new()),
+                    _ => (GinEstimate::Empty, Vec::new(), Vec::new(), Some(Vec::new())),
                 }
             }
         };
         let build_plan = |cost: GinCost| match cand {
             RawGin::Jsonb(idx, needle_expr) => {
-                make_jsonb_plan(idx, needle_expr, Some(cost), ranked_tokens)
+                make_jsonb_plan(idx, needle_expr, Some(cost), ranked_tokens, prefetched_keys)
             }
             RawGin::Text(idx, query_expr) => {
-                make_text_plan(idx, query_expr, Some(cost), term_estimates)
+                make_text_plan(idx, query_expr, Some(cost), term_estimates, prefetched_keys)
             }
         };
         match est {

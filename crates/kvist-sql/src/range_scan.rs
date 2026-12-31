@@ -351,7 +351,7 @@ pub(crate) fn cheapest_scan(
         }
         ScanPlan::GinJsonbScan { index_id, est, .. }
         | ScanPlan::GinTextScan { index_id, est, .. } => {
-            if est.is_some_and(|e| e.cost <= FEW_LOOKUPS)
+            if est.is_none_or(|e| e.cost <= FEW_LOOKUPS)
                 && !matches!(
                     filter,
                     Expr::Binary {
