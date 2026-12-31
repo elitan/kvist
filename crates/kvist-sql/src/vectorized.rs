@@ -902,15 +902,26 @@ pub(crate) fn joined_row(left: &[Value], right: &[Value]) -> Vec<Value> {
     row
 }
 
+/// State for `agg(DISTINCT x)` (boxed inside [`AggState`] so the enum stays small and cache-tight
+/// for common global aggregates like `count`, `sum`, `avg`, `min`, `max`).
+#[derive(Debug, Clone)]
+pub struct DistinctAgg {
+    seen: HashSet<HashableValue>,
+    values: Vec<Value>,
+    inner: AggState,
+    /// Optional `(asc, nulls_first)` for streaming `agg(DISTINCT x ORDER BY x ...)`.
+    order: Option<(bool, Option<bool>)>,
+    /// Heap bytes owned by entries in `seen` and `values`, maintained in O(1).
+    heap_bytes: usize,
+}
+
 /// Stateful accumulator for vectorized hash aggregation.
 #[derive(Debug, Clone)]
 pub enum AggState {
     CountStar(i64),
     Count {
         count: i64,
-        distinct: Option<HashSet<HashableValue>>,
-        /// Heap bytes owned by entries inside `distinct`, maintained in O(1).
-        heap_bytes: usize,
+        distinct: Option<Box<(HashSet<HashableValue>, usize)>>,
     },
     Sum(Total),
     Avg(Total),
@@ -923,7 +934,7 @@ pub enum AggState {
         value: Option<i64>,
     },
     Percentile(Box<Percentile>),
-    Mode(Mode),
+    Mode(Box<Mode>),
     ArrayAgg {
         values: Vec<Value>,
         /// Heap bytes owned by elements inside `values`, maintained in O(1).
@@ -942,33 +953,28 @@ pub enum AggState {
         delim: String,
     },
     /// `agg(DISTINCT x)`: hands each distinct value to `inner` once.
-    Distinct {
-        seen: HashSet<HashableValue>,
-        values: Vec<Value>,
-        inner: Box<AggState>,
-        /// Optional `(asc, nulls_first)` for streaming `agg(DISTINCT x ORDER BY x ...)`.
-        order: Option<(bool, Option<bool>)>,
-        /// Heap bytes owned by entries in `seen` and `values`, maintained in O(1).
-        heap_bytes: usize,
-    },
+    Distinct(Box<DistinctAgg>),
 }
+
+// Keep `AggState` no larger than `Total` (96 B, 16-byte aligned) + discriminant = 112 B,
+// matching `main` (112 B) so adding fields to cold variants cannot silently bloat global aggs.
+const _: () = assert!(std::mem::size_of::<AggState>() <= 112);
 
 impl AggState {
     pub fn new(name: &str, distinct: bool, delim: Option<String>) -> Option<Self> {
         if distinct && name != "count" {
-            return Some(Self::Distinct {
+            return Some(Self::Distinct(Box::new(DistinctAgg {
                 seen: HashSet::new(),
                 values: Vec::new(),
-                inner: Box::new(Self::new(name, false, delim)?),
+                inner: Self::new(name, false, delim)?,
                 order: None,
                 heap_bytes: 0,
-            });
+            })));
         }
         match name {
             "count" => Some(Self::Count {
                 count: 0,
-                distinct: distinct.then(HashSet::new),
-                heap_bytes: 0,
+                distinct: distinct.then(|| Box::new((HashSet::new(), 0))),
             }),
             "sum" => Some(Self::Sum(Total::default())),
             "avg" => Some(Self::Avg(Total::default())),
@@ -981,7 +987,7 @@ impl AggState {
             "bit_xor" => Some(Self::bits(BinaryOp::BitXor)),
             "percentile_cont" => Some(Self::Percentile(Box::new(Percentile::new(true)))),
             "percentile_disc" => Some(Self::Percentile(Box::new(Percentile::new(false)))),
-            "mode" => Some(Self::Mode(Mode::default())),
+            "mode" => Some(Self::Mode(Box::default())),
             "array_agg" => Some(Self::ArrayAgg {
                 values: Vec::new(),
                 heap_bytes: 0,
@@ -1005,7 +1011,7 @@ impl AggState {
         matches!(
             self,
             Self::Percentile(_)
-                | Self::Distinct { .. }
+                | Self::Distinct(_)
                 | Self::Count {
                     distinct: Some(_),
                     ..
@@ -1021,27 +1027,24 @@ impl AggState {
     pub fn allocated_bytes(&self) -> usize {
         match self {
             Self::Count {
-                distinct: Some(seen),
-                heap_bytes,
-                ..
-            } => seen.capacity() * (std::mem::size_of::<HashableValue>() + 8) + *heap_bytes,
+                distinct: Some(d), ..
+            } => {
+                std::mem::size_of::<(HashSet<HashableValue>, usize)>()
+                    + d.0.capacity() * (std::mem::size_of::<HashableValue>() + 8)
+                    + d.1
+            }
             Self::Min(Some(v)) | Self::Max(Some(v)) => value_heap_bytes(v),
             Self::Percentile(p) => std::mem::size_of::<Percentile>() + p.allocated_bytes(),
             Self::ArrayAgg { values, heap_bytes } => {
                 values.capacity() * std::mem::size_of::<Value>() + *heap_bytes
             }
             Self::StringAgg { text: Some(t), .. } => t.capacity(),
-            Self::Distinct {
-                seen,
-                values,
-                inner,
-                heap_bytes,
-                ..
-            } => {
-                seen.capacity() * (std::mem::size_of::<HashableValue>() + 8)
-                    + values.capacity() * std::mem::size_of::<Value>()
-                    + *heap_bytes
-                    + inner.allocated_bytes()
+            Self::Distinct(d) => {
+                std::mem::size_of::<DistinctAgg>()
+                    + d.seen.capacity() * (std::mem::size_of::<HashableValue>() + 8)
+                    + d.values.capacity() * std::mem::size_of::<Value>()
+                    + d.heap_bytes
+                    + d.inner.allocated_bytes()
             }
             Self::JsonAgg(items) => items.capacity() * std::mem::size_of::<serde_json::Value>(),
             Self::JsonObjectAgg { map } => {
@@ -1075,8 +1078,8 @@ impl AggState {
 
     /// Configure `AggState::Distinct` to sort its deduplicated values at finalize time.
     pub fn set_distinct_order(&mut self, asc: bool, nulls_first: Option<bool>) {
-        if let Self::Distinct { order, .. } = self {
-            *order = Some((asc, nulls_first));
+        if let Self::Distinct(d) = self {
+            d.order = Some((asc, nulls_first));
         }
     }
 
@@ -1105,16 +1108,11 @@ impl AggState {
                     add_text(text, skip, &separator, &first.to_pg_text())?;
                 }
             }
-            Self::Distinct {
-                seen,
-                inner,
-                heap_bytes,
-                ..
-            } => {
+            Self::Distinct(d) => {
                 let pair = [first, second].map(HashableValue::from_value);
-                if seen.insert(HashableValue::List(pair.into())) {
-                    *heap_bytes += value_heap_bytes(first) + value_heap_bytes(second);
-                    inner.update_pair(first, second)?;
+                if d.seen.insert(HashableValue::List(pair.into())) {
+                    d.heap_bytes += value_heap_bytes(first) + value_heap_bytes(second);
+                    d.inner.update_pair(first, second)?;
                 }
             }
             _ => {}
@@ -1125,17 +1123,13 @@ impl AggState {
     pub fn update(&mut self, val: &Value) -> SqlResult<()> {
         match self {
             Self::CountStar(c) => *c += 1,
-            Self::Count {
-                count,
-                distinct,
-                heap_bytes,
-            } => {
+            Self::Count { count, distinct } => {
                 if !val.is_null() {
-                    if let Some(set) = distinct {
-                        if !set.insert(HashableValue::from_value(val)) {
+                    if let Some(d) = distinct {
+                        if !d.0.insert(HashableValue::from_value(val)) {
                             return Ok(());
                         }
-                        *heap_bytes += value_heap_bytes(val);
+                        d.1 += value_heap_bytes(val);
                     }
                     *count += 1;
                 }
@@ -1174,18 +1168,12 @@ impl AggState {
                 values.push(val.clone());
             }
             Self::JsonAgg(items) => items.push(crate::eval::value_to_json(val.clone())),
-            Self::Distinct {
-                seen,
-                values,
-                inner,
-                order,
-                heap_bytes,
-            } => {
-                if seen.insert(HashableValue::from_value(val)) {
-                    *heap_bytes += 2 * value_heap_bytes(val);
-                    values.push(val.clone());
-                    if order.is_none() {
-                        inner.update(val)?;
+            Self::Distinct(d) => {
+                if d.seen.insert(HashableValue::from_value(val)) {
+                    d.heap_bytes += 2 * value_heap_bytes(val);
+                    d.values.push(val.clone());
+                    if d.order.is_none() {
+                        d.inner.update(val)?;
                     }
                 }
             }
@@ -1220,24 +1208,22 @@ impl AggState {
                 Self::Count {
                     count: a,
                     distinct: da,
-                    heap_bytes: ha,
                 },
                 Self::Count {
                     count: b,
                     distinct: db,
-                    ..
                 },
             ) => {
                 if let (Some(sa), Some(sb)) = (da, db) {
-                    for item in sb {
+                    for item in sb.0 {
                         let extra =
                             crate::memory::estimate_group_key_bytes(std::slice::from_ref(&item))
                                 .saturating_sub(std::mem::size_of::<HashableValue>());
-                        if sa.insert(item) {
-                            *ha += extra;
+                        if sa.0.insert(item) {
+                            sa.1 += extra;
                         }
                     }
-                    *a = sa.len() as i64;
+                    *a = sa.0.len() as i64;
                 } else {
                     *a += b;
                 }
@@ -1273,8 +1259,8 @@ impl AggState {
                 a.extend(b);
             }
             (Self::JsonAgg(a), Self::JsonAgg(b)) => a.extend(b),
-            (a @ Self::Distinct { .. }, Self::Distinct { values, .. }) => {
-                values.iter().try_for_each(|v| a.update(v))?;
+            (a @ Self::Distinct(_), Self::Distinct(b)) => {
+                b.values.iter().try_for_each(|v| a.update(v))?;
             }
             (Self::JsonObjectAgg { map: a }, Self::JsonObjectAgg { map: b }) => a.extend(b),
             (
@@ -1302,12 +1288,13 @@ impl AggState {
             Self::Sum(total) => total.sum()?,
             Self::Avg(total) => total.avg()?,
             Self::Min(v) | Self::Max(v) => v.unwrap_or(Value::Null),
-            Self::Distinct {
-                mut values,
-                mut inner,
-                order,
-                ..
-            } => {
+            Self::Distinct(d) => {
+                let DistinctAgg {
+                    mut values,
+                    mut inner,
+                    order,
+                    ..
+                } = *d;
                 if let Some((asc, nulls_first)) = order {
                     values.sort_by(|a, b| compare_distinct_order(a, b, asc, nulls_first));
                     for v in &values {
@@ -1350,28 +1337,23 @@ impl AggState {
             Self::Sum(total) => total.sum()?,
             Self::Avg(total) => total.avg()?,
             Self::Min(v) | Self::Max(v) => v.clone().unwrap_or(Value::Null),
-            Self::Distinct {
-                values,
-                inner,
-                order,
-                ..
-            } => {
-                if let Some((asc, nulls_first)) = order {
-                    let mut sorted = values.clone();
-                    sorted.sort_by(|a, b| compare_distinct_order(a, b, *asc, *nulls_first));
-                    let mut copy = (**inner).clone();
+            Self::Distinct(d) => {
+                if let Some((asc, nulls_first)) = d.order {
+                    let mut sorted = d.values.clone();
+                    sorted.sort_by(|a, b| compare_distinct_order(a, b, asc, nulls_first));
+                    let mut copy = d.inner.clone();
                     for v in &sorted {
                         copy.update(v)?;
                     }
                     copy.finalize()?
                 } else {
-                    inner.finalize_ref()?
+                    d.inner.finalize_ref()?
                 }
             }
             Self::BoolAnd(b) | Self::BoolOr(b) => b.map(Value::Bool).unwrap_or(Value::Null),
             Self::Bits { value, .. } => value.map_or(Value::Null, Value::Int64),
             Self::Percentile(p) => (**p).clone().finish()?,
-            Self::Mode(m) => m.clone().finish(),
+            Self::Mode(m) => (**m).clone().finish(),
             Self::ArrayAgg { values, .. } if values.is_empty() => Value::Null,
             Self::ArrayAgg { values, .. } => Value::array(values.clone())?,
             Self::JsonAgg(items) => {
