@@ -264,9 +264,14 @@ impl Session {
                 let wanted = query.limit.as_ref().and_then(number).and_then(|n| {
                     Some(n.saturating_add(query.offset.as_ref().map_or(Some(0), number)?))
                 });
-                let uses_ordered_join = match wanted {
+                // Resolve aliases and ordinal `ORDER BY 2` via `select::explain_hints` so
+                // `explain_ordered_join` and `rotate_join_for_order_by` see the same `order_by`
+                // expressions as execution.
+                let (hint_order, hint_limit) =
+                    super::select::explain_hints(&query.body, &query.order_by, wanted);
+                let uses_ordered_join = match hint_limit {
                     Some(_) => {
-                        match self.explain_ordered_join(current, params, &query.order_by, wanted) {
+                        match self.explain_ordered_join(current, params, &hint_order, hint_limit) {
                             Ok(desc) => desc.is_some(),
                             Err(e) if e.is_needs_offload() => return Err(e),
                             Err(_) => false,
@@ -274,9 +279,28 @@ impl Session {
                     }
                     None => false,
                 };
-                let reordered = if query.with.is_empty() && !uses_ordered_join {
-                    match self.reorder_inner_joins(current, params, &none) {
-                        Ok(Some(r)) => Some(Box::new(r.sel)),
+                // If `ORDER BY` sorts by a later table in the leading `INNER JOIN` block with
+                // `LIMIT`, mirror `first_rows_of_join`'s rotation when `explain_rotated_ordered_join`
+                // accepts the rotated plan.
+                let rotated_for_order = if query.with.is_empty()
+                    && !uses_ordered_join
+                    && hint_limit.is_some_and(|w| w > 0)
+                    && !hint_order.is_empty()
+                {
+                    match self.rotate_join_for_order_by(current, params, &none, &hint_order) {
+                        Ok(Some(rot)) => {
+                            match self.explain_rotated_ordered_join(
+                                &rot.sel,
+                                params,
+                                &hint_order,
+                                hint_limit,
+                            ) {
+                                Ok(Some(_)) => Some(Box::new(rot.sel)),
+                                Ok(None) => None,
+                                Err(e) if e.is_needs_offload() => return Err(e),
+                                Err(_) => None,
+                            }
+                        }
                         Ok(None) => None,
                         Err(e) if e.is_needs_offload() => return Err(e),
                         Err(_) => None,
@@ -284,7 +308,21 @@ impl Session {
                 } else {
                     None
                 };
-                reordered.or(after_outer).map(SetExpr::Select)
+                let reordered =
+                    if query.with.is_empty() && !uses_ordered_join && rotated_for_order.is_none() {
+                        match self.reorder_inner_joins(current, params, &none) {
+                            Ok(Some(r)) => Some(Box::new(r.sel)),
+                            Ok(None) => None,
+                            Err(e) if e.is_needs_offload() => return Err(e),
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                rotated_for_order
+                    .or(reordered)
+                    .or(after_outer)
+                    .map(SetExpr::Select)
             }
             SetExpr::Query(q) => match self.explained_joins(q, params)? {
                 Cow::Owned(q) => Some(SetExpr::Query(Box::new(q))),

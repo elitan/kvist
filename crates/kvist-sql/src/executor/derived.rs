@@ -1410,6 +1410,7 @@ impl Session {
             is_sorted,
             rows: None,
             prefetched,
+            rotated: None,
         };
         self.exec_select(sel, params, ctes, order_by, limit, None, first)
             .map(Some)
