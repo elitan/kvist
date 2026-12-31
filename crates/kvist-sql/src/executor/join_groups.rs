@@ -66,6 +66,8 @@ const SMALL_TEXT_GROUPS: usize = 16;
 pub(super) struct Aggregate {
     /// `None` for `count(*)`.
     arg: Option<Check>,
+    /// Optional `FILTER (WHERE ...)` predicate evaluated per row before updating the aggregate.
+    filter: Option<Box<Check>>,
     what: What,
 }
 
@@ -135,6 +137,11 @@ impl Totals {
         env: &RowEnv<'_>,
         strict_size: bool,
     ) -> SqlResult<(usize, usize)> {
+        if let Some(filter) = of.filter.as_deref()
+            && !eval_agg_filter(filter, row, env)?
+        {
+            return Ok((0, 0));
+        }
         match self {
             Self::Rows(all) => {
                 all[group] += match &of.arg {
@@ -238,6 +245,13 @@ impl Totals {
             Self::Any(all) => all[group].finalize_ref(),
         }
     }
+}
+
+/// Out-of-line aggregate `FILTER (WHERE ...)` check so `Totals::add` stays small and register-lean
+/// for unfiltered aggregates.
+#[inline(never)]
+fn eval_agg_filter(filter: &Check, row: &[Value], env: &RowEnv<'_>) -> SqlResult<bool> {
+    super::stream::holds(filter.0.as_ref(), &filter.1, row, env)
 }
 
 /// What the state of an aggregate has allocated. Only `min` and `max` keep a value that may be large.
@@ -1607,8 +1621,13 @@ impl Session {
             .flatten();
 
         let mut needed = plan.needed();
-        for arg in aggregates.iter().filter_map(|a| a.arg.as_ref()) {
-            mark_columns(&arg.1, names, &mut needed);
+        for agg in &aggregates {
+            if let Some(arg) = &agg.arg {
+                mark_columns(&arg.1, names, &mut needed);
+            }
+            if let Some(filter) = &agg.filter {
+                mark_columns(&filter.1, names, &mut needed);
+            }
         }
         if of_row.is_none() {
             (exprs.iter()).for_each(|(_, e)| mark_columns(e, names, &mut needed));
@@ -2259,14 +2278,18 @@ fn aggregate_of(
         args,
         distinct: false,
         over: None,
-        filter: None,
+        filter,
         order_by,
         function_id: None,
     } = call
     else {
         return None;
     };
-    let is_known = ["count", "sum", "avg", "min", "max"].contains(&&*name.to_ascii_lowercase());
+    let is_known = [
+        "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "bit_and", "bit_or",
+        "bit_xor",
+    ]
+    .contains(&&*name.to_ascii_lowercase());
     if !is_known || !order_by.is_empty() || args.len() > 1 {
         return None;
     }
@@ -2276,6 +2299,10 @@ fn aggregate_of(
         None => return None,
         Some(arg) => Some(row_expr(arg, names, params)?),
     };
+    let filter = match filter {
+        None => None,
+        Some(f) => Some(Box::new(row_expr(f, names, params)?)),
+    };
     let is_int = |c: &usize| {
         use DataType::{Int2, Int4, Int8};
         matches!(types[*c], Int2 | Int4 | Int8)
@@ -2283,7 +2310,7 @@ fn aggregate_of(
     let what = match &arg {
         _ if is_count => What::Rows,
         Some((Some(CompiledExpr::Col(c)), _))
-            if is_int(c) && !is_call(call, "min") && !is_call(call, "max") =>
+            if is_int(c) && (is_call(call, "sum") || is_call(call, "avg")) =>
         {
             What::Ints {
                 is_avg: is_call(call, "avg"),
@@ -2291,7 +2318,7 @@ fn aggregate_of(
         }
         _ => What::Any(make_agg_state(call, env)),
     };
-    Some(Aggregate { arg, what })
+    Some(Aggregate { arg, filter, what })
 }
 
 /// Build an [`Aggregate`] for a single-table streaming aggregate whose argument is a pure row
@@ -2299,6 +2326,7 @@ fn aggregate_of(
 pub(super) fn streaming_aggregate_of(
     call: &Expr,
     arg: Option<Check>,
+    filter: Option<Check>,
     types: &[DataType],
     env: &RowEnv<'_>,
 ) -> Aggregate {
@@ -2319,7 +2347,11 @@ pub(super) fn streaming_aggregate_of(
     } else {
         What::Any(make_agg_state(call, env))
     };
-    Aggregate { arg, what }
+    Aggregate {
+        arg,
+        filter: filter.map(Box::new),
+        what,
+    }
 }
 
 #[cfg(test)]

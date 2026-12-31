@@ -11,6 +11,8 @@ use super::*;
 thread_local! {
     /// Force `plan_streaming_agg` to return `None` so tests can compare against the general path.
     pub(crate) static DISABLE_STREAMING_AGG: Cell<bool> = const { Cell::new(false) };
+    /// Number of queries completed by `run_streaming_agg`.
+    pub(crate) static STREAMING_AGG_HITS: Cell<usize> = const { Cell::new(0) };
 }
 
 fn new_store() -> KvistStore {
@@ -1203,4 +1205,403 @@ fn key_only_promotion_timestamp_and_having_error_order() {
         assert_eq!(lone, multi, "lone vs multi mismatch: {sql}");
         assert_eq!(multi, general, "streaming vs general mismatch: {sql}");
     }
+}
+
+#[test]
+fn streaming_agg_filter_correctness_and_edge_cases() {
+    let mut s = seed_session();
+    s.execute_sql(
+        "CREATE TYPE ord_status AS ENUM ('draft', 'paid', 'archived');
+         CREATE TABLE orders_f (
+             id INT PRIMARY KEY,
+             acct INT,
+             st ord_status,
+             amt INT,
+             amt_f FLOAT8,
+             amt_n NUMERIC,
+             ok BOOL,
+             tag TEXT
+         );
+         CREATE INDEX orders_f_acct_idx ON orders_f (acct);
+         CREATE INDEX orders_f_amt_idx ON orders_f (amt);
+         INSERT INTO orders_f SELECT
+             i,
+             CASE WHEN i % 19 = 0 THEN NULL ELSE i % 12 END,
+             CASE i % 4
+                 WHEN 0 THEN 'draft'::ord_status
+                 WHEN 1 THEN 'paid'::ord_status
+                 WHEN 2 THEN 'archived'::ord_status
+                 ELSE NULL
+             END,
+             CASE WHEN i % 11 = 0 THEN NULL WHEN i % 13 = 0 THEN 0 ELSE (i % 40) - 10 END,
+             CASE WHEN i % 9 = 0 THEN NULL ELSE ((i % 25) - 5) * 0.25::float8 END,
+             CASE WHEN i % 7 = 0 THEN NULL ELSE ((i % 30) - 10) * 0.5::numeric END,
+             CASE WHEN i % 5 = 0 THEN NULL ELSE (i % 2 = 0) END,
+             CASE WHEN i % 8 = 0 THEN NULL ELSE 't' || (i % 6) END
+         FROM generate_series(1, 2600) i;
+         CREATE SEQUENCE f_seq;
+         CREATE TABLE filter_ref (k INT PRIMARY KEY);
+         INSERT INTO filter_ref VALUES (1), (3), (5);",
+    )
+    .unwrap();
+
+    // 1. Streaming path MUST run for single-table FILTER queries (global + GROUP BY + HAVING + ORDER BY + DISTINCT + enum).
+    let must_stream = [
+        // Global aggregates: two equal aggregates with different filters, NULL filters, multiple types.
+        "SELECT count(*) FILTER (WHERE st = 'paid'),
+                count(*) FILTER (WHERE st = 'draft'),
+                count(*),
+                sum(amt) FILTER (WHERE st = 'paid'),
+                sum(amt) FILTER (WHERE st = 'archived'),
+                avg(amt) FILTER (WHERE ok),
+                min(amt) FILTER (WHERE amt > 0),
+                max(amt) FILTER (WHERE amt < 0),
+                bool_and(ok) FILTER (WHERE st = 'paid'),
+                bool_or(ok) FILTER (WHERE st = 'draft'),
+                array_agg(amt) FILTER (WHERE id <= 40 AND ok),
+                string_agg(tag, ',') FILTER (WHERE id <= 40 AND st = 'paid')
+         FROM orders_f",
+        // DISTINCT + FILTER
+        "SELECT count(DISTINCT amt) FILTER (WHERE st = 'paid'),
+                sum(DISTINCT amt) FILTER (WHERE ok),
+                string_agg(DISTINCT tag, '|') FILTER (WHERE st = 'archived'),
+                array_agg(DISTINCT tag) FILTER (WHERE ok)
+         FROM orders_f",
+        // GROUP BY + multiple FILTERs + all-filtered-out groups + HAVING + ORDER BY filtered agg
+        "SELECT acct,
+                count(*) FILTER (WHERE st = 'paid') AS c_paid,
+                count(*) FILTER (WHERE st = 'draft') AS c_draft,
+                sum(amt) FILTER (WHERE st = 'paid') AS s_paid,
+                sum(amt) FILTER (WHERE ok) AS s_ok,
+                avg(amt_n) FILTER (WHERE amt > 0) AS avg_n,
+                min(amt) FILTER (WHERE st = 'archived') AS min_a,
+                max(amt) FILTER (WHERE st = 'archived') AS max_a,
+                bool_and(ok) FILTER (WHERE st = 'paid') AS ba
+         FROM orders_f
+         GROUP BY acct
+         HAVING count(*) FILTER (WHERE st = 'paid') > 20
+         ORDER BY count(*) FILTER (WHERE st = 'archived') DESC, acct NULLS LAST",
+        // All rows filtered out inside existing groups (groups must still appear with 0 / NULL)
+        "SELECT acct,
+                count(*) FILTER (WHERE amt > 999999),
+                sum(amt) FILTER (WHERE NULL::boolean),
+                min(amt) FILTER (WHERE false),
+                bool_and(ok) FILTER (WHERE false),
+                array_agg(amt) FILTER (WHERE false),
+                string_agg(tag, ',') FILTER (WHERE false)
+         FROM orders_f
+         GROUP BY acct
+         ORDER BY acct NULLS LAST",
+        // Index-only / Ends interaction: must NOT skip FILTER on indexed count or min/max!
+        "SELECT count(*) FILTER (WHERE st = 'paid') FROM orders_f",
+        "SELECT count(*) FILTER (WHERE st = 'paid') FROM orders_f WHERE acct = 3",
+        "SELECT min(id) FILTER (WHERE st = 'paid'), max(id) FILTER (WHERE st = 'draft') FROM orders_f",
+        "SELECT min(amt) FILTER (WHERE st = 'paid'), max(amt) FILTER (WHERE st = 'draft') FROM orders_f",
+        // Enum ordering in FILTER (draft < paid < archived; alphabetically archived < draft < paid!)
+        "SELECT count(*) FILTER (WHERE st < 'paid'),
+                count(*) FILTER (WHERE st > 'paid'),
+                min(st) FILTER (WHERE st > 'draft'),
+                max(st) FILTER (WHERE st < 'archived')
+         FROM orders_f",
+        "SELECT acct,
+                count(*) FILTER (WHERE st < 'paid'),
+                min(st) FILTER (WHERE st > 'draft'),
+                max(st) FILTER (WHERE st < 'archived')
+         FROM orders_f
+         GROUP BY acct
+         ORDER BY acct NULLS LAST",
+        // Float / numeric sums with FILTER (must be bit-identical between 1-thread and multi-thread)
+        "SELECT acct, sum(amt_f) FILTER (WHERE ok), avg(amt_f) FILTER (WHERE st = 'paid'),
+                sum(amt_n) FILTER (WHERE ok)
+         FROM orders_f
+         GROUP BY acct
+         ORDER BY acct NULLS LAST",
+        // Empty input table: global emits 1 row (0 / NULL); GROUP BY emits 0 rows
+        "SELECT count(*) FILTER (WHERE v > 0), sum(v) FILTER (WHERE v > 0),
+                min(v) FILTER (WHERE v > 0), array_agg(v) FILTER (WHERE v > 0),
+                string_agg(t, ',') FILTER (WHERE v > 0)
+         FROM empty_t",
+        "SELECT k, count(*) FILTER (WHERE v > 0), sum(v) FILTER (WHERE v > 0)
+         FROM empty_t GROUP BY k",
+        // Division by zero guarded by FILTER or WHERE must NOT error
+        "SELECT sum(100 / amt) FILTER (WHERE amt <> 0),
+                count(*) FILTER (WHERE amt = 0)
+         FROM orders_f",
+        "SELECT acct, sum(100 / amt) FILTER (WHERE amt <> 0)
+         FROM orders_f
+         GROUP BY acct
+         ORDER BY acct NULLS LAST",
+        "SELECT count(*) FILTER (WHERE 100 / amt > 0)
+         FROM orders_f
+         WHERE amt <> 0",
+        // HAVING using filtered aggregate not in SELECT
+        "SELECT acct, count(*) FROM orders_f
+         GROUP BY acct
+         HAVING sum(amt) FILTER (WHERE st = 'paid') > 100
+         ORDER BY acct NULLS LAST",
+    ];
+    for sql in must_stream {
+        STREAMING_AGG_HITS.set(0);
+        let multi = run_snapshot(&mut s, sql);
+        assert!(
+            STREAMING_AGG_HITS.get() > 0,
+            "expected streaming path to run for: {sql}"
+        );
+        let lone = kvist_store::with_single_scan_thread(|| run_snapshot(&mut s, sql));
+        DISABLE_STREAMING_AGG.set(true);
+        let general = run_snapshot(&mut s, sql);
+        DISABLE_STREAMING_AGG.set(false);
+        assert_eq!(lone, multi, "1-thread vs multi-thread mismatch: {sql}");
+        assert_eq!(multi, general, "streaming vs general mismatch: {sql}");
+    }
+
+    // Verify exact enum ordering counts against PostgreSQL 18 semantics:
+    // For i in 1..=2600: i%4==0 -> draft (650), i%4==1 -> paid (650), i%4==2 -> archived (650), i%4==3 -> NULL (650).
+    let enum_row = run_snapshot(
+        &mut s,
+        "SELECT count(*) FILTER (WHERE st < 'paid'),
+                count(*) FILTER (WHERE st > 'paid'),
+                min(st) FILTER (WHERE st > 'draft'),
+                max(st) FILTER (WHERE st < 'archived')
+         FROM orders_f",
+    )
+    .unwrap()
+    .1;
+    assert_eq!(enum_row, vec![vec!["650", "650", "paid", "paid"]]);
+
+    // 2. Fallback cases (subqueries, volatile, ORDER BY inside agg, json_agg) must match general path cleanly.
+    let fallbacks = [
+        "SELECT count(*) FILTER (WHERE acct IN (SELECT k FROM filter_ref)) FROM orders_f",
+        "SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM filter_ref r WHERE r.k = orders_f.acct)) FROM orders_f",
+        "SELECT string_agg(tag, ',' ORDER BY id DESC) FILTER (WHERE id <= 50 AND st = 'paid') FROM orders_f",
+        "SELECT json_agg(amt) FILTER (WHERE id <= 30 AND ok), jsonb_agg(tag) FILTER (WHERE id <= 30 AND st = 'paid') FROM orders_f",
+        "SELECT acct, json_agg(amt) FILTER (WHERE id <= 60 AND ok) FROM orders_f GROUP BY acct ORDER BY acct NULLS LAST",
+    ];
+    for sql in fallbacks {
+        STREAMING_AGG_HITS.set(0);
+        let res = run_snapshot(&mut s, sql);
+        assert_eq!(
+            STREAMING_AGG_HITS.get(),
+            0,
+            "expected general path fallback for: {sql}"
+        );
+        DISABLE_STREAMING_AGG.set(true);
+        let general = run_snapshot(&mut s, sql);
+        DISABLE_STREAMING_AGG.set(false);
+        assert_eq!(res, general, "fallback mismatch: {sql}");
+    }
+
+    // Volatile function in FILTER must run on the general path and evaluate once per WHERE-passing row.
+    s.execute_sql("SELECT setval('f_seq', 1, false)").unwrap();
+    STREAMING_AGG_HITS.set(0);
+    let vol_rows = s
+        .execute_sql(
+            "SELECT count(*) FILTER (WHERE nextval('f_seq') > 0) FROM orders_f WHERE id <= 10",
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows;
+    assert_eq!(STREAMING_AGG_HITS.get(), 0);
+    assert_eq!(vol_rows, vec![vec![Value::Int64(10)]]);
+    let seq_val = s
+        .execute_sql("SELECT currval('f_seq')")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows;
+    assert_eq!(seq_val, vec![vec![Value::Int64(10)]]);
+
+    // 3. Error cases: FILTER evaluated for every WHERE-passing row; division by zero raises 22012.
+    for err_sql in [
+        "SELECT count(*) FILTER (WHERE 100 / amt > 0) FROM orders_f",
+        "SELECT acct, count(*) FILTER (WHERE 100 / amt > 0) FROM orders_f GROUP BY acct",
+        "SELECT sum(100 / amt) FILTER (WHERE amt >= 0) FROM orders_f",
+    ] {
+        let streaming = run_snapshot(&mut s, err_sql);
+        DISABLE_STREAMING_AGG.set(true);
+        let general = run_snapshot(&mut s, err_sql);
+        DISABLE_STREAMING_AGG.set(false);
+        assert_eq!(streaming, Err("22012"), "expected 22012 for: {err_sql}");
+        assert_eq!(streaming, general);
+    }
+
+    // 4. Prepared statements (parameterized queries) with parameters inside FILTER.
+    let prep_stmt = crate::parser::parse_one(
+        "SELECT acct, count(*) FILTER (WHERE tag = $1), sum(amt) FILTER (WHERE amt > $2)
+         FROM orders_f GROUP BY acct ORDER BY acct NULLS LAST",
+    )
+    .unwrap();
+    let prep_params = [Value::Text("t1".into()), Value::Int64(10)];
+    STREAMING_AGG_HITS.set(0);
+    let prep = s.execute_stmt(&prep_stmt, &prep_params).unwrap().rows;
+    assert!(STREAMING_AGG_HITS.get() > 0);
+    DISABLE_STREAMING_AGG.set(true);
+    let prep_gen = s.execute_stmt(&prep_stmt, &prep_params).unwrap().rows;
+    DISABLE_STREAMING_AGG.set(false);
+    assert_eq!(prep, prep_gen);
+
+    // 5. Same-transaction uncommitted INSERT / UPDATE / DELETE visible to FILTER streaming agg.
+    s.execute_sql(
+        "BEGIN;
+         INSERT INTO orders_f VALUES (9999, 99, 'paid', 777, 1.5, 2.5, true, 'tx');
+         UPDATE orders_f SET st = 'paid' WHERE id = 4;
+         DELETE FROM orders_f WHERE id = 1;",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT count(*) FILTER (WHERE st = 'paid'), sum(amt) FILTER (WHERE tag = 'tx') FROM orders_f",
+        "SELECT acct, count(*) FILTER (WHERE st = 'paid'), sum(amt) FILTER (WHERE st = 'paid')
+         FROM orders_f GROUP BY acct ORDER BY acct NULLS LAST",
+    ] {
+        STREAMING_AGG_HITS.set(0);
+        let st_res = run_snapshot(&mut s, sql);
+        assert!(STREAMING_AGG_HITS.get() > 0);
+        DISABLE_STREAMING_AGG.set(true);
+        let gen_res = run_snapshot(&mut s, sql);
+        DISABLE_STREAMING_AGG.set(false);
+        assert_eq!(st_res, gen_res, "tx mismatch: {sql}");
+    }
+    s.execute_sql("ROLLBACK").unwrap();
+
+    // 6. Memory tracker accounting: tracks real bytes, enforces work_mem (53200), and returns to 0
+    //    on success, OOM, and FILTER runtime errors.
+    let global = Arc::new(crate::memory::GlobalMemoryBudget::new(64 * 1024 * 1024));
+    let mut ms = Session::new(s.store().clone(), "main").with_memory_budget(Arc::clone(&global));
+    let ok = run_snapshot(
+        &mut ms,
+        "SELECT id, count(*) FILTER (WHERE st = 'paid'), sum(amt) FILTER (WHERE ok)
+         FROM orders_f GROUP BY id ORDER BY id LIMIT 10",
+    );
+    assert!(ok.is_ok());
+    assert!(
+        global.stats().peak_used_bytes > 0,
+        "expected memory tracker to record bytes"
+    );
+    assert_eq!(global.used_bytes(), 0);
+    let err = run_snapshot(
+        &mut ms,
+        "SELECT acct, count(*) FILTER (WHERE 100 / amt > 0) FROM orders_f GROUP BY acct",
+    );
+    assert_eq!(err, Err("22012"));
+    assert_eq!(global.used_bytes(), 0);
+    ms.execute_sql("SET work_mem = '64kB'").unwrap();
+    let oom = run_snapshot(
+        &mut ms,
+        "SELECT id, count(*) FILTER (WHERE st = 'paid'), sum(amt) FILTER (WHERE ok)
+         FROM orders_f GROUP BY id",
+    );
+    assert_eq!(oom, Err("53200"));
+    assert_eq!(global.used_bytes(), 0);
+
+    // 6b. FILTER on jsonb, array, numeric, and timestamp columns (global + GROUP BY).
+    s.execute_sql(
+        "CREATE TABLE rich_f (
+             id INT PRIMARY KEY,
+             g INT,
+             jb JSONB,
+             arr INT[],
+             num NUMERIC,
+             ts TIMESTAMP
+         );
+         INSERT INTO rich_f SELECT
+             i,
+             i % 10,
+             CASE WHEN i % 5 = 0 THEN NULL ELSE jsonb_build_object('tier', CASE WHEN i % 2 = 0 THEN 'pro' ELSE 'free' END, 'n', i % 7) END,
+             CASE WHEN i % 6 = 0 THEN NULL ELSE ARRAY[i % 4, (i + 1) % 4] END,
+             CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 100) * 1.25::numeric END,
+             CASE WHEN i % 8 = 0 THEN NULL ELSE '2026-01-01 00:00:00'::timestamp + ((i % 30) * INTERVAL '1 day') END
+         FROM generate_series(1, 2200) i;",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT count(*) FILTER (WHERE jb->>'tier' = 'pro'),
+                sum(num) FILTER (WHERE jb->>'tier' = 'pro'),
+                avg(num) FILTER (WHERE num > 25.0),
+                min(ts) FILTER (WHERE arr @> ARRAY[1]),
+                max(ts) FILTER (WHERE ts >= '2026-01-10 00:00:00'::timestamp),
+                count(*) FILTER (WHERE arr[1] = 2)
+         FROM rich_f",
+        "SELECT g,
+                count(*) FILTER (WHERE jb->>'tier' = 'pro'),
+                sum(num) FILTER (WHERE num >= 50.0),
+                min(ts) FILTER (WHERE arr @> ARRAY[2]),
+                max(num) FILTER (WHERE ts < '2026-01-15 00:00:00'::timestamp)
+         FROM rich_f
+         GROUP BY g
+         ORDER BY g",
+    ] {
+        STREAMING_AGG_HITS.set(0);
+        let multi = run_snapshot(&mut s, sql);
+        assert!(
+            STREAMING_AGG_HITS.get() > 0,
+            "expected streaming for: {sql}"
+        );
+        DISABLE_STREAMING_AGG.set(true);
+        let general = run_snapshot(&mut s, sql);
+        DISABLE_STREAMING_AGG.set(false);
+        assert_eq!(multi, general, "rich_f mismatch: {sql}");
+    }
+
+    // 7. RLS + FILTER (including time-travel `kvist.as_of_commit` after RLS is enabled).
+    s.execute_sql(
+        "CREATE TABLE rls_f (id INT PRIMARY KEY, owner TEXT, secret INT);
+         INSERT INTO rls_f VALUES (1, 'alice', 10), (2, 'alice', 20), (3, 'bob', 0), (4, 'bob', 30);",
+    )
+    .unwrap();
+    let before_rls = s
+        .execute_sql("SELECT kvist_current_commit()")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows[0][0]
+        .to_pg_text();
+    s.execute_sql(
+        "ALTER TABLE rls_f ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_alice ON rls_f FOR SELECT TO alice USING (owner = 'alice');",
+    )
+    .unwrap();
+    // Normal RLS: hidden bob row (secret=0) must NOT be seen or cause 1/0 in FILTER!
+    s.execute_sql("BEGIN; SET LOCAL ROLE alice;").unwrap();
+    let rls_ok = run_snapshot(
+        &mut s,
+        "SELECT count(*) FILTER (WHERE 100 / secret > 0), sum(secret) FILTER (WHERE secret > 15) FROM rls_f",
+    )
+    .unwrap()
+    .1;
+    assert_eq!(rls_ok, vec![vec!["2", "20"]]);
+    s.execute_sql("COMMIT;").unwrap();
+    // Time-travel `as_of_commit` before RLS was enabled must STILL enforce today's RLS policy!
+    s.execute_sql(&format!(
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL kvist.as_of_commit = '{before_rls}';"
+    ))
+    .unwrap();
+    let rls_hist = run_snapshot(
+        &mut s,
+        "SELECT count(*) FILTER (WHERE owner = 'bob'), count(*) FILTER (WHERE owner = 'alice') FROM rls_f",
+    )
+    .unwrap()
+    .1;
+    assert_eq!(rls_hist, vec![vec!["0", "2"]]);
+    s.execute_sql("COMMIT;").unwrap();
+
+    // 8. Inline NeedsOffload propagates unchanged (never swallowed or downgraded to fallback).
+    {
+        let _guard = kvist_store::enter_inline_guard();
+        let res = s.execute_sql(
+            "SELECT acct, count(*) FILTER (WHERE st = 'paid'), sum(amt) FILTER (WHERE ok)
+             FROM orders_f GROUP BY acct",
+        );
+        assert!(
+            matches!(res, Err(ref e) if e.is_needs_offload()),
+            "expected NeedsOffload under inline guard on 2600-row scan, got {res:?}"
+        );
+    }
+
+    // 9. Cancellation aborts streaming FILTER aggregation promptly (57P01).
+    s.interrupt.terminate();
+    let cancel_err = s
+        .execute_sql("SELECT count(*) FILTER (WHERE st = 'paid') FROM orders_f")
+        .unwrap_err();
+    assert_eq!(cancel_err.sqlstate(), "57P01");
 }
