@@ -16,7 +16,9 @@ use crate::compiled::split_and_conjuncts;
 use crate::error::SqlResult;
 use crate::eval::{RowEnv, any_all_items, eval_expr};
 use crate::planner::{BoundExpr, KeyValue, extract_col_for_scan, is_const_or_param};
-use crate::types::{DataType, Value, decode_row_without_schema, encode_row, encode_value};
+use crate::types::{
+    DataType, Value, decode_row_without_schema, encode_row, encode_sort_key, encode_value,
+};
 
 /// Selectivity threshold above which a full sequential scan is preferred over random
 /// secondary-index row fetches for non-LIMIT queries (matches `1 / SCANNED_ROWS_PER_LOOKUP`).
@@ -1043,10 +1045,205 @@ impl<T> ReservoirSampler<T> {
     }
 }
 
-// ---- Column & Table statistics computation ----
+// ---- Memory-bounded sampled value & column statistics computation ----
+
+/// Memory-bounded representation of one sampled column value for `ANALYZE`.
+///
+/// Values wider than [`STATS_WIDTH_THRESHOLD`] (1024 bytes) are never stored in
+/// `most_common_vals` or `histogram_bounds`, so collapsing them at projection time into a compact
+/// 128-bit content hash + `byte_width` bounds reservoir RAM strictly even on wide `TEXT`/`BYTEA`/
+/// `JSONB`/`VECTOR` columns while preserving `avg_width`, `null_frac`, and `n_distinct`.
+#[derive(Debug, Clone)]
+pub enum SampledValue {
+    Null,
+    Small(Value, u32),
+    Wide {
+        hash: u64,
+        hash2: u64,
+        byte_width: u64,
+    },
+}
+
+#[inline]
+fn hash_bytes_128(tag: u8, bytes: &[u8]) -> (u64, u64) {
+    let mut h1 = 0xCBF2_9CE4_8422_2325u64 ^ u64::from(tag);
+    let mut h2 = 0x8422_2325_CBF2_9CE4u64 ^ (u64::from(tag) << 32);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        h1 = (h1 ^ word).wrapping_mul(0x1000_0000_01B3);
+        h2 = (h2 ^ word.rotate_left(17)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    for &b in rem {
+        h1 = (h1 ^ u64::from(b)).wrapping_mul(0x1000_0000_01B3);
+        h2 = (h2 ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    let mix = |mut z: u64| {
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    (
+        mix(h1 ^ (bytes.len() as u64)),
+        mix(h2 ^ (bytes.len() as u64)),
+    )
+}
+
+fn encode_canonical_for_hash(val: &Value, out: &mut Vec<u8>) {
+    match val {
+        Value::Array(items) => {
+            out.push(0xA1);
+            out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+            for item in items {
+                encode_canonical_for_hash(item, out);
+            }
+        }
+        Value::Row(row) => {
+            let vals = row.values();
+            out.push(0xA2);
+            out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+            for item in vals {
+                encode_canonical_for_hash(item, out);
+            }
+        }
+        _ => encode_sort_key(std::slice::from_ref(val), out),
+    }
+}
+
+fn hash_wide_value(val: &Value, scratch: &mut Vec<u8>) -> (u64, u64) {
+    match val {
+        Value::Text(s) => hash_bytes_128(1, s.as_bytes()),
+        Value::Bytea(b) => hash_bytes_128(2, b),
+        Value::Vector(v) => {
+            let mut h1 = 0xCBF2_9CE4_8422_2325u64 ^ 3;
+            let mut h2 = 0x8422_2325_CBF2_9CE4u64 ^ (3u64 << 32);
+            for &f in v {
+                let bits = if f == 0.0 {
+                    0u32
+                } else if f.is_nan() {
+                    f32::NAN.to_bits()
+                } else {
+                    f.to_bits()
+                };
+                h1 = (h1 ^ u64::from(bits)).wrapping_mul(0x1000_0000_01B3);
+                h2 = (h2 ^ u64::from(bits).rotate_left(13)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+            let mix = |mut z: u64| {
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            };
+            (mix(h1 ^ (v.len() as u64)), mix(h2 ^ (v.len() as u64)))
+        }
+        _ => {
+            // Use canonical SQL sort-key encoding (with recursive Array/Row normalization) so
+            // logically equal wide values (e.g. Numeric `1.0` vs `1.00`, `-0.0` vs `0.0`, or NaNs)
+            // hash identically.
+            scratch.clear();
+            encode_canonical_for_hash(val, scratch);
+            hash_bytes_128(4, scratch)
+        }
+    }
+}
+
+impl SampledValue {
+    /// Convert an owned [`Value`] into a memory-bounded [`SampledValue`], immediately dropping
+    /// any backing heap allocation wider than [`STATS_WIDTH_THRESHOLD`].
+    pub fn from_value(val: Value, scratch: &mut Vec<u8>) -> Self {
+        if val.is_null() || matches!(val, Value::NotLoaded { .. }) {
+            return Self::Null;
+        }
+        scratch.clear();
+        let width = value_serialized_width(&val, scratch);
+        if width <= STATS_WIDTH_THRESHOLD {
+            Self::Small(val, width as u32)
+        } else {
+            let (hash, hash2) = hash_wide_value(&val, scratch);
+            Self::Wide {
+                hash,
+                hash2,
+                byte_width: width,
+            }
+        }
+    }
+
+    /// Borrow-based conversion for callers holding `&Value` (e.g. [`compute_column_stats`]).
+    pub fn from_value_ref(val: &Value, scratch: &mut Vec<u8>) -> Self {
+        if val.is_null() || matches!(val, Value::NotLoaded { .. }) {
+            return Self::Null;
+        }
+        scratch.clear();
+        let width = value_serialized_width(val, scratch);
+        if width <= STATS_WIDTH_THRESHOLD {
+            Self::Small(val.clone(), width as u32)
+        } else {
+            let (hash, hash2) = hash_wide_value(val, scratch);
+            Self::Wide {
+                hash,
+                hash2,
+                byte_width: width,
+            }
+        }
+    }
+
+    #[inline]
+    fn byte_width(&self) -> u64 {
+        match self {
+            Self::Null => 0,
+            Self::Small(_, w) => u64::from(*w),
+            Self::Wide { byte_width, .. } => *byte_width,
+        }
+    }
+
+    #[inline]
+    fn small_value(&self) -> Option<&Value> {
+        match self {
+            Self::Small(v, _) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn cmp_nonnull(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Small(a, _), Self::Small(b, _)) => a.cmp(b),
+            (Self::Small(_, _), Self::Wide { .. }) => Ordering::Less,
+            (Self::Wide { .. }, Self::Small(_, _)) => Ordering::Greater,
+            (
+                Self::Wide {
+                    hash: h1,
+                    hash2: k1,
+                    byte_width: w1,
+                },
+                Self::Wide {
+                    hash: h2,
+                    hash2: k2,
+                    byte_width: w2,
+                },
+            ) => h1.cmp(h2).then_with(|| k1.cmp(k2)).then_with(|| w1.cmp(w2)),
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Null, _) => Ordering::Less,
+            (_, Self::Null) => Ordering::Greater,
+        }
+    }
+}
 
 /// Compute [`ColumnStats`] from sampled values in physical scan order.
 pub fn compute_column_stats(column_name: String, values: &[Value], total_rows: u64) -> ColumnStats {
+    let mut scratch = Vec::new();
+    let sampled: Vec<SampledValue> = values
+        .iter()
+        .map(|v| SampledValue::from_value_ref(v, &mut scratch))
+        .collect();
+    compute_column_stats_sampled(column_name, &sampled, total_rows)
+}
+
+/// Compute [`ColumnStats`] from memory-bounded [`SampledValue`]s in physical scan order.
+pub fn compute_column_stats_sampled(
+    column_name: String,
+    values: &[SampledValue],
+    total_rows: u64,
+) -> ColumnStats {
     let sample_size = values.len() as u64;
     if sample_size == 0 || total_rows == 0 {
         return ColumnStats {
@@ -1057,17 +1254,15 @@ pub fn compute_column_stats(column_name: String, values: &[Value], total_rows: u
 
     let mut null_count = 0u64;
     let mut total_width = 0u64;
-    let mut scratch = Vec::new();
-    let mut nonnull: Vec<(&Value, usize, u64)> = Vec::with_capacity(values.len());
+    let mut nonnull: Vec<(&SampledValue, usize)> = Vec::with_capacity(values.len());
 
     for val in values {
-        if val.is_null() {
+        if matches!(val, SampledValue::Null) {
             null_count += 1;
         } else {
-            let width = value_serialized_width(val, &mut scratch);
-            total_width = total_width.saturating_add(width);
+            total_width = total_width.saturating_add(val.byte_width());
             let phys_idx = nonnull.len();
-            nonnull.push((val, phys_idx, width));
+            nonnull.push((val, phys_idx));
         }
     }
 
@@ -1088,26 +1283,28 @@ pub fn compute_column_stats(column_name: String, values: &[Value], total_rows: u
 
     let avg_width = ((total_width + n_nonnull / 2) / n_nonnull).clamp(1, i32::MAX as u64) as i32;
 
-    // Sort non-null values stably by SQL order (`Value::cmp`), preserving physical order on ties.
-    nonnull.sort_by(|a, b| a.0.cmp(b.0));
+    // Sort non-null values stably by SQL order (`Value::cmp` for small values, 128-bit hash for
+    // wide values), preserving physical order on ties.
+    nonnull.sort_by(|a, b| a.0.cmp_nonnull(b.0));
 
     // Group identical values and track sorted rank spans for Spearman correlation.
-    let mut groups: Vec<(&Value, u64, usize, usize, u64)> = Vec::new();
+    let mut groups: Vec<(&SampledValue, u64, usize, usize)> = Vec::new();
     let mut i = 0;
     while i < nonnull.len() {
-        let (val, _, width) = nonnull[i];
+        let (val, _) = nonnull[i];
         let start = i;
         i += 1;
-        while i < nonnull.len() && nonnull[i].0.cmp(val) == Ordering::Equal {
+        while i < nonnull.len() && nonnull[i].0.cmp_nonnull(val) == Ordering::Equal {
             i += 1;
         }
-        groups.push((val, (i - start) as u64, start, i, width));
+        groups.push((val, (i - start) as u64, start, i));
     }
 
     let d = groups.len() as f64;
     let f1 = groups.iter().filter(|g| g.1 == 1).count() as f64;
 
-    // Spearman rank correlation between physical position and average sorted rank.
+    // Spearman rank correlation between physical scan order and sorted logical order over compact
+    // values (excluding wide hash-only values so arbitrary hash order never distorts correlation).
     let correlation = compute_correlation(&nonnull, &groups);
 
     // Distinct value estimation (exact when full table sampled, Haas-Stokes / Jackknife when sampled).
@@ -1134,16 +1331,19 @@ pub fn compute_column_stats(column_name: String, values: &[Value], total_rows: u
         est_distinct.max(1.0) as f32
     };
 
-    // Top-32 MCVs: require count >= 2 and width <= STATS_WIDTH_THRESHOLD; when there are more than
-    // MAX_MCV_COUNT distinct values, require frequency >= 1.25x average count so uniform
+    // Top-32 MCVs: require count >= 2 and compact width (`SampledValue::Small`); when there are
+    // more than MAX_MCV_COUNT distinct values, require frequency >= 1.25x average count so uniform
     // high-cardinality columns go to the histogram instead of stuffing arbitrary entries into MCVs.
     let mut by_freq: Vec<(usize, u64)> = groups
         .iter()
         .enumerate()
-        .filter(|(_, g)| g.1 >= 2 && g.4 <= STATS_WIDTH_THRESHOLD)
+        .filter(|(_, g)| g.1 >= 2 && g.0.small_value().is_some())
         .map(|(idx, g)| (idx, g.1))
         .collect();
-    by_freq.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| groups[a.0].0.cmp(groups[b.0].0)));
+    by_freq.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| groups[a.0].0.cmp_nonnull(groups[b.0].0))
+    });
 
     let all_fit = groups.len() <= MAX_MCV_COUNT;
     let avg_count = n_nonnull_f / est_distinct.max(1.0);
@@ -1161,17 +1361,19 @@ pub fn compute_column_stats(column_name: String, values: &[Value], total_rows: u
             break;
         }
         mcv_group_flags[g_idx] = true;
-        most_common_vals.push(groups[g_idx].0.clone());
+        most_common_vals.push(groups[g_idx].0.small_value().unwrap().clone());
         most_common_freqs.push((count as f64 / sample_f) as f32);
     }
 
     // Build up to 64 equi-depth histogram bounds over non-null, non-MCV, compact values (already sorted!).
     let mut remaining: Vec<&Value> = Vec::new();
     let mut rem_distinct = 0usize;
-    for (g_idx, (val, count, _, _, width)) in groups.iter().enumerate() {
-        if !mcv_group_flags[g_idx] && *width <= STATS_WIDTH_THRESHOLD {
+    for (g_idx, (val, count, _, _)) in groups.iter().enumerate() {
+        if !mcv_group_flags[g_idx]
+            && let Some(small) = val.small_value()
+        {
             rem_distinct += 1;
-            remaining.extend(std::iter::repeat_n(*val, *count as usize));
+            remaining.extend(std::iter::repeat_n(small, *count as usize));
         }
     }
 
@@ -1200,27 +1402,61 @@ pub fn compute_column_stats(column_name: String, values: &[Value], total_rows: u
     }
 }
 
-/// Compute Spearman rank correlation between physical scan order and sorted logical rank
-/// (using average ranks for ties; returns `1.0` when there is only 1 distinct value).
+/// Compute Spearman rank correlation between physical scan order and sorted logical rank over
+/// compact (`SampledValue::Small`) values (using average ranks for ties).
+///
+/// Wide values (`SampledValue::Wide`, wider than `STATS_WIDTH_THRESHOLD`) are excluded so their
+/// hash ordering never distorts correlation; returns `0.0` when all non-null values are wide and
+/// `1.0` when compact values have `<= 1` distinct value.
 fn compute_correlation(
-    nonnull: &[(&Value, usize, u64)],
-    groups: &[(&Value, u64, usize, usize, u64)],
+    nonnull: &[(&SampledValue, usize)],
+    groups: &[(&SampledValue, u64, usize, usize)],
 ) -> f32 {
-    let n = nonnull.len();
-    if n <= 1 || groups.len() <= 1 {
+    // Because `SampledValue::cmp_nonnull` places all `Small` entries before all `Wide` entries,
+    // compact groups form a prefix of `groups` and compact items form `nonnull[..small_n]`.
+    let small_group_end = groups
+        .iter()
+        .position(|g| g.0.small_value().is_none())
+        .unwrap_or(groups.len());
+    if small_group_end == 0 {
+        return 0.0;
+    }
+    let small_n = groups[small_group_end - 1].3;
+    if small_n <= 1 || small_group_end <= 1 {
         return 1.0;
     }
-    let nf = n as f64;
+
+    // When wide values were interspersed in physical order, remap each compact item's physical
+    // position to its dense rank `0..small_n` so `mean` and `var_x` remain exact.
+    let has_wide = small_n < nonnull.len();
+    let phys_ranks: Vec<usize> = if has_wide {
+        let mut order: Vec<usize> = (0..small_n).collect();
+        order.sort_unstable_by_key(|&idx| nonnull[idx].1);
+        let mut ranks = vec![0usize; small_n];
+        for (dense_rank, &idx) in order.iter().enumerate() {
+            ranks[idx] = dense_rank;
+        }
+        ranks
+    } else {
+        Vec::new()
+    };
+
+    let nf = small_n as f64;
     let mean = (nf - 1.0) / 2.0;
     let mut cov = 0.0f64;
     let mut var_x = 0.0f64;
     let mut var_y = 0.0f64;
 
-    for &(_, _, start, end, _) in groups {
+    for &(_, _, start, end) in &groups[..small_group_end] {
         let avg_rank = ((start + end - 1) as f64) / 2.0;
         let dy = avg_rank - mean;
-        for &(_, phys_idx, _) in &nonnull[start..end] {
-            let dx = phys_idx as f64 - mean;
+        for (idx, &(_, phys_idx)) in nonnull[start..end].iter().enumerate() {
+            let x = if has_wide {
+                phys_ranks[start + idx] as f64
+            } else {
+                phys_idx as f64
+            };
+            let dx = x - mean;
             cov += dx * dy;
             var_x += dx * dx;
             var_y += dy * dy;
@@ -1981,5 +2217,41 @@ mod tests {
         assert!(wide_col.avg_width > 2000);
         assert!(wide_col.most_common_vals.is_empty());
         assert!(wide_col.histogram_bounds.is_empty());
+        // Purely wide column reports 0.0 correlation rather than random hash-order noise.
+        assert_eq!(wide_col.correlation, 0.0);
+
+        // Mixed-width column: interspersed wide blobs do not distort correlation of compact values.
+        let mut mixed: Vec<Value> = Vec::new();
+        for i in 0..40 {
+            if i % 4 == 0 {
+                mixed.push(Value::Text(format!("{big}_{i}")));
+            } else {
+                mixed.push(Value::Text(format!("k_{i:04}")));
+            }
+        }
+        let mixed_col = compute_column_stats("mixed".into(), &mixed, 40);
+        assert!(
+            (mixed_col.correlation - 1.0).abs() < 1e-5,
+            "mixed_col correlation={}",
+            mixed_col.correlation
+        );
+
+        // Wide logically equal arrays with `-0.0` vs `0.0` hash identically.
+        let a_pos = Value::Array(
+            (0..200)
+                .map(|i| Value::Float64(if i == 0 { 0.0 } else { i as f64 }))
+                .collect(),
+        );
+        let a_neg = Value::Array(
+            (0..200)
+                .map(|i| Value::Float64(if i == 0 { -0.0 } else { i as f64 }))
+                .collect(),
+        );
+        let arr_col = compute_column_stats("arr".into(), &[a_pos, a_neg], 2);
+        assert!(
+            (arr_col.effective_n_distinct(2) - 1.0).abs() < 1e-5,
+            "expected -0.0 and 0.0 wide arrays to hash equal: {}",
+            arr_col.n_distinct
+        );
     }
 }

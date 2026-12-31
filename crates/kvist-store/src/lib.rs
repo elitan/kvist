@@ -35,8 +35,8 @@ pub mod worker_guard;
 mod writeback;
 
 pub use btree::{
-    BTreeCursor, DiffEntry, DiffRange, DiffStats, DiffValue, Difference, MergeConflict, Shorten,
-    ValueReader,
+    BTreeCursor, DiffEntry, DiffRange, DiffStats, DiffValue, Difference, MergeConflict,
+    SampleRangeStats, Shorten, ValueReader,
 };
 pub use busy_cores::{busy_cores, scans_parts, with_single_scan_thread};
 pub use cache::{Hit, share_part_of_memory};
@@ -834,6 +834,7 @@ mod tests {
             BranchInfo {
                 name: "agent".into(),
                 head: c2,
+                created_head: Some(c2),
                 created_at_ms: 2_000,
                 id: 1,
                 catalog: CatalogVersion::default(),

@@ -190,6 +190,11 @@ impl Default for CatalogVersion {
 pub struct BranchInfo {
     pub name: String,
     pub head: CommitId,
+    /// Commit ID at which this branch was originally created (`None` when decoded from a
+    /// checkpoint written before `created_head` existed). Never mutated on subsequent commits,
+    /// resets, restores, or merges.
+    #[serde(default)]
+    pub created_head: Option<CommitId>,
     pub created_at_ms: u64,
     /// Never reused, so it tells a branch apart from a later one with the same name.
     pub id: u64,
@@ -416,6 +421,7 @@ impl DagState {
             BranchInfo {
                 name: "main".into(),
                 head: CommitId(1),
+                created_head: Some(CommitId(1)),
                 created_at_ms: now_ms,
                 id: 1,
                 catalog: CatalogVersion::default(),
@@ -1432,6 +1438,7 @@ impl DagState {
                 BranchInfo {
                     name,
                     head,
+                    created_head: None,
                     created_at_ms,
                     id: 0,
                     catalog: CatalogVersion::default(),
@@ -2512,6 +2519,7 @@ mod tests {
             BranchInfo {
                 name: "agent".into(),
                 head: CommitId(1),
+                created_head: Some(CommitId(1)),
                 created_at_ms: 5,
                 id: 7,
                 catalog: CatalogVersion::default(),
@@ -2553,6 +2561,7 @@ mod tests {
             BranchInfo {
                 name: "keep".into(),
                 head: c2,
+                created_head: Some(c2),
                 created_at_ms: 200,
                 id: 2,
                 catalog: CatalogVersion::default(),
@@ -2778,6 +2787,7 @@ mod tests {
             BranchInfo {
                 name: "feat".into(),
                 head: feat_head,
+                created_head: Some(feat_head),
                 created_at_ms: now_ms - 3 * DAY,
                 id: 2,
                 catalog: CatalogVersion::default(),
@@ -2911,6 +2921,7 @@ mod tests {
                             BranchInfo {
                                 name,
                                 head: any_commit,
+                                created_head: Some(any_commit),
                                 created_at_ms: now_ms,
                                 id: u64::from(names) + 1,
                                 catalog: CatalogVersion::default(),
@@ -3086,6 +3097,7 @@ mod tests {
                 BranchInfo {
                     name,
                     head: b_head,
+                    created_head: Some(b_head),
                     created_at_ms: base + 60 * MIN,
                     id: i + 2,
                     catalog: CatalogVersion::default(),
@@ -3270,6 +3282,7 @@ mod tests {
                                 BranchInfo {
                                     name,
                                     head: fork_head,
+                                    created_head: Some(fork_head),
                                     created_at_ms: now_ms,
                                     id: u64::from(names) + 1,
                                     catalog: CatalogVersion::default(),
@@ -3352,6 +3365,7 @@ mod tests {
                 BranchInfo {
                     name,
                     head: bh,
+                    created_head: Some(bh),
                     created_at_ms: base + 20_000,
                     id: b as u64 + 2,
                     catalog: CatalogVersion::default(),
@@ -3431,6 +3445,7 @@ mod tests {
                                 BranchInfo {
                                     name,
                                     head: fh,
+                                    created_head: Some(fh),
                                     created_at_ms: now_ms,
                                     id: u64::from(names) + 1,
                                     catalog: CatalogVersion::default(),
@@ -3678,6 +3693,7 @@ mod tests {
                             BranchInfo {
                                 name,
                                 head: fh,
+                                created_head: Some(fh),
                                 created_at_ms: now_ms,
                                 id: bid,
                                 catalog: CatalogVersion::default(),
@@ -3760,6 +3776,7 @@ mod tests {
                             BranchInfo {
                                 name,
                                 head: x.head,
+                                created_head: Some(x.head),
                                 created_at_ms: now_ms,
                                 id: bid,
                                 catalog: CatalogVersion::default(),
@@ -3782,6 +3799,7 @@ mod tests {
                             BranchInfo {
                                 name,
                                 head: fh,
+                                created_head: Some(fh),
                                 created_at_ms: now_ms,
                                 id: bid,
                                 catalog: CatalogVersion::default(),

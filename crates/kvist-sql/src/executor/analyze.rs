@@ -12,8 +12,8 @@ use crate::catalog::{
     row_prefix, table_catalog_key_in_schema, table_stats_key, to_json,
 };
 use crate::stats::{
-    DEFAULT_SAMPLE_SIZE, ReservoirSampler, TableStats, compute_column_stats, load_table_stats,
-    save_table_stats_to_batch,
+    DEFAULT_SAMPLE_SIZE, ReservoirSampler, SampledValue, TableStats, compute_column_stats_sampled,
+    load_table_stats, save_table_stats_to_batch,
 };
 
 /// Number of rows fetched per B+Tree range step so `ANALYZE` stays strictly bounded-memory.
@@ -168,64 +168,106 @@ impl Session {
 
         // Deterministic seed derived from table_id so tests and runs are reproducible.
         let seed = 0x517C_C1B7_2722_0A95u64 ^ u64::from(table.id);
-        let mut sampler: ReservoirSampler<Vec<Value>> =
-            ReservoirSampler::new(DEFAULT_SAMPLE_SIZE, seed);
 
         let prefix = row_prefix(table.id);
         let end = next_prefix(&prefix);
         let decoder = RowDecoder::new(table);
-
-        self.with_view(|view| {
-            let mut cursor: Option<Vec<u8>> = Some(prefix.clone());
-            loop {
-                self.interrupt.tick()?;
-                let chunk = view.kv_range_limit(
-                    cursor.as_deref(),
-                    end.as_deref(),
-                    Some(ANALYZE_SCAN_CHUNK),
-                )?;
-                if chunk.is_empty() {
-                    break;
-                }
-                let chunk_len = chunk.len();
-                let mut last_key = Vec::new();
-                for (i, (key, raw)) in chunk.into_iter().enumerate() {
-                    self.interrupt.tick()?;
-                    if i + 1 == chunk_len {
-                        last_key = key;
-                    }
-                    if let Some((row_idx, slot)) = sampler.next_slot() {
-                        let row = decoder.decode(&raw)?;
-                        let mut projected = Vec::with_capacity(target_indices.len());
-                        for &col_idx in &target_indices {
-                            projected.push(row.get(col_idx).cloned().unwrap_or(Value::Null));
-                        }
-                        sampler.put(row_idx, slot, projected);
-                    }
-                }
-                if chunk_len < ANALYZE_SCAN_CHUNK {
-                    break;
-                }
-                // `last_key || 0x00` is strictly the smallest byte string > `last_key`.
-                last_key.push(0x00);
-                cursor = Some(last_key);
+        let mut scratch = Vec::new();
+        let project_row = |raw: &[u8], scratch: &mut Vec<u8>| -> SqlResult<Vec<SampledValue>> {
+            let mut row = decoder.decode(raw)?;
+            let mut projected = Vec::with_capacity(target_indices.len());
+            for &col_idx in &target_indices {
+                let val = if col_idx < row.len() {
+                    std::mem::replace(&mut row[col_idx], Value::Null)
+                } else {
+                    Value::Null
+                };
+                projected.push(SampledValue::from_value(val, scratch));
             }
-            Ok(())
+            Ok(projected)
+        };
+
+        // Fast path (autocommit `ANALYZE` and all background auto-`ANALYZE` passes):
+        // scan-resistant O(sample_leaves) B+Tree sampling via `get_no_promote` + `Hit::Once`.
+        let mut sampled_rows: Vec<Vec<SampledValue>> = Vec::new();
+        let fast_stats = self.with_view(|view| {
+            view.kv_sample_range(
+                Some(&prefix),
+                end.as_deref(),
+                DEFAULT_SAMPLE_SIZE,
+                seed,
+                &mut |_, raw| {
+                    self.interrupt.tick()?;
+                    sampled_rows.push(project_row(raw, &mut scratch)?);
+                    Ok(true)
+                },
+            )
         })?;
 
-        let (row_count, ordered_rows) = sampler.into_ordered_samples();
+        let (row_count, ordered_rows) = match fast_stats {
+            Some(stats) => (stats.estimated_rows, sampled_rows),
+            None => {
+                // Explicit transaction overlay / tracked read view fallback: exact overlay-aware
+                // chunked scan with bounded-memory `SampledValue` reservoir.
+                let mut sampler: ReservoirSampler<Vec<SampledValue>> =
+                    ReservoirSampler::new(DEFAULT_SAMPLE_SIZE, seed);
+                self.with_view(|view| {
+                    let mut cursor: Option<Vec<u8>> = Some(prefix.clone());
+                    loop {
+                        self.interrupt.tick()?;
+                        let chunk = view.kv_range_limit(
+                            cursor.as_deref(),
+                            end.as_deref(),
+                            Some(ANALYZE_SCAN_CHUNK),
+                        )?;
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let chunk_len = chunk.len();
+                        let mut last_key = Vec::new();
+                        for (i, (key, raw)) in chunk.into_iter().enumerate() {
+                            self.interrupt.tick()?;
+                            if i + 1 == chunk_len {
+                                last_key = key;
+                            }
+                            if let Some((row_idx, slot)) = sampler.next_slot() {
+                                sampler.put(row_idx, slot, project_row(&raw, &mut scratch)?);
+                            }
+                        }
+                        if chunk_len < ANALYZE_SCAN_CHUNK {
+                            break;
+                        }
+                        // `last_key || 0x00` is strictly the smallest byte string > `last_key`.
+                        last_key.push(0x00);
+                        cursor = Some(last_key);
+                    }
+                    Ok(())
+                })?;
+                sampler.into_ordered_samples()
+            }
+        };
+
         let sample_size = ordered_rows.len() as u64;
 
-        if row_count == 0 {
+        if row_count == 0 || sample_size == 0 {
             return Ok(TableStats::empty(now_ms));
         }
 
+        // Transpose row-major samples into column-major vectors by move (zero Value clones!).
+        let mut columns_data: Vec<Vec<SampledValue>> = (0..target_indices.len())
+            .map(|_| Vec::with_capacity(ordered_rows.len()))
+            .collect();
+        for row in ordered_rows {
+            for (col_buf, val) in columns_data.iter_mut().zip(row) {
+                col_buf.push(val);
+            }
+        }
+
         let mut updated_cols = Vec::with_capacity(target_indices.len());
-        for (pos, &col_idx) in target_indices.iter().enumerate() {
+        for (&col_idx, col_vals) in target_indices.iter().zip(columns_data) {
             self.interrupt.tick()?;
-            let col_vals: Vec<Value> = ordered_rows.iter().map(|row| row[pos].clone()).collect();
             let col_name = table.columns[col_idx].name.clone();
-            updated_cols.push(compute_column_stats(col_name, &col_vals, row_count));
+            updated_cols.push(compute_column_stats_sampled(col_name, &col_vals, row_count));
         }
 
         let live_columns: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();

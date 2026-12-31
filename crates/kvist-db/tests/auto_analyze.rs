@@ -623,3 +623,121 @@ async fn auto_analyze_does_not_wake_unmodified_fork_after_parent_write_or_snapsh
 
     analyzer.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unmodified_historical_commit_fork_after_restart_is_not_mutated() {
+    let data = Arc::new(SimIo::new());
+    let wal = Arc::new(SimIo::new());
+    let open = || {
+        KvistStore::open_with_io(
+            data.clone(),
+            wal.clone(),
+            Arc::new(SystemClock),
+            StoreConfig {
+                sync_wal_on_commit: false,
+                ..StoreConfig::default()
+            },
+        )
+        .expect("open store")
+    };
+
+    // 1. Create & populate a table (commit A, unanalyzed, well above `min_rows`), then advance
+    //    `main` with commits B and C so commit A is no longer a live branch head or snapshot.
+    let commit_a = {
+        let store = open();
+        let mut sess = Session::new(store.clone(), "main");
+        sess.execute_sql(
+            "CREATE TABLE ledger (id INT PRIMARY KEY, grp INT, pad TEXT);
+             INSERT INTO ledger SELECT i, i % 10, repeat('x', 40) FROM generate_series(1, 500) i;",
+        )
+        .unwrap();
+        let commit_a = store.branch_head("main").unwrap();
+
+        sess.execute_sql(
+            "INSERT INTO ledger SELECT i, i % 10, repeat('x', 40) FROM generate_series(501, 550) i;",
+        )
+        .unwrap();
+        sess.execute_sql(
+            "INSERT INTO ledger SELECT i, i % 10, repeat('x', 40) FROM generate_series(551, 600) i;",
+        )
+        .unwrap();
+        let commit_c = store.branch_head("main").unwrap();
+        assert_ne!(commit_a, commit_c);
+
+        // Checkpoint and drop store to simulate a full server restart.
+        store.checkpoint().unwrap();
+        drop(sess);
+        drop(store);
+        commit_a
+    };
+
+    // 2. Restart store + AutoAnalyzer: commit A is strictly historical (not a live head, not a
+    //    snapshot, and `main` decoded from checkpoint has `created_head == None`).
+    let store = open();
+    let cfg = AutoAnalyzeConfig {
+        check_interval: Duration::from_millis(25),
+        table_cooldown: Duration::from_millis(30),
+        ..fast_config()
+    };
+    let analyzer = AutoAnalyzer::spawn(store.clone(), cfg);
+
+    // Fork `pitr_fork` at historical commit A (zero writes) and verify across multiple ticks that
+    // AutoAnalyzer NEVER mutates `pitr_fork`.
+    store
+        .create_branch_at_commit("pitr_fork", commit_a, 1_700_000_000_000)
+        .unwrap();
+    assert_eq!(
+        store.branch_info("pitr_fork").unwrap().created_head,
+        Some(commit_a)
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        store.branch_head("pitr_fork").unwrap(),
+        commit_a,
+        "unmodified PITR fork from historical commit after restart must not be mutated"
+    );
+    assert!(stats_of(&store, "pitr_fork", "ledger").is_none());
+
+    // 3. Also verify that a brand-new branch created at historical commit A AND written to in the
+    //    SAME poll interval IS properly auto-analyzed (because `head != created_head`).
+    store
+        .create_branch_at_commit("pitr_written", commit_a, 1_700_000_000_001)
+        .unwrap();
+    {
+        let mut s = Session::new(store.clone(), "pitr_written");
+        s.execute_sql(
+            "INSERT INTO ledger SELECT i, i % 10, repeat('x', 40) FROM generate_series(1001, 1200) i;",
+        )
+        .unwrap();
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            stats_of(&store, "pitr_written", "ledger").is_some_and(|s| s.row_count == 700)
+        })
+        .await,
+        "newly forked branch that receives writes before first poll must still be analyzed; current={:?}",
+        stats_of(&store, "pitr_written", "ledger")
+    );
+    // `pitr_fork` is STILL untouched at commit A!
+    assert_eq!(store.branch_head("pitr_fork").unwrap(), commit_a);
+    assert!(stats_of(&store, "pitr_fork", "ledger").is_none());
+
+    // 4. Now write a large batch to `pitr_fork` and verify AutoAnalyzer DOES analyze it!
+    {
+        let mut s = Session::new(store.clone(), "pitr_fork");
+        s.execute_sql(
+            "INSERT INTO ledger SELECT i, i % 10, repeat('x', 40) FROM generate_series(2001, 2300) i;",
+        )
+        .unwrap();
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            stats_of(&store, "pitr_fork", "ledger").is_some_and(|s| s.row_count == 800)
+        })
+        .await,
+        "expected pitr_fork to be auto-analyzed once written to; current={:?}",
+        stats_of(&store, "pitr_fork", "ledger")
+    );
+
+    analyzer.stop().await;
+}

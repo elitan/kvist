@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use kvist_store::{PagesAhead, ReadSnapshot, SequenceState, WriteBatch, next_prefix};
+use kvist_store::{
+    PagesAhead, ReadSnapshot, SampleRangeStats, SequenceState, WriteBatch, next_prefix,
+};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -1867,6 +1869,9 @@ pub fn row_key_table_id(key: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(key.get(1..5)?.try_into().ok()?))
 }
 
+/// Callback invoked for each sampled `(key, value)` row during [`KvView::kv_sample_range`].
+pub type SampleRowVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> SqlResult<bool> + 'a;
+
 /// Abstract read/write overlay so both autocommit and explicit MVCC transactions share one code path.
 pub trait KvView {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>>;
@@ -1922,6 +1927,23 @@ pub trait KvView {
     /// Roughly how many entries `[start, end)` holds, from a few pages, without what
     /// [`Self::kv_pending_writes`] counts. Only for choosing a plan: this is never a tracked read.
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64>;
+
+    /// Scan-resistant B+Tree range sampler for `ANALYZE` (reads pages via `get_no_promote`).
+    ///
+    /// Returns `Ok(Some(stats))` when backed directly by a CoW B+Tree snapshot (zero overlay),
+    /// invoking `f(key, value)` in ascending key order for each sampled entry.
+    /// Returns `Ok(None)` when an uncommitted transaction overlay or read-set tracker requires
+    /// falling back to an exact overlay-aware scan.
+    fn kv_sample_range(
+        &self,
+        _start: Option<&[u8]>,
+        _end: Option<&[u8]>,
+        _target_samples: usize,
+        _seed: u64,
+        _f: &mut SampleRowVisitor<'_>,
+    ) -> SqlResult<Option<SampleRangeStats>> {
+        Ok(None)
+    }
 
     /// How many keys in `[start, end)` have uncommitted writes. Stops at `far`, and returns how many
     /// there are in all of the store then. Like `kv_rough_size`, this is only for choosing a plan.
@@ -2021,6 +2043,21 @@ impl KvView for ReadSnapshot {
 
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         Ok(self.rough_range_size(start, end)?)
+    }
+
+    fn kv_sample_range(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        target_samples: usize,
+        seed: u64,
+        f: &mut SampleRowVisitor<'_>,
+    ) -> SqlResult<Option<SampleRangeStats>> {
+        match self.sample_range(start, end, target_samples, seed, f) {
+            Ok(stats) => Ok(Some(stats)),
+            Err(Ok(store_err)) => Err(store_err.into()),
+            Err(Err(sql_err)) => Err(sql_err),
+        }
     }
 
     fn kv_read_ahead(&self, keys: Vec<&[u8]>) -> PagesAhead {
@@ -2187,6 +2224,32 @@ impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
         }
         let (s, e) = self.scope_range(start, end);
         self.inner.kv_rough_size(Some(&s), e.as_deref())
+    }
+
+    fn kv_sample_range(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        target_samples: usize,
+        seed: u64,
+        f: &mut SampleRowVisitor<'_>,
+    ) -> SqlResult<Option<SampleRangeStats>> {
+        if self.prefix.is_empty() {
+            return self
+                .inner
+                .kv_sample_range(start, end, target_samples, seed, f);
+        }
+        let (s, e) = self.scope_range(start, end);
+        let plen = self.prefix.len();
+        let mut unscoped = |k: &[u8], v: &[u8]| -> SqlResult<bool> {
+            if k.starts_with(self.prefix) {
+                f(&k[plen..], v)
+            } else {
+                Ok(true)
+            }
+        };
+        self.inner
+            .kv_sample_range(Some(&s), e.as_deref(), target_samples, seed, &mut unscoped)
     }
 
     fn kv_pending_writes(&self, start: Option<&[u8]>, end: Option<&[u8]>, far: usize) -> usize {
