@@ -245,7 +245,9 @@ impl Session {
             };
             let plan = plan_table_scan(&planning, table, Some(qual), condition, &[], None)?;
             let finds_few_rows = match &plan {
-                ScanPlan::PkLookup { .. } | ScanPlan::KeyLookup(_) => true,
+                ScanPlan::PkLookup { .. } | ScanPlan::KeyLookup(_) | ScanPlan::NoRows { .. } => {
+                    true
+                }
                 ScanPlan::IndexScan { .. }
                 | ScanPlan::IndexRangeScan { .. }
                 | ScanPlan::AnyOf(_) => {

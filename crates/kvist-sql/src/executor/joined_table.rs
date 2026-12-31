@@ -502,6 +502,9 @@ impl Session {
             condition = known.lists.into_iter().fold(condition, and);
             known_rows.extend(known.rows);
         }
+        for extra in self.non_equi_join_conditions(left, right, early, max_values)? {
+            condition = and(condition, extra);
+        }
         Ok(condition.map(|condition| (condition, known_rows)))
     }
 }
