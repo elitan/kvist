@@ -41,6 +41,7 @@ fn test_session() -> Session {
 
 fn sample_composite_type() -> RowType {
     RowType::named(CompositeSchema {
+        comment: None,
         id: 9001,
         schema: "public".into(),
         name: "inv_pair".into(),
@@ -73,6 +74,7 @@ fn all_data_types() -> Vec<DataType> {
         DataType::Int4,
         DataType::Int8,
         DataType::Oid,
+        DataType::Xid,
         DataType::Float4,
         DataType::Float8,
         DataType::Numeric,
@@ -175,7 +177,7 @@ fn spec_for(dt: &DataType) -> TypeSpec {
                 "NULL",
             ],
         },
-        DataType::Oid => TypeSpec {
+        DataType::Oid | DataType::Xid => TypeSpec {
             samples: vec![
                 Value::Int64(0),
                 Value::Int64(1),
@@ -184,7 +186,11 @@ fn spec_for(dt: &DataType) -> TypeSpec {
                 Value::Null,
             ],
             sort_key_order_preserving: true,
-            sql_type: Some("OID"),
+            sql_type: Some(if matches!(dt, DataType::Xid) {
+                "XID"
+            } else {
+                "OID"
+            }),
             sql_setup: None,
             sql_literals: vec!["0", "1", "2147483647", "4294967295", "NULL"],
         },
@@ -805,6 +811,7 @@ fn data_type_variant_tag(dt: &DataType) -> &'static str {
         DataType::Int4 => "Int4",
         DataType::Int8 => "Int8",
         DataType::Oid => "Oid",
+        DataType::Xid => "Xid",
         DataType::Float4 => "Float4",
         DataType::Float8 => "Float8",
         DataType::Numeric => "Numeric",
@@ -887,7 +894,7 @@ fn sort_key_equality_and_order_bijection_for_every_data_type() {
         all.iter().map(data_type_variant_tag).collect();
     assert_eq!(
         seen_tags.len(),
-        27,
+        28,
         "all_data_types() must include every DataType variant: {seen_tags:?}"
     );
     for dt in all {
@@ -1015,6 +1022,7 @@ fn row_encode_decode_preserves_values_and_runtime_tags_for_every_data_type() {
             .into_iter()
             .enumerate()
             .map(|(i, data_type)| ColumnDef {
+                comment: None,
                 name: format!("c{i}"),
                 data_type,
                 nullable: true,

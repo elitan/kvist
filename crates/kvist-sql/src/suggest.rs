@@ -157,7 +157,7 @@ fn advice(levels: &[Level], table: Option<&str>, column: &str) -> Advice {
             if penalty == 0 && t.columns.iter().any(|c| c == column) {
                 exact.push((depth, t));
             }
-            let is_system = |c: &String| t.kind == Kind::Table && c == "ctid";
+            let is_system = |c: &String| t.kind == Kind::Table && crate::ctid::is_system_column(c);
             for c in t.columns.iter().filter(|c| !is_system(c)) {
                 // Not if more than half of the name is different, which PostgreSQL counts in bytes.
                 if let Some(d) = distance(c, column).filter(|d| *d <= column.len() / 2) {

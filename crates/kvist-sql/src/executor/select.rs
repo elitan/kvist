@@ -338,7 +338,7 @@ pub(super) fn star_columns(bindings: &Bindings) -> Vec<usize> {
         .collect();
     (0..bindings.len())
         .filter(|&i| {
-            bindings[i].1 != "ctid"
+            !crate::ctid::hidden(bindings, i)
                 && !bindings[i].1.starts_with(PLACEHOLDER)
                 && (merged_qualifiers(bindings[i].0.as_deref()).is_some()
                     || !merged.iter().any(|&m| is_merged_into(bindings, m, i)))
@@ -1380,9 +1380,9 @@ impl<'a> Grouping<'a> {
                     }
                 }
                 SelectItem::QualifiedWildcard(q) => {
-                    for (i, (table, col)) in self.bindings.iter().enumerate() {
+                    for (i, (table, _)) in self.bindings.iter().enumerate() {
                         let named = table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q));
-                        if named && col != "ctid" {
+                        if named && !crate::ctid::hidden(self.bindings, i) {
                             self.check_column(i)?;
                         }
                     }

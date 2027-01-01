@@ -1,6 +1,6 @@
 //! Catalog lookups by oid or name for SQL functions that run once per row.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
 use crate::ast::ColumnDef;
@@ -18,11 +18,15 @@ use crate::pg_catalog::{
     sec_index_oid, table_key, table_oid, view_oid,
 };
 
+/// (object OID, column number or zero, catalog OID) to comment.
+type Descriptions = BTreeMap<(i64, i64, i64), String>;
+
 /// The catalog behind the tables of `pg_catalog` and `information_schema`, and behind functions such
 /// as `pg_get_indexdef` that are called once per row. Each part is decoded on first use.
 #[derive(Default)]
 pub(crate) struct CatalogLookup {
     directory: Arc<Directory>,
+    descriptions: OnceLock<Descriptions>,
     tables: OnceLock<Vec<Arc<TableSchema>>>,
     /// Single tables by id, from before `tables` was needed.
     decoded: Mutex<HashMap<u32, Arc<TableSchema>>>,
@@ -326,6 +330,75 @@ impl CatalogLookup {
         oid: i64,
     ) -> SqlResult<Option<&(String, String)>> {
         Ok(self.relations(view)?.by_oid.get(&oid))
+    }
+
+    /// Both pg_description and the SQL lookup functions use this snapshot.
+    pub(crate) fn descriptions(&self, view: &dyn KvView) -> SqlResult<&Descriptions> {
+        use crate::{catalog, extensions, pg_catalog};
+        get_or_load(&self.descriptions, || {
+            let mut rows = Descriptions::new();
+            let mut add = |oid, sub, class, text: Option<&str>| {
+                if let Some(text) = text {
+                    rows.insert((oid, sub, class), text.to_owned());
+                }
+            };
+            for t in self.tables(view)? {
+                let oid = table_oid(t.id);
+                add(oid, 0, 1259, t.comment.as_deref());
+                for (i, col) in t.columns.iter().enumerate() {
+                    add(oid, i as i64 + 1, 1259, col.comment.as_deref());
+                }
+                add(pk_index_oid(t.id), 0, 1259, t.pk_comment.as_deref());
+                for idx in &t.indexes {
+                    add(sec_index_oid(t.id, idx.id), 0, 1259, idx.comment.as_deref());
+                }
+            }
+            for (i, v) in self.views(view)?.iter().enumerate() {
+                add(view_oid(i), 0, 1259, v.comment.as_deref());
+                for (&column, text) in &v.column_comments {
+                    add(view_oid(i), column as i64 + 1, 1259, Some(text));
+                }
+            }
+            for seq in self.sequences(view)? {
+                add(table_oid(seq.id), 0, 1259, seq.comment.as_deref());
+            }
+            for (i, e) in self.enums(view)?.iter().enumerate() {
+                add(pg_catalog::enum_type_oid(i), 0, 1247, e.comment.as_deref());
+            }
+            for d in self.domains(view)? {
+                add(
+                    pg_catalog::domain_type_oid(d.id),
+                    0,
+                    1247,
+                    d.comment.as_deref(),
+                );
+            }
+            for t in list_composites(view)? {
+                add(table_oid(t.id), 0, 1247, t.comment.as_deref());
+            }
+            for f in catalog::list_functions(view)? {
+                add(
+                    pg_catalog::function_oid(f.id),
+                    0,
+                    1255,
+                    f.comment.as_deref(),
+                );
+            }
+            for s in catalog::list_schemas(view)? {
+                add(
+                    catalog::schema_oid(view, &s.name),
+                    0,
+                    2615,
+                    s.comment.as_deref(),
+                );
+            }
+            for e in extensions::list_extensions(view)? {
+                if let Some(e) = extensions::find(&e.name) {
+                    add(e.oid, 0, 3079, Some(e.comment));
+                }
+            }
+            Ok(rows)
+        })
     }
 
     /// The oid of the first relation called `name` in one of `schemas`.

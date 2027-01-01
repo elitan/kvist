@@ -14,6 +14,8 @@ use crate::types::{DataType, Value};
 /// A composite type, as the catalog stores it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CompositeSchema {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     /// From the same numbers as those of tables.
     pub id: u32,
     pub schema: String,
@@ -100,6 +102,7 @@ impl RowField {
     /// The field as a column, for what works with those of tables.
     pub fn column(&self) -> ColumnDef {
         ColumnDef {
+            comment: None,
             name: self.name.clone(),
             data_type: self.data_type.clone(),
             nullable: true,
@@ -130,13 +133,16 @@ impl RowField {
 impl RowType {
     pub const RECORD: Self = Self(None);
 
-    pub fn named(schema: CompositeSchema) -> Self {
+    pub fn named(mut schema: CompositeSchema) -> Self {
+        // Comments belong to the catalog entry, never to the identity of a value's type.
+        schema.comment = None;
         Self(Some(Arc::new(schema)))
     }
 
     /// The type of the rows of a table or query, which has no name here.
     pub(crate) fn of_fields(fields: Vec<RowField>) -> Self {
         Self::named(CompositeSchema {
+            comment: None,
             id: 0,
             schema: "pg_catalog".into(),
             name: "record".into(),
@@ -328,7 +334,7 @@ pub(crate) fn whole_row<'a>(
         .unwrap_or(columns.len());
     (columns[start..].iter().enumerate())
         .take_while(move |(_, c)| is_of_table(c))
-        .filter(|(_, (_, name))| name != "ctid")
+        .filter(move |(i, _)| !crate::ctid::hidden(columns, start + i))
         .map(move |(i, _)| start + i)
 }
 

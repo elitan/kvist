@@ -126,12 +126,16 @@ pub struct DatabaseMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SchemaMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     pub id: u32,
     pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexSchema {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     pub id: u32,
     pub name: String,
     pub columns: Vec<usize>,
@@ -191,6 +195,7 @@ impl IndexSchema {
     /// The index that enforces a unique constraint.
     pub(crate) fn of_constraint(id: u32, constraint: &NewUnique) -> Self {
         Self {
+            comment: None,
             id,
             name: constraint.name.clone(),
             columns: constraint.columns.clone(),
@@ -221,6 +226,7 @@ impl IndexSchema {
         initially_deferred: bool,
     ) -> Self {
         Self {
+            comment: None,
             id,
             name,
             columns,
@@ -326,6 +332,10 @@ impl IndexSchema {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TableSchema {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pk_comment: Option<String>,
     pub id: u32,
     /// Empty while reading an entry from before there were schemas: see [`read_table`].
     #[serde(default)]
@@ -394,6 +404,10 @@ impl Serialize for TableSchema {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct TableSchemaRef<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            comment: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pk_comment: Option<&'a str>,
             id: u32,
             schema: &'a str,
             name: &'a str,
@@ -439,6 +453,8 @@ impl Serialize for TableSchema {
         }
 
         let Self {
+            comment,
+            pk_comment,
             id,
             schema,
             name,
@@ -472,6 +488,8 @@ impl Serialize for TableSchema {
             false => (Some(columns.as_slice()), None),
         };
         TableSchemaRef {
+            comment: comment.as_deref(),
+            pk_comment: pk_comment.as_deref(),
             id: *id,
             schema,
             name,
@@ -626,6 +644,10 @@ impl ForeignKeyConstraint {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewSchema {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub column_comments: std::collections::BTreeMap<usize, String>,
     #[serde(default = "default_public_schema")]
     pub schema: String,
     pub name: String,
@@ -665,6 +687,8 @@ impl ViewSource {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnumSchema {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     #[serde(default = "default_public_schema")]
     pub schema: String,
     pub name: String,
@@ -684,6 +708,8 @@ pub struct DomainConstraint {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DomainSchema {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     #[serde(default)]
     pub id: u32,
     #[serde(default = "default_public_schema")]
@@ -736,6 +762,8 @@ impl DomainSchema {
 /// A function that was made with `CREATE FUNCTION`, or a procedure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionSchema {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     pub id: u32,
     #[serde(default)]
     pub kind: FunctionKind,
@@ -829,6 +857,8 @@ pub fn function_type_name(ty: &FunctionType) -> String {
 /// A sequence. Its position is not part of this, as that is not subject to transactions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SequenceSchema {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     /// Shares its numbers with tables and indexes.
     pub id: u32,
     pub schema: String,
@@ -893,6 +923,7 @@ impl SequenceSchema {
     pub(crate) fn implicit(table: &TableSchema, column: usize) -> Self {
         let col = &table.columns[column];
         Self {
+            comment: None,
             // Above all others.
             id: 0x4000_0000 + table.id * 0x100 + column as u32,
             schema: table.schema.clone(),
@@ -1076,8 +1107,9 @@ impl TableSchema {
         mut columns: Vec<ColumnDef>,
         table_constraints: Vec<TableConstraint>,
     ) -> SqlResult<Self> {
-        // Check duplicate column names
+        // Reject system column names and duplicate column names
         for i in 0..columns.len() {
+            crate::ctid::reject_system_column_name(&columns[i].name)?;
             for j in (i + 1)..columns.len() {
                 if columns[i].name.eq_ignore_ascii_case(&columns[j].name) {
                     return Err(SqlError::duplicate_column(&columns[j].name));
@@ -1148,6 +1180,8 @@ impl TableSchema {
         }
 
         Ok(Self {
+            comment: None,
+            pk_comment: None,
             id,
             schema,
             name,
@@ -2963,6 +2997,7 @@ pub fn list_schemas<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<SchemaMeta>> 
 pub fn load_schema<V: KvView + ?Sized>(view: &V, name: &str) -> SqlResult<Option<SchemaMeta>> {
     if name.eq_ignore_ascii_case("public") {
         return Ok(Some(SchemaMeta {
+            comment: None,
             id: 2200,
             name: "public".into(),
         }));
@@ -3684,6 +3719,7 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
         23 => "integer".into(),
         25 => "text".into(),
         26 => "oid".into(),
+        28 => "xid".into(),
         30 => "oidvector".into(),
         114 => "json".into(),
         650 => "cidr".into(),
@@ -3711,6 +3747,7 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
         1014 => format!("{}[]", format_pg_type(1042, typmod, enums)),
         1015 => format!("{}[]", format_pg_type(1043, typmod, enums)),
         1028 => "oid[]".into(),
+        1011 => "xid[]".into(),
         1183 => "time without time zone[]".into(),
         1270 => "time with time zone[]".into(),
         1016 => "bigint[]".into(),

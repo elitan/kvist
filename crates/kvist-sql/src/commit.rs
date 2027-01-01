@@ -513,13 +513,17 @@ impl WriteSet {
         if KEEP_WHOLE_BATCHES.get() {
             return Ok(batch);
         }
-        batch.net_changes(&self.snapshot, |key| {
-            interrupt.tick()?;
-            // Any write of a catalog key tells other sessions to look at the schema again. (Counters
-            // are catalog keys too. They are never checked, but merged.)
-            let is_catalog = strip_db_namespace(key).first() == Some(&0x01);
-            Ok(!self.only_new_rows && !is_catalog)
-        })
+        batch.net_changes_with(
+            &self.snapshot,
+            |key| {
+                interrupt.tick()?;
+                // Any write of a catalog key tells other sessions to look at the schema again. (Counters
+                // are catalog keys too. They are never checked, but merged.)
+                let is_catalog = strip_db_namespace(key).first() == Some(&0x01);
+                Ok(!self.only_new_rows && !is_catalog)
+            },
+            row_bytes_equal,
+        )
     }
 
     pub fn has_only_new_rows(&self) -> bool {
@@ -719,7 +723,12 @@ impl WriteSet {
             return Ok(ValidCheck::Valid);
         }
         for key in self.keys.iter().chain(&self.locked) {
-            if base.get(key)? != head.get(key)? {
+            let same = match (base.get(key)?, head.get(key)?) {
+                (None, None) => true,
+                (Some(a), Some(b)) => row_bytes_equal(key, &a, &b),
+                _ => false,
+            };
+            if !same {
                 return Ok(ValidCheck::Conflict);
             }
         }
@@ -845,6 +854,12 @@ impl WriteSet {
                 return Ok(true);
             };
             if self.scanned.contains(&tid) {
+                if let (Some(old), Some(new)) = (d.old, d.new)
+                    && old.len().abs_diff(new.len()) <= 4
+                    && crate::types::row_payloads_equal(&old.read()?, &new.read()?)
+                {
+                    return Ok(true);
+                }
                 outcome = ValidCheck::Conflict;
                 return Ok(false);
             }
@@ -1246,4 +1261,16 @@ fn ranges_contain(ranges: &[(Vec<u8>, Vec<u8>)], key: &[u8]) -> bool {
 fn slice_ranges_contain(ranges: &[(&[u8], &[u8])], key: &[u8]) -> bool {
     let after = ranges.partition_point(|(s, _)| *s <= key);
     after > 0 && key < ranges[after - 1].1
+}
+
+/// Whether two stored values for `key` carry the same logical data, ignoring trailing `xmin`
+/// metadata on row keys.
+fn row_bytes_equal(key: &[u8], old: &[u8], new: &[u8]) -> bool {
+    if old == new {
+        return true;
+    }
+    if strip_db_namespace(key).first() != Some(&PREFIX_ROW) {
+        return false;
+    }
+    crate::types::row_payloads_equal(old, new)
 }

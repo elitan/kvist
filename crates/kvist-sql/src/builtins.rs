@@ -14,7 +14,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     current_time current_user currval date_part date_trunc dense_rank extract first_value floor format
     format_type fts_match gen_random_uuid gen_uuid_v7 generate_series generate_subscripts get_byte greatest
     has_any_column_privilege has_database_privilege has_function_privilege has_schema_privilege has_sequence_privilege
-    has_table_privilege hashtext hashtextextended int2shl int2shr int4shl int4shr int8shl int8shr json_array_elements json_array_elements_text json_array_length json_build_array json_build_object json_each json_each_text json_extract_path
+    has_parameter_privilege has_table_privilege hashtext hashtextextended int2shl int2shr int4shl int4shr int8shl int8shr json_array_elements json_array_elements_text json_array_length json_build_array json_build_object json_each json_each_text json_extract_path
     json_extract_path_text json_object_keys json_populate_record json_populate_recordset json_strip_nulls json_to_record json_to_recordset json_typeof jsonb_array_elements jsonb_array_elements_text jsonb_array_length jsonb_build_array
     jsonb_build_object jsonb_each jsonb_each_text jsonb_extract_path jsonb_extract_path_text jsonb_object_keys jsonb_path_exists jsonb_path_match jsonb_path_query jsonb_path_query_array jsonb_path_query_first jsonb_populate_record jsonb_populate_recordset jsonb_set jsonb_strip_nulls
     jsonb_to_record jsonb_to_recordset jsonb_typeof kvist_branch kvist_current_commit kvist_last_commit kvist_register_read_set
@@ -22,7 +22,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     left length localtime localtimestamp log lower lpad ltrim make_date make_interval make_time make_timestamp make_timestamptz md5 merge_action nextval normalize now nth_value ntile nullif num_nonnulls num_nulls
     obj_description octet_length overlay
     percent_rank pg_advisory_lock pg_advisory_unlock pg_advisory_unlock_all pg_advisory_xact_lock
-    pg_backend_pid pg_basetype pg_collation_is_visible pg_current_wal_lsn pg_current_xact_id pg_database_size
+    pg_backend_pid pg_blocking_pids pg_control_system pg_basetype pg_collation_is_visible pg_current_wal_lsn pg_current_xact_id pg_database_size
     pg_encoding_to_char pg_function_is_visible pg_get_constraintdef pg_get_expr
     pg_get_function_arguments pg_get_function_identity_arguments pg_get_function_result
     pg_get_functiondef pg_get_indexdef pg_get_partkeydef pg_get_ruledef pg_get_serial_sequence pg_get_statisticsobjdef_columns
@@ -33,7 +33,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     quote_ident quote_literal quote_nullable random rank regexp_match regexp_matches regexp_replace regexp_split_to_array regexp_split_to_table repeat replace right round row row_number
     row_to_json rpad rrf_score rtrim session_user set_byte set_config set_limit setval shobj_description split_part sqrt starts_with
     statement_timestamp string_to_array string_to_table strpos substr substring timezone to_json to_jsonb
-    transaction_timestamp trim trunc txid_current unnest upper uuid_generate_v4 uuidv7 version"
+    to_regclass to_regtype to_regnamespace to_regproc to_regprocedure to_regrole transaction_timestamp trim trunc txid_current unnest upper uuid_generate_v4 uuidv7 version"
         .split_whitespace()
         .collect()
 });
@@ -78,6 +78,8 @@ pub(crate) fn is_volatile_builtin(name: &str) -> bool {
             | "lastval"
             | "txid_current"
             | "pg_current_xact_id"
+            | "pg_blocking_pids"
+            | "pg_control_system"
             | "pg_sleep"
             | "pg_notify"
             | "pg_advisory_lock"
@@ -156,6 +158,8 @@ mod tests {
             "gen_random_uuid",
             "uuid_generate_v4",
             "uuidv7",
+            "pg_blocking_pids",
+            "pg_control_system",
             "gen_uuid_v7",
             "gen_random_bytes",
             "gen_salt",

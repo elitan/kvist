@@ -244,7 +244,7 @@ pub fn decode_binary(bytes: &[u8], oid: i32, dt: &DataType) -> SqlResult<Value> 
         DataType::Int2 => Ok(Value::Int64(i16::from_be_bytes(fixed(bytes)?).into())),
         DataType::Int4 => Ok(Value::Int64(i32::from_be_bytes(fixed(bytes)?).into())),
         DataType::Int8 => Ok(Value::Int64(i64::from_be_bytes(fixed(bytes)?))),
-        DataType::Oid => Ok(Value::Int64(u32::from_be_bytes(fixed(bytes)?).into())),
+        DataType::Oid | DataType::Xid => Ok(Value::Int64(u32::from_be_bytes(fixed(bytes)?).into())),
         DataType::Float4 => {
             Value::Float64(f32::from_be_bytes(fixed(bytes)?).into()).cast_to(&DataType::Float4)
         }
@@ -853,9 +853,10 @@ fn write_field_payload_into(
             let i = val.as_i64()?.ok_or_else(mismatch)?;
             buf.put_i64(i);
         }
-        DataType::Oid => {
+        ty @ (DataType::Oid | DataType::Xid) => {
             let i = val.as_i64()?.ok_or_else(mismatch)?;
-            let oid = u32::try_from(i).map_err(|_| SqlError::out_of_range("OID"))?;
+            let label = if *ty == DataType::Xid { "XID" } else { "OID" };
+            let oid = u32::try_from(i).map_err(|_| SqlError::out_of_range(label))?;
             buf.put_u32(oid);
         }
         DataType::Float4 => {
@@ -1084,6 +1085,7 @@ fn is_oid_of(oid: i32, dt: &DataType) -> bool {
         | DataType::TsQuery
         | DataType::Spatial(_)
         | DataType::Oid
+        | DataType::Xid
         | DataType::Shown(_) => DataType::from_pg_oid(oid) == dt.without_spatial_modifiers(),
     }
 }
@@ -1825,6 +1827,7 @@ mod tests {
     fn binary_composite_encoding_matches_pg_record_format() {
         use kvist_sql::composite::{CompositeSchema, Row, RowField, RowType};
         let schema = CompositeSchema {
+            comment: None,
             id: 42,
             schema: "public".into(),
             name: "pair".into(),

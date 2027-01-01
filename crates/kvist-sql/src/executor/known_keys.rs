@@ -388,9 +388,8 @@ impl Session {
         }
         // They can take long, so only if nothing else finds the rows.
         let mut all_names = names.clone();
-        all_names.push((Some(qual.to_string()), "ctid".into()));
         let mut all_types = column_types(table);
-        all_types.push(DataType::Text);
+        system_columns::bind(&mut all_names, &mut all_types, qual);
         let mut is_known = false;
         let mut any_pk_col = false;
         for subquery in subqueries {

@@ -487,6 +487,7 @@ impl Session {
         let id = self.with_view(|v| next_id(v, &next_schema_id_key()))?;
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE SCHEMA {name}"));
         let meta = SchemaMeta {
+            comment: None,
             id,
             name: name.clone(),
         };
@@ -816,6 +817,7 @@ impl Session {
             }
             taken.push(idx_name.clone());
             let mut idx = IndexSchema {
+                comment: None,
                 id: self.alloc_object_id(&mut wb, schema.next_index_id())?,
                 name: idx_name,
                 columns: remapped_cols,
@@ -929,6 +931,7 @@ impl Session {
                 };
 
                 columns.push(ColumnDef {
+                    comment: None,
                     name: src_col.name.clone(),
                     data_type: src_col.data_type.clone(),
                     // NOT NULL is always copied in PostgreSQL.
@@ -1107,7 +1110,7 @@ impl Session {
                 }
                 let rid = sess.store.next_implicit_rowid();
                 let rk = encode_row_key_i64_stack(schema.id, rid as i64).to_vec();
-                wb.put(rk, encode_row(&row));
+                wb.put(rk, sess.encode_version(&row));
             }
             sess.commit_or_stage(wb, effects)?;
             Ok(affected_rows("SELECT", count))
@@ -1216,7 +1219,7 @@ impl Session {
                 }
                 let rid = sess.store.next_implicit_rowid();
                 let rk = encode_row_key_i64_stack(schema.id, rid as i64).to_vec();
-                wb.put(rk, encode_row(&row));
+                wb.put(rk, sess.encode_version(&row));
             }
             sess.commit_or_stage(wb, effects)?;
             sess.schema_cache.get_mut().1.clear();
@@ -1375,7 +1378,7 @@ impl Session {
                 }
                 let rid = sess.store.next_implicit_rowid();
                 let rk = encode_row_key_i64_stack(table.id, rid as i64).to_vec();
-                wb.put(rk.clone(), encode_row(&row));
+                wb.put(rk.clone(), sess.encode_version(&row));
                 new_rows.push((rk, row));
             }
             if !table.indexes.is_empty() {
@@ -1514,6 +1517,7 @@ impl Session {
                     let c = table
                         .col_index(old)
                         .ok_or_else(|| SqlError::undefined_column_of(&table.name, old))?;
+                    crate::ctid::reject_system_column_name(new)?;
                     if table.col_index(new).is_some_and(|i| i != c) {
                         return Err(SqlError::duplicate_column_of(&table.name, new));
                     }
@@ -2326,6 +2330,7 @@ impl Session {
                 constraints,
                 if_not_exists,
             } => {
+                crate::ctid::reject_system_column_name(&col.name)?;
                 if schema.col_index(&col.name).is_some() {
                     if *if_not_exists {
                         return Ok(());
@@ -2367,6 +2372,7 @@ impl Session {
                 let c = schema
                     .col_index(old)
                     .ok_or_else(|| SqlError::undefined_column(old))?;
+                crate::ctid::reject_system_column_name(new)?;
                 if schema.col_index(new).is_some_and(|i| i != c) {
                     return Err(SqlError::duplicate_column_of(&schema.name, new));
                 }
@@ -2813,7 +2819,7 @@ impl Session {
             rows = self.rewrite_rows(wb, schema, rows, true)?;
         } else {
             for (rk, row) in &rows {
-                wb.put(rk.clone(), encode_row(row));
+                wb.put(rk.clone(), self.encode_version(row));
             }
             if !has_pk_constraint
                 && constraints.is_empty()
@@ -3521,6 +3527,7 @@ impl Session {
                 if let Some(&c) = schema.primary_key.iter().find(|&&c| row[c].is_null()) {
                     return Err(SqlError::contains_nulls(schema, &schema.columns[c].name));
                 }
+                let encoded = Self::rewrite_version(v, &old_rk, &row)?;
                 let rk = match primary_key_of(schema, &row) {
                     Some(rk) => rk,
                     None if rekey => {
@@ -3541,7 +3548,7 @@ impl Session {
                 reject_conflict(self, &ov, schema, &rk, &row, &mut effects, None)
                     .map_err(SqlError::of_new_index)?;
                 let mut step = WriteBatch::new(&self.branch);
-                step.put(rk.clone(), encode_row(&row));
+                step.put(rk.clone(), encoded);
                 insert_all_indexes(self, &ov, &mut step, schema, &rk, &row, None)?;
                 ov.apply_batch(&step);
                 copy_ops(&step, wb);
@@ -3674,6 +3681,7 @@ impl Session {
     /// Forget the primary key. The rows need new keys afterwards.
     fn remove_primary_key(schema: &mut TableSchema) {
         schema.primary_key.clear();
+        schema.pk_comment = None;
         schema.pk_name = None;
         schema.pk_include.clear();
         schema.pk_deferrable = false;
@@ -3798,7 +3806,7 @@ impl Session {
             return self.rewrite_rows(wb, schema, rows, true);
         }
         for (rk, row) in &rows {
-            wb.put(rk.clone(), encode_row(row));
+            wb.put(rk.clone(), self.encode_version(row));
         }
         Ok(rows)
     }
@@ -4807,6 +4815,7 @@ impl Session {
         )?;
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE INDEX {name}"));
         let mut idx = IndexSchema {
+            comment: None,
             id: self.alloc_object_id(&mut wb, schema.next_index_id())?,
             name,
             columns,
@@ -5451,6 +5460,7 @@ impl Session {
         }
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE TYPE {name}"));
         let ty = EnumSchema {
+            comment: None,
             schema: schema.clone(),
             name: name.to_string(),
             variants: variants.to_vec(),
