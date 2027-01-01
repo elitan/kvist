@@ -17238,7 +17238,7 @@ impl Session {
         for (expr_idx, gexpr) in expanded.all_exprs.iter().enumerate() {
             let mut has_col = false;
             for_each_column(gexpr, &mut |_, _| has_col = true);
-            if has_col && column_of(gexpr, col_bindings).is_none() {
+            if (has_col || has_real_subquery(gexpr)) && column_of(gexpr, col_bindings).is_none() {
                 let slot = non_col_exprs.len();
                 non_col_exprs.push((expr_idx, slot));
                 expr_slots.push((expanded.all_canon[expr_idx].clone(), slot));

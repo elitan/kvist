@@ -789,36 +789,414 @@ pub(super) fn active_columns_for_set(
 
 /// Text that is the same for expressions that mean the same.
 pub(super) fn canonical(expr: &Expr, bindings: &Bindings) -> String {
-    fn normalize(expr: &mut Expr, bindings: &Bindings) {
-        if let Some(i) = column_of(expr, bindings) {
-            *expr = Expr::Identifier(format!("\0{i}"));
-        }
-        // `t.*` is the same row as `t`.
-        if let Expr::CompoundIdent(_) = expr
-            && let Some(table) = row_of(expr)
-        {
-            *expr = Expr::Identifier(table.clone());
-        }
-        match expr {
-            // Shown or compared, it is the same value.
-            Expr::Function { name, .. }
-                if name.starts_with("__kvist_regclass") || name.starts_with("__kvist_regproc") =>
+    canonical_with_sole(expr, bindings, None)
+}
+
+type SoleTable<'a> = (Option<&'a str>, &'a str);
+
+fn canonical_with_sole(
+    expr: &Expr,
+    bindings: &Bindings,
+    sole_table: Option<SoleTable<'_>>,
+) -> String {
+    let mut expr = expr.clone();
+    normalize_expr(&mut expr, bindings, sole_table);
+    format!("{expr:?}")
+}
+
+fn sole_table_qualifier(sel: &SelectStmt) -> Option<SoleTable<'_>> {
+    if sel.from.len() != 1 || !sel.joins.is_empty() {
+        return None;
+    }
+    match &sel.from[0] {
+        TableFactor::Table {
+            schema,
+            name,
+            alias,
+            ..
+        } => match alias.as_deref() {
+            Some(a) => Some((None, a)),
+            None => Some((schema.as_deref(), name.as_str())),
+        },
+        TableFactor::Subquery { alias, .. }
+        | TableFactor::GenerateSeries { alias, .. }
+        | TableFactor::Unnest { alias, .. } => alias.as_deref().map(|a| (None, a)),
+    }
+}
+
+fn normalize_expr(expr: &mut Expr, bindings: &Bindings, sole_table: Option<SoleTable<'_>>) {
+    if let Some(i) = column_of(expr, bindings) {
+        *expr = Expr::Identifier(format!("\0{i}"));
+        return;
+    }
+    // `t.*` is the same row as `t`.
+    if let Expr::CompoundIdent(_) = expr
+        && let Some(table) = row_of(expr)
+    {
+        *expr = Expr::Identifier(table.to_ascii_lowercase());
+        return;
+    }
+    if bindings.is_empty()
+        && let Some((sole_schema, sole_qual)) = sole_table
+        && let Expr::CompoundIdent(parts) = expr
+    {
+        let stripped = match parts.as_slice() {
+            [q, col] if col != "*" && q.eq_ignore_ascii_case(sole_qual) => Some(col.clone()),
+            [s, q, col]
+                if col != "*"
+                    && q.eq_ignore_ascii_case(sole_qual)
+                    && sole_schema.is_some_and(|ss| ss.eq_ignore_ascii_case(s)) =>
             {
+                Some(col.clone())
+            }
+            _ => None,
+        };
+        if let Some(col) = stripped {
+            *expr = Expr::Identifier(col);
+        }
+    }
+    match expr {
+        // Shown or compared, it is the same value.
+        Expr::Function { name, over, .. } => {
+            if name.starts_with("__kvist_regclass") || name.starts_with("__kvist_regproc") {
                 let end = name
                     .trim_end_matches("_text")
                     .trim_end_matches("_oid")
                     .len();
                 name.truncate(end);
             }
-            Expr::Function { name, .. } | Expr::Identifier(name) => name.make_ascii_lowercase(),
-            Expr::CompoundIdent(parts) => parts.iter_mut().for_each(|p| p.make_ascii_lowercase()),
+            name.make_ascii_lowercase();
+            if let Some(spec) = over
+                && let Some(wname) = &mut spec.name
+            {
+                wname.make_ascii_lowercase();
+            }
+        }
+        Expr::Identifier(name) => name.make_ascii_lowercase(),
+        Expr::CompoundIdent(parts) => parts.iter_mut().for_each(|p| p.make_ascii_lowercase()),
+        Expr::Field { name, .. } => name.make_ascii_lowercase(),
+        Expr::Cast {
+            type_name,
+            implicit,
+            ..
+        } => {
+            if let Some(tn) = type_name {
+                tn.make_ascii_lowercase();
+            }
+            *implicit = false;
+        }
+        Expr::Subquery(q)
+        | Expr::Exists { subquery: q, .. }
+        | Expr::InSubquery { subquery: q, .. } => {
+            normalize_query(q, bindings, sole_table);
+        }
+        _ => {}
+    }
+    for_each_child_mut(expr, &mut |e| normalize_expr(e, bindings, sole_table));
+    // Fold `NOT (EXISTS (...))` and `NOT (x IN (SELECT ...))` so they match
+    // `NOT EXISTS (...)` and `x NOT IN (SELECT ...)`.
+    if let Expr::Unary {
+        op: UnaryOp::Not,
+        expr: inner,
+    } = expr
+    {
+        match inner.as_mut() {
+            Expr::Exists { negated, .. } | Expr::InSubquery { negated, .. } => {
+                *negated = !*negated;
+                let replacement = std::mem::replace(inner.as_mut(), Expr::Default);
+                *expr = replacement;
+            }
             _ => {}
         }
-        for_each_child_mut(expr, &mut |e| normalize(e, bindings));
     }
-    let mut expr = expr.clone();
-    normalize(&mut expr, bindings);
-    format!("{expr:?}")
+}
+
+fn normalize_ctes(ctes: &mut [Cte]) {
+    for cte in ctes {
+        cte.name.make_ascii_lowercase();
+        cte.columns
+            .iter_mut()
+            .for_each(|c| c.make_ascii_lowercase());
+        match &mut cte.body {
+            CteBody::Query(q) => normalize_query(q, &[], None),
+            CteBody::Insert(ins) => normalize_insert(ins),
+            CteBody::Update(upd) => normalize_update(upd),
+            CteBody::Delete(del) => normalize_delete(del),
+        }
+    }
+}
+
+fn normalize_select_item(
+    item: &mut SelectItem,
+    bindings: &Bindings,
+    sole_table: Option<SoleTable<'_>>,
+) {
+    match item {
+        SelectItem::Wildcard => {}
+        SelectItem::QualifiedWildcard(q) => q.make_ascii_lowercase(),
+        SelectItem::Expr { expr, alias } => {
+            normalize_expr(expr, bindings, sole_table);
+            if let Some(a) = alias {
+                a.make_ascii_lowercase();
+            }
+        }
+    }
+}
+
+fn normalize_table_factor(tf: &mut TableFactor) {
+    match tf {
+        TableFactor::Table {
+            schema,
+            name,
+            alias,
+            ..
+        } => {
+            if let Some(s) = schema {
+                s.make_ascii_lowercase();
+            }
+            name.make_ascii_lowercase();
+            if let Some(a) = alias {
+                a.make_ascii_lowercase();
+            }
+        }
+        TableFactor::Subquery {
+            query,
+            alias,
+            col_aliases,
+            ..
+        } => {
+            normalize_query(query, &[], None);
+            if let Some(a) = alias {
+                a.make_ascii_lowercase();
+            }
+            col_aliases
+                .iter_mut()
+                .for_each(|c| c.make_ascii_lowercase());
+        }
+        TableFactor::GenerateSeries {
+            start,
+            stop,
+            step,
+            alias,
+            column,
+            ..
+        } => {
+            normalize_expr(start, &[], None);
+            normalize_expr(stop, &[], None);
+            if let Some(s) = step {
+                normalize_expr(s, &[], None);
+            }
+            if let Some(a) = alias {
+                a.make_ascii_lowercase();
+            }
+            if let Some(c) = column {
+                c.make_ascii_lowercase();
+            }
+        }
+        TableFactor::Unnest {
+            exprs,
+            alias,
+            col_aliases,
+            col_defs,
+            ..
+        } => {
+            for e in exprs {
+                normalize_expr(e, &[], None);
+            }
+            if let Some(a) = alias {
+                a.make_ascii_lowercase();
+            }
+            col_aliases
+                .iter_mut()
+                .for_each(|c| c.make_ascii_lowercase());
+            for f in col_defs {
+                f.name.make_ascii_lowercase();
+            }
+        }
+    }
+}
+
+fn normalize_joins(joins: &mut [Join]) {
+    for j in joins {
+        normalize_table_factor(&mut j.right);
+        if let Some(on) = &mut j.on {
+            normalize_expr(on, &[], None);
+        }
+        j.using.iter_mut().for_each(|u| u.make_ascii_lowercase());
+    }
+}
+
+fn normalize_set_expr(
+    body: &mut SetExpr,
+    outer_bindings: &Bindings,
+    outer_sole: Option<SoleTable<'_>>,
+) {
+    match body {
+        SetExpr::Select(sel) => {
+            // Only forward outer column bindings / sole table when the subquery introduces no
+            // FROM sources of its own (e.g. `(SELECT title)` vs `(SELECT events.title)`).
+            let (inner_bindings, inner_sole) = if sel.from.is_empty() && sel.joins.is_empty() {
+                (outer_bindings, outer_sole)
+            } else {
+                (&[][..], None)
+            };
+            for e in &mut sel.distinct_on {
+                normalize_expr(e, inner_bindings, inner_sole);
+            }
+            for item in &mut sel.projection {
+                normalize_select_item(item, inner_bindings, inner_sole);
+            }
+            for tf in &mut sel.from {
+                normalize_table_factor(tf);
+            }
+            normalize_joins(&mut sel.joins);
+            if let Some(w) = &mut sel.where_clause {
+                normalize_expr(w, inner_bindings, inner_sole);
+            }
+            sel.for_each_group_expr_mut(&mut |e| normalize_expr(e, inner_bindings, inner_sole));
+            if let Some(h) = &mut sel.having {
+                normalize_expr(h, inner_bindings, inner_sole);
+            }
+        }
+        SetExpr::Query(q) => normalize_query(q, outer_bindings, outer_sole),
+        SetExpr::Union { left, right, .. }
+        | SetExpr::Intersect { left, right, .. }
+        | SetExpr::Except { left, right, .. } => {
+            normalize_set_expr(left, &[], None);
+            normalize_set_expr(right, &[], None);
+        }
+        SetExpr::Values(rows) => {
+            for row in rows {
+                for e in row {
+                    normalize_expr(e, &[], None);
+                }
+            }
+        }
+    }
+}
+
+fn normalize_query(q: &mut Query, outer_bindings: &Bindings, outer_sole: Option<SoleTable<'_>>) {
+    q.id = QueryId::ZERO;
+    normalize_ctes(&mut q.with);
+    let (body_bindings, body_sole) = if q.with.is_empty() {
+        (outer_bindings, outer_sole)
+    } else {
+        (&[][..], None)
+    };
+    normalize_set_expr(&mut q.body, body_bindings, body_sole);
+    for ob in &mut q.order_by {
+        normalize_expr(&mut ob.expr, &[], None);
+    }
+    if let Some(lim) = &mut q.limit {
+        normalize_expr(lim, &[], None);
+    }
+    if let Some(off) = &mut q.offset {
+        normalize_expr(off, &[], None);
+    }
+    if let Some(locking) = &mut q.locking {
+        locking
+            .of_tables
+            .iter_mut()
+            .for_each(|t| t.make_ascii_lowercase());
+    }
+}
+
+fn normalize_insert(ins: &mut InsertStmt) {
+    normalize_ctes(&mut ins.with);
+    if let Some(s) = &mut ins.schema {
+        s.make_ascii_lowercase();
+    }
+    ins.table.make_ascii_lowercase();
+    if let Some(a) = &mut ins.alias {
+        a.make_ascii_lowercase();
+    }
+    if let Some(cols) = &mut ins.columns {
+        cols.iter_mut().for_each(|c| c.make_ascii_lowercase());
+    }
+    match &mut ins.source {
+        InsertSource::Values(rows) => {
+            for row in rows {
+                for e in row {
+                    normalize_expr(e, &[], None);
+                }
+            }
+        }
+        InsertSource::Query(q) => normalize_query(q, &[], None),
+        InsertSource::DefaultValues => {}
+    }
+    if let Some(oc) = &mut ins.on_conflict {
+        if let Some(c) = &mut oc.constraint_name {
+            c.make_ascii_lowercase();
+        }
+        oc.target_columns
+            .iter_mut()
+            .for_each(|c| c.make_ascii_lowercase());
+        if let Some(w) = &mut oc.target_where {
+            normalize_expr(w, &[], None);
+        }
+        if let OnConflictAction::DoUpdate {
+            assignments,
+            where_clause,
+        } = &mut oc.action
+        {
+            for (col, e) in assignments {
+                col.make_ascii_lowercase();
+                normalize_expr(e, &[], None);
+            }
+            if let Some(w) = where_clause {
+                normalize_expr(w, &[], None);
+            }
+        }
+    }
+    for item in &mut ins.returning {
+        normalize_select_item(item, &[], None);
+    }
+}
+
+fn normalize_update(upd: &mut UpdateStmt) {
+    normalize_ctes(&mut upd.with);
+    if let Some(s) = &mut upd.schema {
+        s.make_ascii_lowercase();
+    }
+    upd.table.make_ascii_lowercase();
+    if let Some(a) = &mut upd.alias {
+        a.make_ascii_lowercase();
+    }
+    for (col, e) in &mut upd.assignments {
+        col.make_ascii_lowercase();
+        normalize_expr(e, &[], None);
+    }
+    for tf in &mut upd.from {
+        normalize_table_factor(tf);
+    }
+    normalize_joins(&mut upd.from_joins);
+    if let Some(w) = &mut upd.where_clause {
+        normalize_expr(w, &[], None);
+    }
+    for item in &mut upd.returning {
+        normalize_select_item(item, &[], None);
+    }
+}
+
+fn normalize_delete(del: &mut DeleteStmt) {
+    normalize_ctes(&mut del.with);
+    if let Some(s) = &mut del.schema {
+        s.make_ascii_lowercase();
+    }
+    del.table.make_ascii_lowercase();
+    if let Some(a) = &mut del.alias {
+        a.make_ascii_lowercase();
+    }
+    for tf in &mut del.using {
+        normalize_table_factor(tf);
+    }
+    normalize_joins(&mut del.using_joins);
+    if let Some(w) = &mut del.where_clause {
+        normalize_expr(w, &[], None);
+    }
+    for item in &mut del.returning {
+        normalize_select_item(item, &[], None);
+    }
 }
 
 fn ungrouped(column: &str) -> SqlError {
@@ -972,7 +1350,7 @@ impl<'a> Grouping<'a> {
     pub(super) fn expr_may_use_whole_row(&self, expr: &Expr) -> bool {
         if is_aggregate_call(expr)
             || column_of(expr, self.bindings).is_some()
-            || self.groups.contains(&canonical(expr, self.bindings))
+            || (!has_real_subquery(expr) && self.groups.contains(&canonical(expr, self.bindings)))
         {
             return false;
         }
@@ -1046,16 +1424,17 @@ impl OutputPlan {
         let projection = sel.map_or(&[][..], |s| &s.projection);
         let distinct_on = sel.map_or(&[][..], |s| &s.distinct_on);
         let distinct = sel.is_some_and(|s| s.distinct);
+        let sole_table = sel.and_then(sole_table_qualifier);
         for e in distinct_on {
-            let key = match output_column(e, projection, "SELECT DISTINCT ON")? {
+            let key = match output_column(e, projection, sole_table, "SELECT DISTINCT ON")? {
                 Some(i) => SortKey::Column(i),
-                None => plan.hide(e),
+                None => plan.hide(resolve_star_alias(e, projection), sole_table),
             };
             plan.distinct_on.push(key);
         }
         for ob in order_by {
             let e = &ob.expr;
-            let key = match output_column(e, projection, "ORDER BY")? {
+            let key = match output_column(e, projection, sole_table, "ORDER BY")? {
                 Some(i) => SortKey::Column(i),
                 None if distinct
                     && distinct_on.is_empty()
@@ -1068,25 +1447,14 @@ impl OutputPlan {
                     ));
                 }
                 None if distinct && distinct_on.is_empty() => SortKey::Expr,
-                None if sel.is_some() => plan.hide(match e {
-                    // An output name behind a `*`.
-                    Expr::Identifier(name) => (projection.iter())
-                        .find_map(|i| match i {
-                            SelectItem::Expr {
-                                expr,
-                                alias: Some(alias),
-                            } if alias.eq_ignore_ascii_case(name) => Some(expr),
-                            _ => None,
-                        })
-                        .unwrap_or(e),
-                    _ => e,
-                }),
+                None if sel.is_some() => plan.hide(resolve_star_alias(e, projection), sole_table),
                 None => SortKey::Expr,
             };
             plan.sort.push(key);
         }
-        let on = &plan.distinct_on;
-        if !on.is_empty() && plan.sort.iter().take(on.len()).any(|k| !on.contains(k)) {
+        if !plan.distinct_on.is_empty()
+            && !distinct_on_matches_order_by(&plan, projection, sole_table)
+        {
             return Err(pg_error(
                 "42P10",
                 "SELECT DISTINCT ON expressions must match initial ORDER BY expressions".into(),
@@ -1095,9 +1463,12 @@ impl OutputPlan {
         Ok(plan)
     }
 
-    fn hide(&mut self, expr: &Expr) -> SortKey {
-        let text = canonical(expr, &[]);
-        let known = self.hidden.iter().position(|h| canonical(h, &[]) == text);
+    fn hide(&mut self, expr: &Expr, sole_table: Option<SoleTable<'_>>) -> SortKey {
+        let text = canonical_with_sole(expr, &[], sole_table);
+        let known = self
+            .hidden
+            .iter()
+            .position(|h| canonical_with_sole(h, &[], sole_table) == text);
         SortKey::Hidden(known.unwrap_or_else(|| {
             self.hidden.push(expr.clone());
             self.hidden.len() - 1
@@ -1175,9 +1546,97 @@ pub(super) fn bad_position(clause: &str, n: i64) -> SqlError {
     pg_error("42P10", message)
 }
 
+/// Expand a bare output alias that appears behind a `*` in the projection list.
+fn resolve_star_alias<'a>(e: &'a Expr, projection: &'a [SelectItem]) -> &'a Expr {
+    match e {
+        Expr::Identifier(name) => projection
+            .iter()
+            .find_map(|i| match i {
+                SelectItem::Expr {
+                    expr,
+                    alias: Some(alias),
+                } if alias.eq_ignore_ascii_case(name) => Some(expr),
+                _ => None,
+            })
+            .unwrap_or(e),
+        _ => e,
+    }
+}
+
+/// Identity of a `SortKey` when matching `DISTINCT ON` against initial `ORDER BY` expressions.
+/// Comparing canonical expressions allows two projection items with the same underlying expression
+/// (e.g. `expr AS a, expr AS b`) or different aliases/ordinals to match as PostgreSQL does.
+#[derive(PartialEq, Eq)]
+enum DistinctKeyId {
+    Canon(String),
+    Column(usize),
+    Expr,
+}
+
+fn distinct_key_id(
+    key: &SortKey,
+    plan: &OutputPlan,
+    projection: &[SelectItem],
+    sole_table: Option<SoleTable<'_>>,
+) -> DistinctKeyId {
+    match key {
+        SortKey::Column(i) => {
+            let expr = projection
+                .iter()
+                .map_while(|item| match item {
+                    SelectItem::Expr { expr, .. } if !item.is_star() => Some(expr),
+                    _ => None,
+                })
+                .nth(*i);
+            match expr {
+                Some(e) => DistinctKeyId::Canon(canonical_with_sole(e, &[], sole_table)),
+                None => DistinctKeyId::Column(*i),
+            }
+        }
+        SortKey::Hidden(h) => {
+            DistinctKeyId::Canon(canonical_with_sole(&plan.hidden[*h], &[], sole_table))
+        }
+        SortKey::Expr => DistinctKeyId::Expr,
+    }
+}
+
+/// PostgreSQL's rule: the deduplicated leading `ORDER BY` expressions must be a subset of the
+/// deduplicated `DISTINCT ON` set, and no non-`DISTINCT ON` expression may appear in `ORDER BY`
+/// before every unique `DISTINCT ON` expression has been seen.
+fn distinct_on_matches_order_by(
+    plan: &OutputPlan,
+    projection: &[SelectItem],
+    sole_table: Option<SoleTable<'_>>,
+) -> bool {
+    let mut distinct_unique: Vec<DistinctKeyId> = Vec::with_capacity(plan.distinct_on.len());
+    for k in &plan.distinct_on {
+        let id = distinct_key_id(k, plan, projection, sole_table);
+        if !distinct_unique.contains(&id) {
+            distinct_unique.push(id);
+        }
+    }
+    let mut matched: Vec<DistinctKeyId> = Vec::with_capacity(distinct_unique.len());
+    for k in &plan.sort {
+        let id = distinct_key_id(k, plan, projection, sole_table);
+        if distinct_unique.contains(&id) {
+            if !matched.contains(&id) {
+                matched.push(id);
+            }
+        } else {
+            return matched.len() == distinct_unique.len();
+        }
+    }
+    true
+}
+
 /// The output column that a sort key refers to by position, by name, or by being the same
 /// expression.
-fn output_column(expr: &Expr, projection: &[SelectItem], clause: &str) -> SqlResult<Option<usize>> {
+fn output_column(
+    expr: &Expr,
+    projection: &[SelectItem],
+    sole_table: Option<SoleTable<'_>>,
+    clause: &str,
+) -> SqlResult<Option<usize>> {
     if let Expr::Literal(Value::Int64(n)) = expr {
         let i = usize::try_from(*n).ok().and_then(|n| n.checked_sub(1));
         return i.map(Some).ok_or_else(|| bad_position(clause, *n));
@@ -1202,10 +1661,11 @@ fn output_column(expr: &Expr, projection: &[SelectItem], clause: &str) -> SqlRes
         Expr::CompoundIdent(parts) => Some((parts.last()?.to_ascii_lowercase(), false)),
         _ => None,
     };
+    let expr_canon = canonical_with_sole(expr, &[], sole_table);
     let same = |e: &Expr| match (last_part(e), last_part(expr)) {
         // `id` and `t.id`: anything else would be ambiguous.
         (Some((a, a_bare)), Some((b, b_bare))) if a_bare != b_bare => a == b,
-        _ => canonical(e, &[]) == canonical(expr, &[]),
+        _ => canonical_with_sole(e, &[], sole_table) == expr_canon,
     };
     Ok(items().find(|(_, e)| same(e)).map(|(i, _)| i))
 }
