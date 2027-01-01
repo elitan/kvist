@@ -527,12 +527,6 @@ fn compare_regclasses_in(left: &mut Expr, query: &mut Query) {
     for_each_output(query, regclass_to_oid);
 }
 
-/// `compare_regclasses` for two subqueries compared as rows or scalars.
-fn compare_regclasses_subqueries(left: &mut Query, right: &mut Query) {
-    for_each_output(left, regclass_to_oid);
-    for_each_output(right, regclass_to_oid);
-}
-
 /// Is it the same for all rows, like `'t'::regclass`?
 fn is_constant_regclass(expr: &Expr) -> bool {
     match expr {
@@ -618,7 +612,7 @@ pub(crate) fn is_row_star(expr: &Expr) -> bool {
     matches!(expr, Expr::CompoundIdent(parts) if parts.last().is_some_and(|n| n == "*"))
 }
 
-/// `left op right`, where either or both sides may be rows or multi-column subqueries.
+/// `left op right`, where either or both sides may be rows (including row vs multi-column subquery).
 /// `(a, b) < (c, d)` is `a < c OR a = c AND b < d`.
 #[inline(never)]
 fn compare(mut left: Expr, op: BinaryOp, mut right: Expr) -> SqlResult<Expr> {
@@ -630,7 +624,6 @@ fn compare(mut left: Expr, op: BinaryOp, mut right: Expr) -> SqlResult<Expr> {
         }
         binary(left, op, right)
     };
-    let is_row_cmp = matches!(op, Eq | Neq | Lt | Lte | Gt | Gte);
     let (l, r) = match (as_row(&left), as_row(&right)) {
         (Some(l), Some(r)) => (l, r),
         (Some(_), None) if matches!(right, Expr::Subquery(_)) => {
@@ -643,15 +636,6 @@ fn compare(mut left: Expr, op: BinaryOp, mut right: Expr) -> SqlResult<Expr> {
         (None, Some(_)) if matches!(left, Expr::Subquery(_)) => {
             if let Expr::Subquery(sq) = &mut left {
                 compare_regclasses_in(&mut right, sq);
-            }
-            let op = Expr::Literal(Value::Text(row_operator(op)?.into()));
-            return Ok(call(COMPARE_ROWS, vec![op, left, right]));
-        }
-        (None, None)
-            if is_row_cmp && matches!((&left, &right), (Expr::Subquery(_), Expr::Subquery(_))) =>
-        {
-            if let (Expr::Subquery(lq), Expr::Subquery(rq)) = (&mut left, &mut right) {
-                compare_regclasses_subqueries(lq, rq);
             }
             let op = Expr::Literal(Value::Text(row_operator(op)?.into()));
             return Ok(call(COMPARE_ROWS, vec![op, left, right]));
@@ -740,13 +724,6 @@ fn build_distinct_from(mut lhs: Expr, mut rhs: Expr, negated: bool) -> SqlResult
         (None, Some(_)) if matches!(lhs, Expr::Subquery(_)) => {
             if let Expr::Subquery(sq) = &mut lhs {
                 compare_regclasses_in(&mut rhs, sq);
-            }
-            let op = Expr::Literal(Value::Text(op_name.into()));
-            call(COMPARE_ROWS, vec![op, lhs, rhs])
-        }
-        (None, None) if matches!((&lhs, &rhs), (Expr::Subquery(_), Expr::Subquery(_))) => {
-            if let (Expr::Subquery(lq), Expr::Subquery(rq)) = (&mut lhs, &mut rhs) {
-                compare_regclasses_subqueries(lq, rq);
             }
             let op = Expr::Literal(Value::Text(op_name.into()));
             call(COMPARE_ROWS, vec![op, lhs, rhs])
@@ -7418,10 +7395,11 @@ impl Parser {
                 | BinaryOp::Lte
                 | BinaryOp::Gt
                 | BinaryOp::Gte
-        ) && (as_row(&lhs).is_some()
-            || as_row(&rhs).is_some()
-            || matches!((&lhs, &rhs), (Expr::Subquery(_), Expr::Subquery(_))))
+        ) && (as_row(&lhs).is_some() || as_row(&rhs).is_some())
         {
+            if !matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
+                self.grow_rows(&lhs)?;
+            }
             compare(lhs, op, rhs)?
         } else {
             Expr::Binary {

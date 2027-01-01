@@ -1355,28 +1355,6 @@ impl Describer<'_> {
     #[inline(never)]
     fn visit_compare_rows(&self, left: &Expr, right: &Expr, env: &TypeEnv<'_>) {
         match (left, right) {
-            (Expr::Subquery(lq), Expr::Subquery(rq)) => {
-                self.visit_query(lq, Some(env), &[]);
-                let left_types = self.query_types_in(lq, env);
-                self.visit_query(rq, Some(env), &left_types);
-                let right_types = self.query_types_in(rq, env);
-                if left_types
-                    .iter()
-                    .zip(&right_types)
-                    .any(|(l, r)| l.is_none() && r.is_some())
-                {
-                    self.expect_query_types(lq, Some(env), &right_types);
-                }
-                match right_types.len().cmp(&left_types.len()) {
-                    Ordering::Equal => {}
-                    Ordering::Greater => {
-                        self.report(SqlError::syntax("subquery has too many columns"));
-                    }
-                    Ordering::Less => {
-                        self.report(SqlError::syntax("subquery has too few columns"));
-                    }
-                }
-            }
             (left, Expr::Subquery(rq)) => {
                 self.visit(left, env);
                 let left_types = row_element_types(left, env);
@@ -1423,54 +1401,6 @@ impl Describer<'_> {
                     self.report(SqlError::syntax(
                         "unequal number of entries in row expressions",
                     ));
-                }
-            }
-        }
-    }
-
-    /// Propagate expected column types to parameters in the output expressions of `q`.
-    fn expect_query_types(
-        &self,
-        q: &Query,
-        parent: Option<&TypeEnv<'_>>,
-        wanted: &[Option<DataType>],
-    ) {
-        let mut inner = self.nested();
-        inner.add_ctes(&q.with, q.recursive, parent);
-        inner.expect_body_types(&q.body, parent, wanted);
-    }
-
-    fn expect_body_types(
-        &self,
-        body: &SetExpr,
-        parent: Option<&TypeEnv<'_>>,
-        wanted: &[Option<DataType>],
-    ) {
-        let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
-        match body {
-            SetExpr::Select(sel) => {
-                let from = self.from(&sel.from, &sel.joins, parent);
-                let env = self.env(&from, parent, &subquery);
-                for (item, t) in sel.projection.iter().zip(wanted) {
-                    if let SelectItem::Expr { expr, .. } = item {
-                        expect_type(expr, t.clone(), &env);
-                    }
-                }
-            }
-            SetExpr::Union { left, right, .. }
-            | SetExpr::Intersect { left, right, .. }
-            | SetExpr::Except { left, right, .. } => {
-                self.expect_body_types(left, parent, wanted);
-                self.expect_body_types(right, parent, wanted);
-            }
-            SetExpr::Query(q) => self.expect_query_types(q, parent, wanted),
-            SetExpr::Values(rows) => {
-                let none = Relation::default();
-                let env = self.env(&none, parent, &subquery);
-                for row in rows {
-                    for (expr, t) in row.iter().zip(wanted) {
-                        expect_type(expr, t.clone(), &env);
-                    }
                 }
             }
         }

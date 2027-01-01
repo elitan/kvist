@@ -1051,7 +1051,10 @@ impl Walk<'_> {
             let side_outputs = |e: &Expr| -> SqlResult<Option<Outputs>> {
                 Ok(match e {
                     Expr::Subquery(q) => Some(self.session.query_enums(q, Some(scope), ctes)?),
-                    _ => match of(e) {
+                    // Use `type_of` (not `of`/`enum_of`) so a `ROW(...)` containing only untyped
+                    // literals still yields its field slots and gets validated/ranked against the
+                    // subquery's enum columns.
+                    _ => match self.type_of(e, scope, ctes) {
                         Some(EnumType {
                             of: Of::Row(row), ..
                         }) => Some(row.fields.clone()),
@@ -1070,10 +1073,13 @@ impl Walk<'_> {
                     for side in [&mut *left, &mut *right] {
                         match side {
                             Expr::Subquery(q) => {
-                                self.output_constants(&mut q.body, &merged)?;
-                                if has_order {
-                                    self.rank_outputs(&mut q.body, &merged, Some(scope), ctes)?;
-                                }
+                                self.apply_query_enum_outputs(
+                                    q,
+                                    &merged,
+                                    has_order,
+                                    Some(scope),
+                                    ctes,
+                                )?;
                             }
                             Expr::Function { name, args, .. }
                                 if name == ROW && !args.iter().any(is_row_star) =>
@@ -1111,62 +1117,142 @@ impl Walk<'_> {
         Ok(())
     }
 
-    /// Make the enum columns of a multi-column query return positions instead of labels.
+    /// Validate enum literal outputs and (when `has_order`) rank enum output columns of `query`,
+    /// threading `query.with` CTEs and expanding wildcard `SelectItem`s in-place.
     #[inline(never)]
-    fn rank_outputs(
+    fn apply_query_enum_outputs(
+        &self,
+        query: &mut Query,
+        outputs: &Outputs,
+        has_order: bool,
+        scope: Option<&EnumScope<'_>>,
+        ctes: Ctes<'_>,
+    ) -> SqlResult<()> {
+        if query.with.is_empty() {
+            return self.apply_body_enum_outputs(&mut query.body, outputs, has_order, scope, ctes);
+        }
+        let nested = self.session.with_enums(query, scope, ctes)?;
+        let ctes = Ctes {
+            nested: &nested,
+            ..ctes
+        };
+        self.apply_body_enum_outputs(&mut query.body, outputs, has_order, scope, ctes)
+    }
+
+    #[inline(never)]
+    fn apply_body_enum_outputs(
         &self,
         body: &mut SetExpr,
         outputs: &Outputs,
+        has_order: bool,
         scope: Option<&EnumScope<'_>>,
         ctes: Ctes<'_>,
     ) -> SqlResult<()> {
         match body {
             SetExpr::Select(sel) => {
-                if sel.joins.is_empty()
-                    && sel.from.len() == 1
-                    && sel.projection.iter().any(|item| {
-                        matches!(
-                            item,
-                            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
-                        )
-                    })
-                {
-                    let cols = self.session.select_enums(sel, scope, ctes)?;
-                    if cols.len() == outputs.len() {
-                        sel.projection = cols
-                            .into_iter()
-                            .map(|(name, _)| SelectItem::Expr {
-                                expr: Expr::Identifier(name),
-                                alias: None,
-                            })
-                            .collect();
-                    }
+                if sel.projection.iter().any(|item| {
+                    matches!(
+                        item,
+                        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+                    )
+                }) {
+                    self.expand_select_wildcards(sel, outputs.len(), scope, ctes)?;
                 }
                 for (item, (_, ty)) in sel.projection.iter_mut().zip(outputs) {
-                    if let (SelectItem::Expr { expr, alias }, Some(ty)) = (item, ty) {
-                        if alias.is_none() {
-                            *alias = Some(default_expr_name(expr));
+                    match item {
+                        SelectItem::Expr { expr, alias } if !is_all_fields(expr) => {
+                            if let Some(ty) = ty {
+                                self.constants(expr, ty)?;
+                                if has_order {
+                                    if alias.is_none() {
+                                        *alias = Some(default_expr_name(expr));
+                                    }
+                                    self.rank(expr, ty);
+                                }
+                            }
                         }
-                        self.rank(expr, ty);
+                        _ => break,
                     }
                 }
             }
-            SetExpr::Query(query) => self.rank_outputs(&mut query.body, outputs, scope, ctes)?,
+            SetExpr::Query(query) => {
+                self.apply_query_enum_outputs(query, outputs, has_order, scope, ctes)?;
+            }
             SetExpr::Union { left, right, .. }
             | SetExpr::Intersect { left, right, .. }
             | SetExpr::Except { left, right, .. } => {
-                self.rank_outputs(left, outputs, scope, ctes)?;
-                self.rank_outputs(right, outputs, scope, ctes)?;
+                self.apply_body_enum_outputs(left, outputs, has_order, scope, ctes)?;
+                self.apply_body_enum_outputs(right, outputs, has_order, scope, ctes)?;
             }
             SetExpr::Values(rows) => {
                 for row in rows {
                     for (value, (_, ty)) in row.iter_mut().zip(outputs) {
                         if let Some(ty) = ty {
-                            self.rank(value, ty);
+                            self.constants(value, ty)?;
+                            if has_order {
+                                self.rank(value, ty);
+                            }
                         }
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Replace `SelectItem::Wildcard` and `SelectItem::QualifiedWildcard` in `sel.projection`
+    /// in-place while preserving explicit `SelectItem::Expr` items. Leaves `sel.projection`
+    /// unchanged if expansion is ambiguous or does not match `expected_len`.
+    fn expand_select_wildcards(
+        &self,
+        sel: &mut SelectStmt,
+        expected_len: usize,
+        scope: Option<&EnumScope<'_>>,
+        ctes: Ctes<'_>,
+    ) -> SqlResult<()> {
+        let source_cols = self
+            .session
+            .source_columns(&sel.from, &sel.joins, scope, ctes)?;
+        if source_cols.iter().any(|c| c.name == UNKNOWN) {
+            return Ok(());
+        }
+        let col_item = |c: &SourceColumn| SelectItem::Expr {
+            expr: match &c.table {
+                Some(table) => Expr::CompoundIdent(vec![table.clone(), c.name.clone()]),
+                None => Expr::Identifier(c.name.clone()),
+            },
+            alias: None,
+        };
+        let mut expanded = Vec::with_capacity(expected_len);
+        for item in &sel.projection {
+            match item {
+                SelectItem::Wildcard => {
+                    if sel.joins.iter().any(Join::has_using) {
+                        return Ok(());
+                    }
+                    expanded.extend(source_cols.iter().map(col_item));
+                }
+                SelectItem::QualifiedWildcard(table) => {
+                    let mut matched = false;
+                    for c in &source_cols {
+                        if c.table
+                            .as_deref()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(table))
+                        {
+                            expanded.push(col_item(c));
+                            matched = true;
+                        }
+                    }
+                    if !matched {
+                        return Ok(());
+                    }
+                }
+                SelectItem::Expr { expr, .. } if is_all_fields(expr) => return Ok(()),
+                other => expanded.push(other.clone()),
+            }
+        }
+        if expanded.len() == expected_len {
+            sel.projection = expanded;
         }
         Ok(())
     }

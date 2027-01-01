@@ -123,77 +123,57 @@ fn issue_513_repro_and_all_operators_both_directions() {
 }
 
 #[test]
-fn subquery_on_both_sides_and_single_col_and_nested_rows() {
+fn single_col_nested_rows_regclass_and_subquery_vs_subquery_pg18() {
     let mut s = setup_comments();
 
-    // Subquery on BOTH sides across all 8 operators
+    // PostgreSQL 18 rejects multi-column subquery vs multi-column subquery with 42601
+    for op in [
+        "=",
+        "<>",
+        "<",
+        "<=",
+        ">",
+        ">=",
+        "IS DISTINCT FROM",
+        "IS NOT DISTINCT FROM",
+    ] {
+        let sql = format!(
+            "SELECT (SELECT created_at, id FROM comments WHERE id = 1) {op} (SELECT created_at, id FROM comments WHERE id = 2)"
+        );
+        assert_eq!(code(&mut s, &sql), "42601", "subquery vs subquery {op}");
+    }
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT (SELECT 1, 2) BETWEEN (SELECT 1, 1) AND (SELECT 2, 2)"
+        ),
+        "42601"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT (SELECT 1, 2) BETWEEN SYMMETRIC (SELECT 1, 1) AND (SELECT 2, 2)"
+        ),
+        "42601"
+    );
+
+    // 1-column (SELECT x) op (SELECT y) keeps full scalar semantics, including regclass
     assert_eq!(
         q(
             &mut s,
-            "SELECT (SELECT created_at, id FROM comments WHERE id = 1) < (SELECT created_at, id FROM comments WHERE id = 2)"
+            "SELECT (SELECT id FROM comments WHERE id = 1) < (SELECT id FROM comments WHERE id = 2)"
         ),
+        "t"
+    );
+    run(&mut s, "CREATE TABLE rt (id INT);");
+    assert_eq!(
+        q(&mut s, "SELECT (SELECT 'rt'::regclass) = (SELECT 'rt')"),
         "t"
     );
     assert_eq!(
         q(
             &mut s,
-            "SELECT (SELECT created_at, id FROM comments WHERE id = 2) < (SELECT created_at, id FROM comments WHERE id = 3)"
-        ),
-        "t"
-    );
-    assert_eq!(
-        q(
-            &mut s,
-            "SELECT (SELECT created_at, id FROM comments WHERE id = 3) < (SELECT created_at, id FROM comments WHERE id = 2)"
-        ),
-        "f"
-    );
-    assert_eq!(
-        q(
-            &mut s,
-            "SELECT (SELECT created_at, id FROM comments WHERE id = 2) <= (SELECT created_at, id FROM comments WHERE id = 2)"
-        ),
-        "t"
-    );
-    assert_eq!(
-        q(
-            &mut s,
-            "SELECT (SELECT created_at, id FROM comments WHERE id = 2) = (SELECT created_at, id FROM comments WHERE id = 2)"
-        ),
-        "t"
-    );
-    assert_eq!(
-        q(
-            &mut s,
-            "SELECT (SELECT created_at, id FROM comments WHERE id = 2) <> (SELECT created_at, id FROM comments WHERE id = 3)"
-        ),
-        "t"
-    );
-    assert_eq!(
-        q(
-            &mut s,
-            "SELECT (SELECT created_at, id FROM comments WHERE id = 4) > (SELECT created_at, id FROM comments WHERE id = 3)"
-        ),
-        "t"
-    );
-    assert_eq!(
-        q(
-            &mut s,
-            "SELECT (SELECT created_at, id FROM comments WHERE id = 3) >= (SELECT created_at, id FROM comments WHERE id = 3)"
-        ),
-        "t"
-    );
-    assert_eq!(
-        q(
-            &mut s,
-            "SELECT (SELECT created_at, id FROM comments WHERE id = 2) IS DISTINCT FROM (SELECT created_at, id FROM comments WHERE id = 3)"
-        ),
-        "t"
-    );
-    assert_eq!(
-        q(
-            &mut s,
-            "SELECT (SELECT created_at, id FROM comments WHERE id = 2) IS NOT DISTINCT FROM (SELECT created_at, id FROM comments WHERE id = 2)"
+            "SELECT (SELECT 'rt'::regclass) = (SELECT 'rt'::text)"
         ),
         "t"
     );
@@ -219,15 +199,6 @@ fn subquery_on_both_sides_and_single_col_and_nested_rows() {
             "SELECT id FROM comments WHERE ROW(id) IS NOT DISTINCT FROM (SELECT c.id FROM comments c WHERE c.id = 3)"
         ),
         "3"
-    );
-
-    // 1-column (SELECT x) op (SELECT y)
-    assert_eq!(
-        q(
-            &mut s,
-            "SELECT (SELECT id FROM comments WHERE id = 1) < (SELECT id FROM comments WHERE id = 2)"
-        ),
-        "t"
     );
 
     // Whole-row t.* in ROW(t.*) compared against multi-column subquery
@@ -303,11 +274,6 @@ fn zero_rows_and_null_semantics() {
 
         let sql_rev = format!("SELECT (SELECT id, id FROM empty_comments) {op} (1, 2)");
         assert_eq!(q(&mut s, &sql_rev), "NULL", "0-row reversed {op}");
-
-        let sql_both = format!(
-            "SELECT (SELECT id, id FROM empty_comments) {op} (SELECT id, id FROM empty_comments)"
-        );
-        assert_eq!(q(&mut s, &sql_both), "NULL", "0-row both {op}");
     }
 
     // NOT / IS NULL / COALESCE around 0-row comparison
@@ -367,7 +333,7 @@ fn zero_rows_and_null_semantics() {
         ),
         "f"
     );
-    // Reversed and both-empty
+    // Reversed
     assert_eq!(
         q(
             &mut s,
@@ -378,16 +344,9 @@ fn zero_rows_and_null_semantics() {
     assert_eq!(
         q(
             &mut s,
-            "SELECT (SELECT id, id FROM empty_comments) IS NOT DISTINCT FROM (SELECT id, id FROM empty_comments)"
+            "SELECT (SELECT id, id FROM empty_comments) IS NOT DISTINCT FROM (NULL::int, NULL::int)"
         ),
         "t"
-    );
-    assert_eq!(
-        q(
-            &mut s,
-            "SELECT (SELECT id, id FROM empty_comments) IS DISTINCT FROM (SELECT id, id FROM empty_comments)"
-        ),
-        "f"
     );
 
     // NULL elements inside tuples: exact PostgreSQL 3-valued lexicographic logic
@@ -443,8 +402,6 @@ fn errors_cardinality_arity_and_type_mismatch() {
         "SELECT id FROM comments WHERE (SELECT created_at, id FROM comments) < (created_at, id)",
         "SELECT id FROM comments WHERE (created_at, id) = (SELECT created_at, id FROM comments)",
         "SELECT id FROM comments WHERE (created_at, id) IS DISTINCT FROM (SELECT created_at, id FROM comments)",
-        "SELECT (SELECT created_at, id FROM comments) = (SELECT created_at, id FROM comments WHERE id = 1)",
-        "SELECT (SELECT created_at, id FROM comments WHERE id = 1) = (SELECT created_at, id FROM comments)",
         "SELECT (1, 2) = (SELECT 1, 2 UNION ALL SELECT 1, 2)",
     ] {
         assert_eq!(code(&mut s, sql), "21000", "expected 21000: {sql}");
@@ -484,7 +441,6 @@ fn errors_cardinality_arity_and_type_mismatch() {
         "SELECT (1, true) = (SELECT 1, 2)",
         "SELECT (1, 'hello'::text) IS DISTINCT FROM (SELECT 1, true)",
         "SELECT (created_at, id) < (SELECT 'not-a-ts'::text, 2) FROM comments",
-        "SELECT (SELECT 1, 'hello'::text) < (SELECT 1, true)",
     ] {
         assert_eq!(code(&mut s, sql), "42883", "expected 42883: {sql}");
     }
@@ -686,6 +642,57 @@ fn type_coercion_enums_and_prepared_params() {
         ),
         "2"
     );
+    // Untyped enum literals in ROW(...) validated & ranked against subquery's enum column
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT ('medium', 3) < (SELECT p, id FROM tasks WHERE id = 3)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT ('high', 3) > (SELECT p, id FROM tasks WHERE id = 2)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT ('bogus', 3) = (SELECT p, id FROM tasks WHERE id = 3)"
+        ),
+        "22P02"
+    );
+    // Wildcard subqueries with extra expressions, JOINs, and subquery-local CTEs
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (3, 'medium'::priority, 1) < (SELECT t.*, 2 FROM tasks t WHERE id = 3)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (3, 'medium'::priority) < (SELECT t.* FROM tasks t JOIN tasks t2 ON t2.id = t.id WHERE t.id = 3)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (3, 'medium'::priority) < (WITH c AS (SELECT * FROM tasks) SELECT * FROM c WHERE id = 3)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (3, 'medium'::priority) > (WITH c AS (SELECT * FROM tasks) SELECT * FROM c WHERE id = 3)"
+        ),
+        "f"
+    );
 
     // Prepared statements with parameters in subquery WHERE, row constructor, and subquery SELECT
     run(
@@ -726,19 +733,6 @@ fn type_coercion_enums_and_prepared_params() {
             "EXECUTE subquery_select_params('2026-01-02 10:00:00+00', 3)"
         ),
         "1;2"
-    );
-
-    run(
-        &mut s,
-        "PREPARE both_subquery_params AS
-           SELECT (SELECT $1, $2) < (SELECT c.created_at, c.id FROM comments c WHERE c.id = 3);",
-    );
-    assert_eq!(
-        q(
-            &mut s,
-            "EXECUTE both_subquery_params('2026-01-02 10:00:00+00', 2)"
-        ),
-        "t"
     );
 }
 
