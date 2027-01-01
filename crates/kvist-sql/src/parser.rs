@@ -820,6 +820,43 @@ pub(crate) const NAMED_ARG: &str = "__kvist_named";
 /// Stands for `VARIADIC array` in the arguments of a call.
 pub(crate) const VARIADIC_ARG: &str = "__kvist_variadic";
 
+/// Extract `(name, value)` if `arg` is a named function argument (`name => value`).
+pub(crate) fn named_arg_parts(arg: &Expr) -> Option<(&str, &Expr)> {
+    match arg {
+        Expr::Function { name, args, .. } if name == NAMED_ARG && args.len() == 2 => {
+            let Expr::Literal(Value::Text(param)) = &args[0] else {
+                return None;
+            };
+            Some((param.as_str(), &args[1]))
+        }
+        _ => None,
+    }
+}
+
+/// Enforce PostgreSQL syntax rules on function call arguments:
+/// - No positional (or `VARIADIC`) argument may follow a named argument (`name => expr`).
+/// - No argument name may appear more than once.
+fn validate_call_args(args: &[Expr]) -> SqlResult<()> {
+    let mut seen_named = false;
+    let mut seen_names: Vec<&str> = Vec::new();
+    for arg in args {
+        if let Some((name, _)) = named_arg_parts(arg) {
+            if seen_names.contains(&name) {
+                return Err(SqlError::syntax(format!(
+                    "argument name \"{name}\" used more than once"
+                )));
+            }
+            seen_named = true;
+            seen_names.push(name);
+        } else if seen_named {
+            return Err(SqlError::syntax(
+                "positional argument cannot follow named argument",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The name of a function in the syntax tree. The schema only matters if it is not built in.
 fn function_name(schema: Option<String>, name: String) -> String {
     match schema {
@@ -6337,6 +6374,7 @@ impl Parser {
                 }
             }
             self.expect(&Token::RParen)?;
+            validate_call_args(&args)?;
             let name = function_name(schema, name);
             // Functions can always use the tables before them.
             let mut lateral = lateral;
@@ -7962,6 +8000,7 @@ impl Parser {
                 }
             }
             self.expect(&Token::RParen)?;
+            validate_call_args(&args)?;
         }
         let is_ordered_set = is_ordered_set(&name);
         let within_group = self.is_kw("WITHIN")

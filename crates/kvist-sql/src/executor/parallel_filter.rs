@@ -46,8 +46,10 @@ const ROW_FUNCTIONS: &[&str] = &[
     "jsonb_build_array", "jsonb_build_object", "jsonb_extract_path", "jsonb_extract_path_text",
     "jsonb_path_exists", "jsonb_path_match", "jsonb_path_query_array", "jsonb_path_query_first",
     "jsonb_pretty",
-    "jsonb_set", "jsonb_strip_nulls", "jsonb_typeof", "least", "left", "length", "log", "lower",
-    "lpad", "ltrim", "masklen", "md5", "mod", "netmask", "network", "normalize", "nullif",
+    "jsonb_set", "jsonb_strip_nulls", "jsonb_typeof", "justify_days", "justify_hours",
+    "justify_interval", "least", "left", "length", "log", "lower",
+    "lpad", "ltrim", "make_date", "make_interval", "make_time", "make_timestamp",
+    "make_timestamptz", "masklen", "md5", "mod", "netmask", "network", "normalize", "nullif",
     "num_nonnulls", "num_nulls", "numnode", "octet_length", "overlay", "pg_typeof", "position",
     "pow", "power", "quote_ident", "quote_literal", "quote_nullable", "regexp_match",
     "regexp_replace", "regexp_split_to_array", "repeat", "replace", "reverse", "right", "round",
@@ -58,14 +60,16 @@ const ROW_FUNCTIONS: &[&str] = &[
     "st_geomfromewkb", "st_geomfromewkt", "st_geomfromgeojson", "st_geomfromtext",
     "st_geomfromwkb", "st_intersects", "st_makepoint", "st_point", "st_setsrid", "st_srid",
     "st_within", "st_x", "st_y", "starts_with", "strict_word_similarity", "string_to_array",
-    "strip", "strpos", "substr", "substring", "timezone", "to_char", "to_hex", "to_json", "to_jsonb",
+    "strip", "strpos", "substr", "substring", "timezone", "to_char", "to_date", "to_hex", "to_json",
+    "to_jsonb", "to_timestamp",
     "translate", "trim", "trunc", "ts_headline", "ts_rank", "ts_rank_cd", "tsquery_not",
     "tsquery_phrase",
     "tsvector_to_array", "upper", "word_similarity",
 ];
 
-/// These do as well if they get the configuration, which they would take from the session otherwise.
+/// These do as well if they get two arguments (`age(x, y)` or text search with a configuration).
 const SOMETIMES_ROW_FUNCTIONS: &[&str] = &[
+    "age",
     "phraseto_tsquery",
     "plainto_tsquery",
     "to_tsquery",

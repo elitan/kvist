@@ -4,9 +4,11 @@
 mod common;
 
 use common::{code, q, run, script, sess, store};
-use kvist_sql::Session;
 use kvist_sql::catalog::TableSchema;
+use kvist_sql::extensions::{InstalledExtension, extension_catalog_key};
 use kvist_sql::types::{DataType, decode_row_without_schema, encode_row};
+use kvist_sql::{DiffBaseMode, Session, branch_diff_sql};
+use kvist_store::WriteBatch;
 
 const POINT_HEX: &str = "0101000020E6100000E5D022DBF91132409EEFA7C64BA74D40";
 
@@ -552,4 +554,126 @@ fn bytes_are_encoded_and_decoded() {
         "42883",
         "function encode(text, text) does not exist",
     );
+}
+
+const REFERENCE_SYSTEMS: &str =
+    "SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.relname = 'spatial_ref_sys' ORDER BY 1";
+
+#[test]
+fn postgis_comes_with_spatial_ref_sys() {
+    let mut s = sess(&store());
+    run(&mut s, "CREATE EXTENSION IF NOT EXISTS postgis");
+    run(&mut s, "CREATE EXTENSION IF NOT EXISTS postgis");
+    assert_eq!(q(&mut s, REFERENCE_SYSTEMS), "public");
+    run(
+        &mut s,
+        "INSERT INTO public.spatial_ref_sys (srid, auth_name, auth_srid, srtext, proj4text)
+         VALUES (990001, 'me', 1, 'x', 'y')",
+    );
+    let sql = "INSERT INTO spatial_ref_sys (srid) VALUES (999000)";
+    assert_eq!(code(&mut s, sql), "23514");
+    // Tools leave it out because of this.
+    let owner = "SELECT e.extname FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
+                 WHERE d.objid = 'spatial_ref_sys'::regclass AND d.deptype = 'e'";
+    assert_eq!(q(&mut s, owner), "postgis");
+    fails(
+        &mut s,
+        "DROP TABLE spatial_ref_sys",
+        "2BP01",
+        "cannot drop table spatial_ref_sys because extension postgis requires it",
+    );
+    run(
+        &mut s,
+        "CREATE VIEW mine AS SELECT srid FROM spatial_ref_sys",
+    );
+    assert_eq!(code(&mut s, "DROP EXTENSION postgis"), "2BP01");
+    assert_eq!(q(&mut s, "SELECT srid FROM mine"), "990001");
+    run(&mut s, "DROP EXTENSION postgis CASCADE");
+    assert_eq!(q(&mut s, REFERENCE_SYSTEMS), "");
+    assert_eq!(code(&mut s, "SELECT * FROM mine"), "42P01");
+
+    run(&mut s, "BEGIN; CREATE EXTENSION postgis; ROLLBACK");
+    assert_eq!(q(&mut s, REFERENCE_SYSTEMS), "");
+}
+
+#[test]
+fn spatial_ref_sys_is_in_the_schema_of_postgis() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE SCHEMA geo; CREATE EXTENSION postgis WITH SCHEMA geo",
+    );
+    assert_eq!(q(&mut s, REFERENCE_SYSTEMS), "geo");
+    run(&mut s, "DROP SCHEMA geo CASCADE");
+    assert_eq!(q(&mut s, REFERENCE_SYSTEMS), "");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_extension WHERE extname = 'postgis'"
+        ),
+        "0"
+    );
+}
+
+#[test]
+fn a_spatial_ref_sys_of_your_own_stays() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE spatial_ref_sys (srid INT PRIMARY KEY)",
+    );
+    assert_eq!(code(&mut s, "CREATE EXTENSION postgis"), "42P07");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_extension WHERE extname = 'postgis'"
+        ),
+        "0"
+    );
+}
+
+/// As an older version installed it: without the table.
+#[test]
+fn an_earlier_postgis_gets_spatial_ref_sys() {
+    let st = store();
+    let entry = InstalledExtension {
+        name: "postgis".into(),
+        schema: "public".into(),
+        version: "3.5.0".into(),
+        dropped: false,
+        tables: Vec::new(),
+    };
+    let mut batch = WriteBatch::new("main");
+    batch.put(
+        extension_catalog_key("postgis"),
+        serde_json::to_vec(&entry).unwrap(),
+    );
+    st.commit(batch).unwrap();
+    let mut s = sess(&st);
+    assert_eq!(q(&mut s, REFERENCE_SYSTEMS), "");
+    assert_eq!(code(&mut s, "CREATE EXTENSION postgis"), "42710");
+    run(&mut s, "CREATE EXTENSION IF NOT EXISTS postgis");
+    assert_eq!(q(&mut s, REFERENCE_SYSTEMS), "public");
+    run(&mut s, "DROP EXTENSION postgis");
+    assert_eq!(q(&mut s, REFERENCE_SYSTEMS), "");
+}
+
+#[test]
+fn migrations_leave_spatial_ref_sys_to_the_extension() {
+    let st = store();
+    let mut s = sess(&st);
+    st.create_branch("add", "main").unwrap();
+    run(
+        &mut Session::new(st.clone(), "add"),
+        "CREATE EXTENSION postgis",
+    );
+    let sql = |base: &str, branch: &str| {
+        let diff = branch_diff_sql(&st, base, branch, DiffBaseMode::TwoWay).unwrap();
+        diff.statements.join("\n")
+    };
+    assert_eq!(sql("main", "add"), "CREATE EXTENSION postgis;");
+    assert_eq!(sql("add", "main"), "DROP EXTENSION postgis;");
+    run(&mut s, &sql("main", "add"));
+    assert_eq!(q(&mut s, REFERENCE_SYSTEMS), "public");
 }

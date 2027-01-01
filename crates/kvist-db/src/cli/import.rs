@@ -104,7 +104,10 @@ enum Plan {
     /// `COPY ... FROM stdin`. With `in_parts`, every line is a row, so the data can be cut anywhere.
     CopyIn {
         in_parts: bool,
+        of_extension: Option<ExtensionObject>,
     },
+    /// `SELECT setval` of a sequence of an extension that Kvist does not have.
+    SetvalOfExtension(ExtensionObject),
     /// It makes no difference to Kvist.
     SkipQuietly,
     /// Kvist does not have this, and the data does not need it.
@@ -136,6 +139,62 @@ const DUMP_SETTINGS: [&str; 14] = [
     "transaction_timeout",
     "xmloption",
 ];
+
+/// A table or sequence that an extension comes with, and whose content dumps have.
+#[derive(Debug, Clone, PartialEq)]
+struct ExtensionObject {
+    extension: &'static str,
+    schema: String,
+    name: String,
+}
+
+/// The tables of PostGIS and its add-ons that `pg_dump` has data for. Kvist has only the first.
+const EXTENSION_TABLES: [(&str, &str, &[&str]); 3] = [
+    // In whichever schema `postgis` is.
+    ("postgis", "", &["spatial_ref_sys"]),
+    (
+        "postgis_tiger_geocoder",
+        "tiger",
+        &[
+            "geocode_settings",
+            "loader_lookuptables",
+            "loader_platform",
+            "loader_variables",
+            "pagc_gaz",
+            "pagc_lex",
+            "pagc_rules",
+        ],
+    ),
+    ("postgis_topology", "topology", &["layer", "topology"]),
+];
+
+const EXTENSION_SEQUENCES: [(&str, &str, &[&str]); 2] = [
+    (
+        "postgis_tiger_geocoder",
+        "tiger",
+        &["pagc_gaz_id_seq", "pagc_lex_id_seq", "pagc_rules_id_seq"],
+    ),
+    ("postgis_topology", "topology", &["topology_id_seq"]),
+];
+
+fn extension_object(
+    known: &[(&'static str, &str, &[&str])],
+    schema: &str,
+    name: &str,
+) -> Option<ExtensionObject> {
+    let (extension, ..) = known.iter().find(|(_, in_schema, names)| {
+        (in_schema.is_empty() || *in_schema == schema) && names.contains(&name)
+    })?;
+    Some(ExtensionObject {
+        extension,
+        schema: schema.into(),
+        name: name.into(),
+    })
+}
+
+fn quote_name(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
 
 /// `tokens` are those after `CREATE EXTENSION`.
 fn extension_plan(tokens: &[Token]) -> Plan {
@@ -186,7 +245,7 @@ fn plan(sql: &str, strict: bool) -> Plan {
         "BEGIN" | "START" => return Plan::Begin,
         "COMMIT" | "END" | "ABORT" => return Plan::End,
         "ROLLBACK" if !(1..=2).any(|at| is(at, "TO")) => return Plan::End,
-        "COPY" => return copy_plan(&tokens),
+        "COPY" => return copy_plan(&tokens, strict),
         "SET" => {
             if let Some(plan) = setting_plan(&tokens) {
                 return match plan {
@@ -201,6 +260,9 @@ fn plan(sql: &str, strict: bool) -> Plan {
         return Plan::Run;
     }
     if first == "SELECT" {
+        if let Some(sequence) = setval_of_extension(&tokens) {
+            return Plan::SetvalOfExtension(sequence);
+        }
         // Only an empty search path: names in the dump have their schema then.
         let call = &tokens[1..];
         let call = match call {
@@ -288,7 +350,41 @@ fn has_list(tokens: &[Token]) -> bool {
     })
 }
 
-fn copy_plan(tokens: &[Token]) -> Plan {
+/// For `SELECT pg_catalog.setval('schema.name', ...)`, as dumps have it.
+fn setval_of_extension(tokens: &[Token]) -> Option<ExtensionObject> {
+    let [
+        _,
+        Token::Ident(catalog),
+        Token::Dot,
+        Token::Ident(function),
+        Token::LParen,
+        Token::StringLit(sequence),
+        ..,
+    ] = tokens
+    else {
+        return None;
+    };
+    if !catalog.eq_ignore_ascii_case("pg_catalog") || !function.eq_ignore_ascii_case("setval") {
+        return None;
+    }
+    let (schema, name) = sequence.split_once('.')?;
+    extension_object(&EXTENSION_SEQUENCES, schema, name)
+}
+
+/// For `COPY schema.name ...`, as dumps have it.
+fn table_of_extension(tokens: &[Token]) -> Option<ExtensionObject> {
+    let name = |token: &Token| match token {
+        Token::Ident(name) => Some(name.to_ascii_lowercase()),
+        Token::QuotedIdent(name) => Some(name.clone()),
+        _ => None,
+    };
+    let [_, schema, Token::Dot, table, ..] = tokens else {
+        return None;
+    };
+    extension_object(&EXTENSION_TABLES, &name(schema)?, &name(table)?)
+}
+
+fn copy_plan(tokens: &[Token], strict: bool) -> Plan {
     let mut depth = 0;
     for (at, token) in tokens.iter().enumerate() {
         match token {
@@ -302,6 +398,7 @@ fn copy_plan(tokens: &[Token]) -> Plan {
                 if word.eq_ignore_ascii_case("from") && next.eq_ignore_ascii_case("stdin") {
                     return Plan::CopyIn {
                         in_parts: tokens.len() == at + 2,
+                        of_extension: table_of_extension(tokens).filter(|_| !strict),
                     };
                 }
                 if word.eq_ignore_ascii_case("to") {
@@ -480,8 +577,26 @@ impl Import<'_> {
                     self.summary.skip(what, line);
                 }
                 Plan::Refuse(why) => return Err(fail(why.into())),
-                Plan::CopyIn { in_parts } => self.copy_in(script, line, &sql, in_parts).await?,
+                Plan::CopyIn {
+                    in_parts,
+                    of_extension,
+                } => match of_extension {
+                    // Dumps of only some schemas, or of only data, have no `CREATE EXTENSION`.
+                    Some(table) if table.extension == "postgis" => {
+                        self.create_extension_for(&table, line).await?;
+                        self.copy_in(script, line, &sql, in_parts).await?;
+                    }
+                    Some(table) if !self.exists(&table, line).await? => {
+                        self.skip_empty_copy(script, line, &table)?;
+                    }
+                    _ => self.copy_in(script, line, &sql, in_parts).await?,
+                },
+                Plan::SetvalOfExtension(sequence) if !self.exists(&sequence, line).await? => {
+                    let what = "setval of sequences of extensions that Kvist does not have";
+                    self.summary.skip(what, line);
+                }
                 Plan::Run
+                | Plan::SetvalOfExtension(_)
                 | Plan::RunInstead(_)
                 | Plan::CreateExtensionIn(_)
                 | Plan::Begin
@@ -524,6 +639,73 @@ impl Import<'_> {
         if self.summary.statements + self.summary.skipped == 0 {
             return fail(1, "there is no SQL in it; did pg_dump fail?");
         }
+        Ok(())
+    }
+
+    /// Whether there is a table or sequence of this name.
+    async fn exists(&self, object: &ExtensionObject, line: u64) -> Result<bool, ScriptError> {
+        let literal = |name: &str| name.replace('\'', "''");
+        let sql = format!(
+            "SELECT 1 FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = '{}' AND c.relname = '{}'",
+            literal(&object.schema),
+            literal(&object.name)
+        );
+        let found = self
+            .client
+            .simple_query(&sql)
+            .await
+            .map_err(|e| ScriptError {
+                line,
+                message: describe_error(&e),
+            })?;
+        let is_row = |m| matches!(m, &tokio_postgres::SimpleQueryMessage::Row(_));
+        Ok(found.iter().any(is_row))
+    }
+
+    async fn create_extension_for(
+        &self,
+        table: &ExtensionObject,
+        line: u64,
+    ) -> Result<(), ScriptError> {
+        if self.exists(table, line).await? {
+            return Ok(());
+        }
+        let schema = quote_name(&table.schema);
+        let sql = format!(
+            "CREATE SCHEMA IF NOT EXISTS {schema}; \
+             CREATE EXTENSION IF NOT EXISTS {} WITH SCHEMA {schema}",
+            table.extension
+        );
+        let done = self.client.batch_execute(&sql).await;
+        done.map_err(|e| ScriptError {
+            line,
+            message: format!("CREATE EXTENSION: {}", describe_error(&e)),
+        })
+    }
+
+    /// For a table of an extension that Kvist does not have. Dumps have a `COPY` for it even when
+    /// there is nothing in it.
+    fn skip_empty_copy<R: BufRead>(
+        &mut self,
+        script: &mut Splitter<R>,
+        line: u64,
+        table: &ExtensionObject,
+    ) -> Result<(), ScriptError> {
+        script.begin_copy()?;
+        if script.copy_line(&mut Vec::new())? {
+            return Err(ScriptError {
+                line,
+                message: format!(
+                    "COPY: {}.{} has rows, and it belongs to the extension {}, which Kvist does \
+                     not have",
+                    table.schema, table.name, table.extension
+                ),
+            });
+        }
+        let what = "empty COPY into tables of extensions that Kvist does not have";
+        self.summary.skip(what, line);
         Ok(())
     }
 
@@ -823,7 +1005,10 @@ mod tests {
 
     #[test]
     fn finds_copy_and_transactions() {
-        let copy = |in_parts| Plan::CopyIn { in_parts };
+        let copy = |in_parts| Plan::CopyIn {
+            in_parts,
+            of_extension: None,
+        };
         for (sql, expected) in [
             ("COPY public.t (id, \"from\") FROM stdin", copy(true)),
             ("copy t from STDIN WITH (FORMAT csv)", copy(false)),

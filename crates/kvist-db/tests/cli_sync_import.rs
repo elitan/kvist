@@ -420,6 +420,62 @@ COMMIT;
     }
 }
 
+/// A database of the `postgis/postgis` image, which also has the add-ons `postgis_topology` and
+/// `postgis_tiger_geocoder`. Only some reference systems of `spatial_ref_sys` are in a dump.
+const POSTGIS_DUMP: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/pg_dump_postgis.sql"
+);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imports_a_dump_of_a_postgis_database() {
+    let project = Project::new("import-postgis");
+    let repo = project.repo();
+    // Still without `postgis`.
+    for branch in ["data-only", "elsewhere", "topology"] {
+        project.server.branch(&["create", branch]);
+    }
+    let done = project.json(&repo, &["import", POSTGIS_DUMP, "--branch", "main"]);
+    assert_eq!(done["copy_rows"], 2, "{done}");
+    let url = project.server.branch(&["url", "main"]);
+    for (sql, expected) in [
+        (
+            "SELECT srid || ' ' || auth_name FROM spatial_ref_sys",
+            "990001 KVIST",
+        ),
+        ("SELECT ST_AsText(at) FROM places", "POINT(1 2)"),
+        (
+            "SELECT string_agg(extname, ' ' ORDER BY extname) FROM pg_extension",
+            "plpgsql postgis",
+        ),
+    ] {
+        assert_eq!(rows(&url, sql).await, [expected], "{sql}");
+    }
+
+    // Dumps with `--data-only` or `--schema` have no `CREATE EXTENSION`.
+    let import = |branch: &str, sql: &str| {
+        let file = repo.join("part.sql");
+        std::fs::write(&file, sql).unwrap();
+        let file = file.to_str().unwrap();
+        project.run(&repo, &["import", file, "--branch", branch])
+    };
+    for (branch, schema) in [("data-only", "public"), ("elsewhere", "extensions")] {
+        let copy = format!(
+            "COPY {schema}.spatial_ref_sys (srid, auth_name, auth_srid, srtext, proj4text) \
+             FROM stdin;\n990002\tme\t2\tx\ty\n\\.\n"
+        );
+        succeeded(&import(branch, &copy));
+        let url = project.server.branch(&["url", branch]);
+        let sql = format!("SELECT auth_name FROM {schema}.spatial_ref_sys");
+        assert_eq!(rows(&url, &sql).await, ["me"]);
+    }
+
+    // Data of an add-on that Kvist does not have is not dropped without saying so.
+    let topology = "COPY topology.topology (id, name) FROM stdin;\n1\tmine\n\\.\n";
+    let e = failed(&import("topology", topology));
+    assert!(e.contains("topology.topology has rows"), "{e}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn errors_have_the_line_and_say_what_was_kept() {
     let project = Project::new("import-errors");

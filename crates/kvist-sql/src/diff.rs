@@ -28,7 +28,9 @@ use crate::executor::{
     coerce_column_value, default_expr_name, find_mutable_call, function_definition,
     trigger_definition,
 };
-use crate::extensions::{InstalledExtension, PREFIX_CAT_EXTENSION, implicit_extension};
+use crate::extensions::{
+    InstalledExtension, PREFIX_CAT_EXTENSION, extension_table_ids, implicit_extension,
+};
 use crate::pg_catalog::{col_default_sql, format_index_def, resolve_constraints, shown_expr};
 use crate::types::{DataType, Value};
 
@@ -451,8 +453,10 @@ pub fn schema_differs(store: &KvistStore, a: CommitId, b: CommitId) -> SqlResult
 }
 
 /// Parts of a catalog entry that say nothing about the definition, or repeat another part.
-const INTERNAL: [&str; 15] = [
+const INTERNAL: [&str; 16] = [
     "id",
+    // Of extensions: the ids of their tables.
+    "tables",
     "function_id",
     "pk_index_id",
     "expression_types",
@@ -2334,10 +2338,15 @@ pub fn compute_schema_diff(
 
     // 5. Tables (mask materialized views per-side so structured SQL diff never emits CREATE TABLE
     //    for matviews, while still emitting DROP/CREATE TABLE if a name switches table <-> matview)
+    //    `CREATE EXTENSION` and `DROP EXTENSION` take care of the tables of extensions.
+    let old_owned = extension_table_ids(&old_side.view)?;
+    let new_owned = extension_table_ids(&new_side.view)?;
     for (old_t, new_t) in &raw_tables {
         let old_t = old_t.as_ref().filter(|t| !t.is_matview());
         let new_t = new_t.as_ref().filter(|t| !t.is_matview());
         match (old_t, new_t) {
+            (None, Some(t)) if new_owned.contains(&t.id) => {}
+            (Some(t), None) if old_owned.contains(&t.id) => {}
             (None, Some(t)) => {
                 added_table_names.insert(QualifiedName::new(&t.schema, &t.name));
                 for c in &t.columns {

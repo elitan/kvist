@@ -74,8 +74,6 @@ CREATE INDEX users_spgist ON users USING spgist (name);
 CREATE CONSTRAINT TRIGGER t AFTER INSERT ON users FOR EACH ROW EXECUTE FUNCTION f();
 
 -- Functions
-SELECT to_date('2026', 'YYYY');
-SELECT age(now());
 SELECT to_tsvector('german', 'Haus');
 SELECT uuid_generate_v1();
 SELECT ST_MakePoint(1, 2, 3);
@@ -328,6 +326,7 @@ WHERE ST_DWithin(location, ST_SetSRID(ST_MakePoint(18.07, 59.33), 4326)::geograp
 | Input | `ST_MakePoint`, `ST_Point`, `ST_GeomFromText`, `ST_GeomFromEWKT`, `ST_GeomFromWKB`, `ST_GeomFromEWKB`, `ST_GeomFromGeoJSON`, `ST_GeogFromText` |
 | Output | `ST_AsText`, `ST_AsEWKT`, `ST_AsBinary`, `ST_AsEWKB`, `ST_AsGeoJSON`, `ST_X`, `ST_Y`, `ST_SRID`, `ST_SetSRID` |
 
+- `CREATE EXTENSION postgis` also creates the table `spatial_ref_sys`, so dumps from PostGIS import. It starts empty, and no function reads it. Dumps have the reference systems that you added to it.
 - `gist` indexes on these columns are accepted, but queries do not use them yet: they compare every row.
 - `GEOGRAPHY` is always SRID 4326. `ST_Covers` and `ST_CoveredBy` can only look for points in one; cast both sides to `GEOMETRY` for other shapes.
 - Z and M coordinates and curves are an error.

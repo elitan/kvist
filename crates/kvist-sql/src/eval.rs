@@ -1269,6 +1269,22 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
     if matches!(fname.as_str(), "num_nulls" | "num_nonnulls") {
         return count_nulls(&fname, args, env);
     }
+    if crate::datetime::named_params(&fname).is_some() {
+        let slots = crate::datetime::bind_named_args(&fname, args, None)?;
+        let values: Vec<Value> = args
+            .iter()
+            .map(|a| eval_expr(crate::parser::argument_value(a), env))
+            .collect::<SqlResult<_>>()?;
+        return crate::datetime::eval_make(&fname, &slots, &values);
+    }
+    if args
+        .iter()
+        .any(|a| matches!(a, Expr::Function { name, .. } if name == NAMED_ARG))
+    {
+        return Err(SqlError::feature_not_supported(
+            "names of arguments for built-in functions",
+        ));
+    }
     if let Some(Expr::Function { name: last, .. }) = args.last()
         && last.starts_with("__kvist_")
         && let Some(args) = spread(args, env)?

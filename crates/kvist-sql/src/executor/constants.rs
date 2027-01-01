@@ -633,8 +633,12 @@ pub(super) fn is_clock(name: &str) -> bool {
 
 pub(super) fn uses_clock(e: &Expr) -> bool {
     let mut found = match e {
-        // The offset of a time zone can be the one of today.
-        Expr::Function { name, .. } => is_clock(name) || name.eq_ignore_ascii_case("timezone"),
+        // The offset of a time zone can be the one of today; 1-arg age() uses current_date.
+        Expr::Function { name, args, .. } => {
+            is_clock(name)
+                || name.eq_ignore_ascii_case("timezone")
+                || (name.eq_ignore_ascii_case("age") && args.len() == 1)
+        }
         Expr::Cast { data_type, .. } => *data_type == DataType::Timetz,
         _ => false,
     };
