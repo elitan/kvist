@@ -3,18 +3,25 @@
 //! `jsonb_populate_recordset`, `regexp_matches`, `regexp_split_to_table`, `string_to_table`,
 //! and their `json_*` counterparts).
 
-use crate::ast::Expr;
+use crate::ast::{
+    CopySource, Cte, CteBody, DeleteStmt, Expr, InsertSource, InsertStmt, Join, MergeAction,
+    MergeMatchKind, MergeStmt, OnConflictAction, OrderByExpr, Query, SelectItem, SelectStmt,
+    SetExpr, Statement, TableFactor, UpdateStmt,
+};
 use crate::composite::{Row, RowField, RowType, cast_to_row};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::jsonb_as_text;
 use crate::extensions;
 use crate::json_number;
 use crate::parser::argument_value;
+use crate::parser::optional_rows::marked;
 use crate::regex;
 use crate::types::{DataType, Value};
 use crate::typing::{TypeEnv, static_type};
 
-use super::{CteMap, RowEnv, Session};
+use super::describe::{Describer, Relation as DescribeRelation};
+use super::select::{for_each_child_mut, item_name};
+use super::{CteMap, RowEnv, Session, default_expr_name};
 
 /// Whether `name` (case-insensitive) is one of the built-in table/SRF functions handled here.
 pub(crate) fn is_builtin_srf(name: &str) -> bool {
@@ -163,30 +170,68 @@ pub(super) fn builtin_srf_param_type(name: &str, index: usize) -> Option<DataTyp
     }
 }
 
-/// Default `(column_name, data_type)` pairs returned by a built-in SRF in `FROM`.
-pub(super) fn builtin_srf_schema(name: &str) -> Option<Vec<(&'static str, DataType)>> {
+/// Fixed output columns `(named_out_param, data_type)` returned by a built-in SRF in `FROM`.
+///
+/// Mirrors PostgreSQL's `pg_proc` metadata:
+/// - `Some(name)` means the function declares a named `OUT` parameter (e.g. `jsonb_array_elements`
+///   has `OUT value`, `jsonb_each` has `OUT key, OUT value`). When aliased without an explicit
+///   column list (`FROM func(...) AS t`), PostgreSQL preserves the `OUT` parameter name (`t.value`),
+///   even for single-column functions.
+/// - `None` means the function returns an unnamed scalar/array type (no `OUT` parameters in
+///   `pg_proc`, e.g. `jsonb_object_keys`, `jsonb_path_query`, `regexp_matches`,
+///   `regexp_split_to_table`, `string_to_table`). When aliased without a column list, the column
+///   takes the table alias (`t`), or the function name if unaliased.
+pub(super) fn builtin_srf_schema(name: &str) -> Option<Vec<(Option<&'static str>, DataType)>> {
     let lower = name.to_ascii_lowercase();
     Some(match lower.as_str() {
         "pg_control_system" => vec![
-            ("pg_control_version", DataType::Int4),
-            ("catalog_version_no", DataType::Int4),
-            ("system_identifier", DataType::Int8),
-            ("pg_control_last_modified", DataType::Timestamptz),
+            (Some("pg_control_version"), DataType::Int4),
+            (Some("catalog_version_no"), DataType::Int4),
+            (Some("system_identifier"), DataType::Int8),
+            (Some("pg_control_last_modified"), DataType::Timestamptz),
         ],
-        "jsonb_array_elements" | "json_array_elements" => vec![("value", DataType::Jsonb)],
-        "jsonb_array_elements_text" | "json_array_elements_text" => vec![("value", DataType::Text)],
-        "jsonb_each" | "json_each" => vec![("key", DataType::Text), ("value", DataType::Jsonb)],
-        "jsonb_each_text" | "json_each_text" => {
-            vec![("key", DataType::Text), ("value", DataType::Text)]
+        "jsonb_array_elements" | "json_array_elements" => vec![(Some("value"), DataType::Jsonb)],
+        "jsonb_array_elements_text" | "json_array_elements_text" => {
+            vec![(Some("value"), DataType::Text)]
         }
-        "jsonb_object_keys" => vec![("jsonb_object_keys", DataType::Text)],
-        "json_object_keys" => vec![("json_object_keys", DataType::Text)],
-        "jsonb_path_query" => vec![("jsonb_path_query", DataType::Jsonb)],
-        "regexp_matches" => vec![("regexp_matches", DataType::Array(Box::new(DataType::Text)))],
-        "regexp_split_to_table" => vec![("regexp_split_to_table", DataType::Text)],
-        "string_to_table" => vec![("string_to_table", DataType::Text)],
+        "jsonb_each" | "json_each" => {
+            vec![
+                (Some("key"), DataType::Text),
+                (Some("value"), DataType::Jsonb),
+            ]
+        }
+        "jsonb_each_text" | "json_each_text" => {
+            vec![
+                (Some("key"), DataType::Text),
+                (Some("value"), DataType::Text),
+            ]
+        }
+        "jsonb_object_keys" | "json_object_keys" => vec![(None, DataType::Text)],
+        "jsonb_path_query" => vec![(None, DataType::Jsonb)],
+        "regexp_matches" => vec![(None, DataType::Array(Box::new(DataType::Text)))],
+        "regexp_split_to_table" | "string_to_table" => vec![(None, DataType::Text)],
         _ => return None,
     })
+}
+
+/// Named `OUT` parameter for built-in single-column table functions handled via the generic
+/// `TableFactor::Unnest { without_unnest: true, .. }` path (e.g. `pg_partition_ancestors` ->
+/// `OUT relid regclass` in PostgreSQL's `pg_proc`).
+pub(crate) fn builtin_unnest_out_name(
+    exprs: &[Expr],
+    without_unnest: bool,
+) -> Option<&'static str> {
+    if !without_unnest {
+        return None;
+    }
+    let [Expr::Function { name, .. }] = exprs else {
+        return None;
+    };
+    if name.eq_ignore_ascii_case("pg_partition_ancestors") {
+        Some("relid")
+    } else {
+        None
+    }
 }
 
 /// Output `(bindings, types)` of a fixed-schema built-in SRF in `FROM`, applying table/column
@@ -201,16 +246,18 @@ pub(crate) fn builtin_srf_columns(
         return (Vec::new(), Vec::new());
     };
     let width = schema.len();
-    let qualifier = alias.clone().or_else(|| Some(name.to_ascii_lowercase()));
+    let qualifier = alias.clone().unwrap_or_else(|| name.to_ascii_lowercase());
     let mut names = Vec::with_capacity(width + usize::from(with_ordinality));
     let mut types = Vec::with_capacity(width + usize::from(with_ordinality));
-    for (i, (default_col, dt)) in schema.into_iter().enumerate() {
+    for (i, (out_name, dt)) in schema.into_iter().enumerate() {
         let col_name = match col_aliases.get(i) {
             Some(c) => c.clone(),
-            None if width == 1 => alias.clone().unwrap_or_else(|| default_col.to_string()),
-            None => default_col.to_string(),
+            None => match out_name {
+                Some(out) => out.to_string(),
+                None => qualifier.clone(),
+            },
         };
-        names.push((qualifier.clone(), col_name));
+        names.push((Some(qualifier.clone()), col_name));
         types.push(dt);
     }
     if with_ordinality {
@@ -218,7 +265,7 @@ pub(crate) fn builtin_srf_columns(
             .get(width)
             .cloned()
             .unwrap_or_else(|| "ordinality".into());
-        names.push((qualifier, ord_name));
+        names.push((Some(qualifier), ord_name));
         types.push(DataType::Int8);
     }
     (names, types)
@@ -982,6 +1029,80 @@ impl Session {
         ]])
     }
 
+    /// Scan `unnest(...)` or another non-`srf.rs` built-in table function in `FROM`.
+    /// Marked `#[inline(never)]` to keep `scan_table_factor`'s stack frame small.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(super) fn scan_unnest(
+        &self,
+        exprs: &[Expr],
+        without_unnest: bool,
+        with_ordinality: bool,
+        alias: &Option<String>,
+        col_aliases: &[String],
+        col_defs: &[RowField],
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<(
+        Vec<(Option<String>, String)>,
+        Vec<DataType>,
+        Vec<Vec<Value>>,
+    )> {
+        if !col_defs.is_empty() {
+            return Err(SqlError::syntax(
+                "a column definition list is only allowed for functions returning \"record\"",
+            ));
+        }
+        let outer = self.outer();
+        let env = RowEnv {
+            col_names: &[],
+            values: &[],
+            types: &[],
+            params,
+            active_branch: &self.branch,
+            outer: &outer,
+        };
+        let mut arrays: Vec<Vec<Value>> = Vec::with_capacity(exprs.len());
+        let mut col_types: Vec<DataType> = Vec::with_capacity(exprs.len());
+        for e in exprs {
+            let known = self.with_types(&[], &[], ctes, |env| static_type(e, env));
+            let v = self.eval_expr_full(&*self.resolve_expr(e, &[], &[], ctes)?, &env, ctes)?;
+            let items = super::unnest(v);
+            let sample = || items.iter().find(|v| !v.is_null()).map(Value::data_type);
+            let known = known.map(|t| match t {
+                DataType::Array(inner) => *inner,
+                t => t,
+            });
+            col_types.push(known.or_else(sample).unwrap_or(DataType::Text));
+            arrays.push(items);
+        }
+        let max_len = arrays.iter().map(|a| a.len()).max().unwrap_or(0);
+        let out_name = builtin_unnest_out_name(exprs, without_unnest);
+        let names = super::describe::unnest_names(
+            exprs.len(),
+            with_ordinality,
+            alias,
+            col_aliases,
+            out_name,
+        );
+        if with_ordinality {
+            col_types.push(DataType::Int8);
+        }
+        let mut rows = Vec::with_capacity(max_len);
+        for r_i in 0..max_len {
+            self.interrupt.tick()?;
+            let mut r = Vec::with_capacity(names.len());
+            for arr in &arrays {
+                r.push(arr.get(r_i).cloned().unwrap_or(Value::Null));
+            }
+            if with_ordinality {
+                r.push(Value::Int64((r_i + 1) as i64));
+            }
+            rows.push(r);
+        }
+        Ok((names, col_types, rows))
+    }
+
     /// Scan a built-in set-returning function in `FROM` (including `LATERAL`).
     /// Marked `#[inline(never)]` to keep `scan_table_factor`'s stack frame small.
     #[inline(never)]
@@ -1178,5 +1299,630 @@ impl Session {
                 }
             })
             .collect())
+    }
+
+    /// If `tf` is a single-column scalar-returning function in `FROM` (not composite, not
+    /// `record`, and without `WITH ORDINALITY`), return its output column name.
+    ///
+    /// In PostgreSQL, bare references to the table alias of such an `RTE_FUNCTION` (e.g.
+    /// `SELECT t` or `t ->> 'k'` on `jsonb_array_elements(...) AS t`, or `SELECT t` on
+    /// `unnest(arr) AS t(v)` or `RETURNS TABLE(x int)`) resolve to that single scalar column
+    /// (`t.value` / `t.v` / `t.x`) rather than a whole-row composite `record`.
+    pub(super) fn scalar_srf_column(
+        &self,
+        tf: &TableFactor,
+        relation: &DescribeRelation,
+        env: &TypeEnv<'_>,
+    ) -> Option<String> {
+        if relation.0.len() != 1 {
+            return None;
+        }
+        let col = &relation.0[0].1;
+        match tf {
+            TableFactor::GenerateSeries { .. } => Some(col.clone()),
+            TableFactor::Unnest {
+                exprs,
+                is_call,
+                without_unnest,
+                with_ordinality: false,
+                col_defs,
+                ..
+            } if col_defs.is_empty() && exprs.len() == 1 => {
+                if *is_call {
+                    let Expr::Function { name, args, .. } = &exprs[0] else {
+                        return None;
+                    };
+                    let types = args.iter().map(|e| static_type(e, env)).collect();
+                    self.function_is_scalar_srf(name, args, types)
+                        .then(|| col.clone())
+                } else if *without_unnest {
+                    let Expr::Function { name, .. } = &exprs[0] else {
+                        return None;
+                    };
+                    if is_to_record_srf(name) || is_populate_record_srf(name) {
+                        return None;
+                    }
+                    if is_builtin_srf(name)
+                        || !matches!(relation.1.first(), Some(DataType::Composite(_)))
+                    {
+                        Some(col.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    (!matches!(relation.1.first(), Some(DataType::Composite(_))))
+                        .then(|| col.clone())
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Rewrite bare table-alias references (and `alias.*` expression references) to single-column
+    /// scalar functions in `FROM` into `alias.col`, matching PostgreSQL's `RTE_FUNCTION` rule.
+    /// Returns `true` if any expression was rewritten.
+    #[inline(never)]
+    pub(super) fn resolve_scalar_srf_aliases(&self, stmt: &mut Statement) -> bool {
+        let mut d = Describer::new(self, None);
+        d.add_transitions();
+        let mut resolver = ScalarSrfResolver {
+            session: self,
+            scopes: Vec::new(),
+            changed: false,
+        };
+        resolver.statement(&d, stmt);
+        resolver.changed
+    }
+
+    /// Same as [`Self::resolve_scalar_srf_aliases`] for a standalone expression (e.g. a subquery
+    /// inside a PL/pgSQL expression).
+    #[inline(never)]
+    pub(super) fn resolve_scalar_srf_aliases_in_expr(&self, expr: &mut Expr) -> bool {
+        let mut d = Describer::new(self, None);
+        d.add_transitions();
+        let mut resolver = ScalarSrfResolver {
+            session: self,
+            scopes: Vec::new(),
+            changed: false,
+        };
+        let empty = DescribeRelation::default();
+        let subquery = |q: &Query, env: &TypeEnv<'_>| d.query_types_in(q, env);
+        let env = d.env(&empty, None, &subquery);
+        resolver.expr(&d, expr, &env);
+        resolver.changed
+    }
+}
+
+#[derive(Default)]
+struct SrfScope {
+    /// Column names visible in this scope (lower-case matching via `eq_ignore_ascii_case`).
+    columns: Vec<String>,
+    /// `(qualifier, scalar_col)` for every `FROM` item in this scope. `Some(col)` when the item is
+    /// a single-column scalar-returning function; `None` for regular tables, subqueries, and
+    /// composite/record/multi-column SRFs (so they properly shadow outer scalar SRFs).
+    items: Vec<(String, Option<String>)>,
+}
+
+struct ScalarSrfResolver<'a> {
+    session: &'a Session,
+    scopes: Vec<SrfScope>,
+    changed: bool,
+}
+
+impl ScalarSrfResolver<'_> {
+    fn statement(&mut self, d: &Describer<'_>, stmt: &mut Statement) {
+        match stmt {
+            Statement::Query(q) => self.query(d, q, None),
+            Statement::CreateView { query, .. } => self.query(d, query, None),
+            Statement::CreateTableAs(ctas) => self.query(d, &mut ctas.query, None),
+            Statement::CreateMaterializedView(mv) => self.query(d, &mut mv.query, None),
+            Statement::CopyToStdout {
+                source: CopySource::Query(query),
+                ..
+            } => self.query(d, query, None),
+            Statement::Explain { inner, .. } => self.statement(d, inner),
+            Statement::Insert(ins) => self.insert(d, ins),
+            Statement::Update(upd) => self.update(d, upd),
+            Statement::Delete(del) => self.delete(d, del),
+            Statement::Merge(merge) => self.merge(d, merge),
+            Statement::Call(call) => {
+                let empty = DescribeRelation::default();
+                let subquery = |q: &Query, env: &TypeEnv<'_>| d.query_types_in(q, env);
+                let env = d.env(&empty, None, &subquery);
+                for arg in &mut call.args {
+                    self.expr(d, arg, &env);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn with_ctes<'a>(
+        &mut self,
+        d: &Describer<'a>,
+        ctes: &mut [Cte],
+        recursive: bool,
+        parent: Option<&TypeEnv<'_>>,
+    ) -> Describer<'a> {
+        let mut inner = d.nested();
+        for cte in ctes {
+            if recursive {
+                inner.add_cte(cte, true, parent);
+            }
+            match &mut cte.body {
+                CteBody::Query(q) => self.query(&inner, q, parent),
+                CteBody::Insert(ins) => self.insert(&inner, ins),
+                CteBody::Update(upd) => self.update(&inner, upd),
+                CteBody::Delete(del) => self.delete(&inner, del),
+            }
+            inner.add_cte(cte, recursive, parent);
+        }
+        inner
+    }
+
+    fn query(&mut self, d: &Describer<'_>, q: &mut Query, parent: Option<&TypeEnv<'_>>) {
+        let inner = self.with_ctes(d, &mut q.with, q.recursive, parent);
+        match &mut q.body {
+            SetExpr::Select(sel) => self.select(&inner, sel, &mut q.order_by, parent),
+            body => {
+                self.body(&inner, body, parent);
+                let empty = DescribeRelation::default();
+                let subquery = |sq: &Query, env: &TypeEnv<'_>| inner.query_types_in(sq, env);
+                let env = inner.env(&empty, parent, &subquery);
+                for ob in &mut q.order_by {
+                    self.expr(&inner, &mut ob.expr, &env);
+                }
+            }
+        }
+        let empty = DescribeRelation::default();
+        let subquery = |sq: &Query, env: &TypeEnv<'_>| inner.query_types_in(sq, env);
+        let env = inner.env(&empty, parent, &subquery);
+        for e in q.limit.iter_mut().chain(&mut q.offset) {
+            self.expr(&inner, e, &env);
+        }
+    }
+
+    fn body(&mut self, d: &Describer<'_>, body: &mut SetExpr, parent: Option<&TypeEnv<'_>>) {
+        match body {
+            SetExpr::Select(sel) => self.select(d, sel, &mut [], parent),
+            SetExpr::Query(q) => self.query(d, q, parent),
+            SetExpr::Union { left, right, .. }
+            | SetExpr::Intersect { left, right, .. }
+            | SetExpr::Except { left, right, .. } => {
+                self.body(d, left, parent);
+                self.body(d, right, parent);
+            }
+            SetExpr::Values(rows) => {
+                let empty = DescribeRelation::default();
+                let subquery = |sq: &Query, env: &TypeEnv<'_>| d.query_types_in(sq, env);
+                let env = d.env(&empty, parent, &subquery);
+                for row in rows {
+                    for e in row {
+                        self.expr(d, e, &env);
+                    }
+                }
+            }
+        }
+    }
+
+    fn target_relation(
+        &self,
+        d: &Describer<'_>,
+        schema: &Option<String>,
+        table: &str,
+        alias: &Option<String>,
+    ) -> (DescribeRelation, String) {
+        let cols = d.table(schema.as_deref(), table);
+        let qual = alias.clone().unwrap_or_else(|| table.to_string());
+        let rel = cols
+            .into_iter()
+            .map(|c| ((Some(qual.clone()), c.name), c.data_type))
+            .unzip();
+        (rel, qual)
+    }
+
+    fn insert(&mut self, d: &Describer<'_>, ins: &mut InsertStmt) {
+        let inner = self.with_ctes(d, &mut ins.with, ins.recursive, None);
+        match &mut ins.source {
+            InsertSource::Query(q) => self.query(&inner, q, None),
+            InsertSource::Values(rows) => {
+                let empty = DescribeRelation::default();
+                let subquery = |sq: &Query, env: &TypeEnv<'_>| inner.query_types_in(sq, env);
+                let env = inner.env(&empty, None, &subquery);
+                for row in rows {
+                    for e in row {
+                        self.expr(&inner, e, &env);
+                    }
+                }
+            }
+            InsertSource::DefaultValues => {}
+        }
+        let (rel, qual) = self.target_relation(&inner, &ins.schema, &ins.table, &ins.alias);
+        let mut scope = SrfScope::default();
+        scope.columns.extend(rel.0.iter().map(|(_, c)| c.clone()));
+        scope.items.push((qual, None));
+        self.scopes.push(scope);
+        let subquery = |sq: &Query, env: &TypeEnv<'_>| inner.query_types_in(sq, env);
+        let env = inner.env(&rel, None, &subquery);
+        if let Some(oc) = &mut ins.on_conflict {
+            if let Some(w) = &mut oc.target_where {
+                self.expr(&inner, w, &env);
+            }
+            if let OnConflictAction::DoUpdate {
+                assignments,
+                where_clause,
+            } = &mut oc.action
+            {
+                for (_, e) in assignments {
+                    self.expr(&inner, e, &env);
+                }
+                if let Some(w) = where_clause {
+                    self.expr(&inner, w, &env);
+                }
+            }
+        }
+        for item in &mut ins.returning {
+            self.select_item(&inner, item, &env);
+        }
+        self.scopes.pop();
+    }
+
+    fn update(&mut self, d: &Describer<'_>, upd: &mut UpdateStmt) {
+        let inner = self.with_ctes(d, &mut upd.with, upd.recursive, None);
+        let (mut rel, qual) = self.target_relation(&inner, &upd.schema, &upd.table, &upd.alias);
+        let mut scope = SrfScope::default();
+        scope.columns.extend(rel.0.iter().map(|(_, c)| c.clone()));
+        scope.items.push((qual, None));
+        self.scopes.push(scope);
+        self.from(&inner, &mut upd.from, &mut upd.from_joins, &mut rel, None);
+        let subquery = |sq: &Query, env: &TypeEnv<'_>| inner.query_types_in(sq, env);
+        let env = inner.env(&rel, None, &subquery);
+        for (_, e) in &mut upd.assignments {
+            self.expr(&inner, e, &env);
+        }
+        if let Some(w) = &mut upd.where_clause {
+            self.expr(&inner, w, &env);
+        }
+        for item in &mut upd.returning {
+            self.select_item(&inner, item, &env);
+        }
+        self.scopes.pop();
+    }
+
+    fn delete(&mut self, d: &Describer<'_>, del: &mut DeleteStmt) {
+        let inner = self.with_ctes(d, &mut del.with, del.recursive, None);
+        let (mut rel, qual) = self.target_relation(&inner, &del.schema, &del.table, &del.alias);
+        let mut scope = SrfScope::default();
+        scope.columns.extend(rel.0.iter().map(|(_, c)| c.clone()));
+        scope.items.push((qual, None));
+        self.scopes.push(scope);
+        self.from(&inner, &mut del.using, &mut del.using_joins, &mut rel, None);
+        let subquery = |sq: &Query, env: &TypeEnv<'_>| inner.query_types_in(sq, env);
+        let env = inner.env(&rel, None, &subquery);
+        if let Some(w) = &mut del.where_clause {
+            self.expr(&inner, w, &env);
+        }
+        for item in &mut del.returning {
+            self.select_item(&inner, item, &env);
+        }
+        self.scopes.pop();
+    }
+
+    fn merge(&mut self, d: &Describer<'_>, merge: &mut MergeStmt) {
+        let inner = self.with_ctes(d, &mut merge.with, merge.recursive, None);
+        let (target_rel, target_qual) =
+            self.target_relation(&inner, &merge.schema, &merge.table, &merge.alias);
+        let mut src_rel = DescribeRelation::default();
+        self.scopes.push(SrfScope::default());
+        self.factor(&inner, &mut merge.source, &mut src_rel, None);
+        let src_scope = self.scopes.pop().unwrap_or_default();
+
+        let mut both_rel = target_rel.clone();
+        both_rel.0.extend(src_rel.0.iter().cloned());
+        both_rel.1.extend(src_rel.1.iter().cloned());
+
+        let mut both_scope = SrfScope::default();
+        both_scope
+            .columns
+            .extend(target_rel.0.iter().map(|(_, c)| c.clone()));
+        both_scope.items.push((target_qual.clone(), None));
+        both_scope.columns.extend(src_scope.columns.iter().cloned());
+        both_scope.items.extend(src_scope.items.iter().cloned());
+
+        self.scopes.push(both_scope);
+        let subquery = |sq: &Query, env: &TypeEnv<'_>| inner.query_types_in(sq, env);
+        let env = inner.env(&both_rel, None, &subquery);
+        self.expr(&inner, &mut merge.on, &env);
+        for clause in &mut merge.clauses {
+            let use_src_only = matches!(clause.match_kind, MergeMatchKind::NotMatchedByTarget);
+            let pushed = if use_src_only {
+                let mut s = SrfScope::default();
+                s.columns.extend(src_scope.columns.iter().cloned());
+                s.items.extend(src_scope.items.iter().cloned());
+                self.scopes.push(s);
+                true
+            } else {
+                false
+            };
+            let clause_env = if use_src_only {
+                inner.env(&src_rel, None, &subquery)
+            } else {
+                inner.env(&both_rel, None, &subquery)
+            };
+            if let Some(cond) = &mut clause.condition {
+                self.expr(&inner, cond, &clause_env);
+            }
+            match &mut clause.action {
+                MergeAction::Update { assignments } => {
+                    for (_, e) in assignments {
+                        self.expr(&inner, e, &clause_env);
+                    }
+                }
+                MergeAction::Insert {
+                    values: Some(vals), ..
+                } => {
+                    for e in vals {
+                        self.expr(&inner, e, &clause_env);
+                    }
+                }
+                MergeAction::Insert { values: None, .. }
+                | MergeAction::Delete
+                | MergeAction::DoNothing => {}
+            }
+            if pushed {
+                self.scopes.pop();
+            }
+        }
+        for item in &mut merge.returning {
+            self.select_item(&inner, item, &env);
+        }
+        self.scopes.pop();
+    }
+
+    fn select(
+        &mut self,
+        d: &Describer<'_>,
+        sel: &mut SelectStmt,
+        order_by: &mut [OrderByExpr],
+        parent: Option<&TypeEnv<'_>>,
+    ) {
+        let mut rel = DescribeRelation::default();
+        self.scopes.push(SrfScope::default());
+        self.from(d, &mut sel.from, &mut sel.joins, &mut rel, parent);
+        let subquery = |sq: &Query, env: &TypeEnv<'_>| d.query_types_in(sq, env);
+        let env = d.env(&rel, parent, &subquery);
+
+        // Explicit SELECT output aliases take precedence over table aliases in GROUP BY.
+        let select_aliases: Vec<String> = sel
+            .projection
+            .iter()
+            .filter_map(|item| match item {
+                SelectItem::Expr {
+                    alias: Some(alias), ..
+                } => Some(alias.clone()),
+                _ => None,
+            })
+            .collect();
+
+        for item in &mut sel.projection {
+            self.select_item(d, item, &env);
+        }
+        let output_names: Vec<String> = sel.projection.iter().filter_map(item_name).collect();
+
+        if let Some(w) = &mut sel.where_clause {
+            self.expr(d, w, &env);
+        }
+        if let Some(h) = &mut sel.having {
+            self.expr(d, h, &env);
+        }
+        for g in &mut sel.group_by {
+            let _ = g.try_for_each_expr_mut(&mut |e| {
+                let is_alias = matches!(e, Expr::Identifier(name)
+                    if select_aliases.iter().any(|a| a.eq_ignore_ascii_case(name)));
+                if !is_alias {
+                    self.expr(d, e, &env);
+                }
+                Ok::<(), SqlError>(())
+            });
+        }
+        for e in (sel.distinct_on.iter_mut()).chain(order_by.iter_mut().map(|o| &mut o.expr)) {
+            let is_output = matches!(e, Expr::Identifier(name)
+                if output_names.iter().any(|o| o.eq_ignore_ascii_case(name)));
+            if !is_output {
+                self.expr(d, e, &env);
+            }
+        }
+        self.scopes.pop();
+    }
+
+    fn from(
+        &mut self,
+        d: &Describer<'_>,
+        from: &mut [TableFactor],
+        joins: &mut [Join],
+        rel: &mut DescribeRelation,
+        parent: Option<&TypeEnv<'_>>,
+    ) {
+        for tf in from {
+            self.factor(d, tf, rel, parent);
+        }
+        for join in joins {
+            self.factor(d, &mut join.right, rel, parent);
+            if let Some(on) = &mut join.on {
+                let subquery = |sq: &Query, env: &TypeEnv<'_>| d.query_types_in(sq, env);
+                let env = d.env(rel, parent, &subquery);
+                self.expr(d, on, &env);
+            }
+        }
+    }
+
+    fn factor(
+        &mut self,
+        d: &Describer<'_>,
+        tf: &mut TableFactor,
+        rel: &mut DescribeRelation,
+        parent: Option<&TypeEnv<'_>>,
+    ) {
+        if tf.as_joins().is_some()
+            && let TableFactor::Subquery { query, .. } = tf
+            && let SetExpr::Select(sel) = &mut query.body
+        {
+            self.from(d, &mut sel.from, &mut sel.joins, rel, parent);
+            return;
+        }
+        match tf {
+            TableFactor::Subquery { query, lateral, .. } => {
+                if *lateral {
+                    let subquery = |sq: &Query, env: &TypeEnv<'_>| d.query_types_in(sq, env);
+                    let env = d.env(rel, parent, &subquery);
+                    self.query(d, query, Some(&env));
+                } else {
+                    // Non-LATERAL subquery cannot see sibling FROM items in the current scope.
+                    let cur = self.scopes.pop();
+                    self.query(d, query, parent);
+                    if let Some(cur) = cur {
+                        self.scopes.push(cur);
+                    }
+                }
+            }
+            TableFactor::GenerateSeries {
+                start, stop, step, ..
+            } => {
+                let subquery = |sq: &Query, env: &TypeEnv<'_>| d.query_types_in(sq, env);
+                let env = d.env(rel, parent, &subquery);
+                self.expr(d, start, &env);
+                self.expr(d, stop, &env);
+                if let Some(s) = step {
+                    self.expr(d, s, &env);
+                }
+            }
+            TableFactor::Unnest { exprs, .. } => {
+                let subquery = |sq: &Query, env: &TypeEnv<'_>| d.query_types_in(sq, env);
+                let env = d.env(rel, parent, &subquery);
+                for e in exprs {
+                    self.expr(d, e, &env);
+                }
+            }
+            TableFactor::Table { .. } => {}
+        }
+
+        let added = d.factor(tf, rel, parent);
+        let subquery = |sq: &Query, env: &TypeEnv<'_>| d.query_types_in(sq, env);
+        let env = d.env(rel, parent, &subquery);
+        let scalar_col = self.session.scalar_srf_column(tf, &added, &env);
+        let qual = added
+            .0
+            .first()
+            .and_then(|(q, _)| q.clone())
+            .or_else(|| match tf {
+                TableFactor::Table { name, alias, .. } => {
+                    Some(alias.clone().unwrap_or_else(|| name.clone()))
+                }
+                TableFactor::Subquery { alias, .. }
+                | TableFactor::GenerateSeries { alias, .. }
+                | TableFactor::Unnest { alias, .. } => alias.clone(),
+            });
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.columns.extend(added.0.iter().map(|(_, c)| c.clone()));
+            if let Some(q) = qual {
+                scope.items.push((q, scalar_col));
+            }
+        }
+        rel.0.extend(added.0);
+        rel.1.extend(added.1);
+    }
+
+    fn select_item(&mut self, d: &Describer<'_>, item: &mut SelectItem, env: &TypeEnv<'_>) {
+        if let SelectItem::Expr { expr, alias } = item {
+            if alias.is_none() {
+                let orig = default_expr_name(expr);
+                let before = self.changed;
+                self.expr(d, expr, env);
+                if self.changed != before && default_expr_name(expr) != orig {
+                    *alias = Some(orig);
+                }
+            } else {
+                self.expr(d, expr, env);
+            }
+        }
+    }
+
+    fn lookup_scalar_ident(&self, name: &str) -> Option<(String, String)> {
+        // Columns in any enclosing scope take precedence over table aliases (PostgreSQL rule).
+        for scope in self.scopes.iter().rev() {
+            if scope.columns.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                return None;
+            }
+        }
+        for scope in self.scopes.iter().rev() {
+            if let Some((qual, scalar_col)) = scope
+                .items
+                .iter()
+                .find(|(q, _)| q.eq_ignore_ascii_case(name))
+            {
+                return scalar_col.as_ref().map(|col| (qual.clone(), col.clone()));
+            }
+        }
+        None
+    }
+
+    fn lookup_scalar_star(&self, table: &str) -> Option<(String, String)> {
+        for scope in self.scopes.iter().rev() {
+            if let Some((qual, scalar_col)) = scope
+                .items
+                .iter()
+                .find(|(q, _)| q.eq_ignore_ascii_case(table))
+            {
+                return scalar_col.as_ref().map(|col| (qual.clone(), col.clone()));
+            }
+        }
+        None
+    }
+
+    fn resolve_scalar_ref(&self, expr: &Expr) -> Option<Expr> {
+        match expr {
+            Expr::Identifier(name) => self
+                .lookup_scalar_ident(name)
+                .map(|(q, c)| Expr::CompoundIdent(vec![q, c])),
+            Expr::CompoundIdent(parts) => match &parts[..] {
+                [table, star] if star == "*" => self
+                    .lookup_scalar_star(table)
+                    .map(|(q, c)| Expr::CompoundIdent(vec![q, c])),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn expr(&mut self, d: &Describer<'_>, expr: &mut Expr, env: &TypeEnv<'_>) {
+        if let Some(inner) = marked(expr)
+            && let Some(rep) = self.resolve_scalar_ref(inner)
+        {
+            *expr = rep;
+            self.changed = true;
+            return;
+        }
+        if let Some(rep) = self.resolve_scalar_ref(expr) {
+            *expr = rep;
+            self.changed = true;
+            return;
+        }
+        match expr {
+            Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
+                self.query(d, q, Some(env));
+                return;
+            }
+            Expr::InSubquery {
+                expr: inner,
+                subquery: q,
+                ..
+            } => {
+                self.expr(d, inner, env);
+                self.query(d, q, Some(env));
+                return;
+            }
+            _ => {}
+        }
+        for_each_child_mut(expr, &mut |child| self.expr(d, child, env));
     }
 }

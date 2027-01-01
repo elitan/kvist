@@ -17,6 +17,9 @@ pub(crate) struct CtidUse {
     /// Not about `ctid`, but found on the way: a name with a schema, or one name twice in
     /// `FROM`. Both take [`crate::same_names::settle`].
     pub(crate) has_open_names: bool,
+    /// Has a function in `FROM` (`TableFactor::Unnest` or `TableFactor::GenerateSeries`) whose
+    /// bare table alias may refer to a single scalar output column under a different column name.
+    pub(crate) has_from_func: bool,
 }
 
 impl CtidUse {
@@ -27,6 +30,7 @@ impl CtidUse {
     fn only_open_names(self) -> Self {
         Self {
             has_open_names: self.has_open_names,
+            has_from_func: self.has_from_func,
             ..Self::default()
         }
     }
@@ -514,6 +518,7 @@ impl<'a> Finder<'a> {
                 column: _,
                 lateral: _,
             } => {
+                self.found.has_from_func = true;
                 self.expr(start);
                 self.expr(stop);
                 self.exprs(step);
@@ -527,7 +532,10 @@ impl<'a> Finder<'a> {
                 col_aliases: _,
                 col_defs: _,
                 lateral: _,
-            } => self.exprs(exprs),
+            } => {
+                self.found.has_from_func = true;
+                self.exprs(exprs);
+            }
         }
     }
 

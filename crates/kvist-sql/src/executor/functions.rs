@@ -2045,28 +2045,87 @@ impl Session {
         self.columns_of_function_with_defs(function, table, &[])
     }
 
+    /// Whether a user-defined function called in `FROM` returns a single non-composite, non-record
+    /// scalar column (so bare table-alias references resolve to that scalar column rather than a
+    /// composite `record`, matching PostgreSQL's `RTE_FUNCTION` rule).
+    pub(super) fn function_is_scalar_srf(
+        &self,
+        name: &str,
+        args: &[Expr],
+        types: Vec<Option<DataType>>,
+    ) -> bool {
+        let Ok(found) = self.find_function(name, &given(args, types)) else {
+            return false;
+        };
+        let f = &found.function.schema;
+        let is_row_type = |ty: &FunctionType| -> bool {
+            if ty.is("record") || matches!(ty.data_type, DataType::Composite(_)) {
+                return true;
+            }
+            if let Some(tname) = &ty.name
+                && ty.data_type == DataType::Jsonb
+            {
+                let (schema, base) = split_name(tname);
+                return self
+                    .columns_of_relation(schema, base)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            }
+            false
+        };
+        let outputs: Vec<&FunctionArg> = f.args.iter().filter(|a| a.is_output()).collect();
+        if !outputs.is_empty() {
+            return outputs.len() == 1 && !is_row_type(&outputs[0].ty);
+        }
+        !is_row_type(f.returns.ty())
+    }
+
     fn columns_of_function_with_defs(
         &self,
         function: &FunctionSchema,
         table: &str,
         col_defs: &[RowField],
     ) -> SqlResult<Vec<ColumnInfo>> {
-        let outputs = function.args.iter().filter(|a| a.is_output());
-        let column = |(i, arg): (usize, &FunctionArg)| ColumnInfo {
-            name: arg
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("column{}", i + 1)),
-            data_type: arg.ty.data_type.clone(),
-            own_oid: None,
-        };
-        let outputs: Vec<ColumnInfo> = outputs.enumerate().map(column).collect();
-        if !outputs.is_empty() {
+        let raw_outputs: Vec<&FunctionArg> =
+            function.args.iter().filter(|a| a.is_output()).collect();
+        if !raw_outputs.is_empty() {
             if !col_defs.is_empty() {
                 return Err(SqlError::syntax(
                     "a column definition list is only allowed for functions returning \"record\"",
                 ));
             }
+            if let [single] = raw_outputs.as_slice() {
+                if let DataType::Composite(ty) = &single.ty.data_type {
+                    return Ok(ty.columns());
+                }
+                if let Some(name) = &single.ty.name
+                    && single.ty.data_type == DataType::Jsonb
+                {
+                    let (schema, base) = split_name(name);
+                    if let Some(cols) = self.columns_of_relation(schema, base)? {
+                        return Ok(cols);
+                    }
+                }
+                let name = single.name.clone().unwrap_or_else(|| table.to_string());
+                return Ok(vec![ColumnInfo {
+                    name,
+                    data_type: single.ty.data_type.clone(),
+                    own_oid: None,
+                }]);
+            }
+            let outputs = raw_outputs
+                .into_iter()
+                .enumerate()
+                .map(|(i, arg)| ColumnInfo {
+                    name: arg
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("column{}", i + 1)),
+                    data_type: arg.ty.data_type.clone(),
+                    own_oid: None,
+                })
+                .collect();
             return Ok(outputs);
         }
         let ty = function.returns.ty();
