@@ -779,6 +779,41 @@ fn type_coercion_enums_and_prepared_params() {
         ),
         "t"
     );
+    // Arrays of composite types containing enums (both directions, < and =)
+    run(
+        &mut s,
+        "CREATE TYPE prio_item AS (p priority);
+         CREATE TABLE prio_bags (id INT PRIMARY KEY, items prio_item[]);
+         INSERT INTO prio_bags VALUES (1, ARRAY[ROW('high'::priority)::prio_item]);",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (1, ARRAY[ROW('medium'::priority)::prio_item]) < (SELECT id, items FROM prio_bags WHERE id = 1)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (SELECT id, items FROM prio_bags WHERE id = 1) > (1, ARRAY[ROW('medium'::priority)::prio_item])"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (1, ARRAY[ROW('high'::priority)::prio_item]) = (SELECT id, items FROM prio_bags WHERE id = 1)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (1, ARRAY[ROW('high'::priority)::prio_item]) < (SELECT id, items FROM prio_bags WHERE id = 1)"
+        ),
+        "f"
+    );
 
     // Prepared statements with parameters in subquery WHERE, row constructor, and subquery SELECT
     run(

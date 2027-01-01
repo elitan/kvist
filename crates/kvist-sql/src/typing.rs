@@ -1614,8 +1614,8 @@ fn compare_row_side_types(expr: &Expr, env: &TypeEnv<'_>) -> Option<Vec<Option<T
                 for (ty, label) in types.iter_mut().zip(labels.values()) {
                     if !label.is_null() {
                         *ty = Some(match ty {
-                            Some(T::Array(_)) => T::Array(Box::new(T::Int4)),
                             Some(t) if t.composite().is_some() => t.clone(),
+                            Some(T::Array(_)) => T::Array(Box::new(T::Int4)),
                             _ => T::Int4,
                         });
                     }
