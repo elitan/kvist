@@ -2413,6 +2413,16 @@ impl Session {
                         }
                     }
                 }
+            } else if !name.contains('.') {
+                if *is_domain {
+                    if let Some(dom) = self.find_domain_in_search_path(name)? {
+                        *name = format!("{}.{}", dom.schema, dom.name);
+                    }
+                } else if let Some(comp) = data_type.composite().and_then(RowType::schema) {
+                    *name = format!("{}.{}", comp.schema, comp.name);
+                } else if let Some((full_name, _)) = self.resolve_relation_row_type(name)? {
+                    *name = full_name;
+                }
             }
         }
         let mut res = Ok(());

@@ -17905,6 +17905,18 @@ impl Session {
                         let Some(condition) = combined else {
                             return Ok(None);
                         };
+                        let condition = match self.dml_with_enum_order(
+                            &condition,
+                            table,
+                            &[name],
+                            (&[], &[]),
+                            params,
+                            &CteMap::new(),
+                        ) {
+                            Ok(c) => c,
+                            Err(e) if e.is_needs_offload() => return Err(e),
+                            Err(_) => Cow::Borrowed(&condition),
+                        };
                         let resolved = match self.resolve_condition(
                             &condition,
                             "WHERE",
@@ -19164,6 +19176,7 @@ impl Arbiter {
                     &CteMap::new(),
                 )?;
                 let mut pred = pred.into_owned();
+                session.qualify_query_types(&mut pred, false)?;
                 session.qualify_functions((schema, table), &mut pred)?;
                 Ok::<_, SqlError>(pred)
             })

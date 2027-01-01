@@ -858,14 +858,20 @@ fn enum_search_path_shadowing_and_unresolved_casts() {
         .contains("using p_any_lt")
     );
 
-    // 5. Domain over composite in CREATE INDEX must keep the domain name (not clobber to base type).
+    // 5. Domain over composite in CREATE INDEX must keep the domain name (not clobber to base type),
+    // and SELECT partial-index scans must still match unqualified composite and domain-over-composite casts.
     run(
         &mut s,
         "SET search_path = public;
          CREATE TYPE public.pt AS (x INT);
          CREATE DOMAIN app.pt_dom AS public.pt CHECK ((VALUE).x > 0);
-         CREATE TABLE public.t2 (k INT, c public.pt);
-         CREATE UNIQUE INDEX p_comp_dom ON public.t2 (k) WHERE c = '(1)'::app.pt_dom;",
+         CREATE DOMAIN public.pt_dom AS public.pt CHECK ((VALUE).x > 0);
+         CREATE TABLE public.t2 (id INT PRIMARY KEY, k INT, c public.pt);
+         INSERT INTO public.t2 (id, k) SELECT i, i FROM generate_series(1, 400) i;
+         INSERT INTO public.t2 VALUES (500, 500, '(1)');
+         CREATE UNIQUE INDEX p_comp_dom ON public.t2 (k) WHERE c = '(1)'::app.pt_dom;
+         CREATE UNIQUE INDEX p_comp ON public.t2 (k) WHERE c = '(1)'::pt;
+         CREATE UNIQUE INDEX p_pub_comp_dom ON public.t2 (k) WHERE c = '(1)'::pt_dom;",
     );
     let def = q(
         &mut s,
@@ -883,8 +889,36 @@ fn enum_search_path_shadowing_and_unresolved_casts() {
         ),
         "ok"
     );
+    assert!(
+        explain(&mut s, "SELECT * FROM public.t2 WHERE c = '(1)'::pt").contains("using p_comp")
+    );
+    assert!(
+        explain(&mut s, "SELECT * FROM public.t2 WHERE c = '(1)'::pt_dom")
+            .contains("using p_pub_comp_dom")
+    );
 
-    // 6. Built-in `::jsonpath` cast remains accepted in CREATE INDEX and ON CONFLICT WHERE.
+    // 6. Composite containing an enum: Walk::rank() synthesized casts must still be schema-qualified
+    // so both ON CONFLICT and SELECT use the partial index.
+    run(
+        &mut s,
+        "CREATE TYPE public.st AS ENUM ('a', 'b', 'c');
+         CREATE TYPE public.pair AS (s public.st, n INT);
+         CREATE TABLE public.t3 (id INT PRIMARY KEY, k INT, p public.pair);
+         INSERT INTO public.t3 (id, k) SELECT i, i FROM generate_series(1, 400) i;
+         INSERT INTO public.t3 VALUES (500, 500, '(a,1)');
+         CREATE UNIQUE INDEX p_pair ON public.t3 (k) WHERE p < '(b,1)';",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO public.t3 SELECT * FROM public.t3 WHERE false
+             ON CONFLICT (k) WHERE p < '(b,1)' DO NOTHING"
+        ),
+        "ok"
+    );
+    assert!(explain(&mut s, "SELECT * FROM public.t3 WHERE p < '(b,1)'").contains("using p_pair"));
+
+    // 7. Built-in `::jsonpath` cast remains accepted in CREATE INDEX and ON CONFLICT WHERE.
     run(
         &mut s,
         "CREATE TABLE public.jdocs (k INT, doc JSONB);
