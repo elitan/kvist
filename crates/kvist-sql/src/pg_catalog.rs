@@ -3590,8 +3590,24 @@ pub(crate) fn resolve_virtual_table(
                         ]);
                     }
                 }
-                // The types of extensions.
+                // The types and tables of extensions.
                 let installed = list_extensions(view)?;
+                for extension in &installed {
+                    let Some(owner) = extensions::find(&extension.name) else {
+                        continue;
+                    };
+                    for table in &extension.tables {
+                        rows.push(vec![
+                            Value::Int64(1259),
+                            Value::Int64(table_oid(*table)),
+                            Value::Int64(0),
+                            Value::Int64(3079),
+                            Value::Int64(owner.oid),
+                            Value::Int64(0),
+                            Value::Text("e".into()),
+                        ]);
+                    }
+                }
                 for (extension, oid) in [
                     ("vector", VECTOR_OID),
                     ("postgis", GEOMETRY_OID),
