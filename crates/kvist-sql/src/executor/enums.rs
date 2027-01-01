@@ -145,6 +145,11 @@ fn has_labels(ty: &Option<EnumType>) -> bool {
     ty.as_ref().is_some_and(EnumType::has_labels)
 }
 
+fn has_any_using(from: &[TableFactor], joins: &[Join]) -> bool {
+    let factor_has = |tf: &TableFactor| tf.as_joins().is_some_and(|(f, j)| has_any_using(f, j));
+    from.iter().any(factor_has) || joins.iter().any(|j| j.has_using() || factor_has(&j.right))
+}
+
 impl EnumType {
     fn of_enum(ty: EnumSchema, is_array: bool) -> Self {
         Self {
@@ -1063,42 +1068,47 @@ impl Walk<'_> {
                 })
             };
             let (l_out, r_out) = (side_outputs(left)?, side_outputs(right)?);
-            if let (Some(l_out), Some(r_out)) = (l_out, r_out) {
-                let merged: Outputs = l_out
+            let merged: Outputs = match (l_out, r_out) {
+                (Some(l), Some(r)) if !l.is_empty() && !r.is_empty() && l.len() == r.len() => l
                     .into_iter()
-                    .zip(r_out)
+                    .zip(r)
                     .map(|((name, lt), (_, rt))| (name, lt.or(rt)))
-                    .collect();
-                if merged.iter().any(|(_, ty)| ty.is_some()) {
-                    for side in [&mut *left, &mut *right] {
-                        match side {
-                            Expr::Subquery(q) => {
-                                self.apply_query_enum_outputs(
-                                    q,
-                                    &merged,
-                                    has_order,
-                                    Some(scope),
-                                    ctes,
-                                )?;
+                    .collect(),
+                // When a subquery uses `USING` / `NATURAL JOIN` bare `*`, `query_enums` returns
+                // empty outputs; fall back to the `ROW(...)` side so both sides are ranked.
+                (Some(l), Some(r)) if !l.is_empty() && r.is_empty() => l,
+                (Some(l), Some(r)) if l.is_empty() && !r.is_empty() => r,
+                (Some(l), None) if !l.is_empty() => l,
+                (None, Some(r)) if !r.is_empty() => r,
+                _ => Outputs::new(),
+            };
+            if merged.iter().any(|(_, ty)| has_labels(ty)) {
+                for side in [&mut *left, &mut *right] {
+                    match side {
+                        Expr::Subquery(q) => {
+                            self.output_constants(&mut q.body, &merged)?;
+                            if has_order {
+                                let t = row_of(merged.clone());
+                                self.rank(side, &t);
                             }
-                            Expr::Function { name, args, .. }
-                                if name == ROW && !args.iter().any(is_row_star) =>
-                            {
-                                for (arg, (_, ty)) in args.iter_mut().zip(&merged) {
-                                    if let Some(ty) = ty {
-                                        self.constants(arg, ty)?;
-                                        if has_order {
-                                            self.rank(arg, ty);
-                                        }
+                        }
+                        Expr::Function { name, args, .. }
+                            if name == ROW && !args.iter().any(is_row_star) =>
+                        {
+                            for (arg, (_, ty)) in args.iter_mut().zip(&merged) {
+                                if let Some(ty) = ty {
+                                    self.constants(arg, ty)?;
+                                    if has_order {
+                                        self.rank(arg, ty);
                                     }
                                 }
                             }
-                            other => {
-                                let t = row_of(merged.clone());
-                                self.constants(other, &t)?;
-                                if has_order {
-                                    self.rank(other, &t);
-                                }
+                        }
+                        other => {
+                            let t = row_of(merged.clone());
+                            self.constants(other, &t)?;
+                            if has_order {
+                                self.rank(other, &t);
                             }
                         }
                     }
@@ -1113,146 +1123,6 @@ impl Walk<'_> {
                     }
                 }
             }
-        }
-        Ok(())
-    }
-
-    /// Validate enum literal outputs and (when `has_order`) rank enum output columns of `query`,
-    /// threading `query.with` CTEs and expanding wildcard `SelectItem`s in-place.
-    #[inline(never)]
-    fn apply_query_enum_outputs(
-        &self,
-        query: &mut Query,
-        outputs: &Outputs,
-        has_order: bool,
-        scope: Option<&EnumScope<'_>>,
-        ctes: Ctes<'_>,
-    ) -> SqlResult<()> {
-        if query.with.is_empty() {
-            return self.apply_body_enum_outputs(&mut query.body, outputs, has_order, scope, ctes);
-        }
-        let nested = self.session.with_enums(query, scope, ctes)?;
-        let ctes = Ctes {
-            nested: &nested,
-            ..ctes
-        };
-        self.apply_body_enum_outputs(&mut query.body, outputs, has_order, scope, ctes)
-    }
-
-    #[inline(never)]
-    fn apply_body_enum_outputs(
-        &self,
-        body: &mut SetExpr,
-        outputs: &Outputs,
-        has_order: bool,
-        scope: Option<&EnumScope<'_>>,
-        ctes: Ctes<'_>,
-    ) -> SqlResult<()> {
-        match body {
-            SetExpr::Select(sel) => {
-                if sel.projection.iter().any(|item| {
-                    matches!(
-                        item,
-                        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
-                    )
-                }) {
-                    self.expand_select_wildcards(sel, outputs.len(), scope, ctes)?;
-                }
-                for (item, (_, ty)) in sel.projection.iter_mut().zip(outputs) {
-                    match item {
-                        SelectItem::Expr { expr, alias } if !is_all_fields(expr) => {
-                            if let Some(ty) = ty {
-                                self.constants(expr, ty)?;
-                                if has_order {
-                                    if alias.is_none() {
-                                        *alias = Some(default_expr_name(expr));
-                                    }
-                                    self.rank(expr, ty);
-                                }
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-            }
-            SetExpr::Query(query) => {
-                self.apply_query_enum_outputs(query, outputs, has_order, scope, ctes)?;
-            }
-            SetExpr::Union { left, right, .. }
-            | SetExpr::Intersect { left, right, .. }
-            | SetExpr::Except { left, right, .. } => {
-                self.apply_body_enum_outputs(left, outputs, has_order, scope, ctes)?;
-                self.apply_body_enum_outputs(right, outputs, has_order, scope, ctes)?;
-            }
-            SetExpr::Values(rows) => {
-                for row in rows {
-                    for (value, (_, ty)) in row.iter_mut().zip(outputs) {
-                        if let Some(ty) = ty {
-                            self.constants(value, ty)?;
-                            if has_order {
-                                self.rank(value, ty);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Replace `SelectItem::Wildcard` and `SelectItem::QualifiedWildcard` in `sel.projection`
-    /// in-place while preserving explicit `SelectItem::Expr` items. Leaves `sel.projection`
-    /// unchanged if expansion is ambiguous or does not match `expected_len`.
-    fn expand_select_wildcards(
-        &self,
-        sel: &mut SelectStmt,
-        expected_len: usize,
-        scope: Option<&EnumScope<'_>>,
-        ctes: Ctes<'_>,
-    ) -> SqlResult<()> {
-        let source_cols = self
-            .session
-            .source_columns(&sel.from, &sel.joins, scope, ctes)?;
-        if source_cols.iter().any(|c| c.name == UNKNOWN) {
-            return Ok(());
-        }
-        let col_item = |c: &SourceColumn| SelectItem::Expr {
-            expr: match &c.table {
-                Some(table) => Expr::CompoundIdent(vec![table.clone(), c.name.clone()]),
-                None => Expr::Identifier(c.name.clone()),
-            },
-            alias: None,
-        };
-        let mut expanded = Vec::with_capacity(expected_len);
-        for item in &sel.projection {
-            match item {
-                SelectItem::Wildcard => {
-                    if sel.joins.iter().any(Join::has_using) {
-                        return Ok(());
-                    }
-                    expanded.extend(source_cols.iter().map(col_item));
-                }
-                SelectItem::QualifiedWildcard(table) => {
-                    let mut matched = false;
-                    for c in &source_cols {
-                        if c.table
-                            .as_deref()
-                            .is_some_and(|t| t.eq_ignore_ascii_case(table))
-                        {
-                            expanded.push(col_item(c));
-                            matched = true;
-                        }
-                    }
-                    if !matched {
-                        return Ok(());
-                    }
-                }
-                SelectItem::Expr { expr, .. } if is_all_fields(expr) => return Ok(()),
-                other => expanded.push(other.clone()),
-            }
-        }
-        if expanded.len() == expected_len {
-            sel.projection = expanded;
         }
         Ok(())
     }
@@ -2170,8 +2040,8 @@ impl Session {
         let mut out = Outputs::new();
         for item in &sel.projection {
             let row = match item {
-                // These columns come out in a different order.
-                SelectItem::Wildcard if sel.joins.iter().any(Join::has_using) => None,
+                // These columns come out in a different order (including parenthesized joins).
+                SelectItem::Wildcard if has_any_using(&sel.from, &sel.joins) => None,
                 SelectItem::Wildcard => {
                     let columns = scope.columns.iter();
                     out.extend(columns.map(|c| (c.name.clone(), c.ty.clone())));

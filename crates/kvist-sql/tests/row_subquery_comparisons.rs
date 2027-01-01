@@ -693,6 +693,92 @@ fn type_coercion_enums_and_prepared_params() {
         ),
         "f"
     );
+    // Reversed direction with untyped literal
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (SELECT p, id FROM tasks WHERE id = 3) > ('medium', 3)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        code(&mut s, "SELECT (1, 'high'::priority) = (SELECT 1, 'bogus')"),
+        "22P02"
+    );
+    // Bug A: duplicate column names / unnamed ?column? in derived tables and CTEs
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (1, 2, 'high'::priority) = (SELECT * FROM (SELECT 1, 2, p FROM tasks WHERE id = 3) sub)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (1, 1, 'high'::priority) = (SELECT * FROM (SELECT 1, 2, p FROM tasks WHERE id = 3) sub)"
+        ),
+        "f"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (1, 2, 'medium'::priority) < (SELECT * FROM (SELECT 1, 2, p FROM tasks WHERE id = 3) sub)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (1, 2, 'high'::priority) = (SELECT * FROM (SELECT 1 AS x, 2 AS x, p FROM tasks WHERE id = 3) sub)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (1, 2, 'medium'::priority) < (WITH c AS (SELECT 1, 2, p FROM tasks WHERE id = 3) SELECT * FROM c)"
+        ),
+        "t"
+    );
+    // Bug B: (t).* composite-star projection
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (3, 'medium'::priority) < (SELECT (t).* FROM tasks t WHERE id = 3)"
+        ),
+        "t"
+    );
+    // Bug C: USING & NATURAL JOIN (both top-level and parenthesized)
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (3, 'medium'::priority, 'medium'::priority) < (SELECT * FROM tasks t JOIN tasks t2 USING (id) WHERE id = 3)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (3, 'medium'::priority) < (SELECT * FROM (tasks t1 NATURAL JOIN tasks t2) WHERE id = 3)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (3, 'medium'::priority, 'medium'::priority) < (SELECT * FROM (tasks t1 JOIN tasks t2 USING (id)) WHERE id = 3)"
+        ),
+        "t"
+    );
+    // Mixed untyped timestamp literal + enum column in the same row comparison
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT ('2026-01-01 10:00:00+00', 'medium'::priority) < (SELECT c.created_at, t.p FROM comments c JOIN tasks t ON t.id = c.id WHERE c.id = 3)"
+        ),
+        "t"
+    );
 
     // Prepared statements with parameters in subquery WHERE, row constructor, and subquery SELECT
     run(

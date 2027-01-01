@@ -819,7 +819,7 @@ impl Session {
             Expr::Function { name, args, .. }
                 if matches!(
                     name.as_str(),
-                    crate::parser::COMPARE_ROWS | crate::parser::ROW
+                    crate::parser::COMPARE_ROWS | crate::parser::ROW | "__kvist_enum_rank"
                 ) =>
             {
                 for a in args {

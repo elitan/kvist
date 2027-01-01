@@ -1603,19 +1603,41 @@ pub(crate) fn row_element_types(expr: &Expr, env: &TypeEnv<'_>) -> Option<Vec<Op
     Some(types)
 }
 
+/// The column types of one side of `__kvist_compare_rows` (a `ROW(...)`, a subquery, or an
+/// enum-ranked subquery wrapper).
+fn compare_row_side_types(expr: &Expr, env: &TypeEnv<'_>) -> Option<Vec<Option<T>>> {
+    match expr {
+        Expr::Subquery(q) => Some((env.subquery)(q, env)),
+        Expr::Function { name, args, .. } if name == "__kvist_enum_rank" => match &args[..] {
+            [Expr::Subquery(q), Expr::Literal(Value::Row(labels)), _] => {
+                let mut types = (env.subquery)(q, env);
+                for (ty, label) in types.iter_mut().zip(labels.values()) {
+                    if !label.is_null() {
+                        *ty = Some(match ty {
+                            Some(T::Array(_)) => T::Array(Box::new(T::Int4)),
+                            Some(t) if t.composite().is_some() => t.clone(),
+                            _ => T::Int4,
+                        });
+                    }
+                }
+                Some(types)
+            }
+            _ => None,
+        },
+        _ => row_element_types(expr, env),
+    }
+}
+
 /// Propagate expected types from one side of `__kvist_compare_rows` to parameters in the other.
 #[inline(never)]
 fn infer_compare_rows_params(args: &[Expr], env: &TypeEnv<'_>) {
     let [_, left, right] = args else {
         return;
     };
-    let side_types = |e: &Expr| -> Option<Vec<Option<T>>> {
-        match e {
-            Expr::Subquery(q) => Some((env.subquery)(q, env)),
-            _ => row_element_types(e, env),
-        }
-    };
-    let (left_types, right_types) = (side_types(left), side_types(right));
+    let (left_types, right_types) = (
+        compare_row_side_types(left, env),
+        compare_row_side_types(right, env),
+    );
     let infer_row = |expr: &Expr, other: &[Option<T>]| {
         let Expr::Function { name, args, .. } = expr else {
             return;
@@ -1661,13 +1683,10 @@ fn resolve_compare_rows(args: &mut [Expr], env: &TypeEnv<'_>) -> SqlResult<()> {
         ">=" => BinaryOp::Gte,
         _ => return Ok(()),
     };
-    let side_types = |e: &Expr| -> Option<Vec<Option<T>>> {
-        match e {
-            Expr::Subquery(q) => Some((env.subquery)(q, env)),
-            _ => row_element_types(e, env),
-        }
-    };
-    let (Some(left_types), Some(right_types)) = (side_types(left), side_types(right)) else {
+    let (Some(left_types), Some(right_types)) = (
+        compare_row_side_types(left, env),
+        compare_row_side_types(right, env),
+    ) else {
         return Ok(());
     };
     if left_types.len() != right_types.len() {

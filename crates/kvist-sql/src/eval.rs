@@ -3402,7 +3402,7 @@ pub(crate) fn has_outer_parens(sql: &str) -> bool {
 }
 
 /// The position of a label, or the other way around. Arrays keep their form.
-fn swap_enum_value(
+pub(crate) fn swap_enum_value(
     value: Value,
     labels: &Value,
     name: &dyn Fn() -> SqlResult<Value>,

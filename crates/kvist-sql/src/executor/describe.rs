@@ -1354,8 +1354,20 @@ impl Describer<'_> {
 
     #[inline(never)]
     fn visit_compare_rows(&self, left: &Expr, right: &Expr, env: &TypeEnv<'_>) {
-        match (left, right) {
-            (left, Expr::Subquery(rq)) => {
+        fn unwrap_subquery(e: &Expr) -> Option<&Query> {
+            match e {
+                Expr::Subquery(q) => Some(q),
+                Expr::Function { name, args, .. } if name == "__kvist_enum_rank" => {
+                    match args.first() {
+                        Some(Expr::Subquery(q)) => Some(q),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        match (unwrap_subquery(left), unwrap_subquery(right)) {
+            (None, Some(rq)) => {
                 self.visit(left, env);
                 let left_types = row_element_types(left, env);
                 let wanted = left_types.as_deref().unwrap_or(&[]);
@@ -1373,7 +1385,7 @@ impl Describer<'_> {
                     }
                 }
             }
-            (Expr::Subquery(lq), right) => {
+            (Some(lq), None) => {
                 self.visit(right, env);
                 let right_types = row_element_types(right, env);
                 let wanted = right_types.as_deref().unwrap_or(&[]);
@@ -1391,7 +1403,7 @@ impl Describer<'_> {
                     }
                 }
             }
-            (left, right) => {
+            _ => {
                 self.visit(left, env);
                 self.visit(right, env);
                 if let (Some(lt), Some(rt)) =
