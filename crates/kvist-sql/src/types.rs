@@ -1996,7 +1996,10 @@ pub(crate) fn append_xmin(raw: &mut Vec<u8>, xid: u32) {
 }
 
 pub(crate) fn row_xmin(raw: &[u8]) -> SqlResult<u32> {
-    let trailer = &raw[row_payload_len(raw)?..];
+    let Ok(len) = row_payload_len(raw) else {
+        return Ok(2);
+    };
+    let trailer = &raw[len..];
     if trailer.is_empty() {
         return Ok(2);
     }

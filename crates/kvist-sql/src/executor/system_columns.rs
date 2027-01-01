@@ -41,8 +41,10 @@ impl Session {
         row: &[Value],
     ) -> SqlResult<Vec<u8>> {
         let mut raw = encode_row(row);
-        if let Some(old) = view.kv_get(key)? {
-            raw.extend_from_slice(&old[crate::types::row_payload_len(&old)?..]);
+        if let Some(old) = view.kv_get(key)?
+            && let Ok(old_len) = crate::types::row_payload_len(&old)
+        {
+            raw.extend_from_slice(&old[old_len..]);
         }
         Ok(raw)
     }
@@ -62,13 +64,13 @@ impl Session {
         new_row: &[Value],
     ) -> SqlResult<(Vec<u8>, u32)> {
         let mut raw = encode_row(new_row);
-        if let Some(old) = old_raw {
-            let old_len = crate::types::row_payload_len(old)?;
-            if &old[..old_len] == raw.as_slice() {
-                raw.extend_from_slice(&old[old_len..]);
-                let xmin = crate::types::row_xmin(&raw)?;
-                return Ok((raw, xmin));
-            }
+        if let Some(old) = old_raw
+            && let Ok(old_len) = crate::types::row_payload_len(old)
+            && &old[..old_len] == raw.as_slice()
+        {
+            raw.extend_from_slice(&old[old_len..]);
+            let xmin = crate::types::row_xmin(&raw)?;
+            return Ok((raw, xmin));
         }
         let xid = self.xid();
         crate::types::append_xmin(&mut raw, xid);

@@ -976,4 +976,60 @@ fn noop_update_preserves_xmin_consistently_for_single_and_multi_row_batches() {
         ),
         format!("1|{updated}|t")
     );
+
+    // Wire fast_update path: no-op preserves xmin in both autocommit and explicit tx;
+    // real update advances xmin consistently.
+    let snap = st.read_branch("main").unwrap();
+    let schema = kvist_sql::catalog::load_table(&snap, "items")
+        .unwrap()
+        .unwrap();
+    let cat_key = schema.catalog_key();
+    let compiled = kvist_sql::CompiledFor {
+        catalog_key: &cat_key,
+        catalog_ver: s.visible_catalog_version(),
+    };
+    let noop_1 = kvist_sql::PkUpdate {
+        table_id: schema.id,
+        pk: 1,
+        column: 1,
+        data_type: &kvist_sql::types::DataType::Int4,
+        value: 11,
+        is_add: false,
+        negate: false,
+    };
+    let noop_2 = kvist_sql::PkUpdate {
+        pk: 2,
+        value: 20,
+        ..noop_1
+    };
+    let xid2 = rows(&mut s, "SELECT xmin FROM items WHERE id = 2");
+
+    // Autocommit no-op fast_update preserves xmin.
+    assert_eq!(s.fast_update(&compiled, &noop_1).unwrap(), Some(1));
+    assert_eq!(rows(&mut s, "SELECT xmin FROM items WHERE id = 1"), updated);
+
+    // Multi-op explicit transaction no-op fast_update preserves xmin intra-tx and post-COMMIT.
+    run(&mut s, "BEGIN");
+    assert_eq!(s.fast_update(&compiled, &noop_1).unwrap(), Some(1));
+    assert_eq!(s.fast_update(&compiled, &noop_2).unwrap(), Some(1));
+    assert_eq!(
+        rows(&mut s, "SELECT id, xmin FROM items ORDER BY id"),
+        format!("1|{updated}\n2|{xid2}")
+    );
+    run(&mut s, "COMMIT");
+    assert_eq!(
+        rows(&mut s, "SELECT id, xmin FROM items ORDER BY id"),
+        format!("1|{updated}\n2|{xid2}")
+    );
+
+    // Real fast_update advances xmin.
+    let inc_1 = kvist_sql::PkUpdate {
+        value: 1,
+        is_add: true,
+        ..noop_1
+    };
+    assert_eq!(s.fast_update(&compiled, &inc_1).unwrap(), Some(1));
+    let after_fast = rows(&mut s, "SELECT xmin FROM items WHERE id = 1");
+    assert_ne!(after_fast, updated);
+    assert_eq!(rows(&mut s, "SELECT v FROM items WHERE id = 1"), "12");
 }

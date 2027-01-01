@@ -307,15 +307,25 @@ impl Session {
             let Some(old) = s.with_view(|v| v.kv_get(&key))? else {
                 return Ok(Some(None));
             };
-            let new = patch_row_i64(
+            let Some(mut row) = patch_row_i64(
                 &old,
                 upd.column,
                 upd.value,
                 upd.is_add,
                 upd.negate,
                 upd.data_type,
-            )?;
-            Ok(new.map(|row| Some((key.to_vec(), row, "UPDATE"))))
+            )?
+            else {
+                return Ok(None);
+            };
+            if row != old {
+                let Ok(len) = crate::types::row_payload_len(&row) else {
+                    return Ok(None);
+                };
+                row.truncate(len);
+                crate::types::append_xmin(&mut row, s.xid());
+            }
+            Ok(Some(Some((key.to_vec(), row, "UPDATE"))))
         })
     }
 
@@ -331,8 +341,10 @@ impl Session {
             return Ok(None);
         }
         let key = encode_row_key_i64_stack(table_id, self.store.next_implicit_rowid() as i64);
-        self.fast_write(table, |_| {
-            Ok(Some(Some((key.to_vec(), row.to_vec(), "INSERT"))))
+        self.fast_write(table, |s| {
+            let mut raw = row.to_vec();
+            crate::types::append_xmin(&mut raw, s.xid());
+            Ok(Some(Some((key.to_vec(), raw, "INSERT"))))
         })
     }
 
@@ -357,14 +369,10 @@ impl Session {
             let Some(row) = make_row(s)? else {
                 return Ok(None);
             };
-            let Some((key, mut row, message)) = row else {
+            let Some((key, row, message)) = row else {
                 return Ok(Some(0));
             };
             let mut wb = WriteBatch::new(&s.branch).with_message(message);
-            if message == "UPDATE" {
-                row.truncate(crate::types::row_payload_len(&row)?);
-            }
-            crate::types::append_xmin(&mut row, s.xid());
             wb.put(key, row);
             let effects = Effects {
                 catalog: vec![table.catalog_key.to_vec()],
