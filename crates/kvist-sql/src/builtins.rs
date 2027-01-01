@@ -16,7 +16,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     has_any_column_privilege has_database_privilege has_function_privilege has_schema_privilege has_sequence_privilege
     has_table_privilege hashtext hashtextextended int2shl int2shr int4shl int4shr int8shl int8shr json_array_elements json_array_elements_text json_array_length json_build_array json_build_object json_each json_each_text json_extract_path
     json_extract_path_text json_object_keys json_populate_record json_populate_recordset json_strip_nulls json_to_record json_to_recordset json_typeof jsonb_array_elements jsonb_array_elements_text jsonb_array_length jsonb_build_array
-    jsonb_build_object jsonb_each jsonb_each_text jsonb_extract_path jsonb_extract_path_text jsonb_object_keys jsonb_path_exists jsonb_path_query jsonb_path_query_array jsonb_path_query_first jsonb_populate_record jsonb_populate_recordset jsonb_set jsonb_strip_nulls
+    jsonb_build_object jsonb_each jsonb_each_text jsonb_extract_path jsonb_extract_path_text jsonb_object_keys jsonb_path_exists jsonb_path_match jsonb_path_query jsonb_path_query_array jsonb_path_query_first jsonb_populate_record jsonb_populate_recordset jsonb_set jsonb_strip_nulls
     jsonb_to_record jsonb_to_recordset jsonb_typeof kvist_branch kvist_current_commit kvist_last_commit kvist_register_read_set
     kvist_unregister_read_set kvist_unregister_read_sets_by_prefix lag last_value lastval lead least
     left length localtime localtimestamp log lower lpad ltrim md5 merge_action nextval normalize now nth_value ntile nullif num_nonnulls num_nulls

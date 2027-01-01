@@ -1,17 +1,69 @@
-//! Standard PostgreSQL JSONPath parser and evaluator for `jsonb_path_exists`, `jsonb_path_query`,
-//! `jsonb_path_query_array`, and `jsonb_path_query_first`.
+//! Standard PostgreSQL JSONPath parser and evaluator for `jsonb_path_exists`, `jsonb_path_match`,
+//! `jsonb_path_query`, `jsonb_path_query_array`, `jsonb_path_query_first`, and the operators `@?`
+//! and `@@`.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use serde_json::Value as Json;
 
 use crate::error::{SqlError, SqlResult};
 use crate::extensions::undefined_function;
+use crate::format::sorted_entries;
 use crate::interrupt::Interrupt;
 use crate::json_number::{self, Kind};
 use crate::numeric::PgNumeric;
 use crate::regex;
 use crate::types::{DataType, Value};
+
+/// Fails if this is not a valid `jsonpath`.
+pub(crate) fn check(path: &str) -> SqlResult<()> {
+    Parser::new(path).parse().map(drop)
+}
+
+/// `target @? path`. Other than `jsonb_path_exists`, this is `NULL` after an error in the document.
+#[inline(never)]
+pub(crate) fn exists_operator(target: Value, path: Value) -> SqlResult<Value> {
+    let vars = Value::Jsonb(Json::Object(serde_json::Map::new()));
+    let args = [target, path, vars, Value::Bool(true)];
+    let found = eval_jsonb_path("jsonb_path_exists", &args)?;
+    Ok(found.map_or(Value::Null, |found| Value::Bool(!found.is_empty())))
+}
+
+/// `target @@ path`. Other than `jsonb_path_match`, this is `NULL` after an error in the document
+/// and if the path does not give one boolean.
+#[inline(never)]
+pub(crate) fn match_operator(target: Value, path: Value) -> SqlResult<Value> {
+    let vars = Value::Jsonb(Json::Object(serde_json::Map::new()));
+    eval_jsonb_path_match(&[target, path, vars, Value::Bool(true)])
+}
+
+/// `jsonb_path_match`: the boolean that the path gives.
+#[inline(never)]
+pub(crate) fn eval_jsonb_path_match(args: &[Value]) -> SqlResult<Value> {
+    let Some(found) = eval_jsonb_path("jsonb_path_match", args)? else {
+        return Ok(Value::Null);
+    };
+    match &found[..] {
+        [Json::Bool(b)] => Ok(Value::Bool(*b)),
+        [Json::Null] => Ok(Value::Null),
+        _ if is_silent("jsonb_path_match", args)? => Ok(Value::Null),
+        _ => Err(SqlError::Pg {
+            code: "22038",
+            message: "single boolean result is expected".into(),
+        }),
+    }
+}
+
+/// The last argument of the functions.
+fn is_silent(name: &str, args: &[Value]) -> SqlResult<bool> {
+    match args.get(3) {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(v @ Value::Text(_)) => Ok(v.as_bool()?.unwrap_or(false)),
+        Some(_) => Err(undefined_function(name, args)),
+    }
+}
 
 /// Evaluate `jsonb_path_*` arguments into the matched JSON values.
 ///
@@ -29,9 +81,9 @@ pub(crate) fn eval_jsonb_path(
     }
 
     let target = match &args[0] {
-        Value::Jsonb(j) => j.clone(),
+        Value::Jsonb(j) => Cow::Borrowed(j),
         Value::Text(_) => match args[0].cast_to(&DataType::Jsonb)? {
-            Value::Jsonb(j) => j,
+            Value::Jsonb(j) => Cow::Owned(j),
             _ => return Ok(None),
         },
         _ => return Err(undefined_function(name, args)),
@@ -59,18 +111,16 @@ pub(crate) fn eval_jsonb_path(
                     return Err(SqlError::Pg {
                         code: "22023",
                         message: "\"vars\" argument is not an object".into(),
-                    });
+                    }
+                    .with_detail(
+                        "Jsonpath parameters should be encoded as key-value pairs of \"vars\" object.",
+                    ));
                 }
             }
         }
     };
 
-    let silent = match args.get(3) {
-        None => false,
-        Some(Value::Bool(b)) => *b,
-        Some(v @ Value::Text(_)) => v.as_bool()?.unwrap_or(false),
-        Some(_) => return Err(undefined_function(name, args)),
-    };
+    let silent = is_silent(name, args)?;
 
     let path = Parser::new(path_str).parse()?;
     // Whether something exists is not known after an error.
@@ -78,12 +128,20 @@ pub(crate) fn eval_jsonb_path(
     let mut run = Run {
         mode: path.mode,
         silent: silent && !is_exists,
+        skips_missing: path.mode == Mode::Lax,
         root: &target,
         vars: &vars,
         ops: 0,
         interrupt: None,
     };
-    match run.items(&path.path, None) {
+    let path = match &path.body {
+        Body::Path(path) => path,
+        Body::Predicate(predicate) => {
+            let result = run.test(predicate, run.root)?;
+            return Ok(Some(vec![result.map_or(Json::Null, Json::Bool)]));
+        }
+    };
+    match run.items(path, None) {
         Ok(found) => Ok(Some(found.into_iter().cloned().collect())),
         Err(e) if silent && is_exists && is_path_error(&e) => Ok(None),
         Err(e) => Err(e),
@@ -99,7 +157,15 @@ enum Mode {
 #[derive(Debug)]
 struct JsonPath {
     mode: Mode,
-    path: Path,
+    body: Body,
+}
+
+#[derive(Debug)]
+enum Body {
+    Path(Path),
+    /// A condition on the whole document, such as `$.a == 1`. It gives a boolean, or `null` if it
+    /// is unknown.
+    Predicate(Predicate),
 }
 
 #[derive(Debug)]
@@ -123,8 +189,15 @@ enum Step {
     WildcardMember,
     WildcardArray,
     Subscripts(Vec<SubscriptItem>),
-    Any { min: usize, max: Option<usize> },
+    Any(Levels),
     Filter(Predicate),
+}
+
+/// Of `.**{min to max}`. `None` is `last`.
+#[derive(Debug, Clone, Copy)]
+struct Levels {
+    min: Option<usize>,
+    max: Option<usize>,
 }
 
 /// What stands in `? (...)`.
@@ -180,6 +253,8 @@ struct Parser<'a> {
     nodes: usize,
     /// Conditions around this position, also those around their paths.
     depth: usize,
+    /// Whether this is in `? (...)`, where `@` has a meaning.
+    in_filter: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -189,6 +264,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             nodes: 0,
             depth: 0,
+            in_filter: false,
         }
     }
 
@@ -258,16 +334,34 @@ impl<'a> Parser<'a> {
             Mode::Lax
         };
 
-        let path = self.parse_path(false)?;
+        let body = self.parse_body()?;
+        self.skip_ws();
         if let Some(ch) = self.peek() {
             return Err(self.syntax(format!("unexpected character '{ch}'")));
         }
-        Ok(JsonPath { mode, path })
+        Ok(JsonPath { mode, body })
+    }
+
+    fn parse_body(&mut self) -> SqlResult<Body> {
+        let (start, nodes) = (self.pos, self.nodes);
+        if !matches!(self.peek(), Some('!' | '(' | 'e' | 'E')) {
+            let path = self.parse_path()?;
+            // `==`, `!=`, `<`, `>`, `starts with` and `like_regex`
+            if !matches!(
+                self.peek(),
+                Some('=' | '!' | '<' | '>' | 's' | 'S' | 'l' | 'L')
+            ) {
+                return Ok(Body::Path(path));
+            }
+            // It is the first part of a condition.
+            (self.pos, self.nodes) = (start, nodes);
+        }
+        self.parse_or().map(Body::Predicate)
     }
 
     /// A path, up to the first character that is not part of it.
-    fn parse_path(&mut self, in_filter: bool) -> SqlResult<Path> {
-        let root = self.parse_root(in_filter)?;
+    fn parse_path(&mut self) -> SqlResult<Path> {
+        let root = self.parse_root()?;
         let mut steps = Vec::new();
         loop {
             self.skip_ws();
@@ -283,7 +377,9 @@ impl<'a> Parser<'a> {
                 Some('?') => {
                     self.bump();
                     self.expect('(')?;
+                    let outer = std::mem::replace(&mut self.in_filter, true);
                     let predicate = self.parse_or()?;
+                    self.in_filter = outer;
                     self.expect(')')?;
                     Step::Filter(predicate)
                 }
@@ -370,17 +466,17 @@ impl<'a> Parser<'a> {
         }
         if self.eat_word("exists") {
             self.expect('(')?;
-            let path = self.parse_path(true)?;
+            let path = self.parse_path()?;
             self.expect(')')?;
             return Ok(Predicate::Exists(path));
         }
-        let left = self.parse_path(true)?;
+        let left = self.parse_path()?;
         if self.eat_word("starts") {
             if !self.eat_word("with") {
                 return Err(self.syntax("expected 'with' after 'starts'"));
             }
             self.skip_ws();
-            let right = self.parse_path(true)?;
+            let right = self.parse_path()?;
             let is_initial = right.steps.is_empty()
                 && matches!(
                     right.root,
@@ -416,7 +512,7 @@ impl<'a> Parser<'a> {
             return Err(self.syntax("expected a comparison"));
         };
         self.skip_ws();
-        Ok(Predicate::Compare(left, op, self.parse_path(true)?))
+        Ok(Predicate::Compare(left, op, self.parse_path()?))
     }
 
     fn parse_string(&mut self) -> SqlResult<String> {
@@ -427,10 +523,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_root(&mut self, in_filter: bool) -> SqlResult<Root> {
+    fn parse_root(&mut self) -> SqlResult<Root> {
         self.skip_ws();
         match self.peek() {
-            Some('@') if in_filter => {
+            Some('@') if self.in_filter => {
                 self.bump();
                 Ok(Root::Current)
             }
@@ -465,25 +561,24 @@ impl<'a> Parser<'a> {
             if self.peek() == Some('{') {
                 self.bump();
                 self.skip_ws();
-                let min = self.parse_level_uint()?;
+                let min = self.parse_level()?;
                 self.skip_ws();
                 let max = if self.eat_keyword("to") {
                     self.skip_ws();
-                    if self.eat_keyword("last") {
-                        None
-                    } else {
-                        Some(self.parse_level_uint()?)
-                    }
+                    self.parse_level()?
                 } else {
-                    Some(min)
+                    min
                 };
                 self.skip_ws();
                 if self.bump() != Some('}') {
                     return Err(self.syntax("expected '}' after level range"));
                 }
-                return Ok(Step::Any { min, max });
+                return Ok(Step::Any(Levels { min, max }));
             }
-            return Ok(Step::Any { min: 0, max: None });
+            return Ok(Step::Any(Levels {
+                min: Some(0),
+                max: None,
+            }));
         }
         if self.peek() == Some('*') {
             self.bump();
@@ -622,18 +717,22 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_level_uint(&mut self) -> SqlResult<usize> {
+    /// A level of `.**{...}`. `None` is `last`.
+    fn parse_level(&mut self) -> SqlResult<Option<usize>> {
+        if self.eat_keyword("last") {
+            return Ok(None);
+        }
         let start = self.pos;
         while self.peek().is_some_and(|c| c.is_ascii_digit()) {
             self.bump();
         }
         if start == self.pos {
-            return Err(self.syntax("expected non-negative integer level in .**{...}"));
+            return Err(self.syntax("expected non-negative integer or 'last' in .**{...}"));
         }
         let n: u32 = self.src[start..self.pos]
             .parse()
             .map_err(|_| self.syntax("level out of range in .**{...}"))?;
-        Ok(n as usize)
+        Ok(Some(n as usize))
     }
 
     fn parse_number_literal(&mut self) -> SqlResult<serde_json::Value> {
@@ -792,7 +891,11 @@ fn is_path_error(e: &SqlError) -> bool {
 /// Evaluates a path against a document.
 struct Run<'a> {
     mode: Mode,
+    /// A step ends at its first error, and keeps what it found before.
     silent: bool,
+    /// Whether steps skip items that they don't fit, such as an object without the key: always with
+    /// `lax`, and after `.**` also with `strict`.
+    skips_missing: bool,
     root: &'a Json,
     vars: &'a serde_json::Map<String, Json>,
     ops: usize,
@@ -853,10 +956,13 @@ impl<'a> Run<'a> {
         Ok(out)
     }
 
-    /// What `strict` does not allow. `silent` leaves the item out.
-    fn fail(&self, code: &'static str, message: impl Into<String>) -> SqlResult<()> {
-        if self.silent || self.mode == Mode::Lax {
-            return Ok(());
+    /// For an item that the step does not fit. Returns whether to go on with the next one.
+    fn skip(&self, code: &'static str, message: impl Into<String>) -> SqlResult<bool> {
+        if self.skips_missing {
+            return Ok(true);
+        }
+        if self.silent {
+            return Ok(false);
         }
         let message = message.into();
         Err(SqlError::Pg { code, message })
@@ -864,6 +970,18 @@ impl<'a> Run<'a> {
 
     /// The items that `path` finds. `current` is the one that `@` stands for.
     fn items(&mut self, path: &'a Path, current: Option<&'a Json>) -> SqlResult<Vec<&'a Json>> {
+        let skips_missing = self.skips_missing;
+        let found = self.items_inside(path, current);
+        // What a `.**` in this path allowed ends with it.
+        self.skips_missing = skips_missing;
+        found
+    }
+
+    fn items_inside(
+        &mut self,
+        path: &'a Path,
+        current: Option<&'a Json>,
+    ) -> SqlResult<Vec<&'a Json>> {
         let mut found = vec![match &path.root {
             Root::Context => self.root,
             Root::Current => current.unwrap_or(self.root),
@@ -872,25 +990,39 @@ impl<'a> Run<'a> {
         }];
         for step in &path.steps {
             self.count()?;
-            found = self.step(step, found)?;
+            let mut out = Vec::new();
+            self.step(step, found, &mut out)?;
+            found = out;
+            if matches!(step, Step::Any(_)) {
+                self.skips_missing = true;
+            }
         }
         Ok(found)
     }
 
-    fn step(&mut self, step: &'a Step, items: Vec<&'a Json>) -> SqlResult<Vec<&'a Json>> {
-        let mut out = Vec::new();
+    /// Adds what `step` finds in `items` to `out`.
+    fn step(
+        &mut self,
+        step: &'a Step,
+        items: Vec<&'a Json>,
+        out: &mut Vec<&'a Json>,
+    ) -> SqlResult<()> {
         match step {
             Step::Member(key) => {
                 for item in self.unwrap(items)? {
                     self.count()?;
-                    if json_number::kind(item) != Kind::Object {
+                    let goes_on = if json_number::kind(item) != Kind::Object {
                         let message = "jsonpath member accessor can only be applied to an object";
-                        self.fail("2203C", message)?;
+                        self.skip("2203A", message)?
                     } else if let Some(v) = item.get(key) {
-                        self.push(&mut out, v)?;
+                        self.push(out, v)?;
+                        true
                     } else {
                         let message = format!("JSON object does not contain key \"{key}\"");
-                        self.fail("2203A", message)?;
+                        self.skip("2203A", message)?
+                    };
+                    if !goes_on {
+                        return Ok(());
                     }
                 }
             }
@@ -899,14 +1031,16 @@ impl<'a> Run<'a> {
                     self.count()?;
                     match item {
                         Json::Object(map) if json_number::digits(item).is_none() => {
-                            for v in map.values() {
-                                self.push(&mut out, v)?;
+                            for (_, v) in sorted_entries(map) {
+                                self.push(out, v)?;
                             }
                         }
-                        _ => self.fail(
-                            "2203C",
-                            "jsonpath wildcard member accessor can only be applied to an object",
-                        )?,
+                        _ => {
+                            let message = "jsonpath wildcard member accessor can only be applied to an object";
+                            if !self.skip("2203C", message)? {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
             }
@@ -916,14 +1050,17 @@ impl<'a> Run<'a> {
                     match item {
                         Json::Array(elems) => {
                             for elem in elems {
-                                self.push(&mut out, elem)?;
+                                self.push(out, elem)?;
                             }
                         }
-                        other if self.mode == Mode::Lax => self.push(&mut out, other)?,
-                        _ => self.fail(
-                            "22039",
-                            "jsonpath wildcard array accessor can only be applied to an array",
-                        )?,
+                        other if self.mode == Mode::Lax => self.push(out, other)?,
+                        _ => {
+                            let message =
+                                "jsonpath wildcard array accessor can only be applied to an array";
+                            if !self.skip("22039", message)? {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
             }
@@ -935,38 +1072,43 @@ impl<'a> Run<'a> {
                         other if self.mode == Mode::Lax => std::slice::from_ref(other),
                         _ => {
                             let message = "jsonpath array accessor can only be applied to an array";
-                            self.fail("22039", message)?;
+                            if !self.skip("22039", message)? {
+                                return Ok(());
+                            }
                             continue;
                         }
                     };
                     for subscript in subscripts {
                         self.count()?;
-                        self.subscript(subscript, slice, &mut out)?;
+                        if !self.subscript(subscript, slice, out)? {
+                            return Ok(());
+                        }
                     }
                 }
             }
-            Step::Any { min, max } => {
+            Step::Any(levels) => {
                 for item in items {
-                    self.any(item, 0, *min, *max, &mut out)?;
+                    self.any(item, 0, *levels, out)?;
                 }
             }
             Step::Filter(predicate) => {
                 for item in self.unwrap(items)? {
                     if self.test(predicate, item)? == Some(true) {
-                        self.push(&mut out, item)?;
+                        self.push(out, item)?;
                     }
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
+    /// Returns whether to go on, like `skip`.
     fn subscript(
         &mut self,
         subscript: &SubscriptItem,
         slice: &'a [Json],
         out: &mut Vec<&'a Json>,
-    ) -> SqlResult<()> {
+    ) -> SqlResult<bool> {
         let len = slice.len() as i64;
         let index = |e| eval_index_expr(e, len - 1, self.vars, self.mode, self.silent);
         let (from, to) = match subscript {
@@ -977,18 +1119,17 @@ impl<'a> Run<'a> {
             SubscriptItem::Range(from, to) => (index(from)?, index(to)?),
         };
         let (Some(from), Some(to)) = (from, to) else {
-            return Ok(());
+            return Ok(!self.silent);
         };
-        if self.mode == Mode::Strict && (from < 0 || to >= len || from > to) {
-            return match self.silent {
-                true => Ok(()),
-                false => Err(out_of_bounds()),
-            };
+        if (from < 0 || to >= len || from > to)
+            && !self.skip("22033", "jsonpath array subscript is out of bounds")?
+        {
+            return Ok(false);
         }
         for i in from.max(0)..=to.min(len - 1) {
             self.push(out, &slice[i as usize])?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// `.**{min to max}`
@@ -996,24 +1137,28 @@ impl<'a> Run<'a> {
         &mut self,
         item: &'a Json,
         depth: usize,
-        min: usize,
-        max: Option<usize>,
+        levels: Levels,
         out: &mut Vec<&'a Json>,
     ) -> SqlResult<()> {
         self.count()?;
-        if depth >= min && max.is_none_or(|m| depth <= m) {
+        let is_scalar = json_number::is_scalar(item);
+        let is_found = match levels.min {
+            Some(min) => depth >= min,
+            // `{last}` has all that nothing is in, but not the document itself.
+            None => depth > 0 && levels.max.is_none() && is_scalar,
+        };
+        if is_found && levels.max.is_none_or(|max| depth <= max) {
             self.push(out, item)?;
         }
-        if max.is_some_and(|m| depth >= m) || json_number::digits(item).is_some() {
+        if is_scalar || levels.max.is_some_and(|max| depth >= max) {
             return Ok(());
         }
         match item {
             Json::Array(items) => {
-                (items.iter()).try_for_each(|v| self.any(v, depth + 1, min, max, out))
+                (items.iter()).try_for_each(|v| self.any(v, depth + 1, levels, out))
             }
-            Json::Object(map) => {
-                (map.values()).try_for_each(|v| self.any(v, depth + 1, min, max, out))
-            }
+            Json::Object(map) => (sorted_entries(map).into_iter())
+                .try_for_each(|(_, v)| self.any(v, depth + 1, levels, out)),
             _ => Ok(()),
         }
     }

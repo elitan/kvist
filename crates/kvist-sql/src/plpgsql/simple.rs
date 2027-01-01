@@ -187,6 +187,7 @@ fn is_simple_binary_op(op: BinaryOp, in_any_all: bool) -> bool {
         | BinaryOp::VecCosine
         | BinaryOp::VecIp
         | BinaryOp::TsMatch
+        | BinaryOp::JsonPathExists
         | BinaryOp::NetWithinEq
         | BinaryOp::NetContainsEq => true,
         // `%` between texts rewrites to `Similar` during `typing::resolve`, which does not rewrite

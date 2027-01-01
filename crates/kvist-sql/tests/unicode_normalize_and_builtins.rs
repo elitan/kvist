@@ -919,7 +919,7 @@ fn jsonb_path_query_srf_and_scalar_helpers() {
         "[]"
     );
 
-    // strict errors (2203A missing key, 2203C non-object, 22039 non-array, 22033 oob) vs silent
+    // strict errors (2203A missing key or not an object, 2203C `.*`, 22039 non-array, 22033 oob) vs silent
     assert_eq!(
         code(
             &mut s,
@@ -932,7 +932,7 @@ fn jsonb_path_query_srf_and_scalar_helpers() {
             &mut s,
             r#"SELECT jsonb_path_query_first('[1, 2]'::jsonb, 'strict $.a')"#
         ),
-        "2203C"
+        "2203A"
     );
     assert_eq!(
         code(

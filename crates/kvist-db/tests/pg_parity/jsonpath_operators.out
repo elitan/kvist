@@ -1,0 +1,301 @@
+-- exact
+-- `jsonb @? jsonpath`, which hides errors of the document
+# select '{"a":1}'::jsonb @? '$.a', '{"a":1}' @? '$.b', '{"a":1}'::jsonb @? 'strict $.b', '{"a":1}'::jsonb @? '$.a == 5'
+?column?:16|?column?:16|?column?:16|?column?:16
+ t|f|\N|t
+SELECT 1
+# select '[{"email":"a@example.com"}]'::jsonb @? '$[*].email ? (@ == "a@example.com")', '[{"email":"a@example.com"}]'::jsonb @? '$[*].email ? (@ == "b")'::jsonpath
+?column?:16|?column?:16
+ t|f
+SELECT 1
+# select ('{"a":1}'::jsonb @? jsonpath '$.a'), '{"a":1}'::jsonb @? 'strict $[*]', '[]'::jsonb @? '$[*]', '[]'::jsonb @? '$'
+?column?:16|?column?:16|?column?:16|?column?:16
+ t|\N|f|t
+SELECT 1
+-- `jsonb @@ jsonpath`
+# select '[{"email":"a@example.com"}]'::jsonb @@ '$[*].email == "a@example.com"'::jsonpath, '[{"email":"a@example.com"}]'::jsonb @@ '$[*].email == "b"'
+?column?:16|?column?:16
+ t|f
+SELECT 1
+# select '{"a":1}'::jsonb @@ '$.a == 1', '{"a":1}'::jsonb @@ '$.a == 2', '{"a":1}'::jsonb @@ '$.a', '{"a":1}'::jsonb @@ 'strict $.b == 1', '{"a":1}'::jsonb @@ '$.a == "x"'
+?column?:16|?column?:16|?column?:16|?column?:16|?column?:16
+ t|f|\N|\N|\N
+SELECT 1
+# select '{"a":true}'::jsonb @@ '$.a', '{"a":null}'::jsonb @@ '$.a', '[true,true]'::jsonb @@ '$[*]', '{"a":true}'::jsonb @@ 'strict $.b', '{"a":false}' @@ '$.a'::jsonpath
+?column?:16|?column?:16|?column?:16|?column?:16|?column?:16
+ t|\N|\N|\N|f
+SELECT 1
+# select '[{"a":true},2,{"a":true}]' @@ 'strict $[*].a'::jsonpath
+?column?:16
+ t
+SELECT 1
+-- NULL, invalid paths and variables
+# select null::jsonb @? '$', '{}'::jsonb @? null, null::jsonb @@ '$', '{}'::jsonb @@ null
+?column?:16|?column?:16|?column?:16|?column?:16
+ \N|\N|\N|\N
+SELECT 1
+# select null::jsonb @? '$.'
+ERROR 42601 
+# select '{}'::jsonb @@ '$.a =='
+ERROR 42601 
+# select '{}'::jsonb @@ '$.a == 1 garbage'
+ERROR 42601 
+# select '{}'::jsonb @? '@.a == 1'
+ERROR 42601 
+# select 1 where '{}'::jsonb @? '$ ? (@.a' and false
+ERROR 42601 
+# select '$.a ? '::jsonpath
+ERROR 42601 
+# select jsonb_path_exists(null, '$.')
+ERROR 42601 
+# select '{"a":1}'::jsonb @? '$.a ? (@ > $min)'
+ERROR 42704 could not find jsonpath variable "min"
+# select '{"a":1}'::jsonb @@ '$.a > $min'
+ERROR 42704 could not find jsonpath variable "min"
+-- Other types
+# select '{"a":1}'::jsonb @@ 'a'::tsquery
+ERROR 42883 operator does not exist: jsonb @@ tsquery
+  hint: No operator matches the given name and argument types. You might need to add explicit type casts.
+-- Precedence
+# select '{"a":{"b":1}}'::jsonb -> 'a' @? '$.b', '{"a":1}'::jsonb || '{"b":2}' @? '$.b', '{"a":1}'::jsonb || '{"b":2}' @@ '$.b == 2'
+?column?:16|?column?:16|?column?:16
+ t|t|t
+SELECT 1
+# select not '{"a":1}'::jsonb @? '$.b', '{"a":1}'::jsonb @? '$.a' = true, '{"a":1}'::jsonb @@ '$.a == 1' and '{"a":1}'::jsonb @? '$.a'
+?column?:16|?column?:16|?column?:16
+ t|t|t
+SELECT 1
+# select '{"a":1}'::jsonb operator(pg_catalog.@?) '$.a', '{"a":1}'::jsonb operator(pg_catalog.@@) '$.a == 1'
+?column?:16|?column?:16
+ t|t
+SELECT 1
+# select '{"a":1}'::jsonb @? any(array['$.a','$.b']::jsonpath[]), '{"a":1}'::jsonb @? all(array['$.a','$.b']::jsonpath[]), '{"a":1}'::jsonb @@ any('{$.a == 1,$.b}'::jsonpath[])
+?column?:16|?column?:16|?column?:16
+ t|f|t
+SELECT 1
+-- The type
+# select pg_typeof('$.a'::jsonpath)::text, format_type('jsonpath'::regtype, null), 'jsonpath[]'::regtype::oid, pg_typeof('{}'::jsonb @? '$')::text
+pg_typeof:25|format_type:25|oid:26|pg_typeof:25
+ jsonpath|jsonpath|4073|boolean
+SELECT 1
+# select 1::jsonpath
+ERROR 42846 cannot cast type integer to jsonpath
+# select jsonb_path_exists('{"a":1}', '$.a'::jsonpath), jsonb_path_query('{"a":1}', '$.a'::jsonpath), jsonb_path_query_array('{"a":1}', '$.a'::text::jsonpath), jsonb_path_query_first('{"a":1}', jsonpath '$.a')
+jsonb_path_exists:16|jsonb_path_query:3802|jsonb_path_query_array:3802|jsonb_path_query_first:3802
+ t|1|[1]|1
+SELECT 1
+# prepare has_path(jsonb, jsonpath) as select $1 @? $2, $1 @@ $2
+PREPARE
+# execute has_path('{"a":true}', '$.a')
+?column?:16|?column?:16
+ t|t
+SELECT 1
+# execute has_path('{"a":true}', 'strict $.b')
+?column?:16|?column?:16
+ \N|\N
+SELECT 1
+# prepare untyped as select '{"a":1}'::jsonb @@ $1, $2 @? '$.a', $3 @@ '$.a == 1'::jsonpath
+PREPARE
+# execute untyped('$.a == 1', '{"a":1}', '{"a":1}')
+?column?:16|?column?:16|?column?:16
+ t|t|t
+SELECT 1
+-- Rows
+# create table docs (id int primary key, payload jsonb)
+CREATE TABLE
+# insert into docs values (1, '[{"email":"a@example.com"}]'), (2, '{"email":"b"}'), (3, null), (4, '[]')
+INSERT 0 4
+# select id from docs where (payload @? '$[*].email ? (@ == "a@example.com")')
+id:23
+ 1
+SELECT 1
+# select id from docs where payload @? '$.email' order by id
+id:23
+ 1
+ 2
+SELECT 2
+# select id, payload @? 'strict $.email', payload @@ '$.email == "b"' from docs order by id
+id:23|?column?:16|?column?:16
+ 1|\N|f
+ 2|t|t
+ 3|\N|\N
+ 4|\N|f
+SELECT 4
+# select id from docs where not payload @@ '$.email == "b"' order by id
+id:23
+ 1
+ 4
+SELECT 2
+# create index docs_payload on docs using gin (payload)
+CREATE INDEX
+# select id from docs where payload @? '$.email ? (@ == "b")' or payload @@ '$.email == "a@example.com"' order by id
+id:23
+ 1
+ 2
+SELECT 2
+# select id from docs where payload @> '{"email":"b"}' and payload @@ '$.email == "b"'
+id:23
+ 2
+SELECT 1
+# create view mailed as select id from docs where payload @? '$.email' and payload @@ 'exists($.email)'
+CREATE VIEW
+# select * from mailed order by id
+id:23
+ 1
+ 2
+SELECT 2
+-- Text search has its own `@@`
+# select to_tsvector('english', 'the quick foxes') @@ to_tsquery('english', 'fox'), 'fox'::tsquery @@ 'a fox'::tsvector, 'a fox'::tsvector @@ 'cat'
+?column?:16|?column?:16|?column?:16
+ t|t|f
+SELECT 1
+# select 'a fox' @@ 'fox', 'a fox'::text @@ 'fox'::tsquery, '{"a": true}' @@ 'true', '{"a": true}'::text @@ 'false'
+?column?:16|?column?:16|?column?:16|?column?:16
+ t|t|t|f
+SELECT 1
+# select null::tsvector @@ 'fox'::tsquery, 'fox'::tsvector @@ null::tsquery
+?column?:16|?column?:16
+ \N|\N
+SELECT 1
+-- jsonb_path_match
+# select jsonb_path_match('{"a":1}', '$.a == 1'), jsonb_path_match('{"a":1}', '$.a == 2'), jsonb_path_match('{"a":1}', '$.a == "x"'), jsonb_path_match('{"a":1}', '$.a == $x', '{"x":1}'), jsonb_path_match('{"a":1}', 'strict $.b == 1')
+jsonb_path_match:16|jsonb_path_match:16|jsonb_path_match:16|jsonb_path_match:16|jsonb_path_match:16
+ t|f|\N|t|\N
+SELECT 1
+# select jsonb_path_match('{"a":1}', '$.a')
+ERROR 22038 single boolean result is expected
+# select jsonb_path_match('{"a":1}', '$.b')
+ERROR 22038 single boolean result is expected
+# select jsonb_path_match('[true,true]', '$[*]')
+ERROR 22038 single boolean result is expected
+# select jsonb_path_match('{"a":1}', 'strict $.b')
+ERROR 2203A JSON object does not contain key "b"
+# select jsonb_path_match('{"a":1}', '$.a', '{}', true), jsonb_path_match('{"a":1}', 'strict $.b', '{}', true), jsonb_path_match(null, '$'), jsonb_path_match('{"a":1}', '$', null)
+jsonb_path_match:16|jsonb_path_match:16|jsonb_path_match:16|jsonb_path_match:16
+ \N|\N|\N|\N
+SELECT 1
+# select jsonb_path_match('{"a":1}', '$.a == 1', '[]')
+ERROR 22023 "vars" argument is not an object
+  detail: Jsonpath parameters should be encoded as key-value pairs of "vars" object.
+# select jsonb_path_match('{"a":1}')
+ERROR 42883 function jsonb_path_match(unknown) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select jsonb_path_match('{"a":1}'::text, '$.a')
+ERROR 42883 function jsonb_path_match(text, unknown) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+-- Conditions on the whole document
+# select jsonb_path_query('{"a":1}', '$.a == 1'), jsonb_path_query_array('{"a":1}', '$.a == "x"'), jsonb_path_query_first('{"a":1}', '!($.a == 1)'), jsonb_path_exists('{"a":1}', 'exists($.b)')
+jsonb_path_query:3802|jsonb_path_query_array:3802|jsonb_path_query_first:3802|jsonb_path_exists:16
+ true|[null]|false|t
+SELECT 1
+# select jsonb_path_query_array('{"a":1}', '($.a == 1 || $.b == 2) && !exists($.c)'), jsonb_path_query_array('{"a":1}', '($.a == "x") is unknown'), jsonb_path_query_array('{"a":1}', ' ( $.a == 1 ) ')
+jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [true]|[true]|[true]
+SELECT 1
+# select jsonb_path_query_array('{"a":"xy"}', '$.a starts with "x"'), jsonb_path_query_array('{"a":"xy"}', '$.a like_regex "^X" flag "i"'), jsonb_path_query_array('{"a":"xy"}', '1 < 2'), jsonb_path_query_array('[1,2]', 'strict $[*] ? (@ > 1) == 2')
+jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [true]|[true]|[true]|[true]
+SELECT 1
+# select jsonb_path_query_array('{"a":1}', '$.a == 1 == true')
+ERROR 42601 
+# select jsonb_path_query_array('{"a":1}', '$.a ? (@ == 1) && 1')
+ERROR 42601 
+# select jsonb_path_query_array('{"a":1}', 'exists($.a ? (@ == 1)) && @ == 1')
+ERROR 42601 
+-- After `.**`, `strict` skips what the rest of the path does not fit
+# create table tree (j jsonb)
+CREATE TABLE
+# insert into tree values ('{"a": 1, "name": "root", "children": [{"a": 2, "name": "child"}]}')
+INSERT 0 1
+# select jsonb_path_query_array(j, 'strict $.**.a'), jsonb_path_query_array(j, 'lax $.**.a'), jsonb_path_query_array(j, 'strict $.**.zz') from tree
+jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [1, 2]|[1, 2, 2]|[]
+SELECT 1
+# select jsonb_path_query_array('{"name": "root", "children": [{"a": 2}]}', 'strict $.**.a'), jsonb_path_exists('{"name": "root"}', 'strict $.**.a')
+jsonb_path_query_array:3802|jsonb_path_exists:16
+ [2]|f
+SELECT 1
+# select jsonb_path_query_array(j, 'strict $.**{0}.a'), jsonb_path_query_array(j, 'strict $.**{0}.zz'), jsonb_path_query_array(j, 'strict $.**{1}.a'), jsonb_path_query_array(j, 'strict $.**{1 to last}.a'), jsonb_path_query_array(j, 'strict $.**{2 to 3}.a') from tree
+jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [1]|[]|[]|[2]|[2]
+SELECT 1
+# select jsonb_path_query_array(j, 'strict $.**{last}'), jsonb_path_query_array(j, 'strict $.**{last}.a'), jsonb_path_query_array(j, 'strict $.**{last to last}'), jsonb_path_query_array(j, 'strict $.**{last to 1}'), jsonb_path_query_array(j, 'strict $.**{3 to 1}.a') from tree
+jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [1, "root", 2, "child"]|[]|[1, "root", 2, "child"]|[]|[]
+SELECT 1
+# select jsonb_path_query_array('5', 'strict $.**{last}'), jsonb_path_query_array('[[], {}, 1]', 'strict $.**{last}'), jsonb_path_query_array('5', 'strict $.**.a'), jsonb_path_query_array('[]', 'strict $.**.a')
+jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ []|[1]|[]|[]
+SELECT 1
+# select jsonb_path_query_array(j, 'strict $.**[*].a'), jsonb_path_query_array(j, 'strict $.**[0].a'), jsonb_path_query_array(j, 'strict $.**[5]'), jsonb_path_query_array(j, 'strict $.**[3 to 1]'), jsonb_path_query_array(j, 'strict $.**[0 to 5]'), jsonb_path_query_array(j, 'strict $.**[last]') from tree
+jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [2]|[2]|[]|[]|[{"a": 2, "name": "child"}]|[{"a": 2, "name": "child"}]
+SELECT 1
+# select jsonb_path_query_array(j, 'strict $.**.*'), jsonb_path_query_array(j, 'strict $.**.a.b.c'), jsonb_path_query_array(j, 'strict $.**.children.a') from tree
+jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [1, "root", [{"a": 2, "name": "child"}], 2, "child"]|[]|[]
+SELECT 1
+# select jsonb_path_query_array('[[1,2],[3,[4]]]', 'strict $.**[0]'), jsonb_path_query_array('[[1,2],[3,[4]]]', 'lax $.**[0]'), jsonb_path_query_array('[[1,2],[3,[4]]]', 'strict $.** ? (@ == 1)'), jsonb_path_query_array('[[1,2],[3,[4]]]', 'lax $.** ? (@ == 1)')
+jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [[1, 2], 1, 3, 4]|[[1, 2], 1, 1, 2, 3, 3, 4, 4]|[1]|[[1, 2], 1, 1]
+SELECT 1
+# select jsonb_path_query_array(j, 'strict $.**[$x]', '{"x":"s"}') from tree
+ERROR 22033 jsonpath array subscript is not a single numeric value
+-- The same goes for conditions after it
+# select jsonb_path_query_array(j, 'strict $.** ? (@.a == 1)'), jsonb_path_query_array(j, 'strict $.** ? (@.a == 2).name') from tree
+jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [{"a": 1, "name": "root", "children": [{"a": 2, "name": "child"}]}]|["child"]
+SELECT 1
+# select jsonb_path_query_array(j, 'strict $.** ? ((@.a == 1) is unknown)'), jsonb_path_query_array(j, 'strict $.** ? (!(@.a == 1))') from tree
+jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ []|[1, "root", [{"a": 2, "name": "child"}], {"a": 2, "name": "child"}, 2, "child"]
+SELECT 1
+# select jsonb_path_query_array(j, 'strict $.** ? (!exists(@.a))'), jsonb_path_query_array(j, 'strict $.** ? (exists(@.a)).a'), jsonb_path_query_array(j, 'strict $.** ? (exists($.zz))') from tree
+jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [1, "root", [{"a": 2, "name": "child"}], 2, "child"]|[1, 2]|[]
+SELECT 1
+# select jsonb_path_query_array(j, 'strict $.**.a == 2'), j @@ 'strict $.**.a == 2', j @? 'strict $.**.a ? (@ == 2)', j @? 'strict $.**.zz' from tree
+jsonb_path_query_array:3802|?column?:16|?column?:16|?column?:16
+ [true]|t|t|f
+SELECT 1
+-- It ends with the path that has the `.**`
+# select jsonb_path_query_array(j, 'strict $ ? (@.**.a == 2).name') from tree
+jsonb_path_query_array:3802
+ ["root"]
+SELECT 1
+# select jsonb_path_query_array(j, 'strict $ ? (@.**.a == 2).zz') from tree
+ERROR 2203A JSON object does not contain key "zz"
+# select jsonb_path_query_array(j, 'strict $ ? ((@.**.a == 2 && @.zz == 1) is unknown).a'), jsonb_path_query_array(j, 'strict $ ? (exists(@.** ? (@.a == 2)) && (@.zz == 1) is unknown).a') from tree
+jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [1]|[1]
+SELECT 1
+-- Without it, and before it, `strict` still fails
+# select jsonb_path_query_array(j, 'strict $.zz') from tree
+ERROR 2203A JSON object does not contain key "zz"
+# select jsonb_path_query_array(j, 'strict $.zz.**') from tree
+ERROR 2203A JSON object does not contain key "zz"
+# select jsonb_path_query_array(j, 'strict $.children.a') from tree
+ERROR 2203A jsonpath member accessor can only be applied to an object
+# select jsonb_path_query_array(j, 'strict $.children.a.**') from tree
+ERROR 2203A jsonpath member accessor can only be applied to an object
+# select jsonb_path_query_array(j, 'strict $.children[4]') from tree
+ERROR 22033 jsonpath array subscript is out of bounds
+# select jsonb_path_query_array(j, 'strict $.name[*]') from tree
+ERROR 22039 jsonpath wildcard array accessor can only be applied to an array
+# select jsonb_path_query_array(j, 'strict $.name[0]') from tree
+ERROR 22039 jsonpath array accessor can only be applied to an array
+# select jsonb_path_query_array(j, 'strict $.name.*') from tree
+ERROR 2203C jsonpath wildcard member accessor can only be applied to an object
+# select jsonb_path_query_array('[{"a":1},2,{"a":3}]', 'strict $[*] ? (@.a >= 1)'), jsonb_path_query_array('[{"a":1},2,{"a":3}]', 'strict $[*] ? ((@.a >= 1) is unknown)')
+jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [{"a": 1}, {"a": 3}]|[2]
+SELECT 1
+-- A hidden error ends the search, with what was found before
+# select jsonb_path_query_array('[{"a":1},2,{"a":3}]', 'strict $[*].a', '{}', true), jsonb_path_query_array('[[1],2,[3]]', 'strict $[*][*]', '{}', true), jsonb_path_query_array('[[1],[],[3]]', 'strict $[*][0]', '{}', true)
+jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [1]|[1]|[1]
+SELECT 1
+# select jsonb_path_query_array('[{"a":{"b":1}},{"a":2},{"c":3}]', 'strict $[*].a.b', '{}', true), jsonb_path_query_array('[1,2,3]', 'strict $[0,7,1]', '{}', true)
+jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [1]|[1]
+SELECT 1

@@ -560,6 +560,10 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
         Ok(order.map_or(Value::Null, |o| Value::Bool(holds(o))))
     };
     match op {
+        BinaryOp::TsMatch if matches!((&lv, &rv), (Value::Jsonb(_), Value::Text(_))) => {
+            crate::jsonpath::match_operator(lv, rv)
+        }
+        BinaryOp::JsonPathExists => crate::jsonpath::exists_operator(lv, rv),
         BinaryOp::TsMatch => tsearch::functions::match_operator(&lv, &rv).map(Value::Bool),
         BinaryOp::Eq => compare("=", Ordering::is_eq),
         BinaryOp::Neq => compare("<>", Ordering::is_ne),
@@ -1510,9 +1514,10 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         "starts_with" => eval_starts_with(args, env),
         "hashtext" | "hashtextextended" => eval_hashtext(&fname, args, env),
         "array_fill" => eval_array_fill(args, env),
-        "jsonb_path_exists" | "jsonb_path_query_array" | "jsonb_path_query_first" => {
-            eval_jsonb_path_scalar(&fname, args, env)
-        }
+        "jsonb_path_exists"
+        | "jsonb_path_match"
+        | "jsonb_path_query_array"
+        | "jsonb_path_query_first" => eval_jsonb_path_scalar(&fname, args, env),
         "regexp_match" => eval_regexp_match(args, env),
         "regexp_split_to_array" => eval_regexp_split_to_array(args, env),
         "regexp_replace" => {
@@ -2586,6 +2591,9 @@ fn eval_jsonb_path_scalar(fname: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlRe
         .iter()
         .map(|a| eval_expr(a, env))
         .collect::<SqlResult<_>>()?;
+    if fname == "jsonb_path_match" {
+        return crate::jsonpath::eval_jsonb_path_match(&vals);
+    }
     let Some(items) = crate::jsonpath::eval_jsonb_path(fname, &vals)? else {
         return Ok(Value::Null);
     };
