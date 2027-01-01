@@ -174,7 +174,7 @@ fn has_column(expr: &Expr) -> bool {
 }
 
 fn is_plain_column(c: &&Column) -> bool {
-    c.name != "ctid"
+    !crate::ctid::is_system_column(&c.name)
 }
 
 /// Select `expr` under the name that it had.
@@ -834,7 +834,10 @@ impl Binder<'_> {
                 .map_or(column, |(_, real)| real);
             let mut to = real.clone();
             let mut of = Vec::new();
-            if let Some(source) = source.as_ref().filter(|_| real != "ctid") {
+            if let Some(source) = source
+                .as_ref()
+                .filter(|_| !crate::ctid::is_system_column(real))
+            {
                 to = self.new_column(source, real).to_string();
                 of.push((Rc::clone(source), real.clone()));
             }
@@ -906,7 +909,7 @@ impl Binder<'_> {
             Expr::Identifier(name) => {
                 let is_output = |(o, _): &(String, _)| o.eq_ignore_ascii_case(name);
                 let is_output = outputs.iter().any(is_output);
-                if !name.eq_ignore_ascii_case("ctid")
+                if !crate::ctid::is_system_column(name)
                     && !self.find_name(expr, scope)
                     && !is_output
                     && let Expr::Identifier(name) = expr

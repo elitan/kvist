@@ -593,9 +593,8 @@ impl Session {
         split_and_conjuncts(&wc_resolved, &mut conjuncts);
 
         let mut all_names = names.clone();
-        all_names.push((Some((*qual).to_string()), "ctid".into()));
         let mut all_types = types.clone();
-        all_types.push(DataType::Text);
+        system_columns::bind(&mut all_names, &mut all_types, qual);
 
         let rows = join.table_rows as u64;
         let max_cost = (rows / SCANNED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS);

@@ -970,7 +970,7 @@ impl Settler<'_> {
     /// The table with an alias of its own whose whole row `name` is, and not a column. A name that is
     /// not certain stays as it is: no table goes by it any more.
     fn whole_row(&self, name: &str) -> SqlResult<Option<String>> {
-        if !self.is_shared(name) || SYSTEM_COLUMNS.contains(&&*name.to_ascii_lowercase()) {
+        if !self.is_shared(name) || crate::ctid::is_system_column(&name.to_ascii_lowercase()) {
             return Ok(None);
         }
         for item in self.scopes.iter().flatten() {
@@ -988,9 +988,6 @@ impl Settler<'_> {
         Ok(item.map(|i| i.new.clone()).filter(|new| is_hidden(new)))
     }
 }
-
-/// Every table has them.
-const SYSTEM_COLUMNS: [&str; 6] = ["ctid", "tableoid", "xmin", "xmax", "cmin", "cmax"];
 
 fn check_unique(scope: &[Item], name: &str, of: &Of, must_be_unique: bool) -> SqlResult<()> {
     if !must_be_unique || name.is_empty() {

@@ -261,7 +261,7 @@ const GEOGRAPHY_OID: i64 = 499_002;
 
 /// The built-in types: OID, name, length, category, element type and array type. The array types
 /// follow from these.
-const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 50] = [
+const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 51] = [
     (16, "bool", 1, "B", 0, 1000),
     (17, "bytea", -1, "U", 0, 1001),
     (18, "char", 1, "S", 0, 1002),
@@ -273,6 +273,7 @@ const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 50] = [
     (24, "regproc", 4, "N", 0, 1008),
     (25, "text", -1, "S", 0, 1009),
     (26, "oid", 4, "N", 0, 1028),
+    (28, "xid", 4, "U", 0, 1011),
     (30, "oidvector", -1, "A", 26, 1013),
     (114, "json", -1, "U", 0, 199),
     (650, "cidr", -1, "I", 0, 651),
@@ -457,6 +458,7 @@ fn default_btree_opclass_oid(dt: &DataType) -> i64 {
         DataType::Int2 => 1979,
         DataType::Int4 => 1978,
         DataType::Oid => 1981,
+        DataType::Xid => 0,
         DataType::Int8 => 3124,
         DataType::Bool => 3122,
         DataType::Numeric => 3125,
@@ -3159,17 +3161,23 @@ pub(crate) fn resolve_virtual_table(
                 }));
             }
             "pg_description" => {
-                let rows = (list_extensions(view)?.iter())
-                    .filter_map(|e| extensions::find(&e.name))
-                    .map(|e| {
-                        vec![
-                            Value::Int64(e.oid),
-                            Value::Int64(3079), // pg_extension
-                            Value::Int64(0),
-                            Value::Text(e.comment.into()),
-                        ]
-                    })
-                    .collect();
+                let rows = if reader.wanted.is_none() {
+                    Vec::new()
+                } else {
+                    reader
+                        .catalog
+                        .descriptions(view)?
+                        .iter()
+                        .map(|(&(oid, sub, class), text)| {
+                            vec![
+                                Value::Int64(oid),
+                                Value::Int64(class),
+                                Value::Int64(sub),
+                                Value::Text(text.clone()),
+                            ]
+                        })
+                        .collect()
+                };
                 return Ok(Some(VirtualTable {
                     columns: vec![
                         col("objoid", DataType::Int4),

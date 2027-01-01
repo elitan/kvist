@@ -177,20 +177,22 @@ async fn auto_analyze_refreshes_on_drift_after_cooldown() {
     );
     assert_eq!(stats_of(&store, "main", "items").unwrap().row_count, 300);
 
-    // Large write crossing drift threshold (220 >= 110): triggers automatic refresh once cooldown
+    // Span several leaf pages so small changes in stored row width cannot hide drift
+    // from the sampled size estimate.
+    // Large write crossing drift threshold (620 >= 110): triggers automatic refresh once cooldown
     // elapses, even with zero further commits!
-    sess.execute_sql("INSERT INTO items SELECT i, 'hot' FROM generate_series(321, 520) i;")
+    sess.execute_sql("INSERT INTO items SELECT i, 'hot' FROM generate_series(321, 920) i;")
         .unwrap();
     assert!(
         wait_until(Duration::from_secs(5), || {
-            stats_of(&store, "main", "items").is_some_and(|s| s.row_count == 520)
+            stats_of(&store, "main", "items").is_some_and(|s| s.row_count == 920)
         })
         .await,
-        "expected drift insert to refresh TableStats to 520; current={:?}",
+        "expected drift insert to refresh TableStats to 920; current={:?}",
         stats_of(&store, "main", "items")
     );
 
-    // Large delete crossing drift threshold (50 + 0.2 * 520 = 154; delete 300 rows) during cooldown:
+    // Large delete crossing drift threshold (50 + 0.2 * 920 = 234; delete 700 rows) during cooldown:
     // AutoAnalyzer remembers pending recheck and refreshes automatically after cooldown!
     sess.execute_sql("DELETE FROM items WHERE id > 220;")
         .unwrap();
@@ -372,16 +374,16 @@ async fn auto_analyze_branch_isolation_and_concurrent_ddl() {
         store.delete_branch(&br).unwrap();
     }
 
-    // Worker is still healthy after concurrent drops and branch deletions.
+    // Grow by several leaf pages to check the worker after drops and branch deletions.
     {
         let mut s_dev = Session::new(store.clone(), "dev");
         s_dev
-            .execute_sql("INSERT INTO shared SELECT i, 'more' FROM generate_series(401, 700) i;")
+            .execute_sql("INSERT INTO shared SELECT i, 'more' FROM generate_series(401, 1200) i;")
             .unwrap();
     }
     assert!(
         wait_until(Duration::from_secs(5), || {
-            stats_of(&store, "dev", "shared").is_some_and(|s| s.row_count == 700)
+            stats_of(&store, "dev", "shared").is_some_and(|s| s.row_count == 1200)
         })
         .await,
         "AutoAnalyzer should remain healthy after concurrent DDL and branch deletion"

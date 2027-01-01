@@ -291,8 +291,7 @@ impl Session {
         let mut target_names = column_bindings(&schema, target_qual);
         let mut target_types = column_types(&schema);
         if with_ctid {
-            target_names.push((Some(target_qual.to_string()), "ctid".into()));
-            target_types.push(DataType::Text);
+            system_columns::bind(&mut target_names, &mut target_types, target_qual);
         }
 
         // Materialize data source once before any modifications.
@@ -696,7 +695,7 @@ impl Session {
         if let (BaseSource::Tx(tx), Some(before)) = (&mut base.source, &before) {
             tx.overlay = before;
         }
-        let has_rowid = schema.has_implicit_rowid();
+
         if !has_not_matched_by_source
             && rls_pred.is_none()
             && !self.has_positional_ctid(schema, target_qual)
@@ -715,7 +714,7 @@ impl Session {
         {
             if with_ctid {
                 for (i, (rk, row)) in rows.iter_mut().enumerate() {
-                    row.push(ctid(rk, has_rowid, i));
+                    self.append_system_columns(&base, schema, rk, i, row)?;
                 }
             }
             return Ok(rows);
@@ -735,7 +734,7 @@ impl Session {
                         continue;
                     }
                     if with_ctid {
-                        row.push(ctid(&rk, has_rowid, i));
+                        self.append_system_columns(&base, schema, &rk, i, &mut row)?;
                     }
                     out.push((rk, row));
                 }
@@ -748,7 +747,7 @@ impl Session {
                         continue;
                     }
                     if with_ctid {
-                        row.push(ctid(&rk, has_rowid, i));
+                        self.append_system_columns(&base, schema, &rk, i, &mut row)?;
                     }
                     out.push((rk, row));
                 }
@@ -761,7 +760,7 @@ impl Session {
                         continue;
                     }
                     if with_ctid {
-                        row.push(ctid(&rk, has_rowid, i));
+                        self.append_system_columns(&base, schema, &rk, i, &mut row)?;
                     }
                     out.push((rk, row));
                 }
@@ -771,7 +770,7 @@ impl Session {
                 self.interrupt.tick()?;
                 let mut row = schema.decode_row(&raw)?;
                 if with_ctid {
-                    row.push(ctid(&rk, has_rowid, i));
+                    self.append_system_columns(&base, schema, &rk, i, &mut row)?;
                 }
                 out.push((rk, row));
             }
@@ -1184,10 +1183,14 @@ impl Session {
         ctx: &mut MergeExecState<'_, '_>,
     ) -> SqlResult<()> {
         let width = ctx.schema.columns.len();
-        let old_cols = old_target[..width].to_vec();
+        ctx.writes.enforce_rls_using(
+            self,
+            super::rls::RlsCommand::Delete,
+            false,
+            &old_target[..width],
+        )?;
         ctx.writes
-            .enforce_rls_using(self, super::rls::RlsCommand::Delete, false, &old_cols)?;
-        ctx.writes.delete(ov, rk.to_vec(), old_cols, self)?;
+            .delete(ov, rk.to_vec(), old_target.to_vec(), self)?;
         ctx.modified_targets.insert(ti);
         if ctx.scopes.has_returning {
             let target_row = ctx
@@ -1713,7 +1716,7 @@ fn push_returning_row(
         let ctid_val = key_for_ctid
             .map(|k| ctid(k, schema.has_implicit_rowid(), position))
             .unwrap_or(Value::Null);
-        target_row.push(ctid_val);
+        target_row[schema.columns.len()] = ctid_val;
     }
     target_row.extend_from_slice(src);
     target_row.push(Value::Text(action.into()));

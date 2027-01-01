@@ -205,6 +205,7 @@ fn known(columns: Columns) -> Vec<ColumnInfo> {
 /// A column that can be `NULL` and has nothing else to it.
 fn plain_column(data_type: DataType) -> ColumnDef {
     ColumnDef {
+        comment: None,
         name: String::new(),
         data_type,
         nullable: true,
@@ -263,6 +264,7 @@ fn cast_source_column(expr: &Expr) -> Option<(ColumnDef, bool)> {
     if let Some(name) = type_name {
         return Some((
             ColumnDef {
+                comment: None,
                 type_display: Some(name.clone()),
                 ..plain_column(data_type.clone())
             },
@@ -822,17 +824,21 @@ impl<'a> Describer<'a> {
             },
             own_oid: None,
         };
-        let ctid = || ColumnInfo {
-            name: "ctid".into(),
-            data_type: DataType::Text,
-            own_oid: None,
+        let system = || {
+            super::system_columns::COLUMNS
+                .into_iter()
+                .map(|(name, data_type)| ColumnInfo {
+                    name: name.into(),
+                    data_type,
+                    own_oid: None,
+                })
         };
         match self.session.resolve_table_cached(schema, name) {
             Ok(Some(table)) => {
                 if table.row_security_enabled {
                     self.mark_rls();
                 }
-                return table.columns.iter().map(info).chain([ctid()]).collect();
+                return table.columns.iter().map(info).chain(system()).collect();
             }
             Ok(None) => {}
             Err(e) if e.is_needs_offload() => {
@@ -897,7 +903,7 @@ impl<'a> Describer<'a> {
             if table.row_security_enabled {
                 self.mark_rls();
             }
-            let columns = table.columns.iter().map(info).chain([ctid()]).collect();
+            let columns = table.columns.iter().map(info).chain(system()).collect();
             Ok((columns, None))
         });
         match found {
@@ -1035,6 +1041,7 @@ impl<'a> Describer<'a> {
                     Ok(Some(table)) => (table.columns.iter())
                         .map(|c| {
                             let column = ColumnDef {
+                                comment: None,
                                 type_display: c.type_display.clone(),
                                 is_domain: c.is_domain,
                                 numeric_precision: c.numeric_precision,
@@ -1646,7 +1653,7 @@ impl Describer<'_> {
     fn note_excluded(&self, table: &Relation) {
         if let Some(scopes) = &self.scopes {
             let mut columns = column_names(&table.0);
-            columns.retain(|c| c != "ctid");
+            columns.retain(|c| !crate::ctid::is_system_column(c));
             scopes.add("excluded", columns, Kind::Result);
         }
     }
@@ -2085,8 +2092,9 @@ pub(super) fn unnest_names(
 pub(super) fn columns_of(bindings: &Bindings, q: &str) -> Vec<usize> {
     (0..bindings.len())
         .filter(|&i| {
-            let (table, name) = &bindings[i];
-            name != "ctid" && table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q))
+            let (table, _) = &bindings[i];
+            !crate::ctid::hidden(bindings, i)
+                && table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q))
         })
         .collect()
 }
@@ -2097,7 +2105,7 @@ fn fits(v: &Value, t: &DataType) -> bool {
         (Value::Null, _) => true,
         (Value::Int64(_), DataType::Int8) => true,
         (Value::Int64(n), DataType::Int4) => i32::try_from(*n).is_ok(),
-        (Value::Int64(n), DataType::Oid) => u32::try_from(*n).is_ok(),
+        (Value::Int64(n), DataType::Oid | DataType::Xid) => u32::try_from(*n).is_ok(),
         (Value::Int64(n), DataType::Int2) => i16::try_from(*n).is_ok(),
         (Value::Float64(_), DataType::Float4 | DataType::Float8) => true,
         (Value::Timestamp(_), DataType::Timestamp) => true,
@@ -2578,6 +2586,7 @@ impl Session {
                 let source = sources.as_mut().and_then(|s| s[i].take());
                 let source = source.filter(|s| s.data_type == column.data_type);
                 ColumnDef {
+                    comment: None,
                     name: column.name,
                     ..source.unwrap_or_else(|| plain_column(column.data_type))
                 }
@@ -2618,6 +2627,7 @@ impl Session {
                     }
                     None => (
                         ColumnDef {
+                            comment: None,
                             name: column.name,
                             ..plain_column(column.data_type)
                         },

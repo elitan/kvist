@@ -400,7 +400,13 @@ const REGPROCEDURE: RegType = RegType {
     oid: "__kvist_regprocedure_oid",
 };
 
-const REG_TYPES: [&RegType; 3] = [&REGCLASS, &REGPROC, &REGPROCEDURE];
+const TO_REGCLASS: RegType = RegType {
+    cast: "to_regclass",
+    text: "__kvist_to_regclass_text",
+    oid: "__kvist_to_regclass_oid",
+};
+
+const REG_TYPES: [&RegType; 4] = [&REGCLASS, &REGPROC, &REGPROCEDURE, &TO_REGCLASS];
 
 /// Show a `regclass` and the like as text.
 fn show_regclass(expr: &mut Expr) {
@@ -1962,6 +1968,27 @@ impl Parser {
             self.next();
             return Ok(Statement::DiscardPlans);
         }
+        if self.is_kw("COMMENT")
+            && self.is_kw_at(1, "ON")
+            && [
+                "TABLE",
+                "COLUMN",
+                "INDEX",
+                "SEQUENCE",
+                "VIEW",
+                "MATERIALIZED",
+                "TYPE",
+                "DOMAIN",
+                "SCHEMA",
+                "FUNCTION",
+                "PROCEDURE",
+                "ROUTINE",
+            ]
+            .iter()
+            .any(|k| self.is_kw_at(2, k))
+        {
+            return self.parse_comment();
+        }
         // Gracefully ignore harmless Postgres session/metadata commands
         if self.eat_kw("DISCARD")
             || self.eat_kw("LISTEN")
@@ -1980,6 +2007,63 @@ impl Parser {
             "unexpected token at start of statement: {:?}",
             self.peek()
         )))
+    }
+
+    fn parse_comment(&mut self) -> SqlResult<Statement> {
+        self.expect_kw("COMMENT")?;
+        self.expect_kw("ON")?;
+        let mut kind = self.parse_ident()?;
+        if kind == "materialized" {
+            self.expect_kw("VIEW")?;
+            kind.push_str(" view");
+        }
+        let (mut schema, mut name) = self.parse_object_name()?;
+        let target = match kind.as_str() {
+            "schema" if schema.is_none() => CommentTarget::Schema(name),
+            "type" | "domain" => CommentTarget::Type {
+                schema,
+                name,
+                domain: kind == "domain",
+            },
+            "function" | "procedure" | "routine" => {
+                let args = if self.eat(&Token::LParen) {
+                    Some(self.parse_function_args()?)
+                } else {
+                    None
+                };
+                let kind = match kind.as_str() {
+                    "function" => Some(FunctionKind::Function),
+                    "procedure" => Some(FunctionKind::Procedure),
+                    _ => None,
+                };
+                CommentTarget::Function(kind, FunctionRef { schema, name, args })
+            }
+            _ => {
+                let column = if kind != "column" {
+                    None
+                } else if self.eat(&Token::Dot) {
+                    Some(self.parse_ident()?)
+                } else {
+                    let table = schema
+                        .take()
+                        .ok_or_else(|| SqlError::syntax("expected table.column"))?;
+                    Some(std::mem::replace(&mut name, table))
+                };
+                CommentTarget::Relation {
+                    kind,
+                    schema,
+                    name,
+                    column,
+                }
+            }
+        };
+        self.expect_kw("IS")?;
+        let comment = if self.eat_kw("NULL") {
+            None
+        } else {
+            Some(self.parse_string_lit()?).filter(|s| !s.is_empty())
+        };
+        Ok(Statement::Comment { target, comment })
     }
 
     fn parse_prepare(&mut self) -> SqlResult<Statement> {
@@ -3472,6 +3556,7 @@ impl Parser {
             char_max_length,
         ) = self.parse_data_type_detailed()?;
         let mut col = ColumnDef {
+            comment: None,
             name,
             data_type,
             nullable: !auto_increment,
@@ -3830,6 +3915,7 @@ impl Parser {
                 DataType::Vector(dim)
             }
             "oid" => DataType::Oid,
+            "xid" => DataType::Xid,
             "regclass" | "regtype" | "regnamespace" | "regproc" | "regprocedure" | "regrole"
             | "regconfig" | "regdictionary" | "regoper" | "regoperator" | "regcollation" => {
                 DataType::Int4

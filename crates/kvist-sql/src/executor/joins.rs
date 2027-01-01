@@ -294,7 +294,7 @@ impl Session {
             // A name without a table can also be that of a table, for its row.
             let of = table.as_ref().unwrap_or(name);
             let is_plain = table.is_none();
-            (is_plain && name.eq_ignore_ascii_case("ctid"))
+            (is_plain && crate::ctid::is_system_column(name))
                 || functions.iter().any(|f| f.eq_ignore_ascii_case(of))
                 || before.iter().any(|(t, column)| {
                     t.as_ref().is_some_and(|t| t.eq_ignore_ascii_case(of))

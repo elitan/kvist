@@ -345,3 +345,274 @@ fn catalog_functions_in_serializable_transactions() {
     run(&mut s, "COMMIT");
     assert_eq!(q(&mut s, &name), "renamed;renamed");
 }
+
+#[test]
+fn safe_object_lookups_follow_search_path_and_keep_cast_errors() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        r#"CREATE SCHEMA app;
+        CREATE TABLE items (id INT PRIMARY KEY);
+        CREATE TABLE app.items (id INT);
+        CREATE INDEX ix ON app.items (id);
+        CREATE VIEW app."Odd View" AS SELECT id FROM app.items;
+        CREATE SEQUENCE app.seq;
+        CREATE FUNCTION app.twice(n int) RETURNS int LANGUAGE sql AS 'SELECT $1*2';
+        SET search_path = app, public"#,
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            r#"SELECT to_regclass('public.items'), pg_catalog.to_regclass('public.items'::text),
+        to_regclass('items') = 'app.items'::regclass, to_regclass('ix')::oid = 'app.ix'::regclass::oid,
+        to_regclass('app."Odd View"')::oid = 'app."Odd View"'::regclass::oid,
+        to_regclass('seq')::oid = 'app.seq'::regclass::oid"#
+        ),
+        "public.items|public.items|t|t|t|t"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT to_regclass('nosuch'), to_regclass('absent.t'), to_regclass(NULL),
+        to_regtype('absent'), to_regnamespace('absent'), to_regproc('absent'),
+        to_regprocedure('absent(integer)'), to_regrole('absent')"
+        ),
+        "~|~|~|~|~|~|~|~"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT to_regtype('int') = 23, to_regnamespace('app') = 'app'::regnamespace,
+        to_regproc('twice') = to_regprocedure('app.twice(integer)'), to_regrole('postgres') = 10"
+        ),
+        "t|t|t|t"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT to_regclass('items'), to_regclass('pg_catalog.pg_description'), to_regclass('app.items')::text"
+        ),
+        "items|pg_description|items"
+    );
+    assert_eq!(code(&mut s, "SELECT 'absent'::regclass"), "42P01");
+}
+
+#[test]
+fn control_privileges_and_blockers_have_pg_shapes() {
+    use kvist_sql::types::DataType::*;
+    let st = store();
+    let mut s = sess(&st);
+    let result = s
+        .execute_sql("SELECT * FROM pg_catalog.pg_control_system()")
+        .unwrap()
+        .remove(0);
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.data_type.clone()))
+            .collect::<Vec<_>>(),
+        [
+            ("pg_control_version", Int4),
+            ("catalog_version_no", Int4),
+            ("system_identifier", Int8),
+            ("pg_control_last_modified", Timestamptz)
+        ]
+    );
+    assert!(result.rows[0].iter().all(|v| !v.is_null()));
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT has_parameter_privilege('postgres','work_mem','SET'),
+        has_parameter_privilege('postgres'::text,'work_mem'::text,'SET'::text),
+        has_parameter_privilege('work_mem','alter system'), has_parameter_privilege(NULL,'SET'),
+        pg_blocking_pids(pg_backend_pid()), pg_typeof(pg_blocking_pids(0)), pg_blocking_pids(NULL)"
+        ),
+        "t|t|t|~|{}|integer[]|~"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT has_parameter_privilege('work_mem','SELECT')"
+        ),
+        "22023"
+    );
+}
+
+#[test]
+fn system_columns_describe_the_written_version() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT); BEGIN",
+    );
+    let id = rows(
+        &mut s,
+        "INSERT INTO items VALUES (1,'alpha') RETURNING xmin",
+    );
+    assert!(id.parse::<u32>().unwrap() > 0);
+    assert_eq!(rows(&mut s, "SELECT txid_current()"), id);
+    run(&mut s, "COMMIT");
+    assert_eq!(rows(&mut s,&format!("SELECT items.*, items.xmin::text, xmin::int8, pg_typeof(xmin),
+        tableoid = 'items'::regclass, cmin, cmax, xmax FROM items WHERE xmin = '{id}'::xid ORDER BY xmin")),
+        format!("1|alpha|{id}|{id}|xid|t|0|0|0"));
+    assert_eq!(
+        rows(&mut s, "SELECT * FROM items WHERE xmin <> 0"),
+        "1|alpha"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "INSERT INTO items VALUES(2,'two'), (1,'one')
+        ON CONFLICT(id) DO UPDATE SET name = excluded.name
+        RETURNING *, (xmin = 0), (xmax = 0), xmin::int8 = txid_current()"
+        ),
+        "2|two|f|t|t\n1|one|f|f|t"
+    );
+    let next = rows(&mut s, "SELECT DISTINCT xmin FROM items");
+    assert_ne!(next, id);
+    let updated = rows(
+        &mut s,
+        &format!(
+            "UPDATE items SET name = 'new' WHERE xmin = {next} AND id = 1 RETURNING items.xmin"
+        ),
+    );
+    assert_ne!(updated, next);
+    assert_eq!(rows(&mut s, "SELECT xmin FROM items WHERE id = 1"), updated);
+    assert_eq!(
+        rows(&mut s, "DELETE FROM items WHERE id = 1 RETURNING xmin"),
+        updated
+    );
+}
+
+#[test]
+fn descriptions_follow_renames_transactions_branches_and_reopen() {
+    use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
+    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+    let reopen = || {
+        KvistStore::open_with_io(
+            data.clone(),
+            wal.clone(),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap()
+    };
+    let lookup = "SELECT obj_description('items'::regclass), obj_description('items'::regclass,'pg_class'),
+        col_description('items'::regclass, 2), col_description('items'::regclass,0), obj_description('items'::regclass,'pg_proc')";
+    let original_xid;
+    {
+        let st = reopen();
+        let mut s = sess(&st);
+        run(
+            &mut s,
+            "CREATE TABLE items (id INT PRIMARY KEY, name TEXT);
+          COMMENT ON TABLE public.items IS 'table description';
+          COMMENT ON COLUMN public.items.name IS 'item description';
+          ALTER TABLE items RENAME COLUMN name TO label",
+        );
+        original_xid = rows(&mut s, "INSERT INTO items VALUES (1, 'a') RETURNING xmin");
+        assert_eq!(
+            rows(
+                &mut s,
+                "SELECT objsubid, description FROM pg_catalog.pg_description
+          WHERE objoid = 'items'::regclass AND classoid = 'pg_class'::regclass ORDER BY objsubid"
+            ),
+            "0|table description\n2|item description"
+        );
+        run(
+            &mut s,
+            "BEGIN; COMMENT ON TABLE items IS 'changed'; COMMENT ON COLUMN items.label IS NULL",
+        );
+        assert_eq!(rows(&mut s, lookup), "changed|changed|~|~|~");
+        run(&mut s, "ROLLBACK");
+        st.create_branch("dev", "main").unwrap();
+        let mut dev = kvist_sql::Session::new(st.clone(), "dev");
+        assert_eq!(rows(&mut dev, "SELECT xmin FROM items"), original_xid);
+        assert_ne!(
+            rows(&mut dev, "UPDATE items SET label = 'b' RETURNING xmin"),
+            original_xid
+        );
+        assert_eq!(
+            rows(&mut dev, lookup),
+            "table description|table description|item description|~|~"
+        );
+        run(
+            &mut dev,
+            "COMMENT ON TABLE items IS NULL; COMMENT ON COLUMN items.label IS NULL",
+        );
+        assert_eq!(rows(&mut dev, lookup), "~|~|~|~|~");
+    }
+    let st = reopen();
+    let mut s = sess(&st);
+    assert_eq!(rows(&mut s, "SELECT xmin FROM items"), original_xid);
+    assert_eq!(
+        rows(&mut s, lookup),
+        "table description|table description|item description|~|~"
+    );
+    assert_eq!(
+        rows(&mut kvist_sql::Session::new(st, "dev"), lookup),
+        "~|~|~|~|~"
+    );
+    run(
+        &mut s,
+        "DROP TABLE items; CREATE TABLE items (id int, name text)",
+    );
+    assert_eq!(rows(&mut s, lookup), "~|~|~|~|~");
+    assert_eq!(
+        code(&mut s, "COMMENT ON COLUMN items.unknown IS 'oops'"),
+        "42703"
+    );
+}
+
+#[test]
+fn descriptions_use_the_owning_catalog_and_current_oid() {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s,"CREATE SCHEMA app; CREATE TABLE items(id INT PRIMARY KEY);
+        CREATE VIEW v AS SELECT id FROM items; CREATE SEQUENCE seq;
+        CREATE INDEX ix ON items(id); CREATE TYPE mood AS ENUM ('ok');
+        CREATE DOMAIN amount AS int; CREATE TYPE pair AS (a int,b int);
+        CREATE FUNCTION twice(n int) RETURNS int LANGUAGE sql AS 'SELECT $1*2';
+        COMMENT ON SCHEMA app IS 'schema'; COMMENT ON VIEW v IS 'view'; COMMENT ON COLUMN v.id IS 'field';
+        COMMENT ON INDEX items_pkey IS 'key'; COMMENT ON INDEX ix IS 'index'; COMMENT ON SEQUENCE seq IS 'seq';
+        COMMENT ON TYPE mood IS 'enum'; COMMENT ON DOMAIN amount IS 'domain'; COMMENT ON TYPE pair IS 'pair';
+        COMMENT ON FUNCTION twice(int) IS 'function';
+        CREATE OR REPLACE FUNCTION twice(n int) RETURNS int LANGUAGE sql AS 'SELECT $1+$1';
+        CREATE OR REPLACE VIEW v AS SELECT id FROM items; CREATE VIEW a AS SELECT 1; CREATE TYPE abc AS ENUM ('x')");
+    assert_eq!(rows(&mut s,"SELECT obj_description('app'::regnamespace, 'pg_namespace'),
+        obj_description('v'::regclass), col_description('v'::regclass,1), obj_description('items_pkey'::regclass),
+        obj_description('ix'::regclass), obj_description('seq'::regclass),
+        obj_description('mood'::regtype, 'pg_type'), obj_description('amount'::regtype,'pg_type'),
+        obj_description('pair'::regtype,'pg_type'), obj_description('twice(int)'::regprocedure,'pg_proc')"),
+        "schema|view|field|key|index|seq|enum|domain|pair|function");
+}
+
+#[test]
+fn explicit_system_column_outputs_survive_derived_stars() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t(id integer); INSERT INTO t VALUES (1), (2)",
+    );
+    let xid = rows(&mut s, "SELECT DISTINCT xmin FROM t");
+    assert_eq!(
+        rows(
+            &mut s,
+            "WITH versions AS (SELECT id, xmin FROM t) SELECT * FROM versions ORDER BY id"
+        ),
+        format!("1|{xid}\n2|{xid}")
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT t.*, a.xmin = t.xmin FROM t JOIN t a ON a.id=t.id ORDER BY t.id"
+        ),
+        "1|t\n2|t"
+    );
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t WHERE xmin = 0"), "0");
+}

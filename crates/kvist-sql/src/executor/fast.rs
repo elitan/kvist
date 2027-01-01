@@ -357,10 +357,14 @@ impl Session {
             let Some(row) = make_row(s)? else {
                 return Ok(None);
             };
-            let Some((key, row, message)) = row else {
+            let Some((key, mut row, message)) = row else {
                 return Ok(Some(0));
             };
             let mut wb = WriteBatch::new(&s.branch).with_message(message);
+            if message == "UPDATE" {
+                row.truncate(crate::types::row_payload_len(&row)?);
+            }
+            crate::types::append_xmin(&mut row, s.xid());
             wb.put(key, row);
             let effects = Effects {
                 catalog: vec![table.catalog_key.to_vec()],

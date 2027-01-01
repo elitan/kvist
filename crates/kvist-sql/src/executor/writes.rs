@@ -276,7 +276,7 @@ impl<'a> Writes<'a> {
             self.enforce_rls_using(session, super::rls::RlsCommand::Select, false, &row)?;
         }
         let mut step = WriteBatch::new(&session.branch);
-        step.put(key.clone(), encode_row(&row));
+        step.put(key.clone(), session.encode_version(&row));
         insert_all_indexes(
             session,
             ov,
@@ -294,7 +294,12 @@ impl<'a> Writes<'a> {
             touched.insert(key.clone());
         }
         if let Some(returned) = &mut self.returned {
-            returned.push(row.clone());
+            let mut result = row.clone();
+            if session.needs_ctid.get() {
+                result.push(ctid(&key, self.schema.has_implicit_rowid(), returned.len()));
+                system_columns::append(&mut result, self.schema, session.xid(), 0);
+            }
+            returned.push(result);
         }
         if let Some(fired) = &mut self.fired {
             fired.push(RowChange {
@@ -348,7 +353,24 @@ impl<'a> Writes<'a> {
         self.maybe_spill_hnsw(ov, &session.interrupt)?;
         self.affected += 1;
         if let Some(returned) = &mut self.returned {
-            returned.push([&new, &values[schema.columns.len()..]].concat());
+            let width = schema.columns.len();
+            let mut result = new.clone();
+            if session.needs_ctid.get() {
+                let upsert = self.touched.is_some();
+                let tid = values
+                    .get(width)
+                    .cloned()
+                    .unwrap_or_else(|| ctid(&new_key, schema.has_implicit_rowid(), returned.len()));
+                result.push(tid);
+                let xid = session.xid();
+                system_columns::append(&mut result, schema, xid, if upsert { xid } else { 0 });
+                if let Some(extra) = values.get(width + system_columns::COLUMNS.len()..) {
+                    result.extend_from_slice(extra);
+                }
+            } else {
+                result.extend_from_slice(&values[width..]);
+            }
+            returned.push(result);
         }
         if !schema.foreign_keys.is_empty() {
             if new_key.as_slice() != key {

@@ -359,7 +359,7 @@ impl TypeEnv<'_> {
 use DataType as T;
 
 fn is_int(t: &T) -> bool {
-    matches!(t, T::Int2 | T::Int4 | T::Oid | T::Int8)
+    matches!(t, T::Int2 | T::Int4 | T::Oid | T::Xid | T::Int8)
 }
 
 fn is_number(t: &T) -> bool {
@@ -409,7 +409,7 @@ pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
     let rank = |t: &T| match t {
         T::Int2 => 1,
         T::Int4 => 2,
-        T::Oid => 3,
+        T::Oid | T::Xid => 3,
         T::Int8 => 4,
         T::Numeric => 5,
         T::Float4 => 6,
@@ -720,7 +720,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
             }
         }
         "sum" => match first? {
-            T::Int2 | T::Int4 | T::Oid => T::Int8,
+            T::Int2 | T::Int4 | T::Oid | T::Xid => T::Int8,
             T::Int8 => T::Numeric,
             t => t,
         },
@@ -789,6 +789,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "pg_try_advisory_lock"
         | "pg_try_advisory_xact_lock"
         | "pg_advisory_unlock"
+        | "has_parameter_privilege"
         | "has_schema_privilege"
         | "has_table_privilege"
         | "has_database_privilege"
@@ -812,6 +813,15 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         "current_time" => T::Timetz,
         "localtime" => T::Time,
         "localtimestamp" => T::Timestamp,
+        "pg_blocking_pids" => T::Array(Box::new(T::Int4)),
+        "to_regclass"
+        | "__kvist_to_regclass_oid"
+        | "to_regproc"
+        | "to_regprocedure"
+        | "to_regtype"
+        | "to_regnamespace"
+        | "to_regrole" => T::Oid,
+        "__kvist_to_regclass_text" => T::Text,
         "__kvist_regclass"
         | "__kvist_regclass_oid"
         | "__kvist_regproc"

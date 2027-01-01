@@ -1061,6 +1061,8 @@ mod tests {
     fn core_windows_frames_and_partitions_match_old_path() {
         let store = new_store();
         let mut s = Session::new(store, "main");
+        // Keep OFFSET 500 comfortably below a quarter of the estimated
+        // table size, even when row versions change the leaf page density.
         s.execute_sql(
             "CREATE TABLE t (
                 id INT8 PRIMARY KEY,
@@ -1077,7 +1079,7 @@ mod tests {
                 CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 50) + 1 END,
                 i % 3 = 0,
                 CASE WHEN i % 13 = 0 THEN NULL ELSE 'åäö-' || (i % 30) END
-            FROM generate_series(1, 2000) i;
+            FROM generate_series(1, 3200) i;
             CREATE INDEX idx_b ON t (b);
             CREATE INDEX idx_ab ON t (a, b);
             CREATE INDEX idx_label ON t (label);",

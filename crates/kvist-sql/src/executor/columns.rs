@@ -291,6 +291,8 @@ pub fn find_mutable_call(expr: &Expr) -> Option<String> {
                 | "session_user"
                 | "version"
                 | "to_char"
+                | "pg_blocking_pids"
+                | "pg_control_system"
                 | "pg_sleep"
                 | "pg_notify"
                 | "concat"

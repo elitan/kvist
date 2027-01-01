@@ -1676,7 +1676,22 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         | "has_database_privilege"
         | "has_sequence_privilege"
         | "has_function_privilege" => Ok(Value::Bool(true)),
-        "pg_has_role" | "has_any_column_privilege" => {
+        "pg_blocking_pids" => {
+            // Backend PIDs are process-wide. The lock manager has no PID wait graph.
+            let vals = args
+                .iter()
+                .map(|a| eval_expr(a, env))
+                .collect::<SqlResult<Vec<_>>>()?;
+            let [pid] = vals.as_slice() else {
+                return Err(crate::extensions::undefined_function(&fname, &vals));
+            };
+            Ok(if pid.cast_to(&DataType::Int4)?.is_null() {
+                Value::Null
+            } else {
+                Value::Array(Vec::new())
+            })
+        }
+        "pg_has_role" | "has_any_column_privilege" | "has_parameter_privilege" => {
             if !matches!(args.len(), 2 | 3) {
                 let vals = args
                     .iter()
@@ -1684,9 +1699,24 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                     .collect::<SqlResult<Vec<_>>>()?;
                 return Err(crate::extensions::undefined_function(&fname, &vals));
             }
-            for a in args {
-                if eval_expr(a, env)?.is_null() {
+            for (i, a) in args.iter().enumerate() {
+                let v = eval_expr(a, env)?;
+                if v.is_null() {
                     return Ok(Value::Null);
+                }
+                if fname == "has_parameter_privilege" && i + 1 == args.len() {
+                    for privilege in v.to_pg_text().split(',') {
+                        let p = privilege.trim().to_ascii_uppercase();
+                        if !matches!(
+                            p.strip_suffix(" WITH GRANT OPTION").unwrap_or(&p),
+                            "SET" | "ALTER SYSTEM"
+                        ) {
+                            return Err(SqlError::Pg {
+                                code: "22023",
+                                message: format!("unrecognized privilege type \"{privilege}\""),
+                            });
+                        }
+                    }
                 }
             }
             Ok(Value::Bool(true))
@@ -1756,11 +1786,6 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
             Ok(Value::Text(pg_quote_ident(&v.to_pg_text())))
         }
-        "obj_description" => {
-            let oid = eval_arg(args, 0, env)?;
-            let catalog = args.get(1).map_or(Ok(Value::Null), |c| eval_expr(c, env))?;
-            object_comment(&oid, &catalog)
-        }
         "quote_literal" | "quote_nullable" => {
             let v = eval_arg(args, 0, env)?;
             Ok(match v.is_null() {
@@ -1807,7 +1832,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
         }
         "timezone" => at_time_zone(&eval_arg(args, 0, env)?, eval_arg(args, 1, env)?),
-        "col_description" | "shobj_description" => Ok(Value::Null),
+        "shobj_description" => Ok(Value::Null),
         "format_type" => {
             let type_oid = eval_arg(args, 0, env)?.as_i64()?.unwrap_or(25) as i32;
             let typmod = if args.len() >= 2 {
@@ -3043,16 +3068,6 @@ pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> SqlResult<
 }
 
 /// Quote a PostgreSQL identifier when it contains uppercase/special characters or is a reserved keyword.
-/// Only extensions have comments: `COMMENT ON` stores nothing.
-#[inline(never)]
-fn object_comment(oid: &Value, catalog: &Value) -> SqlResult<Value> {
-    let oid = oid.as_i64()?;
-    let extension = (crate::extensions::AVAILABLE.iter())
-        .find(|e| Some(e.oid) == oid)
-        .filter(|_| matches!(catalog, Value::Text(c) if c == "pg_extension"));
-    Ok(extension.map_or(Value::Null, |e| Value::Text(e.comment.into())))
-}
-
 pub(crate) fn pg_quote_ident(s: &str) -> String {
     let simple = !s.is_empty()
         && s.bytes().enumerate().all(|(i, b)| {

@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 fn sample_composite_type() -> RowType {
     RowType::named(CompositeSchema {
+        comment: None,
         id: 777,
         schema: "public".into(),
         name: "wire_pair".into(),
@@ -54,6 +55,7 @@ fn data_type_variant_tag(dt: &DataType) -> &'static str {
         DataType::Int4 => "Int4",
         DataType::Int8 => "Int8",
         DataType::Oid => "Oid",
+        DataType::Xid => "Xid",
         DataType::Float4 => "Float4",
         DataType::Float8 => "Float8",
         DataType::Numeric => "Numeric",
@@ -86,6 +88,7 @@ fn scalar_data_types() -> Vec<DataType> {
         DataType::Int4,
         DataType::Int8,
         DataType::Oid,
+        DataType::Xid,
         DataType::Float4,
         DataType::Float8,
         DataType::Numeric,
@@ -189,7 +192,7 @@ fn codec_spec(dt: &DataType) -> CodecSpec {
             fixed_oid_roundtrip: true,
             fixed_array_oid_roundtrip: true,
         },
-        DataType::Oid => CodecSpec {
+        DataType::Oid | DataType::Xid => CodecSpec {
             samples: vec![
                 Value::Int64(0),
                 Value::Int64(23),
@@ -498,7 +501,7 @@ fn pg_oid_and_array_oid_round_trip_for_every_data_type() {
         all.iter().map(data_type_variant_tag).collect();
     assert_eq!(
         seen_tags.len(),
-        27,
+        28,
         "all_data_types() must include every DataType variant: {seen_tags:?}"
     );
     for dt in all {

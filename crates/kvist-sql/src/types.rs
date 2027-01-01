@@ -54,6 +54,8 @@ pub enum DataType {
     Array(Box<DataType>),
     /// An unsigned `int4`: the number of a row in the catalog.
     Oid,
+    /// A PostgreSQL transaction identifier (unsigned 32-bit).
+    Xid,
     /// Never the type of a value: for finding out which columns of a query have a type of their
     /// own that is stored as `text`.
     #[serde(skip)]
@@ -131,6 +133,7 @@ impl ShownType {
             | DataType::Spatial(_)
             | DataType::Composite(_)
             | DataType::Oid
+            | DataType::Xid
             | DataType::Shown(_) => DataType::Shown(self),
         }
     }
@@ -189,6 +192,7 @@ impl DataType {
             | Self::TsQuery
             | Self::Composite(_)
             | Self::Oid
+            | Self::Xid
             | Self::Shown(_) => None,
         }
     }
@@ -223,6 +227,7 @@ impl DataType {
             | Self::TsQuery
             | Self::Spatial(_)
             | Self::Oid
+            | Self::Xid
             | Self::Shown(_) => None,
         }
     }
@@ -257,6 +262,7 @@ impl DataType {
             | Self::TsQuery
             | Self::Spatial(_)
             | Self::Oid
+            | Self::Xid
             | Self::Shown(_) => self.clone(),
         }
     }
@@ -291,6 +297,7 @@ impl DataType {
             | Self::TsQuery
             | Self::Composite(_)
             | Self::Oid
+            | Self::Xid
             | Self::Shown(_) => self.clone(),
         }
     }
@@ -305,6 +312,7 @@ impl DataType {
             Self::Int2 => 21,
             Self::Int4 => 23,
             Self::Oid => 26,
+            Self::Xid => 28,
             Self::Text => 25,
             Self::Shown(t) => t.oid,
             Self::Cidr => 650,
@@ -335,6 +343,7 @@ impl DataType {
                 Self::Int2 => 1005,
                 Self::Int4 => 1007,
                 Self::Oid => 1028,
+                Self::Xid => 1011,
                 Self::Text => 1009,
                 Self::Int8 => 1016,
                 Self::Float4 => 1021,
@@ -366,7 +375,7 @@ impl DataType {
         match self {
             Self::Bool => 1,
             Self::Int2 => 2,
-            Self::Int4 | Self::Oid | Self::Float4 | Self::Date => 4,
+            Self::Int4 | Self::Oid | Self::Xid | Self::Float4 | Self::Date => 4,
             Self::Int8 | Self::Float8 | Self::Time | Self::Timestamp | Self::Timestamptz => 8,
             Self::Timetz => 12,
             Self::Uuid | Self::Interval => 16,
@@ -393,6 +402,7 @@ impl DataType {
             Self::Int2 => "int2".into(),
             Self::Int4 => "int4".into(),
             Self::Oid => "oid".into(),
+            Self::Xid => "xid".into(),
             Self::Int8 => "int8".into(),
             Self::Float4 => "float4".into(),
             Self::Float8 => "float8".into(),
@@ -426,6 +436,7 @@ impl DataType {
             Self::Int2 => "smallint".into(),
             Self::Int4 => "integer".into(),
             Self::Oid => "oid".into(),
+            Self::Xid => "xid".into(),
             Self::Int8 => "bigint".into(),
             Self::Float4 => "real".into(),
             Self::Float8 => "double precision".into(),
@@ -462,6 +473,7 @@ impl DataType {
             21 => Self::Int2,
             23 => Self::Int4,
             26 => Self::Oid,
+            28 => Self::Xid,
             650 => Self::Cidr,
             700 => Self::Float4,
             701 => Self::Float8,
@@ -497,6 +509,7 @@ impl DataType {
             2951 => Self::Array(Box::new(Self::Uuid)),
             199 | 3807 => Self::Array(Box::new(Self::Jsonb)),
             1028 => Self::Array(Box::new(Self::Oid)),
+            1011 => Self::Array(Box::new(Self::Xid)),
             3643 => Self::Array(Box::new(Self::TsVector)),
             3645 => Self::Array(Box::new(Self::TsQuery)),
             GEOMETRY_OID => Self::GEOMETRY,
@@ -830,8 +843,12 @@ impl Value {
                 Ok(Value::Int64(v))
             }
             DataType::Int8 => Ok(Value::Int64(self.cast_int("bigint")?)),
-            DataType::Oid => {
-                let v = self.cast_int("oid")?;
+            DataType::Oid | DataType::Xid => {
+                let v = self.cast_int(if *target == DataType::Xid {
+                    "xid"
+                } else {
+                    "oid"
+                })?;
                 // As in PostgreSQL, those that an `int4` has below zero are the upper half.
                 (i32::try_from(v).map(|n| n as u32))
                     .or_else(|_| u32::try_from(v))
@@ -1148,6 +1165,7 @@ impl Value {
             | DataType::TsQuery
             | DataType::Spatial(_)
             | DataType::Oid
+            | DataType::Xid
             | DataType::Shown(_) => {}
         }
         self.to_pg_text()
@@ -1950,6 +1968,43 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
     out
 }
 
+/// Stored rows are count-prefixed. The optional bytes after the last value
+/// are the creating transaction ID. Older rows have PostgreSQL's FrozenTransactionId.
+pub(crate) fn row_payload_len(raw: &[u8]) -> SqlResult<usize> {
+    let count = raw
+        .first_chunk()
+        .copied()
+        .map(u16::from_le_bytes)
+        .ok_or_else(|| SqlError::internal("corrupt row payload"))?;
+    let mut pos = 2;
+    for _ in 0..count {
+        skip_value(raw, &mut pos)?;
+    }
+    if pos > raw.len() {
+        return Err(SqlError::internal("truncated row payload"));
+    }
+    Ok(pos)
+}
+
+/// The end of the row delimits the xid, so omit high zero bytes.
+pub(crate) fn append_xmin(raw: &mut Vec<u8>, xid: u32) {
+    let len = 4 - xid.leading_zeros() as usize / 8;
+    raw.extend_from_slice(&xid.to_le_bytes()[..len]);
+}
+
+pub(crate) fn row_xmin(raw: &[u8]) -> SqlResult<u32> {
+    let trailer = &raw[row_payload_len(raw)?..];
+    if trailer.is_empty() {
+        return Ok(2);
+    }
+    let mut bytes = [0; 4];
+    bytes
+        .get_mut(..trailer.len())
+        .ok_or_else(|| SqlError::internal("corrupt row version"))?
+        .copy_from_slice(trailer);
+    Ok(u32::from_le_bytes(bytes))
+}
+
 /// Encode a single value as lowercase hex of `encode_value` bytes for `ColumnDef.missing`.
 pub(crate) fn encode_missing_value(v: &Value) -> String {
     let mut raw = Vec::new();
@@ -2204,7 +2259,7 @@ pub fn check_int_range(val: i64, dt: &DataType) -> SqlResult<()> {
     let fits = match dt {
         DataType::Int2 => i16::try_from(val).is_ok(),
         DataType::Int4 => i32::try_from(val).is_ok(),
-        DataType::Oid => u32::try_from(val).is_ok(),
+        DataType::Oid | DataType::Xid => u32::try_from(val).is_ok(),
         DataType::Bool
         | DataType::Int8
         | DataType::Float4
@@ -2984,6 +3039,19 @@ pub fn parse_as_of_timestamp_ms(expr: &str, now_ms: u64) -> SqlResult<u64> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn stored_xmin_preserves_legacy_rows_and_all_xid_widths() {
+        let values = [Value::Int64(8), Value::Null, Value::Text("abc".into())];
+        let row = encode_row(&values);
+        assert_eq!(row_xmin(&row).unwrap(), 2);
+        for id in [3, 255, 256, 65535, 65536, 1 << 24, u32::MAX] {
+            let mut stored = row.clone();
+            append_xmin(&mut stored, id);
+            assert_eq!(row_xmin(&stored).unwrap(), id);
+            assert_eq!(decode_row(&stored).unwrap(), values);
+        }
+    }
+
     /// Files of older versions have these bytes.
     #[test]
     fn stored_values_and_keys_keep_their_format() {
@@ -3052,6 +3120,7 @@ mod tests {
             DataType::Composite(RowType::default()),
             DataType::Array(Box::new(DataType::Int4)),
             DataType::Oid,
+            DataType::Xid,
             DataType::Shown(ShownType::VARCHAR),
         ];
         for dt in &all {
@@ -3083,7 +3152,8 @@ mod tests {
                 | DataType::TsVector
                 | DataType::TsQuery
                 | DataType::Spatial(_)
-                | DataType::Oid => {
+                | DataType::Oid
+                | DataType::Xid => {
                     assert_eq!(DataType::from_pg_oid(dt.pg_oid()), *dt, "scalar {dt:?}");
                     let arr = DataType::Array(Box::new(dt.clone()));
                     assert_eq!(DataType::from_pg_oid(arr.pg_oid()), arr, "array {dt:?}");

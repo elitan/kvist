@@ -1587,6 +1587,8 @@ mod tests {
             panic!("not a query");
         };
         let w = ViewSchema {
+            comment: None,
+            column_comments: Default::default(),
             schema: "public".into(),
             name: "w".into(),
             query,

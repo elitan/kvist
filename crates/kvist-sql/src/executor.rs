@@ -104,6 +104,7 @@ mod catalog_tables;
 #[cfg(test)]
 mod catalog_tests;
 mod columns;
+mod comments;
 mod composites;
 mod computed_keys;
 mod constants;
@@ -120,6 +121,7 @@ mod fk_scan_tests;
 #[cfg(test)]
 mod index_build_tests;
 mod overlay;
+mod system_columns;
 #[cfg(test)]
 mod update_skip_tests;
 use overlay::{FunctionChanges, Overlay, OverlayLookup, OverlayUndo, UndoLog};
@@ -1520,7 +1522,8 @@ pub struct Session {
     subqueries: RefCell<HashMap<QueryId, Subquery>>,
     /// Rows locked by `SELECT ... FOR UPDATE` in the running statement.
     pending_locks: RefCell<PendingLocks>,
-    /// The running query needs the `ctid` of every row, to lock it or because it uses the column.
+    transaction_id: OnceCell<u32>,
+    /// The running query needs system columns to lock rows or because it names them.
     needs_ctid: Cell<bool>,
     /// Where the running query uses the column.
     ctid_use: RefCell<CtidUse>,
@@ -1934,6 +1937,8 @@ fn function_is_demotable_read(name: &str) -> bool {
                 | "set_config"
                 | "set_limit"
                 | "pg_notify"
+                | "pg_blocking_pids"
+                | "pg_control_system"
                 | "pg_sleep"
                 | "txid_current"
                 | "pg_current_xact_id"
@@ -2241,6 +2246,7 @@ impl Session {
             subqueries: RefCell::default(),
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
+            transaction_id: OnceCell::new(),
             ctid_use: RefCell::default(),
             scan_mode: Cell::default(),
             makes_set: Cell::default(),
@@ -4014,6 +4020,9 @@ impl Session {
     /// Run one statement: fresh snapshot, automatic retry after lost races, and transaction abort
     /// on error. `f` must not have side effects before its final `commit_or_stage`.
     fn run_statement<T>(&mut self, mut f: impl FnMut(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
+        if self.tx.is_none() {
+            self.transaction_id.take();
+        }
         let predicted_udfs = if !self.is_fork && self.udf_guess_active.replace(false) {
             let g = self.udf_inline_guess.get_mut();
             g.called.clear();
@@ -4611,6 +4620,7 @@ impl Session {
         let isolation = isolation.unwrap_or_else(|| self.default_isolation_level());
         let read_only = read_only.unwrap_or_else(|| self.default_read_only());
         let snapshot = self.open_read_snapshot()?;
+        self.transaction_id.take();
         self.tx = Some(TxState::new(
             isolation,
             read_only,
@@ -5428,6 +5438,7 @@ impl Session {
             Statement::DropDatabase { name, if_exists } => {
                 self.exec_drop_database(name, *if_exists)
             }
+            Statement::Comment { target, comment } => self.exec_comment(target, comment.clone()),
             Statement::CreateSchema {
                 name,
                 if_not_exists,
@@ -6755,7 +6766,7 @@ impl Session {
                 }
                 let rid = self.store.next_implicit_rowid();
                 let rk = encode_row_key_i64_stack(schema.id, rid as i64).to_vec();
-                wb.put(rk, encode_row(&row));
+                wb.put(rk, self.encode_version(&row));
                 affected += 1;
             }
             self.inserting.set(None);
@@ -6827,7 +6838,7 @@ impl Session {
                         &describe_key(schema, &schema.primary_key, &row, true),
                     ));
                 }
-                total_wb.put(rk, encode_row(&row));
+                total_wb.put(rk, self.encode_version(&row));
                 affected += 1;
             }
             drop(base);
@@ -6988,8 +6999,11 @@ impl Session {
             params,
             ctes,
         )?;
-        let names = column_bindings(schema, table);
-        let types = column_types(schema);
+        let mut names = column_bindings(schema, table);
+        let mut types = column_types(schema);
+        if self.needs_ctid.get() {
+            system_columns::bind(&mut names, &mut types, table);
+        }
         let result = self.finish_writes(
             &mut writes,
             (&names, &types),
@@ -8006,7 +8020,7 @@ impl Session {
         }
 
         let mut wb = WriteBatch::new(&self.branch).with_message("UPDATE");
-        wb.put(rk, encode_row(&new_row));
+        wb.put(rk, self.encode_version(&new_row));
         self.commit_or_stage(wb, Effects::on(schema))?;
         Ok(Some(affected_rows("UPDATE", 1)))
     }
@@ -8422,8 +8436,7 @@ impl Session {
         // Follows the columns of the table, like in a query.
         let with_ctid = self.needs_ctid.get();
         if with_ctid {
-            names.push((Some(table.to_string()), "ctid".into()));
-            types.push(DataType::Text);
+            system_columns::bind(&mut names, &mut types, table);
         }
         let mut others = None;
         let mut other_columns = 0;
@@ -8657,10 +8670,10 @@ impl Session {
             }
             _ => true,
         };
-        let has_rowid = schema.has_implicit_rowid();
+
         if with_ctid {
             for (i, (rk, row)) in candidates.iter_mut().enumerate() {
-                row.push(ctid(rk, has_rowid, i));
+                self.append_system_columns(&base, schema, rk, i, row)?;
             }
         }
         // Look up the other rows by all `target.a = other.b` conditions instead of trying each.
@@ -8711,11 +8724,11 @@ impl Session {
         let has_parts = parts.is_some();
         let parts = parts.into_iter().flatten().enumerate();
         let parts = parts.map(|(i, candidate)| {
-            candidate.map(|(rk, mut row): (Vec<u8>, Vec<Value>)| {
+            candidate.and_then(|(rk, mut row): (Vec<u8>, Vec<Value>)| {
                 if with_ctid {
-                    row.push(ctid(&rk, has_rowid, i));
+                    self.append_system_columns(&base, schema, &rk, i, &mut row)?;
                 }
-                (rk, row)
+                Ok((rk, row))
             })
         });
         let never_prepare =
@@ -13706,8 +13719,7 @@ impl Session {
                 asked.where_done.set(true);
             }
             if self.needs_ctid.get() {
-                names.push((Some(qual.to_string()), "ctid".into()));
-                types.push(DataType::Text);
+                system_columns::bind(&mut names, &mut types, qual);
             }
             return Ok((names, types, Vec::new()));
         }
@@ -13891,7 +13903,7 @@ impl Session {
         });
         let effective_where = bound_where.as_ref().or(where_clause);
         let mut columns = used.and_then(|u| u.columns_of(qual, tbl));
-        let has_rowid = tbl.has_implicit_rowid();
+
         let filter = effective_where.filter(|_| used.is_some() && !by_position);
         if let Some(where_clause) = filter {
             let all = || Columns::new(tbl.id, vec![true; tbl.columns.len()]);
@@ -14388,8 +14400,7 @@ impl Session {
             }
             return Ok((names, types, rows));
         }
-        names.push((Some(qual.to_string()), "ctid".into()));
-        types.push(DataType::Text);
+        system_columns::bind(&mut names, &mut types, qual);
         let mut rows = Vec::with_capacity(scanned.len());
         if let Some(pred) = rls_to_check
             && !scanned.is_empty()
@@ -14399,7 +14410,7 @@ impl Session {
                     if !self.eval_rls_row(tbl, qual, pred, &r, params)? {
                         continue;
                     }
-                    r.push(ctid(&rk, has_rowid, i));
+                    self.append_system_columns(view, tbl, &rk, i, &mut r)?;
                     rows.push(r);
                 }
             } else {
@@ -14408,7 +14419,7 @@ impl Session {
                     if !self.eval_rls_row(tbl, qual, pred, &r, params)? {
                         continue;
                     }
-                    r.push(ctid(&rk, has_rowid, i));
+                    self.append_system_columns(view, tbl, &rk, i, &mut r)?;
                     rows.push(r);
                 }
                 let mut check = rls::PreparedRlsCheck::new(tbl, qual, pred);
@@ -14417,13 +14428,13 @@ impl Session {
                     if !check.check_row_in_loop(self, &r, params)? {
                         continue;
                     }
-                    r.push(ctid(&rk, has_rowid, i));
+                    self.append_system_columns(view, tbl, &rk, i, &mut r)?;
                     rows.push(r);
                 }
             }
         } else {
             for (i, (rk, mut r)) in scanned.into_iter().enumerate() {
-                r.push(ctid(&rk, has_rowid, i));
+                self.append_system_columns(view, tbl, &rk, i, &mut r)?;
                 rows.push(r);
             }
         }
@@ -15166,6 +15177,45 @@ impl Session {
     }
 
     #[inline(never)]
+    fn safe_lookup(&self, name: &str, vals: &[Value]) -> SqlResult<Value> {
+        let [arg] = vals else {
+            return Err(crate::extensions::undefined_function(name, vals));
+        };
+        if arg.is_null() {
+            return Ok(Value::Null);
+        }
+        let text = arg.to_pg_text();
+        let text = text.trim();
+        // Unlike a reg* cast, a lookup expects an object name, never a numeric OID.
+        if text.is_empty() || text == "-" || text.parse::<i64>().is_ok() {
+            return Ok(Value::Null);
+        }
+        let found = match name {
+            "to_regtype" => self.with_catalog(|c, v| self.type_oid(text, c.enums(v)?)),
+            "to_regnamespace" => self.resolve_namespace_oid(text),
+            "to_regrole" => resolve_other_reg_oid("__kvist_regrole", text),
+            "to_regproc" | "to_regprocedure" => {
+                self.function_with_name(text, name == "to_regprocedure")
+            }
+            _ => self.relation_oid(text),
+        };
+        match found {
+            Ok(oid) if name == "__kvist_to_regclass_text" => {
+                self.visible_relation_name(oid).map(Value::Text)
+            }
+            Ok(oid) => Ok(Value::Int64(oid)),
+            Err(e)
+                if matches!(
+                    e.sqlstate(),
+                    "42P01" | "3F000" | "42704" | "42883" | "42725" | "22P02" | "42601" | "42602"
+                ) =>
+            {
+                Ok(Value::Null)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn eval_session_function(
         &self,
         name: &str,
@@ -15179,6 +15229,20 @@ impl Session {
             vals.push(self.eval_expr_full(a, env, ctes)?);
         }
         match lname.as_str() {
+            "to_regclass"
+            | "__kvist_to_regclass_text"
+            | "__kvist_to_regclass_oid"
+            | "to_regtype"
+            | "to_regnamespace"
+            | "to_regproc"
+            | "to_regprocedure"
+            | "to_regrole" => self.safe_lookup(&lname, &vals),
+            "txid_current" | "pg_current_xact_id" => {
+                interrupt::before_side_effect("txid_current")?;
+                count_volatile_call();
+                Ok(Value::Int64(self.xid().into()))
+            }
+            "obj_description" | "col_description" => self.description(&lname, &vals),
             "pg_get_indexdef" => {
                 let oid = vals
                     .first()
@@ -15715,7 +15779,19 @@ impl Session {
             Expr::Function { name, args, .. }
                 if matches!(
                     name.to_ascii_lowercase().as_str(),
-                    "pg_get_indexdef"
+                    "to_regclass"
+                        | "__kvist_to_regclass_text"
+                        | "__kvist_to_regclass_oid"
+                        | "to_regtype"
+                        | "to_regnamespace"
+                        | "to_regproc"
+                        | "to_regprocedure"
+                        | "to_regrole"
+                        | "txid_current"
+                        | "pg_current_xact_id"
+                        | "obj_description"
+                        | "col_description"
+                        | "pg_get_indexdef"
                         | "pg_get_constraintdef"
                         | "pg_get_viewdef"
                         | "pg_get_serial_sequence"
@@ -17791,8 +17867,8 @@ impl Session {
                     }
                 }
                 SelectItem::QualifiedWildcard(q) => {
-                    for (v, (tbl, cname)) in env.values.iter().zip(env.col_names) {
-                        if cname != "ctid"
+                    for (i, (v, (tbl, _))) in env.values.iter().zip(env.col_names).enumerate() {
+                        if !crate::ctid::hidden(env.col_names, i)
                             && tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q))
                         {
                             out.push(v.loaded()?.clone());
@@ -19351,7 +19427,7 @@ fn bind_outer_refs<'a>(
     let value = |qual: Option<&str>, col: &str| {
         let is_table = |t: &str| t.eq_ignore_ascii_case(alias.unwrap_or(&schema.name));
         // The table has the column `ctid` too, but not in its schema.
-        let is_own = col.eq_ignore_ascii_case("ctid") && qual.is_none_or(is_table);
+        let is_own = crate::ctid::is_system_column(col) && qual.is_none_or(is_table);
         let value = (!is_own).then(|| reads.value(outer, qual, col)).flatten();
         value.map_or_else(|| expr.clone(), Expr::Literal)
     };
@@ -20082,7 +20158,7 @@ fn replace_row(
         reject_conflict(session, ov, schema, &new_rk, new_row, effects, pending)?;
     }
     let mut step = WriteBatch::new(&session.branch);
-    step.put(new_rk.clone(), encode_row(new_row));
+    step.put(new_rk.clone(), session.encode_version(new_row));
     insert_indexes_except(
         session,
         ov,
@@ -20928,6 +21004,18 @@ pub(crate) fn is_session_function(name: &str) -> bool {
             | "__kvist_regcollation"
             | "__kvist_regcollation_array"
             | "__kvist_array_subquery"
+            | "to_regclass"
+            | "__kvist_to_regclass_text"
+            | "__kvist_to_regclass_oid"
+            | "to_regtype"
+            | "to_regnamespace"
+            | "to_regproc"
+            | "to_regprocedure"
+            | "to_regrole"
+            | "txid_current"
+            | "pg_current_xact_id"
+            | "obj_description"
+            | "col_description"
             | "pg_get_indexdef"
             | "pg_get_constraintdef"
             | "pg_get_viewdef"
@@ -21367,6 +21455,7 @@ pub(crate) fn default_expr_name(expr: &Expr) -> String {
                 match name.strip_prefix("__kvist_") {
                     None => strong(base_name(&name)),
                     Some("slice") => find(args.first()?),
+                    Some("to_regclass_text" | "to_regclass_oid") => strong("to_regclass"),
                     Some("array_subquery") => strong("array"),
                     Some("row") => strong("row"),
                     Some(cast) if cast.starts_with("reg") => (args.first().and_then(find))

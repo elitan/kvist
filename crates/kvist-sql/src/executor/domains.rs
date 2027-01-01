@@ -336,6 +336,7 @@ impl Session {
             Value::Null
         } else {
             let tmp_col = ColumnDef {
+                comment: None,
                 name: domain.name.clone(),
                 data_type: domain.base_type.clone(),
                 nullable: true,
@@ -530,6 +531,7 @@ impl Session {
         let mut wb =
             WriteBatch::new(&self.branch).with_message(format!("CREATE DOMAIN {}", stmt.name));
         let domain = DomainSchema {
+            comment: None,
             id: self.alloc_object_id(&mut wb, 1)?,
             schema,
             name: stmt.name.clone(),

@@ -632,6 +632,7 @@ fn scalar_class(dt: &DataType) -> Option<ScalarClass> {
         | DataType::Int4
         | DataType::Int8
         | DataType::Oid
+        | DataType::Xid
         | DataType::Float4
         | DataType::Float8
         | DataType::Numeric => Some(ScalarClass::Numeric),
@@ -734,7 +735,7 @@ impl LeakproofOperand<'_> {
 fn inner_table_matches_ident(expr: &Expr, names: &[(Option<String>, String)]) -> bool {
     match expr {
         Expr::Identifier(name) => {
-            name.eq_ignore_ascii_case("ctid")
+            crate::ctid::is_system_column(name)
                 || names.iter().any(|(t, c)| {
                     c.eq_ignore_ascii_case(name)
                         || t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(name))
@@ -744,7 +745,7 @@ fn inner_table_matches_ident(expr: &Expr, names: &[(Option<String>, String)]) ->
             let (q, c) = (&parts[0], &parts[1]);
             names.iter().any(|(t, col)| {
                 t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q))
-                    && (col.eq_ignore_ascii_case(c) || c.eq_ignore_ascii_case("ctid") || c == "*")
+                    && (col.eq_ignore_ascii_case(c) || crate::ctid::is_system_column(c) || c == "*")
             })
         }
         _ => false,
@@ -787,7 +788,7 @@ fn resolve_table_col_type<'a>(
     }
     let idx = matched?;
     // Never treat synthetic `ctid` as a leakproof scalar column.
-    if names[idx].1.eq_ignore_ascii_case("ctid") {
+    if crate::ctid::is_system_column(&names[idx].1) {
         return None;
     }
     types.get(idx)
@@ -801,7 +802,7 @@ fn resolve_outer_col_type<'a>(expr: &Expr, outer: &'a [OuterRow]) -> Option<&'a 
         let mut matched: Option<usize> = None;
         match expr {
             Expr::Identifier(name) => {
-                if name.eq_ignore_ascii_case("ctid") {
+                if crate::ctid::is_system_column(name) {
                     return None;
                 }
                 for (i, (_, c)) in row.names.iter().enumerate() {
@@ -835,7 +836,7 @@ fn resolve_outer_col_type<'a>(expr: &Expr, outer: &'a [OuterRow]) -> Option<&'a 
                     }
                 }
                 if matched.is_none()
-                    && (col_name.eq_ignore_ascii_case("ctid") || col_name == "*")
+                    && (crate::ctid::is_system_column(col_name) || col_name == "*")
                     && row
                         .names
                         .iter()
@@ -847,7 +848,7 @@ fn resolve_outer_col_type<'a>(expr: &Expr, outer: &'a [OuterRow]) -> Option<&'a 
             _ => return None,
         }
         if let Some(idx) = matched {
-            if row.names[idx].1.eq_ignore_ascii_case("ctid") {
+            if crate::ctid::is_system_column(&row.names[idx].1) {
                 return None;
             }
             return row.types.get(idx);
@@ -2343,10 +2344,7 @@ pub(super) fn dml_reads_target_columns(
         return true;
     }
     let is_target_col = |col: &str| {
-        col == "*"
-            || col.eq_ignore_ascii_case("ctid")
-            || col.eq_ignore_ascii_case("tableoid")
-            || table.col_index(col).is_some()
+        col == "*" || crate::ctid::is_system_column(col) || table.col_index(col).is_some()
     };
     fn expr_reads(
         expr: &Expr,

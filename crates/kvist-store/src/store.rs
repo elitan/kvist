@@ -918,6 +918,7 @@ struct StoreCore {
     locks: Arc<LockTable>,
     /// Lock-free monotonic counter for keyless table implicit rowids (zero `seq_key` contention!).
     implicit_rowid_seq: AtomicU64,
+    sql_xid_seq: AtomicU64,
     /// Reactive commit listeners (powers live CDC, SSE invalidation, and PG `LISTEN`/`NOTIFY`).
     commit_listeners: RwLock<Vec<CommitListener>>,
     /// States of sequences per branch and key.
@@ -4506,6 +4507,7 @@ impl KvistStore {
             history_prune_epoch: AtomicU64::new(0),
             config,
             cache,
+            sql_xid_seq: AtomicU64::new(dag.next_commit_id + 3),
             dag: RwLock::new(dag),
             pinned_readers: Mutex::default(),
             point_reads: PointReads(Default::default()),
@@ -5360,6 +5362,18 @@ impl KvistStore {
             .commit(commit)
             .ok()
             .map(|c| c.timestamp_ms)
+    }
+
+    /// Allocate a SQL transaction identifier before the commit is stamped.
+    /// Shared by all sessions and branches. This is a compatibility value,
+    /// not a visibility token: it can wrap or be reused after recovery.
+    pub fn next_sql_xid(&self) -> u32 {
+        loop {
+            let xid = self.shared.sql_xid_seq.fetch_add(1, Ordering::Relaxed) as u32;
+            if xid >= 3 {
+                return xid;
+            }
+        }
     }
 
     /// Lock-free unique monotonic implicit rowid for tables without an explicit PRIMARY KEY.

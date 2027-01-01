@@ -205,8 +205,26 @@ impl Meddling {
                 }
             }
         }
+        drop(statement);
         if self.has(session, &table.catalog_key()) {
-            return Err(table_changed_by_function());
+            // COMMENT writes the same catalog key as ALTER TABLE. It is safe
+            // to continue only if the schema used by this write still matches.
+            let Some(mut current) =
+                session.with_view(|v| load_table_in_schema(v, &table.schema, &table.name))?
+            else {
+                return Err(table_changed_by_function());
+            };
+            current.comment.clone_from(&table.comment);
+            current.pk_comment.clone_from(&table.pk_comment);
+            for (new, old) in current.columns.iter_mut().zip(&table.columns) {
+                new.comment.clone_from(&old.comment);
+            }
+            for (new, old) in current.indexes.iter_mut().zip(&table.indexes) {
+                new.comment.clone_from(&old.comment);
+            }
+            if to_json(&current)? != to_json(table)? {
+                return Err(table_changed_by_function());
+            }
         }
         Ok(())
     }
@@ -281,6 +299,7 @@ impl Session {
     pub(super) fn view_as_table(&self, view: ViewSchema) -> TableSchema {
         let columns = self.columns_of(&Statement::Query(view.query), &[]);
         let column = |c: ColumnInfo| ColumnDef {
+            comment: None,
             name: c.name,
             data_type: c.data_type,
             nullable: true,
@@ -302,6 +321,8 @@ impl Session {
             missing_value: None,
         };
         TableSchema {
+            comment: None,
+            pk_comment: None,
             pk_include: Vec::new(),
             pk_deferrable: false,
             pk_initially_deferred: false,
