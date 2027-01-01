@@ -917,3 +917,63 @@ fn xid_parity_and_pk_lookup_for_xmin() {
         "1|n1"
     );
 }
+
+#[test]
+fn noop_update_preserves_xmin_consistently_for_single_and_multi_row_batches() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE items (id INT PRIMARY KEY, v INT);
+         INSERT INTO items VALUES (1, 10), (2, 20);",
+    );
+    let initial = rows(&mut s, "SELECT id, xmin FROM items ORDER BY id");
+    let xid1 = rows(&mut s, "SELECT xmin FROM items WHERE id = 1");
+
+    // 1-row no-op UPDATE (both fast PK path and RETURNING path) preserves xmin.
+    run(&mut s, "UPDATE items SET v = 10 WHERE id = 1");
+    assert_eq!(rows(&mut s, "SELECT xmin FROM items WHERE id = 1"), xid1);
+    assert_eq!(
+        rows(
+            &mut s,
+            "UPDATE items SET v = v WHERE id = 1 RETURNING id, xmin"
+        ),
+        format!("1|{xid1}")
+    );
+    assert_eq!(rows(&mut s, "SELECT xmin FROM items WHERE id = 1"), xid1);
+
+    // 2-row no-op UPDATE inside an explicit transaction matches across RETURNING, intra-tx, and post-COMMIT.
+    run(&mut s, "BEGIN");
+    assert_eq!(
+        rows(&mut s, "UPDATE items SET v = v RETURNING id, xmin"),
+        initial
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id, xmin FROM items ORDER BY id"),
+        initial
+    );
+    run(&mut s, "COMMIT");
+    assert_eq!(
+        rows(&mut s, "SELECT id, xmin FROM items ORDER BY id"),
+        initial
+    );
+
+    // A real UPDATE still advances xmin consistently in RETURNING and post-COMMIT.
+    let updated = rows(
+        &mut s,
+        "UPDATE items SET v = 11 WHERE id = 1 RETURNING xmin",
+    );
+    assert_ne!(updated, xid1);
+    assert_eq!(rows(&mut s, "SELECT xmin FROM items WHERE id = 1"), updated);
+
+    // ON CONFLICT DO UPDATE with unchanged value still marks xmax <> 0 in RETURNING.
+    assert_eq!(
+        rows(
+            &mut s,
+            "INSERT INTO items VALUES (1, 11)
+             ON CONFLICT (id) DO UPDATE SET v = excluded.v
+             RETURNING id, xmin, (xmax <> 0)"
+        ),
+        format!("1|{updated}|t")
+    );
+}

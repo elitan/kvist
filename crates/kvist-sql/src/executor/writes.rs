@@ -339,7 +339,7 @@ impl<'a> Writes<'a> {
             &mut self.pending_unique,
             self.hnsw.as_deref_mut(),
         );
-        let new_key = replace_row(
+        let (new_key, row_xid) = replace_row(
             session,
             ov,
             batch,
@@ -362,8 +362,8 @@ impl<'a> Writes<'a> {
                     .cloned()
                     .unwrap_or_else(|| ctid(&new_key, schema.has_implicit_rowid(), returned.len()));
                 result.push(tid);
-                let xid = session.xid();
-                system_columns::append(&mut result, schema, xid, if upsert { xid } else { 0 });
+                let xmax = if upsert { session.xid() } else { 0 };
+                system_columns::append(&mut result, schema, row_xid, xmax);
                 if let Some(extra) = values.get(width + system_columns::COLUMNS.len()..) {
                     result.extend_from_slice(extra);
                 }
@@ -909,7 +909,7 @@ impl Cascade for InBatch<'_, '_> {
             validate_row(session, child, &new, &[])?;
             let old_key = key.clone();
             let row = (&key[..], &old[..]);
-            let key = replace_row(
+            let (key, _) = replace_row(
                 session,
                 self.ov,
                 self.batch,

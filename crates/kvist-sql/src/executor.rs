@@ -8024,7 +8024,8 @@ impl Session {
         }
 
         let mut wb = WriteBatch::new(&self.branch).with_message("UPDATE");
-        wb.put(rk, self.encode_version(&new_row));
+        let (new_raw, _) = self.encode_updated_version(Some(&old_raw), &new_row)?;
+        wb.put(rk, new_raw);
         self.commit_or_stage(wb, Effects::on(schema))?;
         Ok(Some(affected_rows("UPDATE", 1)))
     }
@@ -20150,7 +20151,7 @@ fn can_skip_unchanged_index(
     }
 }
 
-/// Replace a row, moving it if its primary key changed. Returns its new key.
+/// Replace a row, moving it if its primary key changed. Returns its new key and effective `xmin`.
 #[allow(clippy::too_many_arguments)]
 fn replace_row(
     session: &Session,
@@ -20162,8 +20163,13 @@ fn replace_row(
     new_row: &[Value],
     pending: Option<&mut Vec<DeferredUniqueCheck>>,
     mut hnsw: Option<&mut HnswBatch>,
-) -> SqlResult<Vec<u8>> {
+) -> SqlResult<(Vec<u8>, u32)> {
     let new_rk = primary_key_of(schema, new_row).unwrap_or_else(|| old_rk.to_vec());
+    let old_raw = if new_rk == old_rk {
+        ov.kv_get(old_rk)?
+    } else {
+        None
+    };
     let skip_indexes: Vec<bool> = if new_rk == old_rk && !schema.indexes.is_empty() {
         schema
             .indexes
@@ -20192,7 +20198,8 @@ fn replace_row(
         reject_conflict(session, ov, schema, &new_rk, new_row, effects, pending)?;
     }
     let mut step = WriteBatch::new(&session.branch);
-    step.put(new_rk.clone(), session.encode_version(new_row));
+    let (new_raw, row_xid) = session.encode_updated_version(old_raw.as_deref(), new_row)?;
+    step.put(new_rk.clone(), new_raw);
     insert_indexes_except(
         session,
         ov,
@@ -20209,7 +20216,7 @@ fn replace_row(
     if values.any(|(v, c)| is_other_type(v, &c.data_type)) {
         effects.old_keys = OddKeys::default();
     }
-    Ok(new_rk)
+    Ok((new_rk, row_xid))
 }
 
 /// Delete all entries of one index, whatever its kind, using per-key deletes (only keys present in
