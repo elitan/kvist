@@ -1434,6 +1434,11 @@ pub struct Query {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QueryId(u64);
 
+impl QueryId {
+    /// Sentinel used when canonicalizing ASTs for structural equality (never produced by `Default`).
+    pub(crate) const ZERO: Self = Self(0);
+}
+
 impl Default for QueryId {
     fn default() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
