@@ -2008,6 +2008,20 @@ pub(crate) fn row_xmin(raw: &[u8]) -> SqlResult<u32> {
     Ok(u32::from_le_bytes(bytes))
 }
 
+/// Whether two stored row values hold identical column payloads (ignoring any trailing xmin).
+pub(crate) fn row_payloads_equal(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.len().abs_diff(b.len()) > 4 {
+        return false;
+    }
+    match (row_payload_len(a), row_payload_len(b)) {
+        (Ok(la), Ok(lb)) => a[..la] == b[..lb],
+        _ => false,
+    }
+}
+
 /// Encode a single value as lowercase hex of `encode_value` bytes for `ColumnDef.missing`.
 pub(crate) fn encode_missing_value(v: &Value) -> String {
     let mut raw = Vec::new();

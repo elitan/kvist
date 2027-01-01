@@ -4912,6 +4912,17 @@ pub struct DiffValue<'a> {
 }
 
 impl DiffValue<'_> {
+    pub fn len(&self) -> usize {
+        match &self.value {
+            LeafValueOwned::Inline(v) => v.len(),
+            LeafValueOwned::Overflow { total_len, .. } => *total_len as usize,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn read(&self) -> Result<Vec<u8>> {
         resolve_leaf_value_owned(self.io, self.cache, self.value.clone())
     }

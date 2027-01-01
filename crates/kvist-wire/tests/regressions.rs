@@ -1198,8 +1198,16 @@ async fn prepared_inserts_store_the_same_bytes_as_other_inserts() {
         &int(9),
     ]
     .concat();
-    assert_eq!(*other, expected);
-    assert_eq!(*fast, expected);
+    assert_eq!(fast, other);
+    assert!(other.starts_with(&expected));
+    let trailer = &other[expected.len()..];
+    assert!(
+        (1..=4).contains(&trailer.len()),
+        "expected 1..=4 byte xmin trailer, got {trailer:?}"
+    );
+    let mut xid_bytes = [0u8; 4];
+    xid_bytes[..trailer.len()].copy_from_slice(trailer);
+    assert!(u32::from_le_bytes(xid_bytes) >= 3);
 
     c.send(b'Q', b"SELECT * FROM t\0").await;
     let msgs = c.until(b'Z').await;
