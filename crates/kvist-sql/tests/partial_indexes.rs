@@ -918,21 +918,27 @@ fn enum_search_path_shadowing_and_unresolved_casts() {
     );
     assert!(explain(&mut s, "SELECT * FROM public.t3 WHERE p < '(b,1)'").contains("using p_pair"));
 
-    // 7. Built-in `::jsonpath` cast remains accepted in CREATE INDEX and ON CONFLICT WHERE.
+    // 7. Built-in `::jsonpath` and `::jsonpath[]` casts remain accepted in CREATE INDEX and ON CONFLICT WHERE.
     run(
         &mut s,
         "CREATE TABLE public.jdocs (k INT, doc JSONB);
          CREATE UNIQUE INDEX p_jpath ON public.jdocs (k)
-             WHERE jsonb_path_exists(doc, '$.a'::jsonpath);",
+             WHERE jsonb_path_exists(doc, '$.a'::jsonpath);
+         CREATE UNIQUE INDEX p_jpath_arr ON public.jdocs (k)
+             WHERE doc @? ANY(ARRAY['$.a']::jsonpath[]);",
     );
-    assert_eq!(
-        code(
-            &mut s,
-            "INSERT INTO public.jdocs SELECT * FROM public.jdocs WHERE false
-             ON CONFLICT (k) WHERE jsonb_path_exists(doc, '$.a'::jsonpath) DO NOTHING"
-        ),
-        "ok"
-    );
+    for sql in [
+        "INSERT INTO public.jdocs SELECT * FROM public.jdocs WHERE false
+         ON CONFLICT (k) WHERE jsonb_path_exists(doc, '$.a'::jsonpath) DO NOTHING",
+        "INSERT INTO public.jdocs SELECT * FROM public.jdocs WHERE false
+         ON CONFLICT (k) WHERE jsonb_path_exists(doc, '$.a'::pg_catalog.jsonpath) DO NOTHING",
+        "INSERT INTO public.jdocs SELECT * FROM public.jdocs WHERE false
+         ON CONFLICT (k) WHERE doc @? ANY(ARRAY['$.a']::jsonpath[]) DO NOTHING",
+        "INSERT INTO public.jdocs SELECT * FROM public.jdocs WHERE false
+         ON CONFLICT (k) WHERE doc @? ANY(ARRAY['$.a']::pg_catalog.jsonpath[]) DO NOTHING",
+    ] {
+        assert_eq!(code(&mut s, sql), "ok", "{sql}");
+    }
 }
 
 #[test]

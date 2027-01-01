@@ -161,7 +161,7 @@ fn fit(
     let rank = |t: &DataType| match t {
         Int2 => 1,
         Int4 => 2,
-        DataType::Oid => 3,
+        DataType::Oid | DataType::Xid => 3,
         Int8 => 4,
         Numeric => 5,
         Float4 => 6,
@@ -893,6 +893,7 @@ impl Session {
                 .push((name.clone(), self.current_setting(name)?));
         }
         let mut function = FunctionSchema {
+            comment: None,
             id: 0,
             kind: create.kind,
             schema: schema.clone(),
@@ -930,6 +931,7 @@ impl Session {
                 }
                 self.check_function_replacement(&old, &function)?;
                 function.id = old.id;
+                function.comment.clone_from(&old.comment);
                 if old.key() != key {
                     wb.delete(old.key());
                 }
@@ -997,20 +999,21 @@ impl Session {
         let tag = tag("DROP", kind);
         self.run_atomic_stmt(tag, |sess| {
             for function in functions {
-                sess.drop_named_function(kind, function, if_exists, cascade)?;
+                if let Some(f) = sess.named_routine(kind, function, if_exists)? {
+                    sess.drop_function(&f, cascade)?;
+                }
             }
             Ok(())
         })?;
         Ok(QueryResult::empty(tag))
     }
 
-    fn drop_named_function(
-        &mut self,
+    pub(super) fn named_routine(
+        &self,
         kind: Option<FunctionKind>,
         function: &FunctionRef,
         if_exists: bool,
-        cascade: bool,
-    ) -> SqlResult<()> {
+    ) -> SqlResult<Option<FunctionSchema>> {
         let what = kind.map_or("routine", FunctionKind::name);
         let name = &function.name;
         let full_name = match &function.schema {
@@ -1025,7 +1028,7 @@ impl Session {
                 let mut ty = arg.ty.clone();
                 match self.resolve_function_type(&mut ty) {
                     // A function with this type can't be there.
-                    Err(_) if if_exists => return Ok(()),
+                    Err(_) if if_exists => return Ok(None),
                     result => result?,
                 }
                 wanted.push(function_type_name(&ty));
@@ -1056,7 +1059,7 @@ impl Session {
             found.retain(|f| f.schema.kind == kind);
         }
         let function = match &found[..] {
-            [] if if_exists => return Ok(()),
+            [] if if_exists => return Ok(None),
             [] => {
                 return Err(SqlError::Pg {
                     code: "42883",
@@ -1080,7 +1083,7 @@ impl Session {
                 message: format!("{} is not a {}", function.signature(), kind.name()),
             });
         }
-        self.drop_function(function, cascade)
+        Ok(Some(function.clone()))
     }
 
     /// The value for `SET name FROM CURRENT`.
@@ -3707,6 +3710,7 @@ impl Session {
             names_exist: Cell::default(),
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
+            transaction_id: OnceCell::from(self.xid()),
             ctid_use: RefCell::default(),
             scan_mode: Cell::default(),
             makes_set: Cell::default(),

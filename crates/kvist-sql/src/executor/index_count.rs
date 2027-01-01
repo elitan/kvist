@@ -137,6 +137,7 @@ fn has_exact_index_keys(dt: &DataType) -> bool {
         | DataType::Int4
         | DataType::Int8
         | DataType::Oid
+        | DataType::Xid
         | DataType::Text
         | DataType::Bytea
         | DataType::Uuid

@@ -31,6 +31,26 @@ fn invalid(message: String) -> SqlError {
     }
 }
 
+// Queries about the catalog compare `pg_depend.classid` and the like with these.
+const CATALOG_RELATIONS: &[(&str, i64)] = &[
+    ("pg_type", 1247),
+    ("pg_attribute", 1249),
+    ("pg_proc", 1255),
+    ("pg_class", 1259),
+    ("pg_attrdef", 2604),
+    ("pg_cast", 2605),
+    ("pg_constraint", 2606),
+    ("pg_description", 2609),
+    ("pg_index", 2610),
+    ("pg_namespace", 2615),
+    ("pg_rewrite", 2618),
+    ("pg_trigger", 2620),
+    ("pg_extension", 3079),
+    ("pg_collation", 3456),
+    ("pg_event_trigger", 3466),
+    ("pg_publication", 6104),
+];
+
 impl Session {
     // ---- Functions ----
 
@@ -228,31 +248,30 @@ impl Session {
         if let Some(oid) = self.with_catalog(|c, v| c.relation_oid(v, &schemas, &name))? {
             return Ok(oid);
         }
-        // Queries about the catalog compare `pg_depend.classid` and the like with these.
-        let catalog = [
-            ("pg_type", 1247),
-            ("pg_attribute", 1249),
-            ("pg_proc", 1255),
-            ("pg_class", 1259),
-            ("pg_attrdef", 2604),
-            ("pg_cast", 2605),
-            ("pg_constraint", 2606),
-            ("pg_index", 2610),
-            ("pg_namespace", 2615),
-            ("pg_rewrite", 2618),
-            ("pg_trigger", 2620),
-            ("pg_extension", 3079),
-            ("pg_collation", 3456),
-            ("pg_event_trigger", 3466),
-            ("pg_publication", 6104),
-        ];
         if schema.as_deref().is_none_or(|s| s == "pg_catalog")
-            && let Some((_, oid)) = catalog.iter().find(|(n, _)| *n == name)
+            && let Some((_, oid)) = CATALOG_RELATIONS.iter().find(|(n, _)| *n == name)
         {
             return Ok(*oid);
         }
         let schema = schema.map(|s| format!("{s}.")).unwrap_or_default();
         Err(SqlError::undefined_table(&format!("{schema}{name}")))
+    }
+
+    /// to_regclass displays just the name if the search path resolves it to this OID.
+    pub(super) fn visible_relation_name(&self, oid: i64) -> SqlResult<String> {
+        self.with_catalog(|c, v| {
+            if let Some((schema, name)) = c.relation(v, oid)? {
+                let shown = pg_quote_ident(name);
+                if c.relation_oid(v, &self.search_path(), name)? == Some(oid) {
+                    return Ok(shown);
+                }
+                return Ok(format!("{}.{shown}", pg_quote_ident(schema)));
+            }
+            Ok(CATALOG_RELATIONS
+                .iter()
+                .find(|(_, id)| *id == oid)
+                .map_or_else(|| oid.to_string(), |(name, _)| name.to_string()))
+        })
     }
 
     /// The name of a relation with its schema where that is needed, or else the OID.
@@ -517,6 +536,7 @@ impl Session {
     ) -> SqlResult<SequenceSchema> {
         let id = self.alloc_object_id(wb, 1)?;
         let mut seq = SequenceSchema {
+            comment: None,
             id,
             schema,
             name,
@@ -1120,10 +1140,7 @@ fn relation_name(table: &str, column: &str, suffix: &str) -> String {
 /// Split a name that a string holds into its schema and the rest. Without quotes, upper case does
 /// not count.
 pub(super) fn parse_object_name(text: &str) -> SqlResult<(Option<String>, String)> {
-    let invalid = || SqlError::Pg {
-        code: "42602",
-        message: format!("invalid name syntax: \"{text}\""),
-    };
+    let invalid = || SqlError::syntax(format!("invalid name syntax: \"{text}\""));
     let mut parts: Vec<String> = Vec::new();
     let mut rest = text.trim();
     loop {
@@ -1145,6 +1162,9 @@ pub(super) fn parse_object_name(text: &str) -> SqlResult<(Option<String>, String
         } else {
             let end = rest.find('.').unwrap_or(rest.len());
             part = rest[..end].trim().to_ascii_lowercase();
+            if part.contains('"') {
+                return Err(invalid());
+            }
             rest = &rest[end..];
         }
         if part.is_empty() {

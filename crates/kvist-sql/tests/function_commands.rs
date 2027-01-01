@@ -72,6 +72,7 @@ fn commands_without_an_effect_run_in_triggers() {
          INSERT INTO t VALUES (1), (2);",
     );
     assert_eq!(q(&mut s, "SELECT a FROM t ORDER BY a"), "2;3");
+    assert_eq!(q(&mut s, "SELECT obj_description('t'::regclass)"), "x");
 }
 
 /// The errors are those of PostgreSQL.

@@ -38,7 +38,28 @@ pub struct LockClause {
 }
 
 #[derive(Debug, Clone)]
+pub enum CommentTarget {
+    Relation {
+        kind: String,
+        schema: Option<String>,
+        name: String,
+        column: Option<String>,
+    },
+    Schema(String),
+    Type {
+        schema: Option<String>,
+        name: String,
+        domain: bool,
+    },
+    Function(Option<FunctionKind>, FunctionRef),
+}
+
+#[derive(Debug, Clone)]
 pub enum Statement {
+    Comment {
+        target: CommentTarget,
+        comment: Option<String>,
+    },
     Query(Query),
     CreateDatabase {
         name: String,
@@ -827,6 +848,8 @@ pub struct TableLike {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnDef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     pub name: String,
     pub data_type: DataType,
     pub nullable: bool,

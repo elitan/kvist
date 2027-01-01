@@ -1,15 +1,17 @@
-//! Whether a statement uses the `ctid` system column. Hardly any does, and scans are faster
+//! Whether a statement uses system columns. Hardly any does, and scans are faster
 //! without it. Every `match` names all fields, so that new syntax cannot be forgotten here.
 
 use std::collections::BTreeSet;
 
 use crate::ast::*;
 use crate::same_names::star_parts;
+use crate::types::DataType;
 
 /// Where a statement or a query uses `ctid`.
 #[derive(Clone, Default)]
 pub(crate) struct CtidUse {
     pub(crate) anywhere: bool,
+    pub(crate) xmin: bool,
     /// The tables it could be of, by the lower-case names they have in the query.
     tables: BTreeSet<String>,
     /// Not about `ctid`, but found on the way: a name with a schema, or one name twice in
@@ -94,6 +96,51 @@ pub(crate) fn names_in(query: &Query) -> (Vec<&str>, Vec<&str>) {
 
 fn is_ctid(name: &str) -> bool {
     name.eq_ignore_ascii_case("ctid")
+}
+
+pub(crate) const SYSTEM_COLUMNS: [(&str, DataType); 6] = [
+    ("ctid", DataType::Text),
+    ("xmin", DataType::Xid),
+    ("xmax", DataType::Xid),
+    ("cmin", DataType::Int4),
+    ("cmax", DataType::Int4),
+    ("tableoid", DataType::Oid),
+];
+
+pub(crate) fn is_system_column(name: &str) -> bool {
+    SYSTEM_COLUMNS
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn reject_system_column_name(name: &str) -> crate::error::SqlResult<()> {
+    if is_system_column(name) {
+        return Err(crate::error::SqlError::Pg {
+            code: "42701",
+            message: format!("column name \"{name}\" conflicts with a system column name"),
+        });
+    }
+    Ok(())
+}
+
+/// Only base tables have the contiguous block of hidden columns. A subquery
+/// or RETURNING CTE can project a regular output column named xmin.
+pub(crate) fn hidden(columns: &[(Option<String>, String)], i: usize) -> bool {
+    let (table, name) = &columns[i];
+    let Some(offset) = SYSTEM_COLUMNS.iter().position(|(n, _)| n == name) else {
+        return false;
+    };
+    let Some(first) = i.checked_sub(offset) else {
+        return false;
+    };
+    columns
+        .get(first..first + SYSTEM_COLUMNS.len())
+        .is_some_and(|group| {
+            group
+                .iter()
+                .zip(SYSTEM_COLUMNS)
+                .all(|((q, c), (n, _))| q == table && c == n)
+        })
 }
 
 /// What a table goes by in a query.
@@ -406,11 +453,13 @@ impl<'a> Finder<'a> {
         }
     }
 
-    /// `ctid` without the name of a table.
-    fn found_plain(&mut self) {
+    /// A system column without the name of a table. Only `ctid` depends on full-scan position.
+    fn found_plain(&mut self, positional: bool) {
         self.found.anywhere = true;
-        let tables = self.tables.iter().filter(|t| t.is_table);
-        (self.found.tables).extend(tables.map(|t| t.name.to_ascii_lowercase()));
+        if positional {
+            let tables = self.tables.iter().filter(|t| t.is_table);
+            (self.found.tables).extend(tables.map(|t| t.name.to_ascii_lowercase()));
+        }
     }
 
     fn tables(&mut self, from: &'a [TableFactor], joins: &'a [Join]) {
@@ -425,8 +474,9 @@ impl<'a> Finder<'a> {
         {
             self.table(right);
             self.exprs(on);
-            if using.iter().any(|c| is_ctid(c)) {
-                self.found_plain();
+            self.found.xmin |= using.iter().any(|c| c.eq_ignore_ascii_case("xmin"));
+            if using.iter().any(|c| is_system_column(c)) {
+                self.found_plain(using.iter().any(|c| is_ctid(c)));
             }
         }
     }
@@ -537,17 +587,21 @@ impl<'a> Finder<'a> {
     fn expr(&mut self, e: &'a Expr) {
         match e {
             Expr::Identifier(name) => {
-                if !self.shadowed && is_ctid(name) {
-                    self.found_plain();
+                self.found.xmin |= name.eq_ignore_ascii_case("xmin");
+                if (!self.shadowed || !is_ctid(name)) && is_system_column(name) {
+                    self.found_plain(is_ctid(name));
                 }
             }
             Expr::CompoundIdent(parts) => {
                 self.found.has_open_names |= parts.len() > 2;
                 if let [.., table, name] = &parts[..]
-                    && is_ctid(name)
+                    && is_system_column(name)
                 {
+                    self.found.xmin |= name.eq_ignore_ascii_case("xmin");
                     self.found.anywhere = true;
-                    self.found.tables.insert(table.to_ascii_lowercase());
+                    if is_ctid(name) {
+                        self.found.tables.insert(table.to_ascii_lowercase());
+                    }
                 }
             }
             Expr::Literal(_) | Expr::Param(_) | Expr::Wildcard | Expr::Default => {}
