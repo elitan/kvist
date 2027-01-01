@@ -19,7 +19,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     jsonb_build_object jsonb_each jsonb_each_text jsonb_extract_path jsonb_extract_path_text jsonb_object_keys jsonb_path_exists jsonb_path_query jsonb_path_query_array jsonb_path_query_first jsonb_populate_record jsonb_populate_recordset jsonb_set jsonb_strip_nulls
     jsonb_to_record jsonb_to_recordset jsonb_typeof kvist_branch kvist_current_commit kvist_last_commit kvist_register_read_set
     kvist_unregister_read_set kvist_unregister_read_sets_by_prefix lag last_value lastval lead least
-    left length localtime localtimestamp log lower lpad ltrim md5 merge_action nextval normalize now nth_value ntile nullif num_nonnulls num_nulls
+    left length localtime localtimestamp log lower lpad ltrim make_date make_interval make_time make_timestamp make_timestamptz md5 merge_action nextval normalize now nth_value ntile nullif num_nonnulls num_nulls
     obj_description octet_length overlay
     percent_rank pg_advisory_lock pg_advisory_unlock pg_advisory_unlock_all pg_advisory_xact_lock
     pg_backend_pid pg_basetype pg_collation_is_visible pg_current_wal_lsn pg_current_xact_id pg_database_size

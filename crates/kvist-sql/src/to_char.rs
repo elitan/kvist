@@ -1,11 +1,17 @@
 //! `to_char` for dates, intervals and numbers. This follows `formatting.c` of PostgreSQL, with the
 //! names of months and days in English.
 
+use crate::datetime::{days_from_civil_unchecked, days_in_month, is_leap_year};
 use crate::error::{SqlError, SqlResult};
-use crate::format::{civil_from_days, infinity_of_micros};
-use crate::interval::{MICROS_PER_HOUR, MICROS_PER_MIN, MICROS_PER_SEC, PgInterval};
+use crate::format::{DATE_RANGE, MIN_TIMESTAMP, civil_from_days, infinity_of_micros};
+use crate::interval::{
+    MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MIN, MICROS_PER_SEC, PgInterval,
+};
 use crate::numeric::{MAX_DSCALE, PgNumeric};
-use crate::time_zone::{session_abbreviation, session_offset};
+use crate::time_zone::{
+    abbreviation_offset, from_local, session_abbreviation, session_abbreviation_offset,
+    session_offset,
+};
 use crate::types::{DataType, Value};
 
 /// `to_char(v, pattern)`. A float shows at most `float_digits` digits.
@@ -487,6 +493,742 @@ fn write_date(t: &Moment, k: &DateKeyword, out: &mut String) -> SqlResult<()> {
     };
     out.push_str(&text);
     Ok(())
+}
+
+// ---- `to_timestamp(text, text)` and `to_date(text, text)` ----
+
+/// `to_timestamp(input, pattern)` -> microseconds since 1970-01-01 UTC (`timestamptz`).
+#[inline(never)]
+pub(crate) fn to_timestamp_text(input: &str, pattern: &str) -> SqlResult<i64> {
+    let parsed = parse_from_char(input, pattern, true)?;
+    let local_us = parsed
+        .days
+        .checked_mul(MICROS_PER_DAY)
+        .and_then(|d| d.checked_add(parsed.time_us))
+        .filter(|us| (MIN_TIMESTAMP..i64::MAX).contains(us))
+        .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))?;
+    match parsed.offset_secs {
+        Some(off) => local_us
+            .checked_sub(off * MICROS_PER_SEC)
+            .filter(|us| (MIN_TIMESTAMP..i64::MAX).contains(us))
+            .ok_or_else(|| SqlError::datetime_range("timestamp out of range")),
+        None => from_local(local_us),
+    }
+}
+
+/// `to_date(input, pattern)` -> days since 1970-01-01 (`date`).
+#[inline(never)]
+pub(crate) fn to_date_text(input: &str, pattern: &str) -> SqlResult<i32> {
+    let parsed = parse_from_char(input, pattern, false)?;
+    Ok(parsed.days as i32)
+}
+
+struct ParsedDateTime {
+    days: i64,
+    time_us: i64,
+    offset_secs: Option<i64>,
+}
+
+fn bad_parse_value(found: &str, field: &str) -> SqlError {
+    SqlError::Pg {
+        code: "22007",
+        message: format!("invalid value \"{found}\" for \"{field}\""),
+    }
+}
+
+fn read_uint(
+    rest: &mut &str,
+    max_len: usize,
+    fx: bool,
+    fill: bool,
+    field: &str,
+) -> SqlResult<(i64, usize)> {
+    if !fx {
+        *rest = rest.trim_start();
+    }
+    let avail = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let take = avail.min(max_len);
+    if take == 0 || (fx && !fill && take < max_len) {
+        let snippet: String = rest.chars().take(max_len.max(1)).collect();
+        return Err(bad_parse_value(&snippet, field));
+    }
+    let n: i64 = rest[..take]
+        .parse()
+        .map_err(|_| bad_parse_value(&rest[..take], field))?;
+    *rest = &rest[take..];
+    Ok((n, take))
+}
+
+fn adjust_partial_year(y: i64, digits: usize) -> i64 {
+    match digits {
+        1 => 2000 + y,
+        2 => {
+            if y < 70 {
+                2000 + y
+            } else {
+                1900 + y
+            }
+        }
+        3 => {
+            if y < 70 {
+                2000 + y
+            } else if y < 100 {
+                1900 + y
+            } else if y < 520 {
+                2000 + y
+            } else {
+                1000 + y
+            }
+        }
+        _ => y,
+    }
+}
+
+enum ParsedTz<'a> {
+    Offset(i64),
+    Abbr(&'a str),
+}
+
+fn parse_from_char(input: &str, pattern: &str, allow_tz: bool) -> SqlResult<ParsedDateTime> {
+    let nodes = parse_date_pattern(pattern);
+    let mut rest = input;
+    let mut fx = false;
+
+    let mut year: Option<i64> = None;
+    let mut century: Option<i64> = None;
+    let mut bc = false;
+    let mut iso_year: Option<i64> = None;
+    let mut iso_week: Option<i64> = None;
+    let mut iso_dow: Option<i64> = None;
+    let mut iso_doy: Option<i64> = None;
+    let mut julian_day: Option<i64> = None;
+    let mut month: Option<i64> = None;
+    let mut day: Option<i64> = None;
+    let mut doy: Option<i64> = None;
+
+    let mut hour: Option<i64> = None;
+    let mut is_24h = false;
+    let mut is_12h = false;
+    let mut am_pm: Option<bool> = None;
+    let mut minute: Option<i64> = None;
+    let mut second: Option<i64> = None;
+    let mut ssss: Option<i64> = None;
+    let mut micros: Option<i64> = None;
+
+    let mut tz_hour: Option<i64> = None;
+    let mut tz_min: Option<i64> = None;
+    let mut tz_sign: i64 = 1;
+    let mut tz_parsed: Option<ParsedTz<'_>> = None;
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let next_is_non_digit_char = matches!(nodes.get(idx + 1), None | Some(Node::Char(_)))
+            && !matches!(nodes.get(idx + 1), Some(Node::Char(c)) if c.is_ascii_digit());
+
+        match node {
+            Node::Char(c) => {
+                if c.is_whitespace() {
+                    if fx {
+                        if let Some(after) = rest.strip_prefix(*c) {
+                            rest = after;
+                        } else {
+                            return Err(SqlError::Pg {
+                                code: "22007",
+                                message: format!(
+                                    "invalid input syntax for type timestamp: \"{input}\""
+                                ),
+                            });
+                        }
+                    } else {
+                        rest = rest.trim_start();
+                    }
+                } else if fx {
+                    if let Some(after) = rest.strip_prefix(*c) {
+                        rest = after;
+                    } else {
+                        return Err(SqlError::Pg {
+                            code: "22007",
+                            message: format!(
+                                "invalid input syntax for type timestamp: \"{input}\""
+                            ),
+                        });
+                    }
+                } else {
+                    rest = rest.trim_start();
+                    if let Some(after) = rest.strip_prefix(*c) {
+                        rest = after;
+                    } else if let Some(first) = rest.chars().next()
+                        && !first.is_alphanumeric()
+                    {
+                        rest = &rest[first.len_utf8()..];
+                    }
+                }
+            }
+            Node::Keyword(k) => match k.name {
+                "FX" => fx = true,
+                "YYYY" => {
+                    let max_len = if !fx && next_is_non_digit_char { 9 } else { 4 };
+                    let (n, _) = read_uint(&mut rest, max_len, fx, k.fill, "YYYY")?;
+                    year = Some(n);
+                }
+                "Y,YYY" => {
+                    let (hi, _) = read_uint(&mut rest, 4, fx, k.fill, "Y,YYY")?;
+                    let Some(after_comma) = rest.strip_prefix(',') else {
+                        return Err(bad_parse_value(rest, "Y,YYY"));
+                    };
+                    rest = after_comma;
+                    let (lo, _) = read_uint(&mut rest, 3, true, false, "Y,YYY")?;
+                    year = Some(hi * 1000 + lo);
+                }
+                "YYY" => {
+                    let (n, len) = read_uint(&mut rest, 3, fx, k.fill, "YYY")?;
+                    year = Some(adjust_partial_year(n, len.max(3)));
+                }
+                "YY" => {
+                    let (n, _) = read_uint(&mut rest, 2, fx, k.fill, "YY")?;
+                    year = Some(adjust_partial_year(n, 2));
+                }
+                "Y" => {
+                    let (n, _) = read_uint(&mut rest, 1, fx, k.fill, "Y")?;
+                    year = Some(adjust_partial_year(n, 1));
+                }
+                "CC" => {
+                    let (n, _) = read_uint(&mut rest, 2, fx, k.fill, "CC")?;
+                    century = Some(n);
+                }
+                "IYYY" => {
+                    let (n, _) = read_uint(&mut rest, 4, fx, k.fill, "IYYY")?;
+                    iso_year = Some(n);
+                }
+                "IYY" => {
+                    let (n, len) = read_uint(&mut rest, 3, fx, k.fill, "IYY")?;
+                    iso_year = Some(adjust_partial_year(n, len.max(3)));
+                }
+                "IY" => {
+                    let (n, _) = read_uint(&mut rest, 2, fx, k.fill, "IY")?;
+                    iso_year = Some(adjust_partial_year(n, 2));
+                }
+                "I" => {
+                    let (n, _) = read_uint(&mut rest, 1, fx, k.fill, "I")?;
+                    iso_year = Some(adjust_partial_year(n, 1));
+                }
+                "IW" => {
+                    let (n, _) = read_uint(&mut rest, 2, fx, k.fill, "IW")?;
+                    iso_week = Some(n);
+                }
+                "ID" => {
+                    let (n, _) = read_uint(&mut rest, 1, fx, k.fill, "ID")?;
+                    iso_dow = Some(n);
+                }
+                "IDDD" => {
+                    let (n, _) = read_uint(&mut rest, 3, fx, k.fill, "IDDD")?;
+                    iso_doy = Some(n);
+                }
+                "J" => {
+                    let (n, _) = read_uint(&mut rest, 9, fx, k.fill, "J")?;
+                    julian_day = Some(n);
+                }
+                "MM" => {
+                    let (n, _) = read_uint(&mut rest, 2, fx, k.fill, "MM")?;
+                    month = Some(n);
+                }
+                "MONTH" => {
+                    if !fx {
+                        rest = rest.trim_start();
+                    }
+                    let matched = MONTHS.iter().enumerate().find_map(|(i, name)| {
+                        let prefix = rest.get(..name.len())?;
+                        prefix
+                            .eq_ignore_ascii_case(name)
+                            .then_some((i as i64 + 1, name.len()))
+                    });
+                    let Some((m, len)) = matched else {
+                        return Err(bad_parse_value(rest, "MONTH"));
+                    };
+                    month = Some(m);
+                    rest = &rest[len..];
+                    if fx && !k.fill && !k.translated {
+                        let pad = 9usize.saturating_sub(len);
+                        for _ in 0..pad {
+                            if let Some(after) = rest.strip_prefix(' ') {
+                                rest = after;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                "MON" => {
+                    if !fx {
+                        rest = rest.trim_start();
+                    }
+                    let matched = MONTHS.iter().enumerate().find_map(|(i, name)| {
+                        let abbr = &name[..3];
+                        let prefix = rest.get(..3)?;
+                        prefix.eq_ignore_ascii_case(abbr).then_some(i as i64 + 1)
+                    });
+                    let Some(m) = matched else {
+                        return Err(bad_parse_value(rest, "MON"));
+                    };
+                    month = Some(m);
+                    rest = &rest[3..];
+                }
+                "RM" => {
+                    if !fx {
+                        rest = rest.trim_start();
+                    }
+                    // Match longest Roman numeral first (e.g. XII before XI before X).
+                    let mut best: Option<(i64, usize)> = None;
+                    for (i, numeral) in ROMAN_MONTHS.iter().enumerate() {
+                        if let Some(prefix) = rest.get(..numeral.len())
+                            && prefix.eq_ignore_ascii_case(numeral)
+                            && best.is_none_or(|(_, blen)| numeral.len() > blen)
+                        {
+                            best = Some((i as i64 + 1, numeral.len()));
+                        }
+                    }
+                    let Some((m, len)) = best else {
+                        return Err(bad_parse_value(rest, "RM"));
+                    };
+                    month = Some(m);
+                    rest = &rest[len..];
+                }
+                "DD" => {
+                    let (n, _) = read_uint(&mut rest, 2, fx, k.fill, "DD")?;
+                    day = Some(n);
+                }
+                "DDD" => {
+                    let (n, _) = read_uint(&mut rest, 3, fx, k.fill, "DDD")?;
+                    doy = Some(n);
+                }
+                "DAY" => {
+                    if !fx {
+                        rest = rest.trim_start();
+                    }
+                    let matched = DAYS.iter().find_map(|name| {
+                        let prefix = rest.get(..name.len())?;
+                        prefix.eq_ignore_ascii_case(name).then_some(name.len())
+                    });
+                    let Some(len) = matched else {
+                        return Err(bad_parse_value(rest, "DAY"));
+                    };
+                    rest = &rest[len..];
+                }
+                "DY" => {
+                    if !fx {
+                        rest = rest.trim_start();
+                    }
+                    let matched = DAYS.iter().any(|name| {
+                        rest.get(..3)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&name[..3]))
+                    });
+                    if !matched {
+                        return Err(bad_parse_value(rest, "DY"));
+                    }
+                    rest = &rest[3..];
+                }
+                "D" => {
+                    let (n, _) = read_uint(&mut rest, 1, fx, k.fill, "D")?;
+                    if !(1..=7).contains(&n) {
+                        return Err(SqlError::datetime_range(format!(
+                            "day of week \"{n}\" is out of range"
+                        )));
+                    }
+                }
+                "WW" => {
+                    let (n, _) = read_uint(&mut rest, 2, fx, k.fill, "WW")?;
+                    if !(1..=53).contains(&n) {
+                        return Err(SqlError::datetime_range("week out of range"));
+                    }
+                }
+                "W" => {
+                    let (n, _) = read_uint(&mut rest, 1, fx, k.fill, "W")?;
+                    if !(1..=5).contains(&n) {
+                        return Err(SqlError::datetime_range("week out of range"));
+                    }
+                }
+                "Q" => {
+                    let (n, _) = read_uint(&mut rest, 1, fx, k.fill, "Q")?;
+                    if !(1..=4).contains(&n) {
+                        return Err(SqlError::datetime_range("quarter out of range"));
+                    }
+                }
+                "HH24" => {
+                    let (n, _) = read_uint(&mut rest, 2, fx, k.fill, "HH24")?;
+                    hour = Some(n);
+                    is_24h = true;
+                }
+                "HH" | "HH12" => {
+                    let (n, _) = read_uint(&mut rest, 2, fx, k.fill, k.name)?;
+                    hour = Some(n);
+                    is_12h = true;
+                }
+                "AM" | "PM" => {
+                    if !fx {
+                        rest = rest.trim_start();
+                    }
+                    if let Some(prefix) = rest.get(..2) {
+                        if prefix.eq_ignore_ascii_case("AM") {
+                            am_pm = Some(false);
+                            rest = &rest[2..];
+                        } else if prefix.eq_ignore_ascii_case("PM") {
+                            am_pm = Some(true);
+                            rest = &rest[2..];
+                        } else {
+                            return Err(bad_parse_value(prefix, k.name));
+                        }
+                    } else {
+                        return Err(bad_parse_value(rest, k.name));
+                    }
+                }
+                "A.M." | "P.M." => {
+                    if !fx {
+                        rest = rest.trim_start();
+                    }
+                    if let Some(prefix) = rest.get(..4) {
+                        if prefix.eq_ignore_ascii_case("A.M.") {
+                            am_pm = Some(false);
+                            rest = &rest[4..];
+                        } else if prefix.eq_ignore_ascii_case("P.M.") {
+                            am_pm = Some(true);
+                            rest = &rest[4..];
+                        } else {
+                            return Err(bad_parse_value(prefix, k.name));
+                        }
+                    } else {
+                        return Err(bad_parse_value(rest, k.name));
+                    }
+                }
+                "AD" | "BC" => {
+                    if !fx {
+                        rest = rest.trim_start();
+                    }
+                    if let Some(prefix) = rest.get(..2) {
+                        if prefix.eq_ignore_ascii_case("AD") {
+                            bc = false;
+                            rest = &rest[2..];
+                        } else if prefix.eq_ignore_ascii_case("BC") {
+                            bc = true;
+                            rest = &rest[2..];
+                        } else {
+                            return Err(bad_parse_value(prefix, k.name));
+                        }
+                    } else {
+                        return Err(bad_parse_value(rest, k.name));
+                    }
+                }
+                "A.D." | "B.C." => {
+                    if !fx {
+                        rest = rest.trim_start();
+                    }
+                    if let Some(prefix) = rest.get(..4) {
+                        if prefix.eq_ignore_ascii_case("A.D.") {
+                            bc = false;
+                            rest = &rest[4..];
+                        } else if prefix.eq_ignore_ascii_case("B.C.") {
+                            bc = true;
+                            rest = &rest[4..];
+                        } else {
+                            return Err(bad_parse_value(prefix, k.name));
+                        }
+                    } else {
+                        return Err(bad_parse_value(rest, k.name));
+                    }
+                }
+                "MI" => {
+                    let (n, _) = read_uint(&mut rest, 2, fx, k.fill, "MI")?;
+                    minute = Some(n);
+                }
+                "SS" => {
+                    let (n, _) = read_uint(&mut rest, 2, fx, k.fill, "SS")?;
+                    second = Some(n);
+                }
+                "SSSS" | "SSSSS" => {
+                    let (n, _) = read_uint(&mut rest, 5, fx, k.fill, k.name)?;
+                    ssss = Some(n);
+                }
+                "FF1" | "FF2" | "FF3" | "MS" | "FF4" | "FF5" | "FF6" | "US" => {
+                    let max_digits = match k.name {
+                        "FF1" => 1,
+                        "FF2" => 2,
+                        "FF3" | "MS" => 3,
+                        "FF4" => 4,
+                        "FF5" => 5,
+                        _ => 6,
+                    };
+                    let (n, len) = read_uint(&mut rest, max_digits, fx, k.fill, k.name)?;
+                    let scale = 10i64.pow((6 - len) as u32);
+                    micros = Some(n * scale);
+                }
+                "TZH" => {
+                    if !allow_tz {
+                        return Err(SqlError::feature_not_supported(
+                            "\"TZ\"/\"tz\"/\"OF\"/\"TZH\"/\"TZM\" format patterns are not supported in to_date",
+                        ));
+                    }
+                    if !fx {
+                        rest = rest.trim_start();
+                    }
+                    if let Some(after) = rest.strip_prefix('-') {
+                        tz_sign = -1;
+                        rest = after;
+                    } else if let Some(after) = rest.strip_prefix('+') {
+                        tz_sign = 1;
+                        rest = after;
+                    }
+                    let (n, _) = read_uint(&mut rest, 2, fx, k.fill, "TZH")?;
+                    if n > 15 {
+                        return Err(SqlError::Pg {
+                            code: "22009",
+                            message: "time zone displacement out of range".into(),
+                        });
+                    }
+                    tz_hour = Some(n);
+                }
+                "TZM" => {
+                    if !allow_tz {
+                        return Err(SqlError::feature_not_supported(
+                            "\"TZ\"/\"tz\"/\"OF\"/\"TZH\"/\"TZM\" format patterns are not supported in to_date",
+                        ));
+                    }
+                    let (n, _) = read_uint(&mut rest, 2, fx, k.fill, "TZM")?;
+                    if n > 59 {
+                        return Err(SqlError::Pg {
+                            code: "22009",
+                            message: "time zone displacement out of range".into(),
+                        });
+                    }
+                    tz_min = Some(n);
+                }
+                "OF" => {
+                    if !allow_tz {
+                        return Err(SqlError::feature_not_supported(
+                            "\"TZ\"/\"tz\"/\"OF\"/\"TZH\"/\"TZM\" format patterns are not supported in to_date",
+                        ));
+                    }
+                    if !fx {
+                        rest = rest.trim_start();
+                    }
+                    let (sign, after) = if let Some(a) = rest.strip_prefix('-') {
+                        (-1i64, a)
+                    } else if let Some(a) = rest.strip_prefix('+') {
+                        (1i64, a)
+                    } else {
+                        return Err(bad_parse_value(rest, "OF"));
+                    };
+                    rest = after;
+                    let (h, _) = read_uint(&mut rest, 2, false, false, "OF")?;
+                    let mut m = 0i64;
+                    let mut s = 0i64;
+                    if let Some(after_colon) = rest.strip_prefix(':') {
+                        rest = after_colon;
+                        (m, _) = read_uint(&mut rest, 2, false, false, "OF")?;
+                        if let Some(after_colon2) = rest.strip_prefix(':') {
+                            rest = after_colon2;
+                            (s, _) = read_uint(&mut rest, 2, false, false, "OF")?;
+                        }
+                    } else if rest.bytes().take_while(u8::is_ascii_digit).count() >= 2 {
+                        (m, _) = read_uint(&mut rest, 2, false, false, "OF")?;
+                    }
+                    let total = h * 3600 + m * 60 + s;
+                    if m > 59 || s > 59 || total >= 16 * 3600 {
+                        return Err(SqlError::Pg {
+                            code: "22009",
+                            message: "time zone displacement out of range".into(),
+                        });
+                    }
+                    tz_parsed = Some(ParsedTz::Offset(sign * total));
+                }
+                "TZ" => {
+                    if !allow_tz {
+                        return Err(SqlError::feature_not_supported(
+                            "\"TZ\"/\"tz\"/\"OF\"/\"TZH\"/\"TZM\" format patterns are not supported in to_date",
+                        ));
+                    }
+                    if !fx {
+                        rest = rest.trim_start();
+                    }
+                    let len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+                    if len == 0 {
+                        return Err(bad_parse_value(rest, "TZ"));
+                    }
+                    tz_parsed = Some(ParsedTz::Abbr(&rest[..len]));
+                    rest = &rest[len..];
+                }
+                _ => {}
+            },
+        }
+    }
+
+    // Assemble date -> days since 1970-01-01.
+    let has_gregorian =
+        year.is_some() || century.is_some() || month.is_some() || day.is_some() || doy.is_some();
+    let has_iso =
+        iso_year.is_some() || iso_week.is_some() || iso_dow.is_some() || iso_doy.is_some();
+    if has_gregorian && has_iso {
+        return Err(SqlError::Pg {
+            code: "22007",
+            message: "cannot mix Gregorian and ISO week date fields".into(),
+        });
+    }
+    let days = if let Some(j) = julian_day {
+        let d = j - 2_440_588;
+        if !DATE_RANGE.contains(&d) {
+            return Err(SqlError::datetime_range("date out of range"));
+        }
+        d
+    } else if has_iso {
+        let iy = iso_year.unwrap_or(1);
+        let astro_iy = if bc {
+            if iy <= 0 {
+                return Err(SqlError::datetime_range("year out of range"));
+            }
+            1 - iy
+        } else {
+            if iy == 0 {
+                return Err(SqlError::datetime_range("year out of range"));
+            }
+            iy
+        };
+        let start = iso_year_start(astro_iy);
+        let j = if let Some(iddd) = iso_doy {
+            if !(1..=371).contains(&iddd) {
+                return Err(SqlError::datetime_range("day of year out of range"));
+            }
+            start + iddd - 1
+        } else {
+            let iw = iso_week.unwrap_or(1);
+            let id = iso_dow.unwrap_or(1);
+            if !(1..=53).contains(&iw) || !(1..=7).contains(&id) {
+                return Err(SqlError::datetime_range("ISO week/day out of range"));
+            }
+            start + (iw - 1) * 7 + (id - 1)
+        };
+        let d = j - 2_440_588;
+        if !DATE_RANGE.contains(&d) {
+            return Err(SqlError::datetime_range("date out of range"));
+        }
+        d
+    } else {
+        let astro_year = if let Some(y) = year {
+            if y == 0 {
+                return Err(SqlError::datetime_range("cannot have year 0"));
+            }
+            if bc { 1 - y } else { y }
+        } else if let Some(c) = century {
+            if c <= 0 {
+                return Err(SqlError::datetime_range("century out of range"));
+            }
+            let y = (c - 1) * 100 + 1;
+            if bc { 1 - y } else { y }
+        } else {
+            // PostgreSQL default when no year is supplied: 0001-01-01 BC (astronomical year 0).
+            0
+        };
+        let d = if let Some(doy) = doy {
+            let max_doy = if is_leap_year(astro_year) { 366 } else { 365 };
+            if !(1..=max_doy).contains(&doy) {
+                return Err(SqlError::datetime_range(format!(
+                    "day of year \"{doy}\" is out of range"
+                )));
+            }
+            days_from_civil_unchecked(astro_year, 1, 1) + doy - 1
+        } else {
+            let m = month.unwrap_or(1);
+            let dom = day.unwrap_or(1);
+            if !(1..=12).contains(&m) {
+                return Err(SqlError::datetime_range(format!(
+                    "date/time field value out of range: month {m}"
+                )));
+            }
+            let max_day = i64::from(days_in_month(astro_year, m as u32));
+            if !(1..=max_day).contains(&dom) {
+                return Err(SqlError::datetime_range(format!(
+                    "date/time field value out of range: day {dom}"
+                )));
+            }
+            days_from_civil_unchecked(astro_year, m as u32, dom as u32)
+        };
+        if !DATE_RANGE.contains(&d) {
+            return Err(SqlError::datetime_range("date out of range"));
+        }
+        d
+    };
+
+    // Assemble time -> microseconds since midnight.
+    if is_24h && am_pm.is_some() {
+        return Err(SqlError::Pg {
+            code: "22007",
+            message: "cannot use both HH24 and AM/PM".into(),
+        });
+    }
+    let us = micros.unwrap_or(0);
+    let (h, m, s) = if let Some(total_s) = ssss {
+        if !(0..=86_399).contains(&total_s) {
+            return Err(SqlError::datetime_range(
+                "seconds past midnight out of range",
+            ));
+        }
+        (total_s / 3600, (total_s / 60) % 60, total_s % 60)
+    } else {
+        let mut h = hour.unwrap_or(0);
+        if is_12h {
+            if !(1..=12).contains(&h) {
+                return Err(SqlError::datetime_range(format!(
+                    "hour \"{h}\" is invalid for the 12-hour clock"
+                )));
+            }
+            match am_pm {
+                Some(true) if h < 12 => h += 12,
+                None | Some(false) if h == 12 => h = 0,
+                _ => {}
+            }
+        } else if !(0..=23).contains(&h) {
+            return Err(SqlError::datetime_range(format!(
+                "hour \"{h}\" is invalid for the 24-hour clock"
+            )));
+        }
+        let m = minute.unwrap_or(0);
+        let s = second.unwrap_or(0);
+        if !(0..=59).contains(&m) || !(0..=59).contains(&s) {
+            return Err(SqlError::datetime_range(
+                "date/time field value out of range",
+            ));
+        }
+        (h, m, s)
+    };
+    let time_us = ((h * 60 + m) * 60 + s) * MICROS_PER_SEC + us;
+
+    let offset_secs = match tz_parsed {
+        Some(ParsedTz::Offset(off)) => Some(off),
+        Some(ParsedTz::Abbr(abbr)) => {
+            let local_us = days.saturating_mul(MICROS_PER_DAY).saturating_add(time_us);
+            let off = session_abbreviation_offset(abbr, local_us)
+                .or_else(|| abbreviation_offset(abbr))
+                .ok_or_else(|| SqlError::Pg {
+                    code: "22023",
+                    message: format!("time zone \"{abbr}\" not recognized"),
+                })?;
+            Some(off)
+        }
+        None if tz_hour.is_some() || tz_min.is_some() => {
+            Some(tz_sign * (tz_hour.unwrap_or(0) * 3600 + tz_min.unwrap_or(0) * 60))
+        }
+        None => None,
+    };
+    if let Some(off) = offset_secs
+        && off.abs() >= 16 * 3600
+    {
+        return Err(SqlError::Pg {
+            code: "22009",
+            message: "time zone displacement out of range".into(),
+        });
+    }
+
+    Ok(ParsedDateTime {
+        days,
+        time_us,
+        offset_secs,
+    })
 }
 
 // ---- Numbers ----

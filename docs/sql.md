@@ -74,8 +74,6 @@ CREATE INDEX users_spgist ON users USING spgist (name);
 CREATE CONSTRAINT TRIGGER t AFTER INSERT ON users FOR EACH ROW EXECUTE FUNCTION f();
 
 -- Functions
-SELECT to_date('2026', 'YYYY');
-SELECT age(now());
 SELECT to_tsvector('german', 'Haus');
 SELECT uuid_generate_v1();
 SELECT ST_MakePoint(1, 2, 3);

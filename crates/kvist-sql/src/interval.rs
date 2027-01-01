@@ -234,6 +234,100 @@ impl PgInterval {
         self.neg()?.add_to_timestamp_us(ts_us)
     }
 
+    /// Construct an interval from individual fields (`make_interval`).
+    pub fn make(
+        years: i32,
+        months: i32,
+        weeks: i32,
+        days: i32,
+        hours: i32,
+        mins: i32,
+        secs: f64,
+    ) -> SqlResult<Self> {
+        if !secs.is_finite() || secs.abs() > 1e15 {
+            return Err(out_of_range());
+        }
+        let total_months = i64::from(years) * 12 + i64::from(months);
+        let months = i32::try_from(total_months).map_err(|_| out_of_range())?;
+        let total_days = i64::from(weeks) * 7 + i64::from(days);
+        let days = i32::try_from(total_days).map_err(|_| out_of_range())?;
+        let secs_us = (secs.trunc() as i128) * i128::from(MICROS_PER_SEC)
+            + (secs.fract() * 1e6).round_ties_even() as i128;
+        let total_micros = i128::from(hours) * i128::from(MICROS_PER_HOUR)
+            + i128::from(mins) * i128::from(MICROS_PER_MIN)
+            + secs_us;
+        let micros = i64::try_from(total_micros).map_err(|_| out_of_range())?;
+        Self::new(months, days, micros).finite()
+    }
+
+    /// PostgreSQL `justify_days`: convert 30-day periods into months and align signs.
+    pub fn justify_days(self) -> SqlResult<Self> {
+        if self.infinity().is_some() {
+            return Ok(self);
+        }
+        let whole_months = self.days / 30;
+        let mut days = self.days % 30;
+        let mut months = i64::from(self.months) + i64::from(whole_months);
+        if months > 0 && days < 0 {
+            days += 30;
+            months -= 1;
+        } else if months < 0 && days > 0 {
+            days -= 30;
+            months += 1;
+        }
+        let months = i32::try_from(months).map_err(|_| out_of_range())?;
+        Self::new(months, days, self.micros).finite()
+    }
+
+    /// PostgreSQL `justify_hours`: convert 24-hour periods into days and align signs.
+    pub fn justify_hours(self) -> SqlResult<Self> {
+        if self.infinity().is_some() {
+            return Ok(self);
+        }
+        let whole_days = self.micros / MICROS_PER_DAY;
+        let mut micros = self.micros % MICROS_PER_DAY;
+        let mut days = i64::from(self.days) + whole_days;
+        if days > 0 && micros < 0 {
+            micros += MICROS_PER_DAY;
+            days -= 1;
+        } else if days < 0 && micros > 0 {
+            micros -= MICROS_PER_DAY;
+            days += 1;
+        }
+        let days = i32::try_from(days).map_err(|_| out_of_range())?;
+        Self::new(self.months, days, micros).finite()
+    }
+
+    /// PostgreSQL `justify_interval`: normalize hours into days and days into months with aligned signs.
+    pub fn justify_interval(self) -> SqlResult<Self> {
+        if self.infinity().is_some() {
+            return Ok(self);
+        }
+        let whole_days = self.micros / MICROS_PER_DAY;
+        let mut micros = self.micros % MICROS_PER_DAY;
+        let mut days = i64::from(self.days) + whole_days;
+        let whole_months = days / 30;
+        days %= 30;
+        let mut months = i64::from(self.months) + whole_months;
+        if months > 0 && (days < 0 || (days == 0 && micros < 0)) {
+            days += 30;
+            months -= 1;
+        } else if months < 0 && (days > 0 || (days == 0 && micros > 0)) {
+            days -= 30;
+            months += 1;
+        }
+        if days > 0 && micros < 0 {
+            micros += MICROS_PER_DAY;
+            days -= 1;
+        } else if days < 0 && micros > 0 {
+            micros -= MICROS_PER_DAY;
+            days += 1;
+        }
+        let months = i32::try_from(months).map_err(|_| out_of_range())?;
+        let days = i32::try_from(days).map_err(|_| out_of_range())?;
+        Self::new(months, days, micros).finite()
+    }
+
     /// PostgreSQL `interval_cmp_internal`: 1 month = 30 days, 1 day = 24 hours.
     pub fn total_micros_for_cmp(self) -> i128 {
         (self.months as i128) * 30 * (MICROS_PER_DAY as i128)

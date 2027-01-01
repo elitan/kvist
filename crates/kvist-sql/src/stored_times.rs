@@ -350,6 +350,16 @@ pub(crate) fn uses_session_zone(expr: &Expr, env: &TypeEnv<'_>) -> bool {
                     !is_pinned(&args[1]) && type_of(&args[1]) != Some(T::Timestamptz)
                 }
                 "date_trunc" => has(T::Timestamptz) || has(T::Date),
+                "make_timestamptz" => {
+                    args.len() < 7
+                        && !args.iter().any(|a| {
+                            crate::parser::named_arg_parts(a)
+                                .is_some_and(|(pname, _)| pname == "timezone")
+                        })
+                }
+                "to_timestamp" if args.len() == 2 => true,
+                "age" if args.len() == 1 => true,
+                "age" => has(T::Timestamptz),
                 "quote_literal" | "quote_nullable" => has(T::Timestamptz),
                 "extract" | "date_part" => has(T::Timestamptz) && !is_epoch,
                 _ => mixes,
