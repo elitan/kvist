@@ -2674,16 +2674,50 @@ fn simplify_with(
             {
                 literal.clone()
             }
-            _ => Expr::Cast {
-                expr: Box::new(simplify(inner)),
-                data_type: data_type.clone(),
-                numeric_precision: *numeric_precision,
-                numeric_scale: *numeric_scale,
-                type_name: type_name.clone(),
-                implicit: false,
-                is_domain: *is_domain,
-            },
+            _ => {
+                let type_name = type_name.as_ref().map(|tn| {
+                    let base = tn
+                        .split_once('.')
+                        .filter(|(s, _)| s.eq_ignore_ascii_case("pg_catalog"))
+                        .map_or(tn.as_str(), |(_, b)| b);
+                    if base.eq_ignore_ascii_case("jsonpath") {
+                        "jsonpath".to_string()
+                    } else if base.eq_ignore_ascii_case("jsonpath[]") {
+                        "jsonpath[]".to_string()
+                    } else {
+                        tn.clone()
+                    }
+                });
+                Expr::Cast {
+                    expr: Box::new(simplify(inner)),
+                    data_type: data_type.clone(),
+                    numeric_precision: *numeric_precision,
+                    numeric_scale: *numeric_scale,
+                    type_name,
+                    implicit: false,
+                    is_domain: *is_domain,
+                }
+            }
         },
+        Expr::Function { name, args, .. }
+            if (name == "__kvist_jsonpath" || name == "__kvist_jsonpath_array")
+                && let [inner] = args.as_slice() =>
+        {
+            let is_array = name == "__kvist_jsonpath_array";
+            Expr::Cast {
+                expr: Box::new(simplify(inner)),
+                data_type: if is_array {
+                    DataType::Array(Box::new(DataType::Text))
+                } else {
+                    DataType::Text
+                },
+                numeric_precision: None,
+                numeric_scale: None,
+                type_name: Some(if is_array { "jsonpath[]" } else { "jsonpath" }.into()),
+                implicit: false,
+                is_domain: false,
+            }
+        }
         Expr::Function { name, args, .. }
             if name == "__kvist_regconfig"
                 && let [Expr::Literal(Value::Text(s))] = args.as_slice() =>

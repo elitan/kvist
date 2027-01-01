@@ -2912,7 +2912,6 @@ pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> SqlResult<
     crate::like::sql_like(text, pattern, case_insensitive)
 }
 
-/// Quote a PostgreSQL identifier when it contains uppercase/special characters or is a reserved keyword.
 #[inline(never)]
 fn eval_catalog_and_format_function(
     fname: &str,
@@ -3211,6 +3210,7 @@ fn eval_pattern_and_jsonpath_function(
     }
 }
 
+/// Quote a PostgreSQL identifier when it contains uppercase/special characters or is a reserved keyword.
 pub(crate) fn pg_quote_ident(s: &str) -> String {
     let simple = !s.is_empty()
         && s.bytes().enumerate().all(|(i, b)| {
