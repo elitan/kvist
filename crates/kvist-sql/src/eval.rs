@@ -1705,109 +1705,17 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         | "has_database_privilege"
         | "has_sequence_privilege"
         | "has_function_privilege" => Ok(Value::Bool(true)),
-        "pg_blocking_pids" => {
-            // Backend PIDs are process-wide. The lock manager has no PID wait graph.
-            let vals = args
-                .iter()
-                .map(|a| eval_expr(a, env))
-                .collect::<SqlResult<Vec<_>>>()?;
-            let [pid] = vals.as_slice() else {
-                return Err(crate::extensions::undefined_function(&fname, &vals));
-            };
-            Ok(if pid.cast_to(&DataType::Int4)?.is_null() {
-                Value::Null
-            } else {
-                Value::Array(Vec::new())
-            })
-        }
-        "pg_has_role" | "has_any_column_privilege" | "has_parameter_privilege" => {
-            if !matches!(args.len(), 2 | 3) {
-                let vals = args
-                    .iter()
-                    .map(|a| eval_expr(a, env))
-                    .collect::<SqlResult<Vec<_>>>()?;
-                return Err(crate::extensions::undefined_function(&fname, &vals));
-            }
-            for (i, a) in args.iter().enumerate() {
-                let v = eval_expr(a, env)?;
-                if v.is_null() {
-                    return Ok(Value::Null);
-                }
-                if fname == "has_parameter_privilege" && i + 1 == args.len() {
-                    for privilege in v.to_pg_text().split(',') {
-                        let p = privilege.trim().to_ascii_uppercase();
-                        if !matches!(
-                            p.strip_suffix(" WITH GRANT OPTION").unwrap_or(&p),
-                            "SET" | "ALTER SYSTEM"
-                        ) {
-                            return Err(SqlError::Pg {
-                                code: "22023",
-                                message: format!("unrecognized privilege type \"{privilege}\""),
-                            });
-                        }
-                    }
-                }
-            }
-            Ok(Value::Bool(true))
-        }
-        "_pg_truetypid" | "_pg_truetypmod" => {
-            if args.len() != 2 {
-                let vals = args
-                    .iter()
-                    .map(|a| eval_expr(a, env))
-                    .collect::<SqlResult<Vec<_>>>()?;
-                return Err(crate::extensions::undefined_function(&fname, &vals));
-            }
-            let attr = eval_expr(&args[0], env)?;
-            let ty = eval_expr(&args[1], env)?;
-            if attr.is_null() || ty.is_null() {
-                return Ok(Value::Null);
-            }
-            let (Value::Row(attr_row), Value::Row(type_row)) = (&attr, &ty) else {
-                return Err(crate::extensions::undefined_function(&fname, &[attr, ty]));
-            };
-            let is_domain = matches!(type_row.field("typtype")?, Value::Text(s) if s == "d");
-            if fname == "_pg_truetypid" {
-                let val = if is_domain {
-                    type_row.field("typbasetype")?
-                } else {
-                    attr_row.field("atttypid")?
-                };
-                Ok(val.clone())
-            } else {
-                let val = if is_domain {
-                    type_row.field("typtypmod")?
-                } else {
-                    attr_row.field("atttypmod")?
-                };
-                Ok(val.clone())
-            }
-        }
-        "_pg_char_max_length" => {
-            if args.len() != 2 {
-                let vals = args
-                    .iter()
-                    .map(|a| eval_expr(a, env))
-                    .collect::<SqlResult<Vec<_>>>()?;
-                return Err(crate::extensions::undefined_function(&fname, &vals));
-            }
-            let v0 = eval_expr(&args[0], env)?;
-            let v1 = eval_expr(&args[1], env)?;
-            if v0.is_null() || v1.is_null() {
-                return Ok(Value::Null);
-            }
-            let typid = v0.as_i64()?.unwrap_or(0);
-            let typmod = v1.as_i64()?.unwrap_or(-1);
-            if typmod == -1 {
-                Ok(Value::Null)
-            } else if matches!(typid, 1042 | 1043) {
-                Ok(Value::Int64(typmod - 4))
-            } else if matches!(typid, 1560 | 1562) {
-                Ok(Value::Int64(typmod))
-            } else {
-                Ok(Value::Null)
-            }
-        }
+        "pg_blocking_pids"
+        | "pg_has_role"
+        | "has_any_column_privilege"
+        | "has_parameter_privilege"
+        | "_pg_truetypid"
+        | "_pg_truetypmod"
+        | "_pg_char_max_length"
+        | "format"
+        | "jsonb_set"
+        | "format_type"
+        | "pg_get_expr" => eval_catalog_and_format_function(&fname, args, env),
         "quote_ident" => {
             let v = eval_arg(args, 0, env)?;
             if v.is_null() {
@@ -1823,75 +1731,8 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 false => Value::Text(quote_literal(&v.to_pg_text())),
             })
         }
-        "format" => {
-            let template = eval_arg(args, 0, env)?;
-            if template.is_null() {
-                return Ok(Value::Null);
-            }
-            let args = args[1..].iter().map(|a| eval_expr(a, env));
-            let args = args.collect::<SqlResult<Vec<_>>>()?;
-            helpers::format(&template.to_pg_text(), &args).map(Value::Text)
-        }
-        "jsonb_set" => {
-            let vals = args.iter().map(|a| eval_expr(a, env));
-            let vals = vals.collect::<SqlResult<Vec<_>>>()?;
-            if !matches!(vals.len(), 3 | 4) {
-                return Err(SqlError::Pg {
-                    code: "42883",
-                    message: "function jsonb_set needs 3 or 4 arguments".into(),
-                });
-            }
-            if vals.iter().any(Value::is_null) {
-                return Ok(Value::Null);
-            }
-            let create = match vals.get(3) {
-                Some(v) => v.cast_to(&DataType::Bool)?.as_bool()? == Some(true),
-                None => true,
-            };
-            let path = vals[1].cast_to(&DataType::Array(Box::new(DataType::Text)))?;
-            match (
-                vals[0].cast_to(&DataType::Jsonb)?,
-                path,
-                vals[2].cast_to(&DataType::Jsonb)?,
-            ) {
-                (Value::Jsonb(target), Value::Array(path), Value::Jsonb(new)) => {
-                    helpers::jsonb_set(target, &path, new, create)
-                }
-                _ => Ok(Value::Null),
-            }
-        }
         "timezone" => at_time_zone(&eval_arg(args, 0, env)?, eval_arg(args, 1, env)?),
         "shobj_description" => Ok(Value::Null),
-        "format_type" => {
-            let type_oid = eval_arg(args, 0, env)?.as_i64()?.unwrap_or(25) as i32;
-            let typmod = if args.len() >= 2 {
-                eval_arg(args, 1, env)?.as_i64()?.unwrap_or(-1) as i32
-            } else {
-                -1
-            };
-            Ok(Value::Text(crate::catalog::format_pg_type(
-                type_oid,
-                typmod,
-                &[],
-            )))
-        }
-        "pg_get_expr" => {
-            let expr_val = eval_arg(args, 0, env)?;
-            if expr_val.is_null() {
-                Ok(Value::Null)
-            } else {
-                let sql = expr_val.to_pg_text();
-                let pretty = match args.get(2) {
-                    Some(pretty) => eval_expr(pretty, env)? == Value::Bool(true),
-                    None => false,
-                };
-                Ok(Value::Text(if pretty {
-                    without_outer_parens(sql)
-                } else {
-                    sql
-                }))
-            }
-        }
         "pg_partition_ancestors" => {
             let v = eval_arg(args, 0, env)?;
             Ok(v)
@@ -1902,66 +1743,14 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         | "pg_get_partkeydef"
         | "acldefault" => Ok(Value::Null),
         "pg_relation_is_publishable" => Ok(Value::Bool(false)),
-        "array_upper" | "array_lower" | "array_length" => {
-            let v = eval_arg_ref(args, 0, env)?;
-            let dim = match args.get(1) {
-                Some(a) => eval_expr(a, env)?.as_i64()?,
-                None => Some(1),
-            };
-            let (items, Some(dim)) = (
-                match &*v {
-                    Value::Array(items) => items,
-                    Value::Null => return Ok(Value::Null),
-                    _ => {
-                        return Err(SqlError::invalid_value(format!(
-                            "expected array in {fname}"
-                        )));
-                    }
-                },
-                dim,
-            ) else {
-                return Ok(Value::Null);
-            };
-            let len = match array_dimension(items, dim) {
-                Some(n) if n > 0 => n as i64,
-                _ => return Ok(Value::Null),
-            };
-            let zero_based = i64::from(is_pg_zero_based_vector_expr(args.first()));
-            Ok(Value::Int64(match fname.as_str() {
-                "array_length" => len,
-                "array_upper" => len - zero_based,
-                _ => 1 - zero_based,
-            }))
+        "array_upper" | "array_lower" | "array_length" | "generate_subscripts" => {
+            eval_array_meta_function(&fname, args, env)
         }
         "cardinality" => match &*eval_arg_ref(args, 0, env)? {
             Value::Array(items) => Ok(Value::Int64(count_items(items))),
             Value::Null => Ok(Value::Null),
             _ => Err(SqlError::invalid_value("expected array in cardinality")),
         },
-        "generate_subscripts" => {
-            let arr = eval_arg(args, 0, env)?;
-            let zero_based = is_pg_zero_based_vector_expr(args.first());
-            let reverse = args
-                .get(2)
-                .map(|a| eval_expr(a, env).and_then(|v| v.as_bool()))
-                .transpose()?
-                .flatten()
-                .unwrap_or(false);
-            match arr {
-                Value::Array(items) => {
-                    let mut subs: Vec<Value> = if zero_based {
-                        (0..items.len() as i64).map(Value::Int64).collect()
-                    } else {
-                        (1..=items.len() as i64).map(Value::Int64).collect()
-                    };
-                    if reverse {
-                        subs.reverse();
-                    }
-                    Ok(Value::Array(subs))
-                }
-                _ => Ok(Value::Array(Vec::new())),
-            }
-        }
         "txid_current" | "pg_current_xact_id" => {
             crate::interrupt::before_side_effect("txid_current")?;
             count_volatile_call();
@@ -2004,22 +1793,8 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 ))
             }
         },
-        "__kvist_jsonpath" => {
-            let v = eval_arg(args, 0, env)?;
-            match v {
-                Value::Null => Ok(Value::Null),
-                Value::Text(s) => {
-                    crate::jsonpath::check(&s)?;
-                    Ok(Value::Text(s))
-                }
-                other => Err(SqlError::Pg {
-                    code: "42846",
-                    message: format!(
-                        "cannot cast type {} to jsonpath",
-                        other.data_type().pg_display_name()
-                    ),
-                }),
-            }
+        "__kvist_jsonpath" | "__kvist_like_escape" | "__kvist_similar_to" => {
+            eval_pattern_and_jsonpath_function(&fname, args, env)
         }
         "__kvist_jsonpath_array" => {
             let v = eval_arg(args, 0, env)?;
@@ -2027,33 +1802,6 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         }
         "__kvist_row" => eval_row(args, env),
         "__kvist_compare_rows" => eval_compare_rows(args, env),
-        "__kvist_like_escape" => {
-            let (pattern, escape) = (eval_arg(args, 0, env)?, eval_arg(args, 1, env)?);
-            if pattern.is_null() || escape.is_null() {
-                return Ok(Value::Null);
-            }
-            crate::like::like_escape(&pattern.as_pg_text(), &escape.as_pg_text()).map(Value::Text)
-        }
-        "__kvist_similar_to" => {
-            let text = eval_arg(args, 0, env)?;
-            let pattern = eval_arg(args, 1, env)?;
-            let escape = if args.len() >= 3 {
-                Some(eval_arg(args, 2, env)?)
-            } else {
-                None
-            };
-            if pattern.is_null() || escape.as_ref().is_some_and(Value::is_null) {
-                return Ok(Value::Null);
-            }
-            let esc = escape.as_ref().map(Value::to_pg_text);
-            let pat = pattern.to_pg_text();
-            crate::regex::validate_similar_escape(&pat, esc.as_deref())?;
-            if text.is_null() {
-                return Ok(Value::Null);
-            }
-            let translated = crate::regex::translate_similar(&pat, esc.as_deref())?;
-            crate::regex::is_similar_match(&text.to_pg_text(), &translated).map(Value::Bool)
-        }
         "__kvist_slice" => {
             let array = eval_arg(args, 0, env)?;
             let (from, to) = (
@@ -3165,6 +2913,304 @@ pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> SqlResult<
 }
 
 /// Quote a PostgreSQL identifier when it contains uppercase/special characters or is a reserved keyword.
+#[inline(never)]
+fn eval_catalog_and_format_function(
+    fname: &str,
+    args: &[Expr],
+    env: &RowEnv<'_>,
+) -> SqlResult<Value> {
+    match fname {
+        "pg_blocking_pids" => {
+            // Backend PIDs are process-wide. The lock manager has no PID wait graph.
+            let vals = args
+                .iter()
+                .map(|a| eval_expr(a, env))
+                .collect::<SqlResult<Vec<_>>>()?;
+            let [pid] = vals.as_slice() else {
+                return Err(crate::extensions::undefined_function(fname, &vals));
+            };
+            Ok(if pid.cast_to(&DataType::Int4)?.is_null() {
+                Value::Null
+            } else {
+                Value::Array(Vec::new())
+            })
+        }
+        "pg_has_role" | "has_any_column_privilege" | "has_parameter_privilege" => {
+            if !matches!(args.len(), 2 | 3) {
+                let vals = args
+                    .iter()
+                    .map(|a| eval_expr(a, env))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                return Err(crate::extensions::undefined_function(fname, &vals));
+            }
+            for (i, a) in args.iter().enumerate() {
+                let v = eval_expr(a, env)?;
+                if v.is_null() {
+                    return Ok(Value::Null);
+                }
+                if fname == "has_parameter_privilege" && i + 1 == args.len() {
+                    for privilege in v.to_pg_text().split(',') {
+                        let p = privilege.trim().to_ascii_uppercase();
+                        if !matches!(
+                            p.strip_suffix(" WITH GRANT OPTION").unwrap_or(&p),
+                            "SET" | "ALTER SYSTEM"
+                        ) {
+                            return Err(SqlError::Pg {
+                                code: "22023",
+                                message: format!("unrecognized privilege type \"{privilege}\""),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Value::Bool(true))
+        }
+        "_pg_truetypid" | "_pg_truetypmod" => {
+            if args.len() != 2 {
+                let vals = args
+                    .iter()
+                    .map(|a| eval_expr(a, env))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                return Err(crate::extensions::undefined_function(fname, &vals));
+            }
+            let attr = eval_expr(&args[0], env)?;
+            let ty = eval_expr(&args[1], env)?;
+            if attr.is_null() || ty.is_null() {
+                return Ok(Value::Null);
+            }
+            let (Value::Row(attr_row), Value::Row(type_row)) = (&attr, &ty) else {
+                return Err(crate::extensions::undefined_function(fname, &[attr, ty]));
+            };
+            let is_domain = matches!(type_row.field("typtype")?, Value::Text(s) if s == "d");
+            if fname == "_pg_truetypid" {
+                let val = if is_domain {
+                    type_row.field("typbasetype")?
+                } else {
+                    attr_row.field("atttypid")?
+                };
+                Ok(val.clone())
+            } else {
+                let val = if is_domain {
+                    type_row.field("typtypmod")?
+                } else {
+                    attr_row.field("atttypmod")?
+                };
+                Ok(val.clone())
+            }
+        }
+        "_pg_char_max_length" => {
+            if args.len() != 2 {
+                let vals = args
+                    .iter()
+                    .map(|a| eval_expr(a, env))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                return Err(crate::extensions::undefined_function(fname, &vals));
+            }
+            let v0 = eval_expr(&args[0], env)?;
+            let v1 = eval_expr(&args[1], env)?;
+            if v0.is_null() || v1.is_null() {
+                return Ok(Value::Null);
+            }
+            let typid = v0.as_i64()?.unwrap_or(0);
+            let typmod = v1.as_i64()?.unwrap_or(-1);
+            if typmod == -1 {
+                Ok(Value::Null)
+            } else if matches!(typid, 1042 | 1043) {
+                Ok(Value::Int64(typmod - 4))
+            } else if matches!(typid, 1560 | 1562) {
+                Ok(Value::Int64(typmod))
+            } else {
+                Ok(Value::Null)
+            }
+        }
+        "format" => {
+            let template = eval_arg(args, 0, env)?;
+            if template.is_null() {
+                return Ok(Value::Null);
+            }
+            let args = args[1..].iter().map(|a| eval_expr(a, env));
+            let args = args.collect::<SqlResult<Vec<_>>>()?;
+            helpers::format(&template.to_pg_text(), &args).map(Value::Text)
+        }
+        "jsonb_set" => {
+            let vals = args.iter().map(|a| eval_expr(a, env));
+            let vals = vals.collect::<SqlResult<Vec<_>>>()?;
+            if !matches!(vals.len(), 3 | 4) {
+                return Err(SqlError::Pg {
+                    code: "42883",
+                    message: "function jsonb_set needs 3 or 4 arguments".into(),
+                });
+            }
+            if vals.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            let create = match vals.get(3) {
+                Some(v) => v.cast_to(&DataType::Bool)?.as_bool()? == Some(true),
+                None => true,
+            };
+            let path = vals[1].cast_to(&DataType::Array(Box::new(DataType::Text)))?;
+            match (
+                vals[0].cast_to(&DataType::Jsonb)?,
+                path,
+                vals[2].cast_to(&DataType::Jsonb)?,
+            ) {
+                (Value::Jsonb(target), Value::Array(path), Value::Jsonb(new)) => {
+                    helpers::jsonb_set(target, &path, new, create)
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+        "format_type" => {
+            let type_oid = eval_arg(args, 0, env)?.as_i64()?.unwrap_or(25) as i32;
+            let typmod = if args.len() >= 2 {
+                eval_arg(args, 1, env)?.as_i64()?.unwrap_or(-1) as i32
+            } else {
+                -1
+            };
+            Ok(Value::Text(crate::catalog::format_pg_type(
+                type_oid,
+                typmod,
+                &[],
+            )))
+        }
+        "pg_get_expr" => {
+            let expr_val = eval_arg(args, 0, env)?;
+            if expr_val.is_null() {
+                Ok(Value::Null)
+            } else {
+                let sql = expr_val.to_pg_text();
+                let pretty = match args.get(2) {
+                    Some(pretty) => eval_expr(pretty, env)? == Value::Bool(true),
+                    None => false,
+                };
+                Ok(Value::Text(if pretty {
+                    without_outer_parens(sql)
+                } else {
+                    sql
+                }))
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[inline(never)]
+fn eval_array_meta_function(fname: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    match fname {
+        "array_upper" | "array_lower" | "array_length" => {
+            let v = eval_arg_ref(args, 0, env)?;
+            let dim = match args.get(1) {
+                Some(a) => eval_expr(a, env)?.as_i64()?,
+                None => Some(1),
+            };
+            let (items, Some(dim)) = (
+                match &*v {
+                    Value::Array(items) => items,
+                    Value::Null => return Ok(Value::Null),
+                    _ => {
+                        return Err(SqlError::invalid_value(format!(
+                            "expected array in {fname}"
+                        )));
+                    }
+                },
+                dim,
+            ) else {
+                return Ok(Value::Null);
+            };
+            let len = match array_dimension(items, dim) {
+                Some(n) if n > 0 => n as i64,
+                _ => return Ok(Value::Null),
+            };
+            let zero_based = i64::from(is_pg_zero_based_vector_expr(args.first()));
+            Ok(Value::Int64(match fname {
+                "array_length" => len,
+                "array_upper" => len - zero_based,
+                _ => 1 - zero_based,
+            }))
+        }
+        "generate_subscripts" => {
+            let arr = eval_arg(args, 0, env)?;
+            let zero_based = is_pg_zero_based_vector_expr(args.first());
+            let reverse = args
+                .get(2)
+                .map(|a| eval_expr(a, env).and_then(|v| v.as_bool()))
+                .transpose()?
+                .flatten()
+                .unwrap_or(false);
+            match arr {
+                Value::Array(items) => {
+                    let mut subs: Vec<Value> = if zero_based {
+                        (0..items.len() as i64).map(Value::Int64).collect()
+                    } else {
+                        (1..=items.len() as i64).map(Value::Int64).collect()
+                    };
+                    if reverse {
+                        subs.reverse();
+                    }
+                    Ok(Value::Array(subs))
+                }
+                _ => Ok(Value::Array(Vec::new())),
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[inline(never)]
+fn eval_pattern_and_jsonpath_function(
+    fname: &str,
+    args: &[Expr],
+    env: &RowEnv<'_>,
+) -> SqlResult<Value> {
+    match fname {
+        "__kvist_jsonpath" => {
+            let v = eval_arg(args, 0, env)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Text(s) => {
+                    crate::jsonpath::check(&s)?;
+                    Ok(Value::Text(s))
+                }
+                other => Err(SqlError::Pg {
+                    code: "42846",
+                    message: format!(
+                        "cannot cast type {} to jsonpath",
+                        other.data_type().pg_display_name()
+                    ),
+                }),
+            }
+        }
+        "__kvist_like_escape" => {
+            let (pattern, escape) = (eval_arg(args, 0, env)?, eval_arg(args, 1, env)?);
+            if pattern.is_null() || escape.is_null() {
+                return Ok(Value::Null);
+            }
+            crate::like::like_escape(&pattern.as_pg_text(), &escape.as_pg_text()).map(Value::Text)
+        }
+        "__kvist_similar_to" => {
+            let text = eval_arg(args, 0, env)?;
+            let pattern = eval_arg(args, 1, env)?;
+            let escape = if args.len() >= 3 {
+                Some(eval_arg(args, 2, env)?)
+            } else {
+                None
+            };
+            if pattern.is_null() || escape.as_ref().is_some_and(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            let esc = escape.as_ref().map(Value::to_pg_text);
+            let pat = pattern.to_pg_text();
+            crate::regex::validate_similar_escape(&pat, esc.as_deref())?;
+            if text.is_null() {
+                return Ok(Value::Null);
+            }
+            let translated = crate::regex::translate_similar(&pat, esc.as_deref())?;
+            crate::regex::is_similar_match(&text.to_pg_text(), &translated).map(Value::Bool)
+        }
+        _ => unreachable!(),
+    }
+}
+
 pub(crate) fn pg_quote_ident(s: &str) -> String {
     let simple = !s.is_empty()
         && s.bytes().enumerate().all(|(i, b)| {
