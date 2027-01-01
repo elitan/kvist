@@ -760,17 +760,7 @@ impl Walk<'_> {
             }
             Expr::Function { name, args, .. } => {
                 if name == COMPARE_ROWS {
-                    if let [Expr::Literal(op), left, right] = &mut args[..] {
-                        let has_order = !matches!(op, Value::Text(op) if op == "=" || op == "<>");
-                        for t in [of(left), of(right)].into_iter().flatten() {
-                            for e in [&mut *left, &mut *right] {
-                                self.constants(e, &t)?;
-                                if has_order {
-                                    self.rank(e, &t);
-                                }
-                            }
-                        }
-                    }
+                    self.compare_rows_enums(args, scope, ctes, of)?;
                 } else if is_any(
                     name,
                     &["__kvist_distinct_from", "__kvist_not_distinct_from"],
@@ -1032,6 +1022,149 @@ impl Walk<'_> {
             SetExpr::Values(rows) => {
                 for value in rows.iter_mut().flat_map(|r| r.first_mut()) {
                     self.rank(value, ty);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn compare_rows_enums(
+        &self,
+        args: &mut [Expr],
+        scope: &EnumScope<'_>,
+        ctes: Ctes<'_>,
+        of: &dyn Fn(&Expr) -> Option<EnumType>,
+    ) -> SqlResult<()> {
+        let [Expr::Literal(op), left, right] = args else {
+            return Ok(());
+        };
+        let has_order = !matches!(
+            op,
+            Value::Text(op)
+                if matches!(
+                    op.as_str(),
+                    "=" | "<>" | "IS DISTINCT FROM" | "IS NOT DISTINCT FROM"
+                )
+        );
+        if matches!(left, Expr::Subquery(_)) || matches!(right, Expr::Subquery(_)) {
+            let side_outputs = |e: &Expr| -> SqlResult<Option<Outputs>> {
+                Ok(match e {
+                    Expr::Subquery(q) => Some(self.session.query_enums(q, Some(scope), ctes)?),
+                    _ => match of(e) {
+                        Some(EnumType {
+                            of: Of::Row(row), ..
+                        }) => Some(row.fields.clone()),
+                        _ => None,
+                    },
+                })
+            };
+            let (l_out, r_out) = (side_outputs(left)?, side_outputs(right)?);
+            if let (Some(l_out), Some(r_out)) = (l_out, r_out) {
+                let merged: Outputs = l_out
+                    .into_iter()
+                    .zip(r_out)
+                    .map(|((name, lt), (_, rt))| (name, lt.or(rt)))
+                    .collect();
+                if merged.iter().any(|(_, ty)| ty.is_some()) {
+                    for side in [&mut *left, &mut *right] {
+                        match side {
+                            Expr::Subquery(q) => {
+                                self.output_constants(&mut q.body, &merged)?;
+                                if has_order {
+                                    self.rank_outputs(&mut q.body, &merged, Some(scope), ctes)?;
+                                }
+                            }
+                            Expr::Function { name, args, .. }
+                                if name == ROW && !args.iter().any(is_row_star) =>
+                            {
+                                for (arg, (_, ty)) in args.iter_mut().zip(&merged) {
+                                    if let Some(ty) = ty {
+                                        self.constants(arg, ty)?;
+                                        if has_order {
+                                            self.rank(arg, ty);
+                                        }
+                                    }
+                                }
+                            }
+                            other => {
+                                let t = row_of(merged.clone());
+                                self.constants(other, &t)?;
+                                if has_order {
+                                    self.rank(other, &t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for t in [of(left), of(right)].into_iter().flatten() {
+                for e in [&mut *left, &mut *right] {
+                    self.constants(e, &t)?;
+                    if has_order {
+                        self.rank(e, &t);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Make the enum columns of a multi-column query return positions instead of labels.
+    #[inline(never)]
+    fn rank_outputs(
+        &self,
+        body: &mut SetExpr,
+        outputs: &Outputs,
+        scope: Option<&EnumScope<'_>>,
+        ctes: Ctes<'_>,
+    ) -> SqlResult<()> {
+        match body {
+            SetExpr::Select(sel) => {
+                if sel.joins.is_empty()
+                    && sel.from.len() == 1
+                    && sel.projection.iter().any(|item| {
+                        matches!(
+                            item,
+                            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+                        )
+                    })
+                {
+                    let cols = self.session.select_enums(sel, scope, ctes)?;
+                    if cols.len() == outputs.len() {
+                        sel.projection = cols
+                            .into_iter()
+                            .map(|(name, _)| SelectItem::Expr {
+                                expr: Expr::Identifier(name),
+                                alias: None,
+                            })
+                            .collect();
+                    }
+                }
+                for (item, (_, ty)) in sel.projection.iter_mut().zip(outputs) {
+                    if let (SelectItem::Expr { expr, alias }, Some(ty)) = (item, ty) {
+                        if alias.is_none() {
+                            *alias = Some(default_expr_name(expr));
+                        }
+                        self.rank(expr, ty);
+                    }
+                }
+            }
+            SetExpr::Query(query) => self.rank_outputs(&mut query.body, outputs, scope, ctes)?,
+            SetExpr::Union { left, right, .. }
+            | SetExpr::Intersect { left, right, .. }
+            | SetExpr::Except { left, right, .. } => {
+                self.rank_outputs(left, outputs, scope, ctes)?;
+                self.rank_outputs(right, outputs, scope, ctes)?;
+            }
+            SetExpr::Values(rows) => {
+                for row in rows {
+                    for (value, (_, ty)) in row.iter_mut().zip(outputs) {
+                        if let Some(ty) = ty {
+                            self.rank(value, ty);
+                        }
+                    }
                 }
             }
         }

@@ -527,6 +527,12 @@ fn compare_regclasses_in(left: &mut Expr, query: &mut Query) {
     for_each_output(query, regclass_to_oid);
 }
 
+/// `compare_regclasses` for two subqueries compared as rows or scalars.
+fn compare_regclasses_subqueries(left: &mut Query, right: &mut Query) {
+    for_each_output(left, regclass_to_oid);
+    for_each_output(right, regclass_to_oid);
+}
+
 /// Is it the same for all rows, like `'t'::regclass`?
 fn is_constant_regclass(expr: &Expr) -> bool {
     match expr {
@@ -612,8 +618,10 @@ pub(crate) fn is_row_star(expr: &Expr) -> bool {
     matches!(expr, Expr::CompoundIdent(parts) if parts.last().is_some_and(|n| n == "*"))
 }
 
-/// `left op right`, where both may be rows. `(a, b) < (c, d)` is `a < c OR a = c AND b < d`.
-fn compare(left: Expr, op: BinaryOp, right: Expr) -> SqlResult<Expr> {
+/// `left op right`, where either or both sides may be rows or multi-column subqueries.
+/// `(a, b) < (c, d)` is `a < c OR a = c AND b < d`.
+#[inline(never)]
+fn compare(mut left: Expr, op: BinaryOp, mut right: Expr) -> SqlResult<Expr> {
     use BinaryOp::{And, Eq, Gt, Gte, Lt, Lte, Neq, Or};
     let binary = |mut left: Expr, op, mut right: Expr| {
         // `AND` and `OR` join the comparisons of rows.
@@ -622,8 +630,32 @@ fn compare(left: Expr, op: BinaryOp, right: Expr) -> SqlResult<Expr> {
         }
         binary(left, op, right)
     };
+    let is_row_cmp = matches!(op, Eq | Neq | Lt | Lte | Gt | Gte);
     let (l, r) = match (as_row(&left), as_row(&right)) {
         (Some(l), Some(r)) => (l, r),
+        (Some(_), None) if matches!(right, Expr::Subquery(_)) => {
+            if let Expr::Subquery(sq) = &mut right {
+                compare_regclasses_in(&mut left, sq);
+            }
+            let op = Expr::Literal(Value::Text(row_operator(op)?.into()));
+            return Ok(call(COMPARE_ROWS, vec![op, left, right]));
+        }
+        (None, Some(_)) if matches!(left, Expr::Subquery(_)) => {
+            if let Expr::Subquery(sq) = &mut left {
+                compare_regclasses_in(&mut right, sq);
+            }
+            let op = Expr::Literal(Value::Text(row_operator(op)?.into()));
+            return Ok(call(COMPARE_ROWS, vec![op, left, right]));
+        }
+        (None, None)
+            if is_row_cmp && matches!((&left, &right), (Expr::Subquery(_), Expr::Subquery(_))) =>
+        {
+            if let (Expr::Subquery(lq), Expr::Subquery(rq)) = (&mut left, &mut right) {
+                compare_regclasses_subqueries(lq, rq);
+            }
+            let op = Expr::Literal(Value::Text(row_operator(op)?.into()));
+            return Ok(call(COMPARE_ROWS, vec![op, left, right]));
+        }
         (Some(_), _) | (_, Some(_)) => {
             return Err(SqlError::feature_not_supported(
                 "a row can only be compared with another ROW(...)",
@@ -664,6 +696,71 @@ fn compare(left: Expr, op: BinaryOp, right: Expr) -> SqlResult<Expr> {
         _ => None,
     };
     res.ok_or_else(|| SqlError::feature_not_supported("this operator for rows"))
+}
+
+/// `lhs IS [NOT] DISTINCT FROM rhs`, supporting rows and multi-column scalar subqueries.
+#[inline(never)]
+fn build_distinct_from(mut lhs: Expr, mut rhs: Expr, negated: bool) -> SqlResult<Expr> {
+    let distinct = |mut a: Expr, mut b: Expr| {
+        compare_regclasses(&mut a, &mut b);
+        call("__kvist_distinct_from", vec![a, b])
+    };
+    let op_name = if negated {
+        "IS NOT DISTINCT FROM"
+    } else {
+        "IS DISTINCT FROM"
+    };
+    let res = match (as_row(&lhs), as_row(&rhs)) {
+        (Some(l), Some(r)) if l.iter().chain(r).any(is_row_star) => {
+            let op = Expr::Literal(Value::Text(op_name.into()));
+            call(COMPARE_ROWS, vec![op, lhs, rhs])
+        }
+        (Some(l), Some(r)) => {
+            if l.len() != r.len() {
+                return Err(SqlError::syntax(
+                    "unequal number of entries in row expressions",
+                ));
+            }
+            let each = l
+                .iter()
+                .cloned()
+                .zip(r.iter().cloned())
+                .map(|(a, b)| distinct(a, b));
+            let any = join_all(each.collect(), BinaryOp::Or);
+            let any = any.unwrap_or(Expr::Literal(Value::Bool(false)));
+            if negated { not(any) } else { any }
+        }
+        (Some(_), None) if matches!(rhs, Expr::Subquery(_)) => {
+            if let Expr::Subquery(sq) = &mut rhs {
+                compare_regclasses_in(&mut lhs, sq);
+            }
+            let op = Expr::Literal(Value::Text(op_name.into()));
+            call(COMPARE_ROWS, vec![op, lhs, rhs])
+        }
+        (None, Some(_)) if matches!(lhs, Expr::Subquery(_)) => {
+            if let Expr::Subquery(sq) = &mut lhs {
+                compare_regclasses_in(&mut rhs, sq);
+            }
+            let op = Expr::Literal(Value::Text(op_name.into()));
+            call(COMPARE_ROWS, vec![op, lhs, rhs])
+        }
+        (None, None) if matches!((&lhs, &rhs), (Expr::Subquery(_), Expr::Subquery(_))) => {
+            if let (Expr::Subquery(lq), Expr::Subquery(rq)) = (&mut lhs, &mut rhs) {
+                compare_regclasses_subqueries(lq, rq);
+            }
+            let op = Expr::Literal(Value::Text(op_name.into()));
+            call(COMPARE_ROWS, vec![op, lhs, rhs])
+        }
+        _ => {
+            compare_regclasses(&mut lhs, &mut rhs);
+            if negated {
+                call("__kvist_not_distinct_from", vec![lhs, rhs])
+            } else {
+                call("__kvist_distinct_from", vec![lhs, rhs])
+            }
+        }
+    };
+    Ok(res)
 }
 
 fn misplaced_window(place: &str) -> SqlError {
@@ -7101,21 +7198,7 @@ impl Parser {
         } else if self.eat_kw("DISTINCT") {
             self.expect_kw("FROM")?;
             let rhs = self.parse_expr_bp(31)?;
-            let (mut lhs, mut rhs) = (lhs, rhs);
-            compare_regclasses(&mut lhs, &mut rhs);
-            let distinct =
-                |a: &Expr, b: &Expr| call("__kvist_distinct_from", vec![a.clone(), b.clone()]);
-            let lhs = match (as_row(&lhs), as_row(&rhs)) {
-                (Some(l), Some(r)) if l.len() == r.len() => {
-                    let each = l.iter().zip(r).map(|(a, b)| distinct(a, b));
-                    let any = join_all(each.collect(), BinaryOp::Or);
-                    let any = any.unwrap_or(Expr::Literal(Value::Bool(false)));
-                    if negated { not(any) } else { any }
-                }
-                _ if negated => call("__kvist_not_distinct_from", vec![lhs, rhs]),
-                _ => distinct(&lhs, &rhs),
-            };
-            Ok(lhs)
+            build_distinct_from(lhs, rhs, negated)
         } else if self.is_kw("TRUE") || self.is_kw("FALSE") {
             // Never NULL: `NULL IS TRUE` is false, and `NULL IS NOT TRUE` is true.
             let value = Expr::Literal(Value::Bool(self.eat_kw("TRUE") || !self.eat_kw("FALSE")));
@@ -7157,7 +7240,7 @@ impl Parser {
                     }
                 }
                 self.expect(&Token::RParen)?;
-                if as_row(&lhs).is_some() {
+                if as_row(&lhs).is_some() || list.iter().any(|r| as_row(r).is_some()) {
                     self.repeat(size, list.len())?;
                     let each = (list.into_iter())
                         .map(|r| compare(lhs.clone(), BinaryOp::Eq, r))
@@ -7184,7 +7267,11 @@ impl Parser {
             let low = self.parse_expr_bp(35)?;
             self.expect_kw("AND")?;
             let high = self.parse_expr_bp(35)?;
-            if symmetric || as_row(&lhs).is_some() {
+            if symmetric
+                || as_row(&lhs).is_some()
+                || as_row(&low).is_some()
+                || as_row(&high).is_some()
+            {
                 self.repeat(self.size, if symmetric { 4 } else { 2 })?;
                 self.grow_rows(&lhs)?;
                 let between = |low: &Expr, high: &Expr| -> SqlResult<Expr> {
@@ -7323,10 +7410,25 @@ impl Parser {
         };
         self.expect(&Token::RParen)?;
         let rhs = self.parse_expr_bp(31)?;
-        lhs = Expr::Binary {
-            left: Box::new(lhs),
+        lhs = if matches!(
             op,
-            right: Box::new(rhs),
+            BinaryOp::Eq
+                | BinaryOp::Neq
+                | BinaryOp::Lt
+                | BinaryOp::Lte
+                | BinaryOp::Gt
+                | BinaryOp::Gte
+        ) && (as_row(&lhs).is_some()
+            || as_row(&rhs).is_some()
+            || matches!((&lhs, &rhs), (Expr::Subquery(_), Expr::Subquery(_))))
+        {
+            compare(lhs, op, rhs)?
+        } else {
+            Expr::Binary {
+                left: Box::new(lhs),
+                op,
+                right: Box::new(rhs),
+            }
         };
         Ok(lhs)
     }

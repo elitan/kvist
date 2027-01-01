@@ -15,7 +15,8 @@ use crate::suggest::{Kind, Scopes};
 use crate::types::ShownType;
 use crate::typing::{
     TypeEnv, all_fields, expect_type, infer_params, needs_check, needs_resolve, resolve,
-    resolve_assigned, resolve_condition, row_items, series_type, static_type, unify_or_fail,
+    resolve_assigned, resolve_condition, row_element_types, row_items, series_type, static_type,
+    unify_or_fail,
 };
 
 /// Output columns; the type is `None` where only the values can tell.
@@ -1263,6 +1264,15 @@ impl Describer<'_> {
     }
 
     fn visit(&self, expr: &Expr, env: &TypeEnv<'_>) {
+        if let Expr::Function { name, args, .. } = expr
+            && name == crate::parser::COMPARE_ROWS
+            && let [op, left, right] = &args[..]
+        {
+            self.visit(op, env);
+            self.visit_compare_rows(left, right, env);
+            infer_params(expr, env);
+            return;
+        }
         for_each_child(expr, &mut |e| self.visit(e, env));
         if let Err(problem) = env.check_name(expr) {
             if let Some(scopes) = &self.scopes {
@@ -1342,6 +1352,130 @@ impl Describer<'_> {
         }
     }
 
+    #[inline(never)]
+    fn visit_compare_rows(&self, left: &Expr, right: &Expr, env: &TypeEnv<'_>) {
+        match (left, right) {
+            (Expr::Subquery(lq), Expr::Subquery(rq)) => {
+                self.visit_query(lq, Some(env), &[]);
+                let left_types = self.query_types_in(lq, env);
+                self.visit_query(rq, Some(env), &left_types);
+                let right_types = self.query_types_in(rq, env);
+                if left_types
+                    .iter()
+                    .zip(&right_types)
+                    .any(|(l, r)| l.is_none() && r.is_some())
+                {
+                    self.expect_query_types(lq, Some(env), &right_types);
+                }
+                match right_types.len().cmp(&left_types.len()) {
+                    Ordering::Equal => {}
+                    Ordering::Greater => {
+                        self.report(SqlError::syntax("subquery has too many columns"));
+                    }
+                    Ordering::Less => {
+                        self.report(SqlError::syntax("subquery has too few columns"));
+                    }
+                }
+            }
+            (left, Expr::Subquery(rq)) => {
+                self.visit(left, env);
+                let left_types = row_element_types(left, env);
+                let wanted = left_types.as_deref().unwrap_or(&[]);
+                self.visit_query(rq, Some(env), wanted);
+                let right_len = self.query(rq, Some(env)).len();
+                if let Some(lt) = &left_types {
+                    match right_len.cmp(&lt.len()) {
+                        Ordering::Equal => {}
+                        Ordering::Greater => {
+                            self.report(SqlError::syntax("subquery has too many columns"));
+                        }
+                        Ordering::Less => {
+                            self.report(SqlError::syntax("subquery has too few columns"));
+                        }
+                    }
+                }
+            }
+            (Expr::Subquery(lq), right) => {
+                self.visit(right, env);
+                let right_types = row_element_types(right, env);
+                let wanted = right_types.as_deref().unwrap_or(&[]);
+                self.visit_query(lq, Some(env), wanted);
+                let left_len = self.query(lq, Some(env)).len();
+                if let Some(rt) = &right_types {
+                    match left_len.cmp(&rt.len()) {
+                        Ordering::Equal => {}
+                        Ordering::Greater => {
+                            self.report(SqlError::syntax("subquery has too many columns"));
+                        }
+                        Ordering::Less => {
+                            self.report(SqlError::syntax("subquery has too few columns"));
+                        }
+                    }
+                }
+            }
+            (left, right) => {
+                self.visit(left, env);
+                self.visit(right, env);
+                if let (Some(lt), Some(rt)) =
+                    (row_element_types(left, env), row_element_types(right, env))
+                    && lt.len() != rt.len()
+                {
+                    self.report(SqlError::syntax(
+                        "unequal number of entries in row expressions",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Propagate expected column types to parameters in the output expressions of `q`.
+    fn expect_query_types(
+        &self,
+        q: &Query,
+        parent: Option<&TypeEnv<'_>>,
+        wanted: &[Option<DataType>],
+    ) {
+        let mut inner = self.nested();
+        inner.add_ctes(&q.with, q.recursive, parent);
+        inner.expect_body_types(&q.body, parent, wanted);
+    }
+
+    fn expect_body_types(
+        &self,
+        body: &SetExpr,
+        parent: Option<&TypeEnv<'_>>,
+        wanted: &[Option<DataType>],
+    ) {
+        let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
+        match body {
+            SetExpr::Select(sel) => {
+                let from = self.from(&sel.from, &sel.joins, parent);
+                let env = self.env(&from, parent, &subquery);
+                for (item, t) in sel.projection.iter().zip(wanted) {
+                    if let SelectItem::Expr { expr, .. } = item {
+                        expect_type(expr, t.clone(), &env);
+                    }
+                }
+            }
+            SetExpr::Union { left, right, .. }
+            | SetExpr::Intersect { left, right, .. }
+            | SetExpr::Except { left, right, .. } => {
+                self.expect_body_types(left, parent, wanted);
+                self.expect_body_types(right, parent, wanted);
+            }
+            SetExpr::Query(q) => self.expect_query_types(q, parent, wanted),
+            SetExpr::Values(rows) => {
+                let none = Relation::default();
+                let env = self.env(&none, parent, &subquery);
+                for row in rows {
+                    for (expr, t) in row.iter().zip(wanted) {
+                        expect_type(expr, t.clone(), &env);
+                    }
+                }
+            }
+        }
+    }
+
     fn mark_stable_session(&self) {
         let mut f = self.flags.get();
         f.has_stable_session = true;
@@ -1410,7 +1544,7 @@ impl Describer<'_> {
     }
 
     /// `wanted` has the types of the columns that the result goes into.
-    fn visit_query(&self, q: &Query, parent: Option<&TypeEnv<'_>>, wanted: &[DataType]) {
+    fn visit_query(&self, q: &Query, parent: Option<&TypeEnv<'_>>, wanted: &[Option<DataType>]) {
         self.open_scope();
         let mut inner = self.nested();
         inner.visit_ctes(&q.with, q.recursive, parent);
@@ -1444,7 +1578,7 @@ impl Describer<'_> {
         &self,
         body: &SetExpr,
         parent: Option<&TypeEnv<'_>>,
-        wanted: &[DataType],
+        wanted: &[Option<DataType>],
         order_by: &[OrderByExpr],
     ) {
         let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
@@ -1461,7 +1595,7 @@ impl Describer<'_> {
                 }
                 for (item, t) in sel.projection.iter().zip(wanted) {
                     if let SelectItem::Expr { expr, .. } = item {
-                        expect_type(expr, Some(t.clone()), &env);
+                        expect_type(expr, t.clone(), &env);
                     }
                 }
                 self.visit_items(&sel.projection, &env);
@@ -1499,17 +1633,24 @@ impl Describer<'_> {
         &self,
         body: &SetExpr,
         parent: Option<&TypeEnv<'_>>,
-        wanted: &[DataType],
-    ) -> Option<Vec<DataType>> {
+        wanted: &[Option<DataType>],
+    ) -> Option<Vec<Option<DataType>>> {
         let is_open = wanted.is_empty() && is_pinning();
         is_open.then(|| {
             let types = self.body(body, parent).into_iter();
-            types.map(|(_, t)| t.unwrap_or(DataType::Text)).collect()
+            types
+                .map(|(_, t)| Some(t.unwrap_or(DataType::Text)))
+                .collect()
         })
     }
 
     /// Visit one side of a set operation.
-    fn visit_branch(&self, branch: &SetExpr, parent: Option<&TypeEnv<'_>>, wanted: &[DataType]) {
+    fn visit_branch(
+        &self,
+        branch: &SetExpr,
+        parent: Option<&TypeEnv<'_>>,
+        wanted: &[Option<DataType>],
+    ) {
         let Some(scopes) = &self.scopes else {
             return self.visit_body(branch, parent, wanted, &[]);
         };
@@ -1615,9 +1756,9 @@ impl Describer<'_> {
         }
     }
 
-    fn visit_row(&self, row: &[Expr], wanted: &[DataType], env: &TypeEnv<'_>) {
+    fn visit_row(&self, row: &[Expr], wanted: &[Option<DataType>], env: &TypeEnv<'_>) {
         for (i, e) in row.iter().enumerate() {
-            self.visit_as(e, wanted.get(i).cloned(), env);
+            self.visit_as(e, wanted.get(i).cloned().flatten(), env);
         }
     }
 
@@ -1836,11 +1977,11 @@ impl Describer<'_> {
                 .position(|(_, n)| n.eq_ignore_ascii_case(name));
             i.map(|i| table.1[i].clone())
         };
-        let wanted: Vec<DataType> = match &s.columns {
+        let wanted: Vec<Option<DataType>> = match &s.columns {
             Some(names) => (names.iter())
-                .map(|n| type_of(n).unwrap_or(DataType::Text))
+                .map(|n| Some(type_of(n).unwrap_or(DataType::Text)))
                 .collect(),
-            None => table.1.clone(),
+            None => table.1.iter().cloned().map(Some).collect(),
         };
         let subquery = |q: &Query, env: &TypeEnv<'_>| inner.query_types_in(q, env);
         let env = inner.env(&table, None, &subquery);
@@ -2017,12 +2158,12 @@ impl Describer<'_> {
                     values: Some(vals),
                     ..
                 } => {
-                    let wanted: Vec<DataType> = match columns {
+                    let wanted: Vec<Option<DataType>> = match columns {
                         Some(names) => names
                             .iter()
-                            .map(|n| type_of(n).unwrap_or(DataType::Text))
+                            .map(|n| Some(type_of(n).unwrap_or(DataType::Text)))
                             .collect(),
-                        None => target.1.clone(),
+                        None => target.1.iter().cloned().map(Some).collect(),
                     };
                     inner.visit_row(vals, &wanted, &source_env);
                 }

@@ -1423,6 +1423,7 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                 | "__kvist_not_distinct_from" => {
                     common(&args.iter().collect::<Vec<_>>());
                 }
+                "__kvist_compare_rows" => infer_compare_rows_params(args, env),
                 "left" | "right" | "substring" | "substr" | "split_part" | "round" => {
                     let numbers = args.iter().skip(if name == "split_part" { 2 } else { 1 });
                     numbers.for_each(|e| expect_type(e, Some(T::Int4), env));
@@ -1575,6 +1576,132 @@ pub(crate) fn row_items(expr: &Expr) -> &[Expr] {
         Expr::Function { name, args, .. } if name == "__kvist_row" => args,
         e => std::slice::from_ref(e),
     }
+}
+
+/// The static types of the elements of a `ROW(...)` expression, expanding any `t.*` entries.
+/// Returns `None` if `expr` is not a `ROW(...)` or if a `t.*` entry has no known composite type.
+pub(crate) fn row_element_types(expr: &Expr, env: &TypeEnv<'_>) -> Option<Vec<Option<T>>> {
+    let Expr::Function { name, args, .. } = expr else {
+        return None;
+    };
+    if name != crate::parser::ROW {
+        return None;
+    }
+    let mut types = Vec::with_capacity(args.len());
+    for arg in args {
+        if crate::parser::is_row_star(arg) {
+            match static_type(arg, env)? {
+                T::Composite(row_ty) if !row_ty.is_record() => {
+                    types.extend(row_ty.fields().iter().map(|f| Some(f.data_type.clone())));
+                }
+                _ => return None,
+            }
+        } else {
+            types.push(static_type(arg, env));
+        }
+    }
+    Some(types)
+}
+
+/// Propagate expected types from one side of `__kvist_compare_rows` to parameters in the other.
+#[inline(never)]
+fn infer_compare_rows_params(args: &[Expr], env: &TypeEnv<'_>) {
+    let [_, left, right] = args else {
+        return;
+    };
+    let side_types = |e: &Expr| -> Option<Vec<Option<T>>> {
+        match e {
+            Expr::Subquery(q) => Some((env.subquery)(q, env)),
+            _ => row_element_types(e, env),
+        }
+    };
+    let (left_types, right_types) = (side_types(left), side_types(right));
+    let infer_row = |expr: &Expr, other: &[Option<T>]| {
+        let Expr::Function { name, args, .. } = expr else {
+            return;
+        };
+        if name != crate::parser::ROW {
+            return;
+        }
+        let mut offset = 0;
+        for arg in args {
+            if crate::parser::is_row_star(arg) {
+                let Some(T::Composite(row_ty)) = static_type(arg, env) else {
+                    return;
+                };
+                offset += row_ty.fields().len();
+            } else {
+                if let Some(t) = other.get(offset) {
+                    expect_type(arg, t.clone(), env);
+                }
+                offset += 1;
+            }
+        }
+    };
+    if let Some(rt) = &right_types {
+        infer_row(left, rt);
+    }
+    if let Some(lt) = &left_types {
+        infer_row(right, lt);
+    }
+}
+
+/// Validate element types and coerce untyped string literals in `__kvist_compare_rows`.
+#[inline(never)]
+fn resolve_compare_rows(args: &mut [Expr], env: &TypeEnv<'_>) -> SqlResult<()> {
+    let [Expr::Literal(Value::Text(op_str)), left, right] = args else {
+        return Ok(());
+    };
+    let bin_op = match op_str.as_str() {
+        "=" | "IS DISTINCT FROM" | "IS NOT DISTINCT FROM" => BinaryOp::Eq,
+        "<>" => BinaryOp::Neq,
+        "<" => BinaryOp::Lt,
+        "<=" => BinaryOp::Lte,
+        ">" => BinaryOp::Gt,
+        ">=" => BinaryOp::Gte,
+        _ => return Ok(()),
+    };
+    let side_types = |e: &Expr| -> Option<Vec<Option<T>>> {
+        match e {
+            Expr::Subquery(q) => Some((env.subquery)(q, env)),
+            _ => row_element_types(e, env),
+        }
+    };
+    let (Some(left_types), Some(right_types)) = (side_types(left), side_types(right)) else {
+        return Ok(());
+    };
+    if left_types.len() != right_types.len() {
+        return Ok(());
+    }
+    for (lt, rt) in left_types.iter().zip(&right_types) {
+        check_comparable(lt, bin_op, rt)?;
+    }
+    let coerce_row = |expr: &mut Expr, other_types: &[Option<T>]| -> SqlResult<()> {
+        let Expr::Function { name, args, .. } = expr else {
+            return Ok(());
+        };
+        if name != crate::parser::ROW {
+            return Ok(());
+        }
+        let mut offset = 0;
+        for arg in args.iter_mut() {
+            if crate::parser::is_row_star(arg) {
+                let Some(T::Composite(row_ty)) = static_type(arg, env) else {
+                    return Ok(());
+                };
+                offset += row_ty.fields().len();
+            } else {
+                if let Some(to) = other_types.get(offset) {
+                    literal_to(arg, to)?;
+                }
+                offset += 1;
+            }
+        }
+        Ok(())
+    };
+    coerce_row(left, &right_types)?;
+    coerce_row(right, &left_types)?;
+    Ok(())
 }
 
 /// Check that there is an operator `op` for `l` and `r`, as far as they are known.
@@ -2504,6 +2631,9 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
                 let array = |t: &Option<T>| t.clone().filter(|t| matches!(t, T::Array(_)));
                 literal_to(b, &array(&kids[0]))?;
                 literal_to(a, &array(&kids[1]))?;
+            }
+            if lname == crate::parser::COMPARE_ROWS {
+                resolve_compare_rows(args, env)?;
             }
             if matches!(
                 lname.as_str(),
