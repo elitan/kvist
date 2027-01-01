@@ -2521,8 +2521,52 @@ pub(crate) fn same_index_expr(
     schema: &TableSchema,
     alias: Option<&str>,
 ) -> bool {
-    let expr = simplify(expr, schema, alias);
-    let indexed = simplify(indexed, schema, alias);
+    same_expr(
+        simplify_with(expr, schema, alias, false),
+        simplify_with(indexed, schema, alias, false),
+        schema,
+    )
+}
+
+/// Like [`same_index_expr`], for partial-index predicates where `expr` comes from a query or
+/// `ON CONFLICT` filter processed by `qualify_query_types` (so resolved named casts carry an
+/// explicit `"schema.name"`, whereas `indexed` is the stored catalog predicate where `"public."`
+/// is omitted).
+pub(crate) fn same_partial_index_expr(
+    expr: &Expr,
+    indexed: &Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> bool {
+    if has_unqualified_named_cast(expr) {
+        return false;
+    }
+    same_expr(
+        simplify_with(expr, schema, alias, true),
+        simplify_with(indexed, schema, alias, false),
+        schema,
+    )
+}
+
+/// Returns true if `expr` contains any named cast whose `type_name` lacks a schema qualifier
+/// (meaning `qualify_query_types` could not resolve it in `search_path`).
+fn has_unqualified_named_cast(expr: &Expr) -> bool {
+    let mut found = matches!(
+        expr,
+        Expr::Cast {
+            type_name: Some(tn),
+            ..
+        } if !tn.contains('.') && !tn.trim_end_matches("[]").eq_ignore_ascii_case("jsonpath")
+    );
+    if !found {
+        for_each_child(expr, &mut |e| {
+            found = found || has_unqualified_named_cast(e)
+        });
+    }
+    found
+}
+
+fn same_expr(expr: Expr, indexed: Expr, schema: &TableSchema) -> bool {
     // Shown as `...` when there is no SQL for a part of it, which then may differ.
     let sql = |e: &Expr| Some(format_expr_sql(e)).filter(|s| !s.contains("..."));
     // The SQL leaves out the schema `public`, and prints `2` and `2.` the same way.
@@ -2597,14 +2641,19 @@ pub(crate) fn gives_text_vector(expr: &Expr) -> bool {
 /// Removes differences in spelling between two uses of the same expression: table names, case,
 /// enum-order wrappers, implicit casts added by type resolution, and casts of string literals to
 /// text (such as `'english'::regconfig`).
-fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
+fn simplify_with(
+    expr: &Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    require_qualified: bool,
+) -> Expr {
     if let Some(value) = crate::executor::enum_call_argument(expr) {
-        return simplify(value, schema, alias);
+        return simplify_with(value, schema, alias, require_qualified);
     }
     if let Some(name) = extract_col_for_scan(expr, schema, alias) {
         return Expr::Identifier(name.to_ascii_lowercase());
     }
-    let simplify = |e: &Expr| simplify(e, schema, alias);
+    let simplify = |e: &Expr| simplify_with(e, schema, alias, require_qualified);
     match expr {
         Expr::Cast {
             expr: inner,
@@ -2620,7 +2669,9 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
             implicit: false,
             is_domain,
         } => match (&**inner, data_type) {
-            (literal @ Expr::Literal(Value::Text(_)), DataType::Text) if !*is_domain => {
+            (literal @ Expr::Literal(Value::Text(_)), DataType::Text)
+                if !*is_domain && numeric_precision.is_none() && type_name.is_none() =>
+            {
                 literal.clone()
             }
             _ => Expr::Cast {
@@ -2643,11 +2694,15 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
                 Err(_) => Expr::Literal(Value::Text(s.clone())),
             }
         }
-        Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(simplify(left)),
-            op: *op,
-            right: Box::new(simplify(right)),
-        },
+        Expr::Binary { left, op, right } => {
+            let (left, right) =
+                simplify_enum_comparison(left, *op, right, schema, alias, require_qualified);
+            Expr::Binary {
+                left: Box::new(left),
+                op: *op,
+                right: Box::new(right),
+            }
+        }
         Expr::Unary { op, expr } => Expr::Unary {
             op: *op,
             expr: Box::new(simplify(expr)),
@@ -2661,12 +2716,27 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
             low,
             high,
             negated,
-        } => Expr::Between {
-            expr: Box::new(simplify(expr)),
-            low: Box::new(simplify(low)),
-            high: Box::new(simplify(high)),
-            negated: *negated,
-        },
+        } => {
+            let enum_ty = enum_col_of(expr, schema, alias);
+            Expr::Between {
+                expr: Box::new(simplify(expr)),
+                low: Box::new(simplify_enum_operand(
+                    low,
+                    enum_ty,
+                    schema,
+                    alias,
+                    require_qualified,
+                )),
+                high: Box::new(simplify_enum_operand(
+                    high,
+                    enum_ty,
+                    schema,
+                    alias,
+                    require_qualified,
+                )),
+                negated: *negated,
+            }
+        }
         Expr::InList {
             expr,
             list,
@@ -2675,6 +2745,17 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
             expr: Box::new(simplify(expr)),
             list: list.iter().map(simplify).collect(),
             negated: *negated,
+        },
+        Expr::AnyAll {
+            expr,
+            op,
+            all,
+            right,
+        } => Expr::AnyAll {
+            expr: Box::new(simplify(expr)),
+            op: *op,
+            all: *all,
+            right: Box::new(simplify(right)),
         },
         Expr::ArrayLiteral(items) => Expr::ArrayLiteral(items.iter().map(simplify).collect()),
         Expr::Subscript { expr, index } => Expr::Subscript {
@@ -2712,6 +2793,64 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
         },
         _ => expr.clone(),
     }
+}
+
+fn enum_col_of<'a>(expr: &Expr, schema: &'a TableSchema, alias: Option<&str>) -> Option<&'a str> {
+    let inner = crate::executor::enum_call_argument(expr).unwrap_or(expr);
+    let name = extract_col_for_scan(inner, schema, alias)?;
+    let col = &schema.columns[schema.col_index(name)?];
+    crate::partial_index::enum_column_type(col)
+}
+
+fn simplify_enum_operand(
+    expr: &Expr,
+    enum_ty: Option<&str>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    require_qualified: bool,
+) -> Expr {
+    let inner = crate::executor::enum_call_argument(expr).unwrap_or(expr);
+    if let Some(col_enum) = enum_ty
+        && let Expr::Cast {
+            expr: lit,
+            data_type: DataType::Text,
+            numeric_precision: None,
+            numeric_scale: None,
+            type_name: Some(tn),
+            is_domain: false,
+            ..
+        } = inner
+        && matches!(**lit, Expr::Literal(Value::Text(_)))
+        && crate::partial_index::matches_enum_cast(tn, col_enum, require_qualified)
+    {
+        return (**lit).clone();
+    }
+    simplify_with(expr, schema, alias, require_qualified)
+}
+
+fn simplify_enum_comparison(
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    require_qualified: bool,
+) -> (Expr, Expr) {
+    if !matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte
+    ) {
+        return (
+            simplify_with(left, schema, alias, require_qualified),
+            simplify_with(right, schema, alias, require_qualified),
+        );
+    }
+    let left_enum = enum_col_of(left, schema, alias);
+    let right_enum = enum_col_of(right, schema, alias);
+    (
+        simplify_enum_operand(left, right_enum, schema, alias, require_qualified),
+        simplify_enum_operand(right, left_enum, schema, alias, require_qualified),
+    )
 }
 
 /// How many views inside each other `EXPLAIN` shows.
