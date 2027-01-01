@@ -291,6 +291,8 @@ pub fn find_mutable_call(expr: &Expr) -> Option<String> {
                 | "session_user"
                 | "version"
                 | "to_char"
+                | "to_date"
+                | "make_timestamptz"
                 | "pg_sleep"
                 | "pg_notify"
                 | "concat"
@@ -329,6 +331,7 @@ pub fn find_mutable_call(expr: &Expr) -> Option<String> {
                         ))));
         if is_mutable
             || (name == "age" && args.len() == 1)
+            || (name == "to_timestamp" && args.len() == 2)
             || uses_config
             || is_session_function(&name)
         {

@@ -53,6 +53,18 @@ fn overloads(name: &str) -> &'static [Overload] {
             (&[T::Float8, T::Text], T::Text),
             (&[T::Timestamp, T::Text], T::Text),
         ],
+        "to_timestamp" => &[
+            (&[T::Float8], T::Timestamptz),
+            (&[T::Text, T::Text], T::Timestamptz),
+        ],
+        "to_date" => &[(&[T::Text, T::Text], T::Date)],
+        "age" => &[
+            (&[T::Timestamptz], T::Interval),
+            (&[T::Timestamp], T::Interval),
+            (&[T::Timestamptz, T::Timestamptz], T::Interval),
+            (&[T::Timestamp, T::Timestamp], T::Interval),
+        ],
+        "justify_days" | "justify_hours" | "justify_interval" => &[(&[T::Interval], T::Interval)],
         // Aggregates.
         "bit_and" | "bit_or" | "bit_xor" => &[
             (&[T::Int2], T::Int2),
@@ -149,9 +161,11 @@ fn choose(name: &str, args: &[Option<T>]) -> Choice {
         // Literals: texts if possible, or else the preferred type if all are of one category.
         for i in (0..args.len()).filter(|i| args[*i].is_none()) {
             let is_number = |t: &T| is_int(t) || matches!(t, T::Numeric | T::Float4 | T::Float8);
+            let is_datetime = |t: &T| matches!(t, T::Date | T::Timestamp | T::Timestamptz);
             if left.iter().any(|o| o.0[i] == T::Text) {
                 left.retain(|o| o.0[i] == T::Text);
-            } else if left.iter().all(|o| is_number(&o.0[i]))
+            } else if (left.iter().all(|o| is_number(&o.0[i]))
+                || left.iter().all(|o| is_datetime(&o.0[i])))
                 && left.iter().any(|o| is_preferred(&o.0[i]))
             {
                 left.retain(|o| is_preferred(&o.0[i]));
@@ -381,6 +395,36 @@ pub(crate) fn call(name: &str, args: &[Value]) -> SqlResult<Value> {
         }
         (CHAR_OF_FLOAT4, [v, Value::Text(pattern)]) => {
             return crate::to_char::to_char(v, pattern, f32::DIGITS);
+        }
+        ("to_timestamp", [v]) => {
+            let f = v.cast_to(&T::Float8)?.as_f64()?.unwrap_or_default();
+            return crate::datetime::to_timestamp_epoch(f).map(Value::Timestamp);
+        }
+        ("to_timestamp", [Value::Text(input), Value::Text(pattern)]) => {
+            return crate::to_char::to_timestamp_text(input, pattern).map(Value::Timestamp);
+        }
+        ("to_date", [Value::Text(input), Value::Text(pattern)]) => {
+            return crate::to_char::to_date_text(input, pattern).map(Value::Date);
+        }
+        ("age", [a]) => return crate::datetime::age_values(a, None),
+        ("age", [a, b]) => return crate::datetime::age_values(a, Some(b)),
+        ("justify_days", [v]) => {
+            let Value::Interval(iv) = v.cast_to(&T::Interval)? else {
+                return Ok(Value::Null);
+            };
+            return iv.justify_days().map(Value::Interval);
+        }
+        ("justify_hours", [v]) => {
+            let Value::Interval(iv) = v.cast_to(&T::Interval)? else {
+                return Ok(Value::Null);
+            };
+            return iv.justify_hours().map(Value::Interval);
+        }
+        ("justify_interval", [v]) => {
+            let Value::Interval(iv) = v.cast_to(&T::Interval)? else {
+                return Ok(Value::Null);
+            };
+            return iv.justify_interval().map(Value::Interval);
         }
         _ => return Err(undefined_function(name, args)),
     })
