@@ -4,7 +4,7 @@ use crate::ast::{BinaryOp, ColumnDef, Expr, IndexMethod, UnaryOp};
 use crate::catalog::{IndexSchema, TableSchema};
 use crate::compiled::split_and_conjuncts;
 use crate::eval::{RowEnv, eval_expr};
-use crate::executor::{alternatives, find_mutable_call, has_user_call, is_or, key_bound};
+use crate::executor::{alternatives, find_mutable_call, has_user_call, key_bound};
 use crate::key_lookup::is_rounded;
 use crate::planner::{extract_col_for_scan, is_const_or_param, same_index_expr};
 use crate::types::{DataType, Value};
@@ -40,8 +40,20 @@ pub(crate) fn has_entries_for_all(
     if !index.finds_rows || has_user_call(condition) || find_mutable_call(condition).is_some() {
         return false;
     }
+    implies(filter, condition, schema, alias, env)
+}
+
+/// Both a scan and ON CONFLICT need the index to cover every row allowed by the filter.
+/// Only scans depend on the additional checks above for trusting stored index entries.
+pub(crate) fn implies(
+    filter: &Expr,
+    condition: &Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    env: &RowEnv<'_>,
+) -> bool {
     let table = Table { schema, alias, env };
-    table.implies(filter, condition)
+    table.implies(&table.predicate(filter), &table.predicate(condition))
 }
 
 struct Table<'a> {
@@ -53,77 +65,204 @@ struct Table<'a> {
 /// A comparison of a column with a constant.
 type Comparison = (usize, BinaryOp, Value);
 
+enum Predicate<'a> {
+    And(Vec<Self>),
+    Or(Vec<Self>),
+    Compare(Comparison),
+    Columns(usize, BinaryOp, usize),
+    IsNull(usize, bool),
+    Other(&'a Expr),
+}
+
 impl Table<'_> {
-    /// Is `condition` true for all rows that `filter` is true for? If unsure, no.
-    fn implies(&self, filter: &Expr, condition: &Expr) -> bool {
-        let (mut given, mut wanted) = (Vec::new(), Vec::new());
-        split_and_conjuncts(filter, &mut given);
-        split_and_conjuncts(condition, &mut wanted);
-        let is_met = |wanted: &Expr| given.iter().any(|given| self.part_implies(given, wanted));
-        wanted.into_iter().all(|wanted| match wanted {
-            // Each bound can come from another part.
+    /// Prove implication without distributing AND over OR. Every alternative of the filter
+    /// must work, and each required conjunct may be proved by a different part of the filter.
+    fn implies(&self, given: &Predicate<'_>, wanted: &Predicate<'_>) -> bool {
+        use Predicate::*;
+        match (given, wanted) {
+            (Or(parts), _) => parts.iter().all(|p| self.implies(p, wanted)),
+            (_, And(parts)) => parts.iter().all(|p| self.implies(given, p)),
+            (And(parts), _) => {
+                // A whole conjunction can also establish one branch of a disjunction,
+                // e.g. (a AND b) implies ((a AND b) OR c).
+                parts.iter().any(|p| self.implies(p, wanted))
+                    || matches!(wanted, Or(branches) if branches.iter().any(|branch|
+                        matches!(branch, And(_)) && self.implies(given, branch)))
+            }
+            (_, Or(parts)) => parts.iter().any(|p| self.implies(given, p)),
+            (Compare(a), Compare(b)) => follows(a, b),
+            (Columns(a, op, b), Columns(x, other, y)) => a == x && b == y && op == other,
+            (IsNull(a, negated), IsNull(b, other)) => a == b && negated == other,
+            (Compare((c, ..)), IsNull(col, true)) => c == col,
+            (Columns(a, _, b), IsNull(col, true)) => a == col || b == col,
+            (Other(e), IsNull(col, true)) => self.needs_value(e, *col),
+            (Other(a), Other(b)) => {
+                std::mem::discriminant(*a) == std::mem::discriminant(*b)
+                    && same_index_expr(a, b, self.schema, self.alias)
+            }
+            _ => false,
+        }
+    }
+
+    fn predicate<'a>(&self, e: &'a Expr) -> Predicate<'a> {
+        use BinaryOp::*;
+        use Predicate::{Compare, Other};
+        let parts = |items: Vec<&'a Expr>| items.into_iter().map(|p| self.predicate(p)).collect();
+        match e {
+            Expr::Binary { op: And, .. } => {
+                let mut items = Vec::new();
+                split_and_conjuncts(e, &mut items);
+                Predicate::And(parts(items))
+            }
+            Expr::Binary { op: Or, .. } => Predicate::Or(parts(alternatives(e))),
+            Expr::IsNull { expr, negated }
+                if let Some(col) = self.column(expr)
+                    && self.schema.columns[col].data_type.composite().is_none() =>
+            {
+                Predicate::IsNull(col, *negated)
+            }
             Expr::Between {
                 expr,
                 low,
                 high,
                 negated: false,
-            } => {
-                let bound = |op, bound: &Expr| Expr::Binary {
-                    left: expr.clone(),
-                    op,
-                    right: Box::new(bound.clone()),
-                };
-                is_met(wanted)
-                    || is_met(&bound(BinaryOp::Gte, low)) && is_met(&bound(BinaryOp::Lte, high))
+            } if let Some(lo) = self.comparison(expr, Gte, low)
+                && let Some(hi) = self.comparison(expr, Lte, high) =>
+            {
+                Predicate::And(vec![Compare(lo), Compare(hi)])
             }
-            wanted => is_met(wanted),
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let op = if *negated { Neq } else { Eq };
+                let items = list.iter().map(|item| self.comparison(expr, op, item));
+                Self::list(op, items).unwrap_or(Other(e))
+            }
+            Expr::AnyAll {
+                expr,
+                op,
+                all,
+                right,
+            } if matches!((op, all), (Eq, false) | (Neq, true)) => {
+                self.array(expr, *op, right).unwrap_or(Other(e))
+            }
+            Expr::Binary {
+                left,
+                op: op @ (Eq | Neq | Lt | Lte | Gt | Gte),
+                right,
+            } => {
+                let reversed = match op {
+                    Lt => Gt,
+                    Lte => Gte,
+                    Gt => Lt,
+                    Gte => Lte,
+                    op => *op,
+                };
+                if let (Some(a), Some(b)) = (self.column(left), self.column(right)) {
+                    // Stored enum comparisons can use rank functions. Keep the expressions
+                    // for same_index_expr, which recognizes those wrappers.
+                    if [a, b]
+                        .iter()
+                        .any(|&i| self.schema.columns[i].type_display.is_some())
+                    {
+                        return Other(e);
+                    }
+                    return if a <= b {
+                        Predicate::Columns(a, *op, b)
+                    } else {
+                        Predicate::Columns(b, reversed, a)
+                    };
+                }
+                self.comparison(left, *op, right)
+                    .or_else(|| self.comparison(right, reversed, left))
+                    .map_or(Other(e), Compare)
+            }
+            _ => {
+                let (expr, value) = match e {
+                    Expr::Unary {
+                        op: UnaryOp::Not,
+                        expr,
+                    } => (&**expr, false),
+                    _ => (e, true),
+                };
+                match self.column(expr) {
+                    Some(c) if self.schema.columns[c].data_type == DataType::Bool => {
+                        Compare((c, Eq, Value::Bool(value)))
+                    }
+                    _ => Other(e),
+                }
+            }
+        }
+    }
+
+    /// The planner can already have folded the array into a single literal.
+    fn array<'a>(&self, expr: &Expr, op: BinaryOp, right: &Expr) -> Option<Predicate<'a>> {
+        let column = self.column(expr)?;
+        match right {
+            Expr::ArrayLiteral(items) => {
+                Self::list(op, items.iter().map(|item| self.comparison(expr, op, item)))
+            }
+            Expr::Literal(Value::Array(items)) => {
+                Self::list(op, items.iter().map(|v| self.bound(column, op, v.clone())))
+            }
+            // pg_dump also emits casts of the whole array. Apply the cast to the values.
+            Expr::Cast {
+                expr: inner,
+                data_type: DataType::Array(item),
+                is_domain: false,
+                type_name: None,
+                ..
+            } if crate::typing::comparable(&self.schema.columns[column].data_type, item)
+                && matches!(&**inner, Expr::ArrayLiteral(items) if items.iter().all(is_const_or_param)) =>
+            {
+                let Value::Array(items) = eval_expr(right, self.env).ok()? else {
+                    return None;
+                };
+                Self::list(op, items.into_iter().map(|v| self.bound(column, op, v)))
+            }
+            _ => None,
+        }
+    }
+
+    /// IN and = ANY are disjunctions of equalities. NOT IN and <> ALL are conjunctions
+    /// of inequalities. Never discard an unknown item, or infer non-nullness from an empty ALL.
+    fn list<'a>(
+        op: BinaryOp,
+        items: impl Iterator<Item = Option<Comparison>>,
+    ) -> Option<Predicate<'a>> {
+        let mut values: Vec<_> = items.collect::<Option<_>>()?;
+        if values.is_empty() {
+            return None;
+        }
+        values.sort_unstable_by(|a, b| a.2.cmp(&b.2));
+        values.dedup();
+        let parts = values.into_iter().map(Predicate::Compare).collect();
+        Some(if op == BinaryOp::Eq {
+            Predicate::Or(parts)
+        } else {
+            Predicate::And(parts)
         })
     }
 
-    /// The same for parts without `AND` at the top.
-    fn part_implies(&self, given: &Expr, wanted: &Expr) -> bool {
-        if is_or(given) {
-            return alternatives(given)
-                .into_iter()
-                .all(|given| self.implies(given, wanted));
-        }
-        if is_or(wanted) {
-            return alternatives(wanted)
-                .into_iter()
-                .any(|wanted| self.implies(given, wanted));
-        }
-        if let Expr::IsNull {
-            expr,
-            negated: true,
-        } = wanted
-            && let Some(column) = self.column(expr)
-            && self.needs_value(given, column)
-        {
-            return true;
-        }
-        if let Expr::InList {
-            expr,
-            list,
-            negated: false,
-        } = wanted
-        {
-            // All values of `given` are in the list.
-            let list: Vec<_> = (list.iter())
-                .filter_map(|item| self.comparison(expr, BinaryOp::Eq, item))
-                .collect();
-            let values = self.values(given);
-            return values.is_some_and(|values| {
-                (values.iter()).all(|v| list.iter().any(|wanted| follows(v, wanted)))
-            });
-        }
-        if let Some(wanted) = self.as_comparison(wanted) {
-            return self.meets(given, &wanted);
-        }
-        std::mem::discriminant(given) == std::mem::discriminant(wanted)
-            && same_index_expr(given, wanted, self.schema, self.alias)
-    }
-
     fn column(&self, e: &Expr) -> Option<usize> {
+        // Only unbounded casts of text to text preserve every value. In particular,
+        // varchar(n) can truncate a value, and a domain can impose additional checks.
+        if let Expr::Cast {
+            expr,
+            data_type: DataType::Text,
+            numeric_precision: None,
+            type_name: None,
+            is_domain: false,
+            ..
+        } = e
+        {
+            let column = self.column(expr)?;
+            let def = &self.schema.columns[column];
+            return (def.data_type == DataType::Text && def.type_display.is_none())
+                .then_some(column);
+        }
         extract_col_for_scan(e, self.schema, self.alias)
             .and_then(|name| self.schema.col_index(name))
     }
@@ -133,7 +272,6 @@ impl Table<'_> {
         use BinaryOp::*;
         let is_it = |e: &Expr| self.column(e) == Some(column);
         match given {
-            Expr::IsNull { expr, negated } => *negated && is_it(expr),
             Expr::Binary {
                 left,
                 op: Eq | Neq | Lt | Lte | Gt | Gte | Like | ILike,
@@ -152,79 +290,29 @@ impl Table<'_> {
         }
     }
 
-    /// Is `wanted` true for all rows that `given` is true for?
-    fn meets(&self, given: &Expr, wanted: &Comparison) -> bool {
-        if let Expr::Between {
-            expr,
-            low,
-            high,
-            negated: false,
-        } = given
-        {
-            let is_enough = |op, bound| {
-                self.comparison(expr, op, bound)
-                    .is_some_and(|given| follows(&given, wanted))
-            };
-            return is_enough(BinaryOp::Gte, low) || is_enough(BinaryOp::Lte, high);
-        }
-        if let Some(values) = self.values(given) {
-            return values.iter().all(|given| follows(given, wanted));
-        }
-        self.as_comparison(given)
-            .is_some_and(|given| follows(&given, wanted))
-    }
-
-    /// The only values that `given` allows for a column.
-    fn values(&self, given: &Expr) -> Option<Vec<Comparison>> {
-        match given {
-            Expr::InList {
-                expr,
-                list,
-                negated: false,
-            } => (list.iter())
-                .map(|item| self.comparison(expr, BinaryOp::Eq, item))
-                .collect(),
-            _ => (self.as_comparison(given))
-                .filter(|(_, op, _)| *op == BinaryOp::Eq)
-                .map(|given| vec![given]),
-        }
-    }
-
-    fn as_comparison(&self, e: &Expr) -> Option<Comparison> {
-        use BinaryOp::*;
-        let truth = |e: &Expr, value| {
-            let column = self.column(e)?;
-            let is_bool = self.schema.columns[column].data_type == DataType::Bool;
-            is_bool.then_some((column, Eq, Value::Bool(value)))
-        };
-        match e {
-            Expr::Binary {
-                left,
-                op: op @ (Eq | Neq | Lt | Lte | Gt | Gte),
-                right,
-            } => (self.comparison(left, *op, right)).or_else(|| {
-                let op = match op {
-                    Lt => Gt,
-                    Lte => Gte,
-                    Gt => Lt,
-                    Gte => Lte,
-                    op => *op,
-                };
-                self.comparison(right, op, left)
-            }),
-            Expr::Unary {
-                op: UnaryOp::Not,
-                expr,
-            } => truth(expr, false),
-            e => truth(e, true),
-        }
-    }
-
     /// `None` if values of the column could compare with `constant` in another way than with what it
     /// is as a value of the column's type.
     fn comparison(&self, column: &Expr, op: BinaryOp, constant: &Expr) -> Option<Comparison> {
-        use DataType as T;
         let column = self.column(column)?;
+        if !is_const_or_param(constant) {
+            return None;
+        }
+        // The parser also uses Text for named types until they are resolved.
+        if let Expr::Cast {
+            data_type,
+            type_name,
+            ..
+        } = constant
+            && (type_name.is_some()
+                || !crate::typing::comparable(&self.schema.columns[column].data_type, data_type))
+        {
+            return None;
+        }
+        self.bound(column, op, eval_expr(constant, self.env).ok()?)
+    }
+
+    fn bound(&self, column: usize, op: BinaryOp, value: Value) -> Option<Comparison> {
+        use DataType as T;
         let ColumnDef {
             data_type,
             type_display,
@@ -232,10 +320,9 @@ impl Table<'_> {
         } = &self.schema.columns[column];
         // The labels of an enum are stored as text, but have another order.
         let is_known = type_display.is_none() || matches!(op, BinaryOp::Eq | BinaryOp::Neq);
-        if !is_known || !is_const_or_param(constant) {
+        if !is_known {
             return None;
         }
-        let value = eval_expr(constant, self.env).ok()?;
         let fits = matches!(
             (&value, data_type),
             (

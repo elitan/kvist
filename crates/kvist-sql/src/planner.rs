@@ -2620,7 +2620,9 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
             implicit: false,
             is_domain,
         } => match (&**inner, data_type) {
-            (literal @ Expr::Literal(Value::Text(_)), DataType::Text) if !*is_domain => {
+            (literal @ Expr::Literal(Value::Text(_)), DataType::Text)
+                if !*is_domain && numeric_precision.is_none() && type_name.is_none() =>
+            {
                 literal.clone()
             }
             _ => Expr::Cast {

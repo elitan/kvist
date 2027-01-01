@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{q, rows, run, sess, store};
+use common::{code, q, rows, run, sess, store};
 use kvist_sql::{Session, Value, parse_one};
 use kvist_store::KvistStore;
 use rand::prelude::*;
@@ -65,6 +65,198 @@ fn few_values(s: &mut Session) {
              INSERT INTO copy SELECT * FROM few"
         ),
     );
+}
+
+#[test]
+fn on_conflict_infers_partial_unique_indexes() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE jobs (id INT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL,
+                            status TEXT NOT NULL, deleted_at TIMESTAMPTZ);
+         CREATE UNIQUE INDEX active ON jobs (kind, key)
+            WHERE (status = ANY (ARRAY['pending'::text, 'running'::text]));",
+    );
+    let insert = |id, pred: &str| {
+        format!(
+            "INSERT INTO jobs (id, kind, key, status) VALUES ({id}, 'sync', 'k1', 'pending')
+             ON CONFLICT (kind, key) WHERE {pred} DO NOTHING RETURNING id"
+        )
+    };
+    let active = "status IN ('pending', 'running')";
+    assert_eq!(q(&mut s, &insert(1, active)), "1");
+    for pred in [
+        "status = ANY (ARRAY['pending', 'running'])",
+        "status = ANY (ARRAY['pending', 'running']::text[])",
+        "(status = ANY (ARRAY['pending'::text, 'running'::text]))",
+        "((status::varchar)::text IN ('running'::character varying, 'pending', 'pending'))",
+    ] {
+        assert_eq!(q(&mut s, &insert(1, pred)), "", "{pred}");
+    }
+    let stmt = parse_one(&insert(2, "status = $1")).unwrap();
+    for (status, expected) in [("running", "ok"), ("done", "42P10")] {
+        let result = s.execute_stmt(&stmt, &[Value::Text(status.into())]);
+        assert_eq!(result.map_or_else(|e| e.sqlstate(), |_| "ok"), expected);
+    }
+    run(
+        &mut s,
+        &format!("DROP INDEX active;
+                  CREATE UNIQUE INDEX active ON jobs (kind, key) WHERE deleted_at IS NULL AND {active}"),
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            &insert(2, &format!("{active} AND deleted_at IS NULL"))
+        ),
+        ""
+    );
+    assert_eq!(code(&mut s, &insert(2, active)), "42P10");
+    run(
+        &mut s,
+        &format!("CREATE UNIQUE INDEX in_idx ON jobs (kind, key) WHERE {active}"),
+    );
+    for pred in [
+        "status IN ('running', 'pending')",
+        "status = ANY (ARRAY['pending', 'running'])",
+        "status = 'pending' OR status = 'running'",
+        "status = 'pending'",
+        "'pending' = jobs.status AND deleted_at IS NULL",
+    ] {
+        assert_eq!(q(&mut s, &insert(3, pred)), "", "{pred}");
+    }
+    // The target selects indexes. Their predicates still decide which rows conflict.
+    run(
+        &mut s,
+        "INSERT INTO jobs VALUES (4, 'sync', 'k1', 'done', NULL)",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "INSERT INTO jobs VALUES (5, 'sync', 'k1', 'running', NULL)
+                   ON CONFLICT (kind, key) WHERE status = 'pending'
+                   DO UPDATE SET status = excluded.status RETURNING id, status"
+        ),
+        "1|running"
+    );
+    assert_eq!(q(&mut s, "SELECT id FROM jobs ORDER BY id"), "1;4");
+}
+
+#[test]
+fn conflict_target_must_imply_index_predicate() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TYPE state AS ENUM ('running', 'pending');
+         CREATE TABLE jobs (k INT, status TEXT, a INT, b INT, x state, y state)",
+    );
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "status = 'pending'",
+            &[
+                "status IN ('pending', 'pending')",
+                "status = 'pending' AND a = 1",
+            ],
+            &[
+                "status IN ('pending', 'running')",
+                "status = ANY (ARRAY['pending', 'running'])",
+                "status = 'pending' OR status IS NULL",
+                "status::varchar(7) = 'pending'",
+                "status = 'pending'::varchar(3)",
+                "status = 'pending'::state",
+                "status IS NOT NULL",
+            ],
+        ),
+        (
+            "status = 'pending' OR status = 'running'",
+            &[
+                "status IN ('running', 'pending')",
+                "status = ANY (ARRAY['pending'::text])",
+            ],
+            &[
+                "status IN ('running', 'done')",
+                "status <> ALL (ARRAY['pending', 'running'])",
+            ],
+        ),
+        (
+            "status NOT IN ('done', 'failed')",
+            &[
+                "status <> ALL (ARRAY['failed'::text, 'done'::text])",
+                "status != ALL (ARRAY['done', 'failed'])",
+                "status <> 'done' AND status <> 'failed'",
+                "status NOT IN ('failed', 'cancelled', 'done')",
+            ],
+            &[
+                "status NOT IN ('done')",
+                "status <> ALL (ARRAY['failed'])",
+                "status <> 'done' OR status <> 'failed'",
+                "status != ANY (ARRAY['done', 'failed'])",
+                "status IN ('pending', 'done')",
+            ],
+        ),
+        (
+            "status <> ALL (ARRAY['done'::text, 'failed'::text])",
+            &["status NOT IN ('failed', 'done')", "status = 'pending'"],
+            &["status NOT IN ('failed')", "status IS NULL"],
+        ),
+        (
+            "status <> 'done' AND status <> 'failed'",
+            &["status NOT IN ('done', 'failed')"],
+            &["status <> 'done'"],
+        ),
+        (
+            "status IS NOT NULL",
+            &[
+                "status <> ALL (ARRAY['done'])",
+                "status IN ('pending')",
+                "status < 'z'",
+            ],
+            &["status IS NULL", "status <> ALL (ARRAY[]::text[])"],
+        ),
+        (
+            "a = 1",
+            &["a = 1 AND b = 2", "1 = a"],
+            &["a = 1 OR b = 2", "a::text = '1'", "a = '1'::text"],
+        ),
+        ("a = 1 AND b = 2", &["b = 2 AND 1 = a"], &["a = 1"]),
+        (
+            "(a = 1 AND b = 2) OR a = 3",
+            &["b = 2 AND a = 1", "a = 3 OR (b = 2 AND a = 1)"],
+            &["a = 1", "a = 3 OR b = 2"],
+        ),
+        (
+            "lower(status) = 'pending'",
+            &["lower(status) = 'pending'::text"],
+            &["lower(status) = 'pending'::varchar(3)"],
+        ),
+        ("a < b", &["b > a"], &["b >= a", "b < a"]),
+        ("a = b", &["b = a"], &["b <> a", "a = 1"]),
+        ("x < y", &["x < y"], &["x::text < y::text"]),
+        (
+            "status::int = 1",
+            &["status::int = 1"],
+            &["status = '1'", "status::text = '1'"],
+        ),
+    ];
+    for (condition, allowed, others) in cases {
+        run(
+            &mut s,
+            &format!("CREATE UNIQUE INDEX arb ON jobs (k) WHERE {condition}"),
+        );
+        for (filters, expected) in [(allowed, "ok"), (others, "42P10")] {
+            for filter in *filters {
+                let sql = format!(
+                    "INSERT INTO jobs SELECT * FROM jobs WHERE false
+                                   ON CONFLICT (k) WHERE {filter} DO NOTHING"
+                );
+                assert_eq!(
+                    code(&mut s, &sql),
+                    expected,
+                    "{filter} with index WHERE {condition}"
+                );
+            }
+        }
+        run(&mut s, "DROP INDEX arb");
+    }
 }
 
 #[test]
@@ -200,6 +392,45 @@ fn only_an_index_with_all_rows_is_used() {
                 "t NOT IN ('a', 'b')",
             ],
         ),
+        (
+            "t = ANY (ARRAY['a'::text, 'b'::text])",
+            &[
+                "t = 'a'",
+                "t IN ('b', 'a', 'a')",
+                "t = 'b' OR t = 'a'",
+                "t::varchar = 'a'",
+            ],
+            &[
+                "t IN ('a', 'c')",
+                "t::varchar(1) = 'a'",
+                "t = 'a '",
+                "t IS NOT NULL",
+            ],
+        ),
+        (
+            "t = 'a' OR t = 'b'",
+            &["t IN ('b', 'a')", "t = ANY (ARRAY['b', 'a'])"],
+            &["t = ANY (ARRAY['a', 'c'])", "t <> ALL (ARRAY['a', 'b'])"],
+        ),
+        (
+            "t <> ALL (ARRAY['b'::text, 'a'::text])",
+            &[
+                "t NOT IN ('a', 'b')",
+                "t NOT IN ('a', 'b', 'c')",
+                "t <> 'a' AND t <> 'b'",
+            ],
+            &[
+                "t NOT IN ('a')",
+                "t <> 'a' OR t <> 'b'",
+                "t <> ALL (ARRAY[]::text[])",
+            ],
+        ),
+        (
+            "t NOT IN ('a', 'b')",
+            &["t != ALL (ARRAY['b', 'a'])", "t = 'c'"],
+            &["t != ALL (ARRAY['b'])", "t <> ANY (ARRAY['b', 'a'])"],
+        ),
+        ("i < k", &["k > i"], &["k >= i", "i > k"]),
         (
             "t = 'a' OR i = 2",
             &["t = 'a'", "i = 2", "i = 2 OR t = 'a'", "t = 'a' AND k = 5"],

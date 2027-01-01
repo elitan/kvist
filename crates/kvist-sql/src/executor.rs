@@ -290,7 +290,7 @@ use known_keys::OtherRows;
 use known_values::Target;
 pub(crate) use levels::{for_each_column, for_each_name};
 use next_table::NextJoin;
-pub(crate) use ordered::{OrderedScan, alternatives, is_or, plan_ordered_scan};
+pub(crate) use ordered::{OrderedScan, alternatives, plan_ordered_scan};
 use ordered_join::{FirstTable, Tried};
 use own_names::as_written;
 pub(crate) use select::explain_hints;
@@ -6891,7 +6891,7 @@ impl Session {
             Some(_) if is_view(schema) => {
                 return Err(SqlError::feature_not_supported("ON CONFLICT on a view"));
             }
-            Some(oc) => Arbiter::find(self, (schema, table), oc)?,
+            Some(oc) => Arbiter::find(self, (schema, table), oc, params)?,
             None => None,
         };
         // `DO UPDATE` reads the old row and `excluded`.
@@ -19097,6 +19097,7 @@ impl Arbiter {
         session: &Session,
         (schema, table): (&TableSchema, &str),
         oc: &OnConflict,
+        params: &[Value],
     ) -> SqlResult<Option<Self>> {
         let unique =
             || (schema.indexes.iter()).filter(|i| i.unique && i.method == IndexMethod::BTree);
@@ -19142,10 +19143,13 @@ impl Arbiter {
                 Ok::<_, SqlError>(pred)
             })
             .transpose()?;
-        // A partial index only counts if the target names the same rows.
+        // A partial index can cover more rows than the conflict target.
+        let env = RowEnv::empty(params, &session.branch);
         let covers = |i: &IndexSchema| match (&i.where_clause, &target_where) {
             (None, _) => true,
-            (Some(a), Some(b)) => same_index_expr(b, a, schema, Some(table)),
+            (Some(condition), Some(filter)) => {
+                crate::partial_index::implies(filter, condition, schema, Some(table), &env)
+            }
             (Some(_), None) => false,
         };
         let matching: Vec<&IndexSchema> = unique()
