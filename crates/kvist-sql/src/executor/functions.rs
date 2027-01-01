@@ -2095,7 +2095,9 @@ impl Session {
                     "a column definition list is only allowed for functions returning \"record\"",
                 ));
             }
-            if let [single] = raw_outputs.as_slice() {
+            if function.kind != FunctionKind::Procedure
+                && let [single] = raw_outputs.as_slice()
+            {
                 if let DataType::Composite(ty) = &single.ty.data_type {
                     return Ok(ty.columns());
                 }
@@ -2107,7 +2109,13 @@ impl Session {
                         return Ok(cols);
                     }
                 }
-                let name = single.name.clone().unwrap_or_else(|| table.to_string());
+                let name = single.name.clone().unwrap_or_else(|| {
+                    if table.is_empty() {
+                        "column1".into()
+                    } else {
+                        table.to_string()
+                    }
+                });
                 return Ok(vec![ColumnInfo {
                     name,
                     data_type: single.ty.data_type.clone(),

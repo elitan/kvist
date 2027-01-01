@@ -1342,3 +1342,97 @@ fn srf_out_columns_udf_lateral_views_ctes_prepare_and_shadowing() {
         "a,b"
     );
 }
+
+#[test]
+fn srf_review_regressions_aliases_procedures_and_merge() {
+    let st = store();
+    let mut s = sess(&st);
+
+    // 1. Per-item rewrite tracking preserves aliases on EVERY rewritten SELECT/RETURNING item
+    for (sql, expected_cols, expected_rows) in [
+        (
+            "SELECT t1, t2
+             FROM jsonb_array_elements_text('[\"a\"]'::jsonb) AS t1
+             CROSS JOIN jsonb_array_elements_text('[\"b\"]'::jsonb) AS t2",
+            vec!["t1", "t2"],
+            "a|b",
+        ),
+        (
+            "SELECT t, t FROM jsonb_array_elements_text('[\"a\"]'::jsonb) AS t",
+            vec!["t", "t"],
+            "a|a",
+        ),
+        (
+            "SELECT t
+             FROM (VALUES ('[\"x\", \"y\"]'::jsonb)) AS j(arr)
+             JOIN LATERAL jsonb_array_elements_text(j.arr) AS t ON t = 'x'",
+            vec!["t"],
+            "x",
+        ),
+    ] {
+        assert_eq!(col_names(&mut s, sql), expected_cols, "{sql}");
+        assert_eq!(describe_col_names(&s, sql), expected_cols, "{sql}");
+        assert_eq!(q(&mut s, sql), expected_rows, "{sql}");
+    }
+
+    run(
+        &mut s,
+        "CREATE TABLE upd_t (id INT PRIMARY KEY, label TEXT);
+         INSERT INTO upd_t VALUES (1, 'old');",
+    );
+    let upd_sql = "UPDATE upd_t SET label = s
+                   FROM jsonb_array_elements_text('[\"new\"]'::jsonb) AS s
+                   WHERE upd_t.id = 1
+                   RETURNING s";
+    assert_eq!(describe_col_names(&s, upd_sql), vec!["s"]);
+    assert_eq!(col_names(&mut s, upd_sql), vec!["s"]);
+    assert_eq!(q(&mut s, "SELECT label FROM upd_t WHERE id = 1"), "new");
+
+    // 2. PROCEDURE OUT parameters: single composite OUT stays 1 composite column; unnamed OUT is `column1`
+    run(
+        &mut s,
+        r#"CREATE TYPE pair_c AS (a INT, b TEXT);
+           CREATE PROCEDURE make_pair_p(n INT, OUT p pair_c) LANGUAGE plpgsql AS $$
+           BEGIN
+               p := ROW(n, 'ok')::pair_c;
+           END;
+           $$;
+           CREATE PROCEDURE p_out_unnamed(OUT INT) LANGUAGE plpgsql AS $$
+           BEGIN
+               $1 := 42;
+           END;
+           $$;"#,
+    );
+    assert_eq!(
+        describe_col_names(&s, "CALL make_pair_p(3, NULL)"),
+        vec!["p"]
+    );
+    assert_eq!(col_names(&mut s, "CALL make_pair_p(3, NULL)"), vec!["p"]);
+    assert_eq!(q(&mut s, "CALL make_pair_p(3, NULL)"), "(3,ok)");
+
+    assert_eq!(
+        describe_col_names(&s, "CALL p_out_unnamed(NULL)"),
+        vec!["column1"]
+    );
+    assert_eq!(
+        col_names(&mut s, "CALL p_out_unnamed(NULL)"),
+        vec!["column1"]
+    );
+    assert_eq!(q(&mut s, "CALL p_out_unnamed(NULL)"), "42");
+
+    // 3. MERGE WHEN NOT MATCHED: target column `s` must NOT shadow source scalar SRF alias `s`
+    run(
+        &mut s,
+        "CREATE TABLE merge_t (id INT PRIMARY KEY, s TEXT);
+         INSERT INTO merge_t VALUES (1, 'existing');
+         MERGE INTO merge_t AS tgt
+         USING jsonb_array_elements_text('[\"existing\", \"m1\", \"m2\"]'::jsonb) AS s
+         ON tgt.s = s.value
+         WHEN NOT MATCHED THEN
+             INSERT (id, s) VALUES (CASE WHEN s = 'm1' THEN 2 ELSE 3 END, s);",
+    );
+    assert_eq!(
+        q(&mut s, "SELECT id, s FROM merge_t ORDER BY id"),
+        "1|existing;2|m1;3|m2"
+    );
+}

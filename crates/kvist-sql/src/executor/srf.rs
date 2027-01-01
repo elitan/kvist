@@ -1368,10 +1368,10 @@ impl Session {
         let mut resolver = ScalarSrfResolver {
             session: self,
             scopes: Vec::new(),
-            changed: false,
+            rewrites: 0,
         };
         resolver.statement(&d, stmt);
-        resolver.changed
+        resolver.rewrites > 0
     }
 
     /// Same as [`Self::resolve_scalar_srf_aliases`] for a standalone expression (e.g. a subquery
@@ -1383,13 +1383,13 @@ impl Session {
         let mut resolver = ScalarSrfResolver {
             session: self,
             scopes: Vec::new(),
-            changed: false,
+            rewrites: 0,
         };
         let empty = DescribeRelation::default();
         let subquery = |q: &Query, env: &TypeEnv<'_>| d.query_types_in(q, env);
         let env = d.env(&empty, None, &subquery);
         resolver.expr(&d, expr, &env);
-        resolver.changed
+        resolver.rewrites > 0
     }
 }
 
@@ -1406,7 +1406,7 @@ struct SrfScope {
 struct ScalarSrfResolver<'a> {
     session: &'a Session,
     scopes: Vec<SrfScope>,
-    changed: bool,
+    rewrites: usize,
 }
 
 impl ScalarSrfResolver<'_> {
@@ -1621,11 +1621,17 @@ impl ScalarSrfResolver<'_> {
         both_rel.0.extend(src_rel.0.iter().cloned());
         both_rel.1.extend(src_rel.1.iter().cloned());
 
+        let mut target_scope = SrfScope::default();
+        target_scope
+            .columns
+            .extend(target_rel.0.iter().map(|(_, c)| c.clone()));
+        target_scope.items.push((target_qual.clone(), None));
+
         let mut both_scope = SrfScope::default();
         both_scope
             .columns
-            .extend(target_rel.0.iter().map(|(_, c)| c.clone()));
-        both_scope.items.push((target_qual.clone(), None));
+            .extend(target_scope.columns.iter().cloned());
+        both_scope.items.extend(target_scope.items.iter().cloned());
         both_scope.columns.extend(src_scope.columns.iter().cloned());
         both_scope.items.extend(src_scope.items.iter().cloned());
 
@@ -1634,20 +1640,32 @@ impl ScalarSrfResolver<'_> {
         let env = inner.env(&both_rel, None, &subquery);
         self.expr(&inner, &mut merge.on, &env);
         for clause in &mut merge.clauses {
-            let use_src_only = matches!(clause.match_kind, MergeMatchKind::NotMatchedByTarget);
-            let pushed = if use_src_only {
-                let mut s = SrfScope::default();
-                s.columns.extend(src_scope.columns.iter().cloned());
-                s.items.extend(src_scope.items.iter().cloned());
-                self.scopes.push(s);
-                true
-            } else {
-                false
+            let clause_scope = match clause.match_kind {
+                MergeMatchKind::Matched => None,
+                MergeMatchKind::NotMatchedByTarget => {
+                    let mut s = SrfScope::default();
+                    s.columns.extend(src_scope.columns.iter().cloned());
+                    s.items.extend(src_scope.items.iter().cloned());
+                    Some(s)
+                }
+                MergeMatchKind::NotMatchedBySource => {
+                    let mut s = SrfScope::default();
+                    s.columns.extend(target_scope.columns.iter().cloned());
+                    s.items.extend(target_scope.items.iter().cloned());
+                    Some(s)
+                }
             };
-            let clause_env = if use_src_only {
-                inner.env(&src_rel, None, &subquery)
-            } else {
-                inner.env(&both_rel, None, &subquery)
+            // Temporarily replace `both_scope` so target columns do not shadow source aliases
+            // in `WHEN NOT MATCHED`, and source aliases do not leak into `WHEN NOT MATCHED BY SOURCE`.
+            let saved = clause_scope.map(|s| {
+                let prev = self.scopes.pop();
+                self.scopes.push(s);
+                prev
+            });
+            let clause_env = match clause.match_kind {
+                MergeMatchKind::Matched => inner.env(&both_rel, None, &subquery),
+                MergeMatchKind::NotMatchedByTarget => inner.env(&src_rel, None, &subquery),
+                MergeMatchKind::NotMatchedBySource => inner.env(&target_rel, None, &subquery),
             };
             if let Some(cond) = &mut clause.condition {
                 self.expr(&inner, cond, &clause_env);
@@ -1669,8 +1687,11 @@ impl ScalarSrfResolver<'_> {
                 | MergeAction::Delete
                 | MergeAction::DoNothing => {}
             }
-            if pushed {
+            if let Some(prev) = saved {
                 self.scopes.pop();
+                if let Some(prev) = prev {
+                    self.scopes.push(prev);
+                }
             }
         }
         for item in &mut merge.returning {
@@ -1836,9 +1857,9 @@ impl ScalarSrfResolver<'_> {
         if let SelectItem::Expr { expr, alias } = item {
             if alias.is_none() {
                 let orig = default_expr_name(expr);
-                let before = self.changed;
+                let before = self.rewrites;
                 self.expr(d, expr, env);
-                if self.changed != before && default_expr_name(expr) != orig {
+                if self.rewrites != before && default_expr_name(expr) != orig {
                     *alias = Some(orig);
                 }
             } else {
@@ -1899,12 +1920,12 @@ impl ScalarSrfResolver<'_> {
             && let Some(rep) = self.resolve_scalar_ref(inner)
         {
             *expr = rep;
-            self.changed = true;
+            self.rewrites += 1;
             return;
         }
         if let Some(rep) = self.resolve_scalar_ref(expr) {
             *expr = rep;
-            self.changed = true;
+            self.rewrites += 1;
             return;
         }
         match expr {
