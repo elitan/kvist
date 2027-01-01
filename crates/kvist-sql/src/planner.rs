@@ -2645,11 +2645,14 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
                 Err(_) => Expr::Literal(Value::Text(s.clone())),
             }
         }
-        Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(simplify(left)),
-            op: *op,
-            right: Box::new(simplify(right)),
-        },
+        Expr::Binary { left, op, right } => {
+            let (left, right) = simplify_enum_comparison(left, *op, right, schema, alias);
+            Expr::Binary {
+                left: Box::new(left),
+                op: *op,
+                right: Box::new(right),
+            }
+        }
         Expr::Unary { op, expr } => Expr::Unary {
             op: *op,
             expr: Box::new(simplify(expr)),
@@ -2663,12 +2666,15 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
             low,
             high,
             negated,
-        } => Expr::Between {
-            expr: Box::new(simplify(expr)),
-            low: Box::new(simplify(low)),
-            high: Box::new(simplify(high)),
-            negated: *negated,
-        },
+        } => {
+            let enum_ty = enum_col_of(expr, schema, alias);
+            Expr::Between {
+                expr: Box::new(simplify(expr)),
+                low: Box::new(simplify_enum_operand(low, enum_ty, schema, alias)),
+                high: Box::new(simplify_enum_operand(high, enum_ty, schema, alias)),
+                negated: *negated,
+            }
+        }
         Expr::InList {
             expr,
             list,
@@ -2714,6 +2720,62 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
         },
         _ => expr.clone(),
     }
+}
+
+fn enum_col_of<'a>(expr: &Expr, schema: &'a TableSchema, alias: Option<&str>) -> Option<&'a str> {
+    let inner = crate::executor::enum_call_argument(expr).unwrap_or(expr);
+    let name = extract_col_for_scan(inner, schema, alias)?;
+    let col = &schema.columns[schema.col_index(name)?];
+    crate::partial_index::enum_column_type(col)
+}
+
+fn simplify_enum_operand(
+    expr: &Expr,
+    enum_ty: Option<&str>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> Expr {
+    let inner = crate::executor::enum_call_argument(expr).unwrap_or(expr);
+    if let Some(col_enum) = enum_ty
+        && let Expr::Cast {
+            expr: lit,
+            data_type: DataType::Text,
+            numeric_precision: None,
+            numeric_scale: None,
+            type_name: Some(tn),
+            is_domain: false,
+            ..
+        } = inner
+        && matches!(**lit, Expr::Literal(Value::Text(_)))
+        && crate::partial_index::same_type_name(tn, col_enum)
+    {
+        return (**lit).clone();
+    }
+    simplify(expr, schema, alias)
+}
+
+fn simplify_enum_comparison(
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> (Expr, Expr) {
+    if !matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte
+    ) {
+        return (
+            simplify(left, schema, alias),
+            simplify(right, schema, alias),
+        );
+    }
+    let left_enum = enum_col_of(left, schema, alias);
+    let right_enum = enum_col_of(right, schema, alias);
+    (
+        simplify_enum_operand(left, right_enum, schema, alias),
+        simplify_enum_operand(right, left_enum, schema, alias),
+    )
 }
 
 /// How many views inside each other `EXPLAIN` shows.

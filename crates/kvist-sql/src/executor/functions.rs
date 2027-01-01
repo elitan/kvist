@@ -1944,7 +1944,13 @@ impl Session {
         condition: &'e Expr,
         params: &[Value],
     ) -> Cow<'e, Expr> {
-        let condition = self.fold_constants((table, name), condition, params);
+        let mut condition = self.fold_constants((table, name), condition, params);
+        if has_named_cast(&condition) {
+            let mut qualified = condition.clone().into_owned();
+            if self.qualify_query_types(&mut qualified).is_ok() {
+                condition = Cow::Owned(qualified);
+            }
+        }
         let has_index = (table.indexes.iter()).any(|i| i.expressions.iter().any(has_user_call));
         if !has_index || !has_user_call(&condition) {
             return condition;
@@ -4069,3 +4075,17 @@ impl Session {
 
 /// Where a session keeps its notices, which its forks share.
 pub(super) type Notices = Arc<Mutex<Vec<Notice>>>;
+
+fn has_named_cast(expr: &Expr) -> bool {
+    let mut found = matches!(
+        expr,
+        Expr::Cast {
+            type_name: Some(_),
+            ..
+        }
+    );
+    if !found {
+        for_each_child(expr, &mut |e| found = found || has_named_cast(e));
+    }
+    found
+}

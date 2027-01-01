@@ -19138,7 +19138,32 @@ impl Arbiter {
             .target_where
             .as_ref()
             .map(|pred| {
+                if has_real_subquery(pred) {
+                    return Err(SqlError::feature_not_supported(
+                        "cannot use subquery in index predicate",
+                    ));
+                }
+                let relation = (column_bindings(schema, table), column_types(schema));
+                session.check_names(pred, &relation)?;
                 let mut pred = pred.clone();
+                session.qualify_query_types(&mut pred)?;
+                let none = (&[][..], &[][..]);
+                let pred = session.dml_with_enum_order(
+                    &pred,
+                    schema,
+                    &[table],
+                    none,
+                    params,
+                    &CteMap::new(),
+                )?;
+                let pred = session.resolve_condition(
+                    &pred,
+                    "WHERE",
+                    &relation.0,
+                    &relation.1,
+                    &CteMap::new(),
+                )?;
+                let mut pred = pred.into_owned();
                 session.qualify_functions((schema, table), &mut pred)?;
                 Ok::<_, SqlError>(pred)
             })

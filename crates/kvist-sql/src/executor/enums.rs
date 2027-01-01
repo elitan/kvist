@@ -2292,6 +2292,48 @@ impl Session {
         }
         Ok(ty)
     }
+
+    /// Resolve cast type names in a query or DML expression strictly by `search_path` so enum and
+    /// domain casts carry canonical type names and accurate `is_domain` flags.
+    pub(super) fn qualify_query_types(&self, expr: &mut Expr) -> SqlResult<()> {
+        if let Expr::Cast {
+            type_name: Some(name),
+            data_type,
+            is_domain,
+            ..
+        } = expr
+        {
+            let is_array = matches!(data_type, DataType::Array(_));
+            let ty = match data_type.composite() {
+                Some(_) => self.enum_type(None, data_type)?,
+                None => self.cast_enum_type(name, is_array)?,
+            };
+            if let Some(ty) = &ty {
+                if let Some(full) = ty.type_name() {
+                    *name = full;
+                }
+                if let Some(row) = ty.row_type() {
+                    *data_type = composite_type(row.clone(), ty.is_array);
+                }
+            } else if let Some(dom) = self.find_domain_in_search_path(name)? {
+                let is_domain_array = is_array && !matches!(dom.base_type, DataType::Array(_));
+                *name = dom.column_type_name();
+                *data_type = if is_domain_array {
+                    DataType::Array(Box::new(dom.base_type))
+                } else {
+                    dom.base_type
+                };
+                *is_domain = true;
+            }
+        }
+        let mut res = Ok(());
+        for_each_child_mut(expr, &mut |e| {
+            if res.is_ok() {
+                res = self.qualify_query_types(e);
+            }
+        });
+        res
+    }
 }
 
 /// A part of a data-modifying statement that has expressions in it.

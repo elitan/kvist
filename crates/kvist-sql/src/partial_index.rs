@@ -1,13 +1,36 @@
 //! Does a partial index list all rows that a `WHERE` clause allows?
 
+use std::collections::HashMap;
+
 use crate::ast::{BinaryOp, ColumnDef, Expr, IndexMethod, UnaryOp};
 use crate::catalog::{IndexSchema, TableSchema};
 use crate::compiled::split_and_conjuncts;
 use crate::eval::{RowEnv, eval_expr};
-use crate::executor::{alternatives, find_mutable_call, has_user_call, key_bound};
+use crate::executor::{alternatives, find_mutable_call, for_each_child, has_user_call, key_bound};
 use crate::key_lookup::is_rounded;
-use crate::planner::{extract_col_for_scan, is_const_or_param, same_index_expr};
+use crate::planner::{extract_col_for_scan, same_index_expr};
 use crate::types::{DataType, Value};
+
+/// Upper bound on recursive proof steps in [`Table::implies`], preventing worst-case blowup on
+/// adversarial alternating `AND`/`OR` trees.
+const MAX_IMPLIES_STEPS: usize = 4096;
+
+/// Canonical comparison of user-defined type names (`"public.state"` == `"state"`).
+pub(crate) fn same_type_name(a: &str, b: &str) -> bool {
+    fn strip(s: &str) -> &str {
+        s.split_once('.')
+            .filter(|(schema, _)| schema.eq_ignore_ascii_case("public"))
+            .map_or(s, |(_, name)| name)
+    }
+    strip(a).eq_ignore_ascii_case(strip(b))
+}
+
+/// If `col` is a scalar enum column, return its canonical display name.
+pub(crate) fn enum_column_type(col: &ColumnDef) -> Option<&str> {
+    (col.data_type == DataType::Text && !col.is_domain)
+        .then_some(col.type_display.as_deref())
+        .flatten()
+}
 
 /// Can `index` find all rows that `filter` allows by its columns?
 pub(crate) fn lists_all(
@@ -53,7 +76,11 @@ pub(crate) fn implies(
     env: &RowEnv<'_>,
 ) -> bool {
     let table = Table { schema, alias, env };
-    table.implies(&table.predicate(filter), &table.predicate(condition))
+    let given = table.predicate(filter);
+    let wanted = table.predicate(condition);
+    let mut budget = MAX_IMPLIES_STEPS;
+    let mut memo = HashMap::new();
+    table.implies(&given, &wanted, &mut budget, &mut memo)
 }
 
 struct Table<'a> {
@@ -77,19 +104,36 @@ enum Predicate<'a> {
 impl Table<'_> {
     /// Prove implication without distributing AND over OR. Every alternative of the filter
     /// must work, and each required conjunct may be proved by a different part of the filter.
-    fn implies(&self, given: &Predicate<'_>, wanted: &Predicate<'_>) -> bool {
+    fn implies(
+        &self,
+        given: &Predicate<'_>,
+        wanted: &Predicate<'_>,
+        budget: &mut usize,
+        memo: &mut HashMap<(usize, usize), bool>,
+    ) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let key = (
+            given as *const Predicate<'_> as usize,
+            wanted as *const Predicate<'_> as usize,
+        );
+        if let Some(&cached) = memo.get(&key) {
+            return cached;
+        }
         use Predicate::*;
-        match (given, wanted) {
-            (Or(parts), _) => parts.iter().all(|p| self.implies(p, wanted)),
-            (_, And(parts)) => parts.iter().all(|p| self.implies(given, p)),
+        let result = match (given, wanted) {
+            (Or(parts), _) => parts.iter().all(|p| self.implies(p, wanted, budget, memo)),
+            (_, And(parts)) => parts.iter().all(|p| self.implies(given, p, budget, memo)),
             (And(parts), _) => {
                 // A whole conjunction can also establish one branch of a disjunction,
                 // e.g. (a AND b) implies ((a AND b) OR c).
-                parts.iter().any(|p| self.implies(p, wanted))
+                parts.iter().any(|p| self.implies(p, wanted, budget, memo))
                     || matches!(wanted, Or(branches) if branches.iter().any(|branch|
-                        matches!(branch, And(_)) && self.implies(given, branch)))
+                        matches!(branch, And(_)) && self.implies(given, branch, budget, memo)))
             }
-            (_, Or(parts)) => parts.iter().any(|p| self.implies(given, p)),
+            (_, Or(parts)) => parts.iter().any(|p| self.implies(given, p, budget, memo)),
             (Compare(a), Compare(b)) => follows(a, b),
             (Columns(a, op, b), Columns(x, other, y)) => a == x && b == y && op == other,
             (IsNull(a, negated), IsNull(b, other)) => a == b && negated == other,
@@ -101,7 +145,11 @@ impl Table<'_> {
                     && same_index_expr(a, b, self.schema, self.alias)
             }
             _ => false,
+        };
+        if *budget > 0 {
+            memo.insert(key, result);
         }
+        result
     }
 
     fn predicate<'a>(&self, e: &'a Expr) -> Predicate<'a> {
@@ -161,11 +209,12 @@ impl Table<'_> {
                     op => *op,
                 };
                 if let (Some(a), Some(b)) = (self.column(left), self.column(right)) {
+                    let (da, db) = (&self.schema.columns[a], &self.schema.columns[b]);
                     // Stored enum comparisons can use rank functions. Keep the expressions
                     // for same_index_expr, which recognizes those wrappers.
-                    if [a, b]
-                        .iter()
-                        .any(|&i| self.schema.columns[i].type_display.is_some())
+                    if da.type_display.is_some()
+                        || db.type_display.is_some()
+                        || !crate::typing::comparable(&da.data_type, &db.data_type)
                     {
                         return Other(e);
                     }
@@ -200,6 +249,7 @@ impl Table<'_> {
     /// The planner can already have folded the array into a single literal.
     fn array<'a>(&self, expr: &Expr, op: BinaryOp, right: &Expr) -> Option<Predicate<'a>> {
         let column = self.column(expr)?;
+        let def = &self.schema.columns[column];
         match right {
             Expr::ArrayLiteral(items) => {
                 Self::list(op, items.iter().map(|item| self.comparison(expr, op, item)))
@@ -207,16 +257,40 @@ impl Table<'_> {
             Expr::Literal(Value::Array(items)) => {
                 Self::list(op, items.iter().map(|v| self.bound(column, op, v.clone())))
             }
-            // pg_dump also emits casts of the whole array. Apply the cast to the values.
+            // pg_dump also emits casts of the whole array (`ARRAY[...]::text[]`, `'{a,b}'::text[]`,
+            // `ARRAY[...]::state[]`, `'{a,b}'::state[]`). Apply the cast to the values.
             Expr::Cast {
                 expr: inner,
                 data_type: DataType::Array(item),
+                numeric_precision: None,
+                numeric_scale: None,
                 is_domain: false,
-                type_name: None,
+                type_name,
                 ..
-            } if crate::typing::comparable(&self.schema.columns[column].data_type, item)
-                && matches!(&**inner, Expr::ArrayLiteral(items) if items.iter().all(is_const_or_param)) =>
-            {
+            } => {
+                let cast_ok = match (enum_column_type(def), type_name.as_deref()) {
+                    (Some(col_enum), Some(tn)) => {
+                        matches!(op, BinaryOp::Eq | BinaryOp::Neq)
+                            && **item == DataType::Text
+                            && same_type_name(tn, col_enum)
+                    }
+                    (None, None) => crate::typing::comparable(&def.data_type, item),
+                    _ => false,
+                };
+                if !cast_ok {
+                    return None;
+                }
+                let inner_ok = match &**inner {
+                    Expr::ArrayLiteral(items) => items
+                        .iter()
+                        .all(|it| self.is_safe_constant(def, op, it, false)),
+                    Expr::Literal(Value::Text(_)) => true,
+                    Expr::Param(_) => type_name.is_none(),
+                    _ => false,
+                };
+                if !inner_ok {
+                    return None;
+                }
                 let Value::Array(items) = eval_expr(right, self.env).ok()? else {
                     return None;
                 };
@@ -270,23 +344,186 @@ impl Table<'_> {
     /// Is `given` only true for rows with a value in `column`?
     fn needs_value(&self, given: &Expr, column: usize) -> bool {
         use BinaryOp::*;
+        let def = &self.schema.columns[column];
         let is_it = |e: &Expr| self.column(e) == Some(column);
         match given {
             Expr::Binary {
                 left,
-                op: Eq | Neq | Lt | Lte | Gt | Gte | Like | ILike,
+                op: op @ (Eq | Neq | Lt | Lte | Gt | Gte),
                 right,
-            } => is_it(left) || is_it(right),
-            Expr::Between { expr, .. } | Expr::InList { expr, .. } => is_it(expr),
+            } => {
+                (is_it(left) && self.is_comparable_operand(def, *op, right))
+                    || (is_it(right) && self.is_comparable_operand(def, *op, left))
+            }
+            Expr::Binary {
+                left,
+                op: Like | ILike,
+                right,
+            } => {
+                def.data_type == DataType::Text
+                    && enum_column_type(def).is_none()
+                    && ((is_it(left) && self.is_comparable_operand(def, Like, right))
+                        || (is_it(right) && self.is_comparable_operand(def, Like, left)))
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                is_it(expr)
+                    && self.is_comparable_operand(def, Gte, low)
+                    && self.is_comparable_operand(def, Lte, high)
+            }
+            Expr::InList { expr, list, .. } => {
+                is_it(expr)
+                    && !list.is_empty()
+                    && list
+                        .iter()
+                        .all(|item| self.is_comparable_operand(def, Eq, item))
+            }
             Expr::AnyAll {
-                expr, all: false, ..
-            } => is_it(expr),
+                expr,
+                op: op @ (Eq | Neq | Lt | Lte | Gt | Gte | Like | ILike),
+                all: false,
+                right,
+            } => is_it(expr) && self.is_comparable_array_operand(def, *op, right),
             // A column of truth values.
             Expr::Unary {
                 op: UnaryOp::Not,
                 expr,
-            } => is_it(expr),
-            e => is_it(e),
+            } => def.data_type == DataType::Bool && is_it(expr),
+            e => def.data_type == DataType::Bool && is_it(e),
+        }
+    }
+
+    fn is_comparable_operand(&self, def: &ColumnDef, op: BinaryOp, other: &Expr) -> bool {
+        if let Some(other_col) = self.column(other) {
+            let other_def = &self.schema.columns[other_col];
+            return match (enum_column_type(def), enum_column_type(other_def)) {
+                (Some(a), Some(b)) => same_type_name(a, b),
+                (None, None) => crate::typing::comparable(&def.data_type, &other_def.data_type),
+                _ => false,
+            };
+        }
+        if matches!(
+            other,
+            Expr::Literal(_) | Expr::Param(_) | Expr::Cast { .. } | Expr::Unary { .. }
+        ) {
+            if matches!(other, Expr::Literal(Value::Null)) {
+                return true;
+            }
+            if !self.is_safe_constant(def, op, other, true) {
+                return false;
+            }
+            return match other {
+                Expr::Literal(v) if !matches!(v, Value::Text(_)) => {
+                    enum_column_type(def).is_none()
+                        && crate::typing::comparable(&def.data_type, &v.data_type())
+                }
+                _ => true,
+            };
+        }
+        !has_disallowed_cast(other, enum_column_type(def))
+    }
+
+    fn is_comparable_array_operand(&self, def: &ColumnDef, op: BinaryOp, right: &Expr) -> bool {
+        if matches!(op, BinaryOp::Like | BinaryOp::ILike)
+            && !(def.data_type == DataType::Text && enum_column_type(def).is_none())
+        {
+            return false;
+        }
+        match right {
+            Expr::ArrayLiteral(items) => {
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|it| self.is_comparable_operand(def, op, it))
+            }
+            Expr::Literal(Value::Array(items)) => items.iter().all(|v| {
+                v.is_null()
+                    || matches!(v, Value::Text(_))
+                    || (enum_column_type(def).is_none()
+                        && crate::typing::comparable(&def.data_type, &v.data_type()))
+            }),
+            Expr::Cast {
+                expr: inner,
+                data_type: DataType::Array(item),
+                numeric_precision: None,
+                numeric_scale: None,
+                is_domain: false,
+                type_name,
+                ..
+            } => {
+                let cast_ok = match (enum_column_type(def), type_name.as_deref()) {
+                    (Some(col_enum), Some(tn)) => {
+                        matches!(op, BinaryOp::Eq | BinaryOp::Neq)
+                            && **item == DataType::Text
+                            && same_type_name(tn, col_enum)
+                    }
+                    (None, None) => crate::typing::comparable(&def.data_type, item),
+                    _ => false,
+                };
+                cast_ok && !has_disallowed_cast(inner, enum_column_type(def))
+            }
+            _ => !has_disallowed_cast(right, enum_column_type(def)),
+        }
+    }
+
+    /// Whether `expr` is a constant (or parameter) whose value is safe to evaluate and compare
+    /// against `def` under `op`, without bypassing domain checks, unknown type casts, or
+    /// type-comparability rules.
+    fn is_safe_constant(&self, def: &ColumnDef, op: BinaryOp, expr: &Expr, outer: bool) -> bool {
+        if let Some(col_enum) = enum_column_type(def) {
+            if !matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
+                return false;
+            }
+            return match expr {
+                Expr::Literal(Value::Text(_)) => true,
+                Expr::Param(_) => outer,
+                Expr::Cast {
+                    expr: inner,
+                    data_type: DataType::Text,
+                    numeric_precision: None,
+                    numeric_scale: None,
+                    type_name: Some(tn),
+                    is_domain: false,
+                    ..
+                } if same_type_name(tn, col_enum) => self.is_safe_constant(def, op, inner, false),
+                _ => false,
+            };
+        }
+        match expr {
+            Expr::Literal(_) | Expr::Param(_) => true,
+            Expr::Unary {
+                op: UnaryOp::Plus | UnaryOp::Neg,
+                expr: inner,
+            } => {
+                (!outer || is_numeric_or_interval(&def.data_type))
+                    && is_numeric_unary_operand(inner)
+                    && self.is_safe_constant(def, op, inner, false)
+            }
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr: inner,
+            } => {
+                (!outer || def.data_type == DataType::Bool)
+                    && is_bool_unary_operand(inner)
+                    && self.is_safe_constant(def, op, inner, false)
+            }
+            Expr::Cast {
+                expr: inner,
+                data_type,
+                type_name,
+                is_domain,
+                ..
+            } => {
+                if *is_domain || type_name.is_some() {
+                    return false;
+                }
+                if outer && !crate::typing::comparable(&def.data_type, data_type) {
+                    return false;
+                }
+                self.is_safe_constant(def, op, inner, false)
+            }
+            _ => false,
         }
     }
 
@@ -294,18 +531,8 @@ impl Table<'_> {
     /// is as a value of the column's type.
     fn comparison(&self, column: &Expr, op: BinaryOp, constant: &Expr) -> Option<Comparison> {
         let column = self.column(column)?;
-        if !is_const_or_param(constant) {
-            return None;
-        }
-        // The parser also uses Text for named types until they are resolved.
-        if let Expr::Cast {
-            data_type,
-            type_name,
-            ..
-        } = constant
-            && (type_name.is_some()
-                || !crate::typing::comparable(&self.schema.columns[column].data_type, data_type))
-        {
+        let def = &self.schema.columns[column];
+        if !self.is_safe_constant(def, op, constant, true) {
             return None;
         }
         self.bound(column, op, eval_expr(constant, self.env).ok()?)
@@ -377,5 +604,188 @@ fn follows((column, op, given): &Comparison, (other, wanted_op, wanted): &Compar
         (Eq | Gt | Gte, Gte) | (Gt, Gt | Neq) => order.is_ge(),
         (Neq, Neq) => order.is_eq(),
         _ => false,
+    }
+}
+
+fn is_numeric_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int2
+            | DataType::Int4
+            | DataType::Int8
+            | DataType::Oid
+            | DataType::Numeric
+            | DataType::Float4
+            | DataType::Float8
+    )
+}
+
+fn is_numeric_or_interval(dt: &DataType) -> bool {
+    is_numeric_type(dt) || matches!(dt, DataType::Interval | DataType::Time)
+}
+
+fn is_numeric_unary_operand(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(v) => !matches!(v, Value::Text(_)) && is_numeric_or_interval(&v.data_type()),
+        Expr::Cast { data_type, .. } => is_numeric_or_interval(data_type),
+        Expr::Unary {
+            op: UnaryOp::Plus | UnaryOp::Neg,
+            expr,
+        } => is_numeric_unary_operand(expr),
+        _ => false,
+    }
+}
+
+fn is_bool_unary_operand(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Value::Bool(_)) => true,
+        Expr::Cast {
+            data_type: DataType::Bool,
+            ..
+        } => true,
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => is_bool_unary_operand(expr),
+        _ => false,
+    }
+}
+
+fn has_disallowed_cast(expr: &Expr, allowed_enum: Option<&str>) -> bool {
+    let mut bad = match expr {
+        Expr::Cast {
+            is_domain: true, ..
+        } => true,
+        Expr::Cast {
+            type_name: Some(tn),
+            data_type,
+            numeric_precision,
+            numeric_scale,
+            ..
+        } => !allowed_enum.is_some_and(|col_enum| {
+            matches!(data_type, DataType::Text)
+                && numeric_precision.is_none()
+                && numeric_scale.is_none()
+                && same_type_name(tn, col_enum)
+        }),
+        _ => false,
+    };
+    if !bad {
+        for_each_child(expr, &mut |child| {
+            bad = bad || has_disallowed_cast(child, allowed_enum);
+        });
+    }
+    bad
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::ast::Statement;
+    use crate::parser::parse_one;
+
+    fn test_schema() -> TableSchema {
+        let Statement::CreateTable(ct) =
+            parse_one("CREATE TABLE jobs (k INT PRIMARY KEY, status TEXT, a INT, b INT, x state)")
+                .unwrap()
+        else {
+            panic!("expected create table");
+        };
+        TableSchema::from_create(1, ct.name, ct.columns, ct.table_constraints).unwrap()
+    }
+
+    fn parse_where(cond: &str) -> Expr {
+        let stmt = parse_one(&format!("SELECT 1 FROM jobs WHERE {cond}")).unwrap();
+        let Statement::Query(q) = stmt else {
+            panic!("expected query");
+        };
+        let crate::ast::SetExpr::Select(sel) = q.body else {
+            panic!("expected select");
+        };
+        sel.where_clause.unwrap()
+    }
+
+    fn alternating_and_or_expr(depth: usize, offset: i64) -> Expr {
+        let cmp = |col: &str, v: i64| Expr::Binary {
+            left: Box::new(Expr::Identifier(col.into())),
+            op: BinaryOp::Eq,
+            right: Box::new(Expr::Literal(Value::Int64(v))),
+        };
+        let mut expr = cmp("a", offset + depth as i64);
+        for d in (0..depth).rev() {
+            let leaf = cmp("b", offset + d as i64);
+            let op = if d % 2 == 0 {
+                BinaryOp::And
+            } else {
+                BinaryOp::Or
+            };
+            expr = Expr::Binary {
+                left: Box::new(leaf),
+                op,
+                right: Box::new(expr),
+            };
+        }
+        expr
+    }
+
+    #[test]
+    fn implies_bounds_alternating_and_or_without_hang() {
+        let schema = test_schema();
+        let env = RowEnv::empty(&[], "main");
+        let identical = alternating_and_or_expr(25, 0);
+        let disjoint = alternating_and_or_expr(25, 100);
+        // Also test a worst-case shape with AND on top of OR on top of AND... on both sides.
+        let wide_given = Expr::Binary {
+            left: Box::new(alternating_and_or_expr(25, 0)),
+            op: BinaryOp::And,
+            right: Box::new(alternating_and_or_expr(25, 50)),
+        };
+        let wide_wanted = Expr::Binary {
+            left: Box::new(alternating_and_or_expr(25, 200)),
+            op: BinaryOp::Or,
+            right: Box::new(alternating_and_or_expr(25, 300)),
+        };
+
+        let start = Instant::now();
+        assert!(implies(&identical, &identical, &schema, None, &env));
+        assert!(!implies(&identical, &disjoint, &schema, None, &env));
+        assert!(!implies(&wide_given, &wide_wanted, &schema, None, &env));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "alternating AND/OR implication took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn implies_rejects_unvalidated_casts_and_incomparable_operands() {
+        let schema = test_schema();
+        let env = RowEnv::empty(&[], "main");
+
+        let cases = [
+            ("a = +('1'::text)", "a = 1"),
+            ("a = '1'::text", "a = 1"),
+            ("a = '1'::text", "a IS NOT NULL"),
+            ("a = status", "a IS NOT NULL"),
+            (
+                "status = 'pending'::no_such_type::text",
+                "status = 'pending'",
+            ),
+            ("status = 'pending'::state", "status = 'pending'"),
+            ("status = 'pending'::state", "status IS NOT NULL"),
+            ("x = 'pending'::other_state", "x = 'pending'"),
+            ("x = 'pending'::other_state", "x IS NOT NULL"),
+            ("a", "a IS NOT NULL"),
+        ];
+        for (filter, condition) in cases {
+            let f = parse_where(filter);
+            let c = parse_where(condition);
+            assert!(
+                !implies(&f, &c, &schema, None, &env),
+                "expected {filter} NOT to imply {condition}"
+            );
+        }
     }
 }

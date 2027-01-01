@@ -88,6 +88,7 @@ fn on_conflict_infers_partial_unique_indexes() {
     for pred in [
         "status = ANY (ARRAY['pending', 'running'])",
         "status = ANY (ARRAY['pending', 'running']::text[])",
+        "status = ANY ('{pending,running}'::text[])",
         "(status = ANY (ARRAY['pending'::text, 'running'::text]))",
         "((status::varchar)::text IN ('running'::character varying, 'pending', 'pending'))",
     ] {
@@ -158,7 +159,10 @@ fn conflict_target_must_imply_index_predicate() {
             ],
             &[
                 "status IN ('pending', 'running')",
+                "status IN ('pending', NULL)",
                 "status = ANY (ARRAY['pending', 'running'])",
+                "status = ANY (ARRAY['pending', NULL])",
+                "status = ANY ('{pending,NULL}'::text[])",
                 "status = 'pending' OR status IS NULL",
                 "status::varchar(7) = 'pending'",
                 "status = 'pending'::varchar(3)",
@@ -171,10 +175,27 @@ fn conflict_target_must_imply_index_predicate() {
             &[
                 "status IN ('running', 'pending')",
                 "status = ANY (ARRAY['pending'::text])",
+                "status = ANY ('{pending,running}'::text[])",
             ],
             &[
                 "status IN ('running', 'done')",
+                "status IN ('pending', NULL)",
+                "status = ANY (ARRAY['pending', NULL])",
+                "status = ANY ('{pending,NULL}'::text[])",
                 "status <> ALL (ARRAY['pending', 'running'])",
+            ],
+        ),
+        (
+            "status = ANY ('{pending,running}'::text[])",
+            &[
+                "status IN ('pending', 'running')",
+                "status = 'pending'",
+                "status = ANY (ARRAY['running'::text, 'pending'::text])",
+            ],
+            &[
+                "status IN ('pending', 'done')",
+                "status IN ('pending', NULL)",
+                "status = ANY ('{pending,NULL}'::text[])",
             ],
         ),
         (
@@ -182,21 +203,71 @@ fn conflict_target_must_imply_index_predicate() {
             &[
                 "status <> ALL (ARRAY['failed'::text, 'done'::text])",
                 "status != ALL (ARRAY['done', 'failed'])",
+                "status <> ALL ('{done,failed}'::text[])",
                 "status <> 'done' AND status <> 'failed'",
                 "status NOT IN ('failed', 'cancelled', 'done')",
             ],
             &[
                 "status NOT IN ('done')",
+                "status NOT IN ('done', 'failed', NULL)",
                 "status <> ALL (ARRAY['failed'])",
+                "status <> ALL (ARRAY['done', 'failed', NULL])",
+                "status <> ALL ('{done,failed,NULL}'::text[])",
                 "status <> 'done' OR status <> 'failed'",
                 "status != ANY (ARRAY['done', 'failed'])",
                 "status IN ('pending', 'done')",
             ],
         ),
         (
+            "status NOT IN ('done')",
+            &[
+                "status NOT IN ('done', 'failed')",
+                "status <> ALL ('{done}'::text[])",
+            ],
+            &[
+                "status NOT IN ('done', NULL)",
+                "status <> ALL (ARRAY['done', NULL])",
+                "status <> ALL ('{done,NULL}'::text[])",
+            ],
+        ),
+        (
+            "status NOT IN ('done', NULL)",
+            &["status NOT IN ('done', NULL)"],
+            &[
+                "status NOT IN ('done')",
+                "status <> 'done'",
+                "status <> ALL (ARRAY['done'])",
+            ],
+        ),
+        (
+            "status IN ('pending', NULL)",
+            &["status IN ('pending', NULL)"],
+            &["status = 'pending'", "status IN ('pending', 'running')"],
+        ),
+        (
             "status <> ALL (ARRAY['done'::text, 'failed'::text])",
-            &["status NOT IN ('failed', 'done')", "status = 'pending'"],
-            &["status NOT IN ('failed')", "status IS NULL"],
+            &[
+                "status NOT IN ('failed', 'done')",
+                "status <> ALL ('{failed,done}'::text[])",
+                "status = 'pending'",
+            ],
+            &[
+                "status NOT IN ('failed')",
+                "status NOT IN ('done', 'failed', NULL)",
+                "status <> ALL (ARRAY['done', 'failed', NULL])",
+                "status IS NULL",
+            ],
+        ),
+        (
+            "status <> ALL ('{done,failed}'::text[])",
+            &[
+                "status NOT IN ('done', 'failed')",
+                "status <> 'done' AND status <> 'failed'",
+            ],
+            &[
+                "status NOT IN ('done')",
+                "status <> ALL ('{done,failed,NULL}'::text[])",
+            ],
         ),
         (
             "status <> 'done' AND status <> 'failed'",
@@ -207,15 +278,20 @@ fn conflict_target_must_imply_index_predicate() {
             "status IS NOT NULL",
             &[
                 "status <> ALL (ARRAY['done'])",
+                "status <> ALL ('{done}'::text[])",
                 "status IN ('pending')",
                 "status < 'z'",
             ],
-            &["status IS NULL", "status <> ALL (ARRAY[]::text[])"],
+            &[
+                "status IS NULL",
+                "status <> ALL (ARRAY[]::text[])",
+                "status <> ALL ('{}'::text[])",
+            ],
         ),
         (
             "a = 1",
             &["a = 1 AND b = 2", "1 = a"],
-            &["a = 1 OR b = 2", "a::text = '1'", "a = '1'::text"],
+            &["a = 1 OR b = 2", "a::text = '1'"],
         ),
         ("a = 1 AND b = 2", &["b = 2 AND 1 = a"], &["a = 1"]),
         (
@@ -257,6 +333,362 @@ fn conflict_target_must_imply_index_predicate() {
         }
         run(&mut s, "DROP INDEX arb");
     }
+}
+
+#[test]
+fn on_conflict_validates_target_where() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE DOMAIN non_pending AS TEXT CHECK (VALUE <> 'pending');
+         CREATE TABLE jobs (k INT, status TEXT, a INT, d non_pending)",
+    );
+
+    run(
+        &mut s,
+        "CREATE UNIQUE INDEX arb_status ON jobs (k) WHERE status = 'pending'",
+    );
+    let insert = |pred: &str| {
+        format!(
+            "INSERT INTO jobs SELECT * FROM jobs WHERE false
+             ON CONFLICT (k) WHERE {pred} DO NOTHING"
+        )
+    };
+    assert_eq!(
+        code(
+            &mut s,
+            &insert("status = 'pending' AND nonexistent_col = 1")
+        ),
+        "42703"
+    );
+    assert_eq!(
+        code(&mut s, &insert("status = 'pending'::non_pending::text")),
+        "42P10"
+    );
+    assert_eq!(
+        code(&mut s, &insert("status = 'pending'::non_pending")),
+        "42P10"
+    );
+    assert_eq!(
+        code(&mut s, &insert("status = 'pending'::no_such_type::text")),
+        "42P10"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            &insert("status = ANY (ARRAY['pending'::non_pending]::text[])")
+        ),
+        "42P10"
+    );
+    assert_eq!(code(&mut s, &insert("a")), "42804");
+    assert_eq!(
+        code(&mut s, &insert("status = 'pending' AND EXISTS (SELECT 1)")),
+        "0A000"
+    );
+    run(&mut s, "DROP INDEX arb_status");
+
+    run(&mut s, "CREATE UNIQUE INDEX arb_a ON jobs (k) WHERE a = 1");
+    assert_eq!(code(&mut s, &insert("a = +('1'::text)")), "42883");
+    assert_eq!(code(&mut s, &insert("a = '1'::text")), "42883");
+    run(&mut s, "DROP INDEX arb_a");
+
+    run(
+        &mut s,
+        "CREATE UNIQUE INDEX arb_nn ON jobs (k) WHERE a IS NOT NULL",
+    );
+    assert_eq!(code(&mut s, &insert("a = '1'::text")), "42883");
+    assert_eq!(code(&mut s, &insert("a = status")), "42883");
+    assert_eq!(code(&mut s, &insert("a = +('1'::text)")), "42883");
+    run(&mut s, "DROP INDEX arb_nn");
+
+    run(
+        &mut s,
+        "CREATE UNIQUE INDEX arb_dom ON jobs (k) WHERE d = 'ok'",
+    );
+    assert_eq!(code(&mut s, &insert("d = 'ok'::non_pending")), "42P10");
+    assert_eq!(code(&mut s, &insert("d = 'ok'")), "ok");
+}
+
+#[test]
+fn enum_casts_in_partial_indexes_and_on_conflict() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TYPE state AS ENUM ('running', 'pending', 'done');
+         CREATE TYPE other_state AS ENUM ('running', 'pending', 'done');
+         CREATE DOMAIN state_dom AS state CHECK (VALUE <> 'done');
+         CREATE TABLE jobs (id INT PRIMARY KEY, k INT, status TEXT, x state, d state_dom);
+         CREATE TABLE copy (id INT PRIMARY KEY, k INT, status TEXT, x state, d state_dom);
+         INSERT INTO jobs (id, k) SELECT i, i FROM generate_series(1, 400) i;
+         INSERT INTO jobs SELECT 400 + i, i,
+             (ARRAY['running', 'pending', 'done'])[i % 3 + 1],
+             (ARRAY['running', 'pending', 'done'])[i % 3 + 1]::state,
+             (ARRAY['running', 'pending'])[i % 2 + 1]::state_dom
+             FROM generate_series(1, 12) i;
+         INSERT INTO copy SELECT * FROM jobs",
+    );
+
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "x = 'pending'::state",
+            &[
+                "x = 'pending'",
+                "x = 'pending'::state",
+                "x = 'pending'::public.state",
+            ],
+            &[
+                "x = 'running'",
+                "x = 'pending'::other_state",
+                "x = 'pending'::state_dom",
+            ],
+        ),
+        (
+            "x = 'pending'",
+            &[
+                "x = 'pending'::state",
+                "x = 'pending'::public.state",
+                "x IN ('pending'::state)",
+            ],
+            &[
+                "x = 'pending'::other_state",
+                "x = 'pending'::state_dom",
+                "x = 'pending'::text",
+            ],
+        ),
+        (
+            "(x = ANY (ARRAY['pending'::state, 'running'::state]))",
+            &[
+                "x IN ('pending', 'running')",
+                "x IN ('running'::state, 'pending'::state)",
+                "x = 'pending'",
+                "x = 'pending'::state",
+                "x = ANY (ARRAY['pending', 'running']::state[])",
+                "x = ANY ('{pending,running}'::state[])",
+            ],
+            &[
+                "x IN ('pending', 'done')",
+                "x = 'pending'::other_state",
+                "x = ANY (ARRAY['pending'::other_state, 'running'::other_state])",
+                "x IS NOT NULL",
+            ],
+        ),
+        (
+            "x IN ('pending', 'running')",
+            &[
+                "(x = ANY (ARRAY['pending'::state, 'running'::state]))",
+                "x = ANY (ARRAY['pending', 'running']::state[])",
+                "x = ANY ('{pending,running}'::state[])",
+                "x = 'pending'::state",
+            ],
+            &[
+                "x = ANY (ARRAY['pending'::other_state])",
+                "x = ANY ('{pending,done}'::state[])",
+            ],
+        ),
+        (
+            "x <> ALL (ARRAY['done'::state])",
+            &[
+                "x NOT IN ('done')",
+                "x <> ALL ('{done}'::state[])",
+                "x = 'pending'::state",
+            ],
+            &["x NOT IN ('done', NULL)", "x <> ALL (ARRAY['done', NULL])"],
+        ),
+        (
+            "x < 'pending'",
+            &["x < 'pending'::state", "x < 'pending'::public.state"],
+            &["x < 'pending'::other_state"],
+        ),
+        (
+            "status = 'pending'",
+            &["status = 'pending'"],
+            &[
+                "status = 'pending'::state",
+                "status = ANY (ARRAY['pending'::state])",
+            ],
+        ),
+    ];
+
+    for (condition, allowed, others) in cases {
+        run(
+            &mut s,
+            &format!("CREATE UNIQUE INDEX part ON jobs (k) WHERE {condition}"),
+        );
+        for (filters, ok) in [(allowed, true), (others, false)] {
+            for filter in *filters {
+                // ON CONFLICT
+                let oc = format!(
+                    "INSERT INTO jobs (id, k, status, x) SELECT id, k, status, x FROM jobs WHERE false
+                     ON CONFLICT (k) WHERE {filter} DO NOTHING"
+                );
+                assert_eq!(
+                    code(&mut s, &oc),
+                    if ok { "ok" } else { "42P10" },
+                    "ON CONFLICT {filter} with index WHERE {condition}"
+                );
+                // SELECT partial-index scan + result parity
+                let plan = explain(&mut s, &format!("SELECT * FROM jobs WHERE {filter}"));
+                assert_eq!(
+                    plan.contains("using part"),
+                    ok,
+                    "SELECT {filter} with index WHERE {condition}: {plan}"
+                );
+                let [found, scanned] = ["jobs", "copy"].map(|t| {
+                    outcome(&mut s, &format!("SELECT * FROM {t} WHERE {filter}"), false).unwrap()
+                });
+                assert_eq!(
+                    found, scanned,
+                    "SELECT parity for {filter} with index WHERE {condition}"
+                );
+            }
+        }
+        run(&mut s, "DROP INDEX part");
+    }
+
+    // Enum column with explicit `::text[]` cast is rejected for ON CONFLICT arbiter inference.
+    run(
+        &mut s,
+        "CREATE UNIQUE INDEX part_enum_arr ON jobs (k)
+         WHERE (x = ANY (ARRAY['pending'::state, 'running'::state]))",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO jobs (id, k, status, x) SELECT id, k, status, x FROM jobs WHERE false
+             ON CONFLICT (k) WHERE x = ANY (ARRAY['pending', 'running']::text[]) DO NOTHING"
+        ),
+        "42P10"
+    );
+    run(&mut s, "DROP INDEX part_enum_arr");
+
+    // Schema-qualified enum: search_path resolution and shadowing against public.state.
+    run(
+        &mut s,
+        "CREATE SCHEMA app;
+         CREATE TYPE app.state AS ENUM ('running', 'pending', 'done');
+         CREATE TABLE app.jobs (id INT PRIMARY KEY, k INT, x app.state);
+         CREATE TABLE app.copy (id INT PRIMARY KEY, k INT, x app.state);
+         INSERT INTO app.jobs (id, k) SELECT i, i FROM generate_series(1, 400) i;
+         INSERT INTO app.jobs SELECT 400 + i, i, (ARRAY['running', 'pending', 'done'])[i % 3 + 1]::app.state
+             FROM generate_series(1, 12) i;
+         INSERT INTO app.copy SELECT * FROM app.jobs;
+         CREATE UNIQUE INDEX part_app ON app.jobs (k)
+             WHERE (x = ANY (ARRAY['pending'::app.state, 'running'::app.state]))",
+    );
+
+    // With search_path = public, app: unqualified `::state` refers to public.state, NOT app.state!
+    run(&mut s, "SET search_path = public, app");
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO app.jobs SELECT * FROM app.jobs WHERE false
+             ON CONFLICT (k) WHERE x = 'pending'::app.state DO NOTHING"
+        ),
+        "ok"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO app.jobs SELECT * FROM app.jobs WHERE false
+             ON CONFLICT (k) WHERE x = 'pending'::state DO NOTHING"
+        ),
+        "42P10"
+    );
+    assert!(
+        explain(
+            &mut s,
+            "SELECT * FROM app.jobs WHERE x = 'pending'::app.state"
+        )
+        .contains("using part_app")
+    );
+    assert!(
+        !explain(&mut s, "SELECT * FROM app.jobs WHERE x = 'pending'::state")
+            .contains("using part_app")
+    );
+
+    // With search_path = app, public: unqualified `::state` resolves to app.state!
+    run(&mut s, "SET search_path = app, public");
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO app.jobs SELECT * FROM app.jobs WHERE false
+             ON CONFLICT (k) WHERE x = 'pending'::state DO NOTHING"
+        ),
+        "ok"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO app.jobs SELECT * FROM app.jobs WHERE false
+             ON CONFLICT (k) WHERE x = ANY (ARRAY['pending'::state, 'running'::state]) DO NOTHING"
+        ),
+        "ok"
+    );
+    assert!(
+        explain(&mut s, "SELECT * FROM app.jobs WHERE x = 'pending'::state")
+            .contains("using part_app")
+    );
+    let [found, scanned] = ["app.jobs", "app.copy"].map(|t| {
+        outcome(
+            &mut s,
+            &format!("SELECT * FROM {t} WHERE x = 'pending'::state"),
+            false,
+        )
+        .unwrap()
+    });
+    assert_eq!(found, scanned);
+}
+
+#[test]
+fn alternating_and_or_partial_index_does_not_hang() {
+    let mut s = sess(&store());
+    run(&mut s, "CREATE TABLE t (k INT, a INT, b INT)");
+    // `AND` binds tighter than `OR`, so wrapping only the `OR` levels produces 18 alternating
+    // AND/OR levels while staying within the debug-build parser nesting limit (depth 25+ is also
+    // covered directly by `partial_index::tests::implies_bounds_alternating_and_or_without_hang`).
+    let build = |offset: i32| {
+        let mut expr = format!("a = {}", offset + 18);
+        for d in (0..18).rev() {
+            let leaf = format!("b = {}", offset + d);
+            expr = if d % 2 == 0 {
+                format!("{leaf} AND ({expr})")
+            } else {
+                format!("{leaf} OR {expr}")
+            };
+        }
+        expr
+    };
+    let pred_a = build(0);
+    let pred_b = build(100);
+    run(
+        &mut s,
+        &format!("CREATE UNIQUE INDEX arb ON t (k) WHERE {pred_a}"),
+    );
+    let start = std::time::Instant::now();
+    assert_eq!(
+        code(
+            &mut s,
+            &format!(
+                "INSERT INTO t SELECT * FROM t WHERE false ON CONFLICT (k) WHERE {pred_a} DO NOTHING"
+            )
+        ),
+        "ok"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            &format!(
+                "INSERT INTO t SELECT * FROM t WHERE false ON CONFLICT (k) WHERE {pred_b} DO NOTHING"
+            )
+        ),
+        "42P10"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "alternating AND/OR ON CONFLICT took {:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
@@ -399,9 +831,13 @@ fn only_an_index_with_all_rows_is_used() {
                 "t IN ('b', 'a', 'a')",
                 "t = 'b' OR t = 'a'",
                 "t::varchar = 'a'",
+                "t = ANY ('{a,b}'::text[])",
             ],
             &[
                 "t IN ('a', 'c')",
+                "t IN ('a', NULL)",
+                "t = ANY (ARRAY['a', NULL])",
+                "t = ANY ('{a,NULL}'::text[])",
                 "t::varchar(1) = 'a'",
                 "t = 'a '",
                 "t IS NOT NULL",
@@ -409,7 +845,11 @@ fn only_an_index_with_all_rows_is_used() {
         ),
         (
             "t = 'a' OR t = 'b'",
-            &["t IN ('b', 'a')", "t = ANY (ARRAY['b', 'a'])"],
+            &[
+                "t IN ('b', 'a')",
+                "t = ANY (ARRAY['b', 'a'])",
+                "t = ANY ('{b,a}'::text[])",
+            ],
             &["t = ANY (ARRAY['a', 'c'])", "t <> ALL (ARRAY['a', 'b'])"],
         ),
         (
@@ -417,18 +857,32 @@ fn only_an_index_with_all_rows_is_used() {
             &[
                 "t NOT IN ('a', 'b')",
                 "t NOT IN ('a', 'b', 'c')",
+                "t <> ALL ('{a,b}'::text[])",
                 "t <> 'a' AND t <> 'b'",
             ],
             &[
                 "t NOT IN ('a')",
+                "t NOT IN ('a', 'b', NULL)",
+                "t <> ALL (ARRAY['a', 'b', NULL])",
+                "t <> ALL ('{a,b,NULL}'::text[])",
                 "t <> 'a' OR t <> 'b'",
                 "t <> ALL (ARRAY[]::text[])",
+                "t <> ALL ('{}'::text[])",
             ],
         ),
         (
             "t NOT IN ('a', 'b')",
-            &["t != ALL (ARRAY['b', 'a'])", "t = 'c'"],
-            &["t != ALL (ARRAY['b'])", "t <> ANY (ARRAY['b', 'a'])"],
+            &[
+                "t != ALL (ARRAY['b', 'a'])",
+                "t <> ALL ('{b,a}'::text[])",
+                "t = 'c'",
+            ],
+            &[
+                "t != ALL (ARRAY['b'])",
+                "t NOT IN ('a', 'b', NULL)",
+                "t <> ALL (ARRAY['a', 'b', NULL])",
+                "t <> ANY (ARRAY['b', 'a'])",
+            ],
         ),
         ("i < k", &["k > i"], &["k >= i", "i > k"]),
         (
