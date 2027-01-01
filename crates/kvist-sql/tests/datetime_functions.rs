@@ -764,3 +764,178 @@ fn named_arg_syntax_validation_for_udfs_and_builtins() {
     // Named arguments on built-ins without named parameter support fail cleanly
     assert_eq!(code(&mut s, "SELECT abs(x => 1)"), "0A000");
 }
+
+#[test]
+fn review_regressions_named_args_and_format_parsing() {
+    let st = store();
+    let mut s = sess(&st);
+
+    // Critical #1: Named arguments with subqueries, session functions, and UDFs preserve names
+    assert_eq!(
+        rows(&mut s, "SELECT make_interval(days => (SELECT 7))"),
+        "7 days"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT make_date(day => (SELECT 1), month => 5, year => 2026)"
+        ),
+        "2026-05-01"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT make_timestamptz(2026, 5, 1, 14, 30, 15.5, timezone => (SELECT 'UTC'))"
+        ),
+        "2026-05-01 14:30:15.5+00"
+    );
+    run(&mut s, "SET app.days = '9'");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT make_interval(days => current_setting('app.days')::int)"
+        ),
+        "9 days"
+    );
+    run(
+        &mut s,
+        "CREATE FUNCTION my_days_udf() RETURNS int LANGUAGE sql AS $$ SELECT 11 $$",
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT make_interval(days => my_days_udf())"),
+        "11 days"
+    );
+    assert_eq!(code(&mut s, "SELECT abs(x => (SELECT 1))"), "0A000");
+
+    // Major #2: HH12 without AM/PM defaults to AM (12 -> 00), and HH24 rejects 24
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT to_timestamp('2026-05-01 12:30:00', 'YYYY-MM-DD HH12:MI:SS')"
+        ),
+        "2026-05-01 00:30:00+00"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT to_timestamp('2026-05-01 12:30:00', 'YYYY-MM-DD HH:MI:SS')"
+        ),
+        "2026-05-01 00:30:00+00"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT to_timestamp('2026-05-01 24:00:00', 'YYYY-MM-DD HH24:MI:SS')"
+        ),
+        "22008"
+    );
+
+    // Minor #3: Named args on unsupported built-ins fail at resolve time (0A000),
+    // including scalar built-ins that insert implicit casts and 0-row table scans
+    run(&mut s, "CREATE TABLE empty_named_t (id INT PRIMARY KEY)");
+    assert_eq!(code(&mut s, "SELECT to_timestamp(x => 1)"), "0A000");
+    assert_eq!(code(&mut s, "SELECT age(x => '2026-01-01'::date)"), "0A000");
+    assert_eq!(
+        code(&mut s, "SELECT abs(x => 1) FROM empty_named_t"),
+        "0A000"
+    );
+    assert_eq!(
+        code(&mut s, "SELECT lower(x => 'abc') FROM empty_named_t"),
+        "0A000"
+    );
+
+    // Minor #4: TZ resolves session abbreviation at the parsed date (not epoch 0 / 1970)
+    // In 1970, UK stayed on BST year-round (no GMT) and Sweden had no DST (no CEST);
+    // in 2026, both resolve properly at the parsed date.
+    run(&mut s, "SET TIME ZONE 'Europe/London'");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT to_timestamp('2026-01-15 12:00:00 GMT', 'YYYY-MM-DD HH24:MI:SS TZ') AT TIME ZONE 'UTC'"
+        ),
+        "2026-01-15 12:00:00"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT to_timestamp('2026-07-01 12:00:00 BST', 'YYYY-MM-DD HH24:MI:SS TZ') AT TIME ZONE 'UTC'"
+        ),
+        "2026-07-01 11:00:00"
+    );
+    run(&mut s, "SET TIME ZONE 'Europe/Stockholm'");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT to_timestamp('2026-07-01 12:00:00 CEST', 'YYYY-MM-DD HH24:MI:SS TZ') AT TIME ZONE 'UTC'"
+        ),
+        "2026-07-01 10:00:00"
+    );
+    run(&mut s, "SET TIME ZONE 'Asia/Shanghai'");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT to_timestamp('2026-05-01 12:00:00 CST', 'YYYY-MM-DD HH24:MI:SS TZ') AT TIME ZONE 'UTC'"
+        ),
+        "2026-05-01 04:00:00"
+    );
+    run(&mut s, "SET TIME ZONE 'UTC'");
+
+    // Minor #5: YYY / IYY partial-year adjustment matches PostgreSQL adjust_partial_year_to_2020
+    assert_eq!(
+        rows(&mut s, "SELECT to_date('099-05-01', 'YYY-MM-DD')"),
+        "1999-05-01"
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT to_date('99-05-01', 'YYY-MM-DD')"),
+        "1999-05-01"
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT to_date('069-05-01', 'YYY-MM-DD')"),
+        "2069-05-01"
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT to_date('026-05-01', 'YYY-MM-DD')"),
+        "2026-05-01"
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT to_date('520-05-01', 'YYY-MM-DD')"),
+        "1520-05-01"
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT to_date('099-01-1', 'IYY-IW-ID')"),
+        "1999-01-04"
+    );
+
+    // Minor #6: Mixed Gregorian/ISO fields (22007) and timezone patterns in to_date (0A000)
+    assert_eq!(
+        code(&mut s, "SELECT to_timestamp('2026-01-1', 'YYYY-IW-ID')"),
+        "22007"
+    );
+    assert_eq!(
+        code(&mut s, "SELECT to_date('2026-01-1', 'YYYY-IW-ID')"),
+        "22007"
+    );
+    assert_eq!(
+        code(&mut s, "SELECT to_date('2026-05-01', 'IYYY-MM-DD')"),
+        "22007"
+    );
+    assert_eq!(
+        code(&mut s, "SELECT to_date('2026-05-01 UTC', 'YYYY-MM-DD TZ')"),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT to_date('2026-05-01 +02:00', 'YYYY-MM-DD OF')"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        code(&mut s, "SELECT to_date('2026-05-01 +02', 'YYYY-MM-DD TZH')"),
+        "0A000"
+    );
+    assert_eq!(
+        code(&mut s, "SELECT to_date('2026-05-01 00', 'YYYY-MM-DD TZM')"),
+        "0A000"
+    );
+}

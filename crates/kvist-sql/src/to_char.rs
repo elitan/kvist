@@ -500,7 +500,7 @@ fn write_date(t: &Moment, k: &DateKeyword, out: &mut String) -> SqlResult<()> {
 /// `to_timestamp(input, pattern)` -> microseconds since 1970-01-01 UTC (`timestamptz`).
 #[inline(never)]
 pub(crate) fn to_timestamp_text(input: &str, pattern: &str) -> SqlResult<i64> {
-    let parsed = parse_from_char(input, pattern)?;
+    let parsed = parse_from_char(input, pattern, true)?;
     let local_us = parsed
         .days
         .checked_mul(MICROS_PER_DAY)
@@ -519,7 +519,7 @@ pub(crate) fn to_timestamp_text(input: &str, pattern: &str) -> SqlResult<i64> {
 /// `to_date(input, pattern)` -> days since 1970-01-01 (`date`).
 #[inline(never)]
 pub(crate) fn to_date_text(input: &str, pattern: &str) -> SqlResult<i32> {
-    let parsed = parse_from_char(input, pattern)?;
+    let parsed = parse_from_char(input, pattern, false)?;
     Ok(parsed.days as i32)
 }
 
@@ -570,7 +570,11 @@ fn adjust_partial_year(y: i64, digits: usize) -> i64 {
             }
         }
         3 => {
-            if y < 520 {
+            if y < 70 {
+                2000 + y
+            } else if y < 100 {
+                1900 + y
+            } else if y < 520 {
                 2000 + y
             } else {
                 1000 + y
@@ -580,7 +584,12 @@ fn adjust_partial_year(y: i64, digits: usize) -> i64 {
     }
 }
 
-fn parse_from_char(input: &str, pattern: &str) -> SqlResult<ParsedDateTime> {
+enum ParsedTz<'a> {
+    Offset(i64),
+    Abbr(&'a str),
+}
+
+fn parse_from_char(input: &str, pattern: &str, allow_tz: bool) -> SqlResult<ParsedDateTime> {
     let nodes = parse_date_pattern(pattern);
     let mut rest = input;
     let mut fx = false;
@@ -609,7 +618,7 @@ fn parse_from_char(input: &str, pattern: &str) -> SqlResult<ParsedDateTime> {
     let mut tz_hour: Option<i64> = None;
     let mut tz_min: Option<i64> = None;
     let mut tz_sign: i64 = 1;
-    let mut tz_offset: Option<i64> = None;
+    let mut tz_parsed: Option<ParsedTz<'_>> = None;
 
     for (idx, node) in nodes.iter().enumerate() {
         let next_is_non_digit_char = matches!(nodes.get(idx + 1), None | Some(Node::Char(_)))
@@ -951,6 +960,11 @@ fn parse_from_char(input: &str, pattern: &str) -> SqlResult<ParsedDateTime> {
                     micros = Some(n * scale);
                 }
                 "TZH" => {
+                    if !allow_tz {
+                        return Err(SqlError::feature_not_supported(
+                            "\"TZ\"/\"tz\"/\"OF\"/\"TZH\"/\"TZM\" format patterns are not supported in to_date",
+                        ));
+                    }
                     if !fx {
                         rest = rest.trim_start();
                     }
@@ -971,6 +985,11 @@ fn parse_from_char(input: &str, pattern: &str) -> SqlResult<ParsedDateTime> {
                     tz_hour = Some(n);
                 }
                 "TZM" => {
+                    if !allow_tz {
+                        return Err(SqlError::feature_not_supported(
+                            "\"TZ\"/\"tz\"/\"OF\"/\"TZH\"/\"TZM\" format patterns are not supported in to_date",
+                        ));
+                    }
                     let (n, _) = read_uint(&mut rest, 2, fx, k.fill, "TZM")?;
                     if n > 59 {
                         return Err(SqlError::Pg {
@@ -981,6 +1000,11 @@ fn parse_from_char(input: &str, pattern: &str) -> SqlResult<ParsedDateTime> {
                     tz_min = Some(n);
                 }
                 "OF" => {
+                    if !allow_tz {
+                        return Err(SqlError::feature_not_supported(
+                            "\"TZ\"/\"tz\"/\"OF\"/\"TZH\"/\"TZM\" format patterns are not supported in to_date",
+                        ));
+                    }
                     if !fx {
                         rest = rest.trim_start();
                     }
@@ -1012,9 +1036,14 @@ fn parse_from_char(input: &str, pattern: &str) -> SqlResult<ParsedDateTime> {
                             message: "time zone displacement out of range".into(),
                         });
                     }
-                    tz_offset = Some(sign * total);
+                    tz_parsed = Some(ParsedTz::Offset(sign * total));
                 }
                 "TZ" => {
+                    if !allow_tz {
+                        return Err(SqlError::feature_not_supported(
+                            "\"TZ\"/\"tz\"/\"OF\"/\"TZH\"/\"TZM\" format patterns are not supported in to_date",
+                        ));
+                    }
                     if !fx {
                         rest = rest.trim_start();
                     }
@@ -1022,14 +1051,7 @@ fn parse_from_char(input: &str, pattern: &str) -> SqlResult<ParsedDateTime> {
                     if len == 0 {
                         return Err(bad_parse_value(rest, "TZ"));
                     }
-                    let abbr = &rest[..len];
-                    let off = session_abbreviation_offset(abbr, 0)
-                        .or_else(|| abbreviation_offset(abbr))
-                        .ok_or_else(|| SqlError::Pg {
-                            code: "22023",
-                            message: format!("time zone \"{abbr}\" not recognized"),
-                        })?;
-                    tz_offset = Some(off);
+                    tz_parsed = Some(ParsedTz::Abbr(&rest[..len]));
                     rest = &rest[len..];
                 }
                 _ => {}
@@ -1038,13 +1060,23 @@ fn parse_from_char(input: &str, pattern: &str) -> SqlResult<ParsedDateTime> {
     }
 
     // Assemble date -> days since 1970-01-01.
+    let has_gregorian =
+        year.is_some() || century.is_some() || month.is_some() || day.is_some() || doy.is_some();
+    let has_iso =
+        iso_year.is_some() || iso_week.is_some() || iso_dow.is_some() || iso_doy.is_some();
+    if has_gregorian && has_iso {
+        return Err(SqlError::Pg {
+            code: "22007",
+            message: "cannot mix Gregorian and ISO week date fields".into(),
+        });
+    }
     let days = if let Some(j) = julian_day {
         let d = j - 2_440_588;
         if !DATE_RANGE.contains(&d) {
             return Err(SqlError::datetime_range("date out of range"));
         }
         d
-    } else if iso_year.is_some() || iso_week.is_some() || iso_dow.is_some() || iso_doy.is_some() {
+    } else if has_iso {
         let iy = iso_year.unwrap_or(1);
         let astro_iy = if bc {
             if iy <= 0 {
@@ -1147,12 +1179,12 @@ fn parse_from_char(input: &str, pattern: &str) -> SqlResult<ParsedDateTime> {
             }
             match am_pm {
                 Some(true) if h < 12 => h += 12,
-                Some(false) if h == 12 => h = 0,
+                None | Some(false) if h == 12 => h = 0,
                 _ => {}
             }
-        } else if !(0..=24).contains(&h) {
+        } else if !(0..=23).contains(&h) {
             return Err(SqlError::datetime_range(format!(
-                "date/time field value out of range: hour {h}"
+                "hour \"{h}\" is invalid for the 24-hour clock"
             )));
         }
         let m = minute.unwrap_or(0);
@@ -1162,22 +1194,27 @@ fn parse_from_char(input: &str, pattern: &str) -> SqlResult<ParsedDateTime> {
                 "date/time field value out of range",
             ));
         }
-        if h == 24 && (m != 0 || s != 0 || us != 0) {
-            return Err(SqlError::datetime_range(
-                "date/time field value out of range",
-            ));
-        }
         (h, m, s)
     };
     let time_us = ((h * 60 + m) * 60 + s) * MICROS_PER_SEC + us;
 
-    let offset_secs = tz_offset.or_else(|| {
-        if tz_hour.is_some() || tz_min.is_some() {
-            Some(tz_sign * (tz_hour.unwrap_or(0) * 3600 + tz_min.unwrap_or(0) * 60))
-        } else {
-            None
+    let offset_secs = match tz_parsed {
+        Some(ParsedTz::Offset(off)) => Some(off),
+        Some(ParsedTz::Abbr(abbr)) => {
+            let local_us = days.saturating_mul(MICROS_PER_DAY).saturating_add(time_us);
+            let off = session_abbreviation_offset(abbr, local_us)
+                .or_else(|| abbreviation_offset(abbr))
+                .ok_or_else(|| SqlError::Pg {
+                    code: "22023",
+                    message: format!("time zone \"{abbr}\" not recognized"),
+                })?;
+            Some(off)
         }
-    });
+        None if tz_hour.is_some() || tz_min.is_some() => {
+            Some(tz_sign * (tz_hour.unwrap_or(0) * 3600 + tz_min.unwrap_or(0) * 60))
+        }
+        None => None,
+    };
     if let Some(off) = offset_secs
         && off.abs() >= 16 * 3600
     {

@@ -2092,6 +2092,9 @@ pub(crate) fn needs_resolve(expr: &Expr) -> bool {
                 || crate::datetime::named_params(&name.to_ascii_lowercase()).is_some()
                 || crate::scalar::is_function(&name.to_ascii_lowercase())
                 || shift_value_type(&name.to_ascii_lowercase()).is_some()
+                || args
+                    .iter()
+                    .any(|a| crate::parser::named_arg_parts(a).is_some())
         }
         _ => false,
     };
@@ -2229,6 +2232,16 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             name, args, filter, ..
         } => {
             let lname = name.to_ascii_lowercase();
+            if is_builtin(&lname)
+                && crate::datetime::named_params(&lname).is_none()
+                && args
+                    .iter()
+                    .any(|a| crate::parser::named_arg_parts(a).is_some())
+            {
+                return Err(SqlError::feature_not_supported(
+                    "names of arguments for built-in functions",
+                ));
+            }
             if lname == "pg_typeof"
                 && let [Some(t)] = kids
             {
