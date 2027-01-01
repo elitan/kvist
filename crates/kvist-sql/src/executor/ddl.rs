@@ -4813,6 +4813,9 @@ impl Session {
             deferrable: false,
             initially_deferred: false,
         };
+        for e in idx.expressions.iter_mut().chain(&mut idx.where_clause) {
+            self.qualify_query_types(e, true)?;
+        }
         let types = self.check_index_exprs(&schema, &idx)?;
         if idx.method == IndexMethod::Gin {
             idx.text_expression |= types.first() == Some(&Some(DataType::TsVector));

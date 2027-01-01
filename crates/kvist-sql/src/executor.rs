@@ -19146,7 +19146,7 @@ impl Arbiter {
                 let relation = (column_bindings(schema, table), column_types(schema));
                 session.check_names(pred, &relation)?;
                 let mut pred = pred.clone();
-                session.qualify_query_types(&mut pred)?;
+                session.qualify_query_types(&mut pred, true)?;
                 let none = (&[][..], &[][..]);
                 let pred = session.dml_with_enum_order(
                     &pred,

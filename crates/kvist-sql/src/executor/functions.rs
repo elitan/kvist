@@ -1947,7 +1947,7 @@ impl Session {
         let mut condition = self.fold_constants((table, name), condition, params);
         if has_named_cast(&condition) {
             let mut qualified = condition.clone().into_owned();
-            if self.qualify_query_types(&mut qualified).is_ok() {
+            if self.qualify_query_types(&mut qualified, false).is_ok() {
                 condition = Cow::Owned(qualified);
             }
         }

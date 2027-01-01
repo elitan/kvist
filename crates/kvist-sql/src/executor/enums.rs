@@ -2293,9 +2293,37 @@ impl Session {
         Ok(ty)
     }
 
-    /// Resolve cast type names in a query or DML expression strictly by `search_path` so enum and
-    /// domain casts carry canonical type names and accurate `is_domain` flags.
-    pub(super) fn qualify_query_types(&self, expr: &mut Expr) -> SqlResult<()> {
+    /// Resolve a user-written cast type name strictly by `search_path`, checking enum, domain, and
+    /// composite within each schema before advancing to the next schema in `search_path`.
+    fn resolve_cast_in_search_path(&self, name: &str) -> SqlResult<Option<ResolvedCastType>> {
+        let (schema, base) = match name.split_once('.') {
+            Some((schema, base)) => (Some(schema), base),
+            None => (None, name),
+        };
+        self.with_view(|v| {
+            for s in self.schemas_of(schema) {
+                if let Some(found) = load_enum_in_schema(v, &s, base)? {
+                    return Ok(Some(ResolvedCastType::Enum(found)));
+                }
+                if let Some(found) = load_domain(v, &s, base)? {
+                    return Ok(Some(ResolvedCastType::Domain(Box::new(found))));
+                }
+                if let Some(found) = load_composite(v, &s, base)? {
+                    return Ok(Some(ResolvedCastType::Composite(found)));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// Resolve cast type names in a query or DML expression strictly by `search_path`, checking
+    /// enum, domain, and composite within each schema before advancing to the next schema.
+    ///
+    /// Resolved casts are written as explicit `"schema.name"` (including `"public."`) so
+    /// partial-index matching can distinguish a resolved `public` enum from an unresolved
+    /// unqualified cast when `public` is absent from `search_path`.
+    /// When `strict` is true, unresolved cast types fail with `42704`.
+    pub(super) fn qualify_query_types(&self, expr: &mut Expr, strict: bool) -> SqlResult<()> {
         if let Expr::Cast {
             type_name: Some(name),
             data_type,
@@ -2304,36 +2332,53 @@ impl Session {
         } = expr
         {
             let is_array = matches!(data_type, DataType::Array(_));
-            let ty = match data_type.composite() {
-                Some(_) => self.enum_type(None, data_type)?,
-                None => self.cast_enum_type(name, is_array)?,
-            };
-            if let Some(ty) = &ty {
-                if let Some(full) = ty.type_name() {
-                    *name = full;
+            if data_type.composite().is_none() {
+                match self.resolve_cast_in_search_path(name)? {
+                    Some(ResolvedCastType::Enum(ty)) => {
+                        *name = format!("{}.{}", ty.schema, ty.name);
+                        *is_domain = false;
+                    }
+                    Some(ResolvedCastType::Domain(dom)) => {
+                        let is_domain_array =
+                            is_array && !matches!(dom.base_type, DataType::Array(_));
+                        *name = format!("{}.{}", dom.schema, dom.name);
+                        *data_type = if is_domain_array {
+                            DataType::Array(Box::new(dom.base_type))
+                        } else {
+                            dom.base_type
+                        };
+                        *is_domain = true;
+                    }
+                    Some(ResolvedCastType::Composite(comp)) => {
+                        *name = format!("{}.{}", comp.schema, comp.name);
+                        *data_type = composite_type(RowType::named(comp), is_array);
+                        *is_domain = false;
+                    }
+                    None => {
+                        if let Some(row) = self.resolve_row_type_by_name(name)? {
+                            *data_type = composite_type(row, is_array);
+                            *is_domain = false;
+                        } else if strict {
+                            return Err(super::composites::undefined_type(name));
+                        }
+                    }
                 }
-                if let Some(row) = ty.row_type() {
-                    *data_type = composite_type(row.clone(), ty.is_array);
-                }
-            } else if let Some(dom) = self.find_domain_in_search_path(name)? {
-                let is_domain_array = is_array && !matches!(dom.base_type, DataType::Array(_));
-                *name = dom.column_type_name();
-                *data_type = if is_domain_array {
-                    DataType::Array(Box::new(dom.base_type))
-                } else {
-                    dom.base_type
-                };
-                *is_domain = true;
             }
         }
         let mut res = Ok(());
         for_each_child_mut(expr, &mut |e| {
             if res.is_ok() {
-                res = self.qualify_query_types(e);
+                res = self.qualify_query_types(e, strict);
             }
         });
         res
     }
+}
+
+enum ResolvedCastType {
+    Enum(EnumSchema),
+    Domain(Box<DomainSchema>),
+    Composite(CompositeSchema),
 }
 
 /// A part of a data-modifying statement that has expressions in it.

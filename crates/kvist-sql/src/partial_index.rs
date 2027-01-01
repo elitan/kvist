@@ -8,12 +8,12 @@ use crate::compiled::split_and_conjuncts;
 use crate::eval::{RowEnv, eval_expr};
 use crate::executor::{alternatives, find_mutable_call, for_each_child, has_user_call, key_bound};
 use crate::key_lookup::is_rounded;
-use crate::planner::{extract_col_for_scan, same_index_expr};
+use crate::planner::{extract_col_for_scan, same_partial_index_expr};
 use crate::types::{DataType, Value};
 
 /// Upper bound on recursive proof steps in [`Table::implies`], preventing worst-case blowup on
 /// adversarial alternating `AND`/`OR` trees.
-const MAX_IMPLIES_STEPS: usize = 4096;
+const MAX_IMPLIES_STEPS: usize = 16_384;
 
 /// Canonical comparison of user-defined type names (`"public.state"` == `"state"`).
 pub(crate) fn same_type_name(a: &str, b: &str) -> bool {
@@ -23,6 +23,19 @@ pub(crate) fn same_type_name(a: &str, b: &str) -> bool {
             .map_or(s, |(_, name)| name)
     }
     strip(a).eq_ignore_ascii_case(strip(b))
+}
+
+/// Does a cast's `type_name` refer to the same enum as a column's `type_display` (`col_enum`)?
+///
+/// When `require_qualified` is true (for query and `ON CONFLICT` filters processed by
+/// `qualify_query_types`), resolved casts always carry an explicit `"schema.name"` (including
+/// `"public."`), so an unqualified `type_name` means the type was unresolved in `search_path`
+/// and must not match a `public` enum.
+pub(crate) fn matches_enum_cast(cast_type: &str, col_enum: &str, require_qualified: bool) -> bool {
+    if require_qualified && !cast_type.contains('.') {
+        return false;
+    }
+    same_type_name(cast_type, col_enum)
 }
 
 /// If `col` is a scalar enum column, return its canonical display name.
@@ -76,8 +89,8 @@ pub(crate) fn implies(
     env: &RowEnv<'_>,
 ) -> bool {
     let table = Table { schema, alias, env };
-    let given = table.predicate(filter);
-    let wanted = table.predicate(condition);
+    let given = table.predicate(filter, true);
+    let wanted = table.predicate(condition, false);
     let mut budget = MAX_IMPLIES_STEPS;
     let mut memo = HashMap::new();
     table.implies(&given, &wanted, &mut budget, &mut memo)
@@ -139,10 +152,10 @@ impl Table<'_> {
             (IsNull(a, negated), IsNull(b, other)) => a == b && negated == other,
             (Compare((c, ..)), IsNull(col, true)) => c == col,
             (Columns(a, _, b), IsNull(col, true)) => a == col || b == col,
-            (Other(e), IsNull(col, true)) => self.needs_value(e, *col),
+            (Other(e), IsNull(col, true)) => self.needs_value(e, *col, true),
             (Other(a), Other(b)) => {
                 std::mem::discriminant(*a) == std::mem::discriminant(*b)
-                    && same_index_expr(a, b, self.schema, self.alias)
+                    && same_partial_index_expr(a, b, self.schema, self.alias)
             }
             _ => false,
         };
@@ -152,10 +165,15 @@ impl Table<'_> {
         result
     }
 
-    fn predicate<'a>(&self, e: &'a Expr) -> Predicate<'a> {
+    fn predicate<'a>(&self, e: &'a Expr, require_qualified: bool) -> Predicate<'a> {
         use BinaryOp::*;
         use Predicate::{Compare, Other};
-        let parts = |items: Vec<&'a Expr>| items.into_iter().map(|p| self.predicate(p)).collect();
+        let parts = |items: Vec<&'a Expr>| {
+            items
+                .into_iter()
+                .map(|p| self.predicate(p, require_qualified))
+                .collect()
+        };
         match e {
             Expr::Binary { op: And, .. } => {
                 let mut items = Vec::new();
@@ -174,8 +192,8 @@ impl Table<'_> {
                 low,
                 high,
                 negated: false,
-            } if let Some(lo) = self.comparison(expr, Gte, low)
-                && let Some(hi) = self.comparison(expr, Lte, high) =>
+            } if let Some(lo) = self.comparison(expr, Gte, low, require_qualified)
+                && let Some(hi) = self.comparison(expr, Lte, high, require_qualified) =>
             {
                 Predicate::And(vec![Compare(lo), Compare(hi)])
             }
@@ -185,7 +203,9 @@ impl Table<'_> {
                 negated,
             } => {
                 let op = if *negated { Neq } else { Eq };
-                let items = list.iter().map(|item| self.comparison(expr, op, item));
+                let items = list
+                    .iter()
+                    .map(|item| self.comparison(expr, op, item, require_qualified));
                 Self::list(op, items).unwrap_or(Other(e))
             }
             Expr::AnyAll {
@@ -193,9 +213,9 @@ impl Table<'_> {
                 op,
                 all,
                 right,
-            } if matches!((op, all), (Eq, false) | (Neq, true)) => {
-                self.array(expr, *op, right).unwrap_or(Other(e))
-            }
+            } if matches!((op, all), (Eq, false) | (Neq, true)) => self
+                .array(expr, *op, right, require_qualified)
+                .unwrap_or(Other(e)),
             Expr::Binary {
                 left,
                 op: op @ (Eq | Neq | Lt | Lte | Gt | Gte),
@@ -211,7 +231,7 @@ impl Table<'_> {
                 if let (Some(a), Some(b)) = (self.column(left), self.column(right)) {
                     let (da, db) = (&self.schema.columns[a], &self.schema.columns[b]);
                     // Stored enum comparisons can use rank functions. Keep the expressions
-                    // for same_index_expr, which recognizes those wrappers.
+                    // for same_partial_index_expr, which recognizes those wrappers.
                     if da.type_display.is_some()
                         || db.type_display.is_some()
                         || !crate::typing::comparable(&da.data_type, &db.data_type)
@@ -224,8 +244,8 @@ impl Table<'_> {
                         Predicate::Columns(b, reversed, a)
                     };
                 }
-                self.comparison(left, *op, right)
-                    .or_else(|| self.comparison(right, reversed, left))
+                self.comparison(left, *op, right, require_qualified)
+                    .or_else(|| self.comparison(right, reversed, left, require_qualified))
                     .map_or(Other(e), Compare)
             }
             _ => {
@@ -247,13 +267,22 @@ impl Table<'_> {
     }
 
     /// The planner can already have folded the array into a single literal.
-    fn array<'a>(&self, expr: &Expr, op: BinaryOp, right: &Expr) -> Option<Predicate<'a>> {
+    fn array<'a>(
+        &self,
+        expr: &Expr,
+        op: BinaryOp,
+        right: &Expr,
+        require_qualified: bool,
+    ) -> Option<Predicate<'a>> {
         let column = self.column(expr)?;
         let def = &self.schema.columns[column];
         match right {
-            Expr::ArrayLiteral(items) => {
-                Self::list(op, items.iter().map(|item| self.comparison(expr, op, item)))
-            }
+            Expr::ArrayLiteral(items) => Self::list(
+                op,
+                items
+                    .iter()
+                    .map(|item| self.comparison(expr, op, item, require_qualified)),
+            ),
             Expr::Literal(Value::Array(items)) => {
                 Self::list(op, items.iter().map(|v| self.bound(column, op, v.clone())))
             }
@@ -272,7 +301,7 @@ impl Table<'_> {
                     (Some(col_enum), Some(tn)) => {
                         matches!(op, BinaryOp::Eq | BinaryOp::Neq)
                             && **item == DataType::Text
-                            && same_type_name(tn, col_enum)
+                            && matches_enum_cast(tn, col_enum, require_qualified)
                     }
                     (None, None) => crate::typing::comparable(&def.data_type, item),
                     _ => false,
@@ -283,7 +312,7 @@ impl Table<'_> {
                 let inner_ok = match &**inner {
                     Expr::ArrayLiteral(items) => items
                         .iter()
-                        .all(|it| self.is_safe_constant(def, op, it, false)),
+                        .all(|it| self.is_safe_constant(def, op, it, false, require_qualified)),
                     Expr::Literal(Value::Text(_)) => true,
                     Expr::Param(_) => type_name.is_none(),
                     _ => false,
@@ -342,7 +371,7 @@ impl Table<'_> {
     }
 
     /// Is `given` only true for rows with a value in `column`?
-    fn needs_value(&self, given: &Expr, column: usize) -> bool {
+    fn needs_value(&self, given: &Expr, column: usize, require_qualified: bool) -> bool {
         use BinaryOp::*;
         let def = &self.schema.columns[column];
         let is_it = |e: &Expr| self.column(e) == Some(column);
@@ -352,8 +381,9 @@ impl Table<'_> {
                 op: op @ (Eq | Neq | Lt | Lte | Gt | Gte),
                 right,
             } => {
-                (is_it(left) && self.is_comparable_operand(def, *op, right))
-                    || (is_it(right) && self.is_comparable_operand(def, *op, left))
+                (is_it(left) && self.is_comparable_operand(def, *op, right, require_qualified))
+                    || (is_it(right)
+                        && self.is_comparable_operand(def, *op, left, require_qualified))
             }
             Expr::Binary {
                 left,
@@ -362,29 +392,33 @@ impl Table<'_> {
             } => {
                 def.data_type == DataType::Text
                     && enum_column_type(def).is_none()
-                    && ((is_it(left) && self.is_comparable_operand(def, Like, right))
-                        || (is_it(right) && self.is_comparable_operand(def, Like, left)))
+                    && ((is_it(left)
+                        && self.is_comparable_operand(def, Like, right, require_qualified))
+                        || (is_it(right)
+                            && self.is_comparable_operand(def, Like, left, require_qualified)))
             }
             Expr::Between {
                 expr, low, high, ..
             } => {
                 is_it(expr)
-                    && self.is_comparable_operand(def, Gte, low)
-                    && self.is_comparable_operand(def, Lte, high)
+                    && self.is_comparable_operand(def, Gte, low, require_qualified)
+                    && self.is_comparable_operand(def, Lte, high, require_qualified)
             }
             Expr::InList { expr, list, .. } => {
                 is_it(expr)
                     && !list.is_empty()
                     && list
                         .iter()
-                        .all(|item| self.is_comparable_operand(def, Eq, item))
+                        .all(|item| self.is_comparable_operand(def, Eq, item, require_qualified))
             }
             Expr::AnyAll {
                 expr,
                 op: op @ (Eq | Neq | Lt | Lte | Gt | Gte | Like | ILike),
                 all: false,
                 right,
-            } => is_it(expr) && self.is_comparable_array_operand(def, *op, right),
+            } => {
+                is_it(expr) && self.is_comparable_array_operand(def, *op, right, require_qualified)
+            }
             // A column of truth values.
             Expr::Unary {
                 op: UnaryOp::Not,
@@ -394,7 +428,13 @@ impl Table<'_> {
         }
     }
 
-    fn is_comparable_operand(&self, def: &ColumnDef, op: BinaryOp, other: &Expr) -> bool {
+    fn is_comparable_operand(
+        &self,
+        def: &ColumnDef,
+        op: BinaryOp,
+        other: &Expr,
+        require_qualified: bool,
+    ) -> bool {
         if let Some(other_col) = self.column(other) {
             let other_def = &self.schema.columns[other_col];
             return match (enum_column_type(def), enum_column_type(other_def)) {
@@ -410,7 +450,7 @@ impl Table<'_> {
             if matches!(other, Expr::Literal(Value::Null)) {
                 return true;
             }
-            if !self.is_safe_constant(def, op, other, true) {
+            if !self.is_safe_constant(def, op, other, true, require_qualified) {
                 return false;
             }
             return match other {
@@ -421,10 +461,16 @@ impl Table<'_> {
                 _ => true,
             };
         }
-        !has_disallowed_cast(other, enum_column_type(def))
+        !has_disallowed_cast(other, enum_column_type(def), require_qualified)
     }
 
-    fn is_comparable_array_operand(&self, def: &ColumnDef, op: BinaryOp, right: &Expr) -> bool {
+    fn is_comparable_array_operand(
+        &self,
+        def: &ColumnDef,
+        op: BinaryOp,
+        right: &Expr,
+        require_qualified: bool,
+    ) -> bool {
         if matches!(op, BinaryOp::Like | BinaryOp::ILike)
             && !(def.data_type == DataType::Text && enum_column_type(def).is_none())
         {
@@ -435,7 +481,7 @@ impl Table<'_> {
                 !items.is_empty()
                     && items
                         .iter()
-                        .all(|it| self.is_comparable_operand(def, op, it))
+                        .all(|it| self.is_comparable_operand(def, op, it, require_qualified))
             }
             Expr::Literal(Value::Array(items)) => items.iter().all(|v| {
                 v.is_null()
@@ -456,21 +502,28 @@ impl Table<'_> {
                     (Some(col_enum), Some(tn)) => {
                         matches!(op, BinaryOp::Eq | BinaryOp::Neq)
                             && **item == DataType::Text
-                            && same_type_name(tn, col_enum)
+                            && matches_enum_cast(tn, col_enum, require_qualified)
                     }
                     (None, None) => crate::typing::comparable(&def.data_type, item),
                     _ => false,
                 };
-                cast_ok && !has_disallowed_cast(inner, enum_column_type(def))
+                cast_ok && !has_disallowed_cast(inner, enum_column_type(def), require_qualified)
             }
-            _ => !has_disallowed_cast(right, enum_column_type(def)),
+            _ => !has_disallowed_cast(right, enum_column_type(def), require_qualified),
         }
     }
 
     /// Whether `expr` is a constant (or parameter) whose value is safe to evaluate and compare
     /// against `def` under `op`, without bypassing domain checks, unknown type casts, or
     /// type-comparability rules.
-    fn is_safe_constant(&self, def: &ColumnDef, op: BinaryOp, expr: &Expr, outer: bool) -> bool {
+    fn is_safe_constant(
+        &self,
+        def: &ColumnDef,
+        op: BinaryOp,
+        expr: &Expr,
+        outer: bool,
+        require_qualified: bool,
+    ) -> bool {
         if let Some(col_enum) = enum_column_type(def) {
             if !matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
                 return false;
@@ -486,7 +539,9 @@ impl Table<'_> {
                     type_name: Some(tn),
                     is_domain: false,
                     ..
-                } if same_type_name(tn, col_enum) => self.is_safe_constant(def, op, inner, false),
+                } if matches_enum_cast(tn, col_enum, require_qualified) => {
+                    self.is_safe_constant(def, op, inner, false, require_qualified)
+                }
                 _ => false,
             };
         }
@@ -498,7 +553,7 @@ impl Table<'_> {
             } => {
                 (!outer || is_numeric_or_interval(&def.data_type))
                     && is_numeric_unary_operand(inner)
-                    && self.is_safe_constant(def, op, inner, false)
+                    && self.is_safe_constant(def, op, inner, false, require_qualified)
             }
             Expr::Unary {
                 op: UnaryOp::Not,
@@ -506,7 +561,7 @@ impl Table<'_> {
             } => {
                 (!outer || def.data_type == DataType::Bool)
                     && is_bool_unary_operand(inner)
-                    && self.is_safe_constant(def, op, inner, false)
+                    && self.is_safe_constant(def, op, inner, false, require_qualified)
             }
             Expr::Cast {
                 expr: inner,
@@ -521,7 +576,7 @@ impl Table<'_> {
                 if outer && !crate::typing::comparable(&def.data_type, data_type) {
                     return false;
                 }
-                self.is_safe_constant(def, op, inner, false)
+                self.is_safe_constant(def, op, inner, false, require_qualified)
             }
             _ => false,
         }
@@ -529,10 +584,16 @@ impl Table<'_> {
 
     /// `None` if values of the column could compare with `constant` in another way than with what it
     /// is as a value of the column's type.
-    fn comparison(&self, column: &Expr, op: BinaryOp, constant: &Expr) -> Option<Comparison> {
+    fn comparison(
+        &self,
+        column: &Expr,
+        op: BinaryOp,
+        constant: &Expr,
+        require_qualified: bool,
+    ) -> Option<Comparison> {
         let column = self.column(column)?;
         let def = &self.schema.columns[column];
-        if !self.is_safe_constant(def, op, constant, true) {
+        if !self.is_safe_constant(def, op, constant, true, require_qualified) {
             return None;
         }
         self.bound(column, op, eval_expr(constant, self.env).ok()?)
@@ -651,7 +712,7 @@ fn is_bool_unary_operand(expr: &Expr) -> bool {
     }
 }
 
-fn has_disallowed_cast(expr: &Expr, allowed_enum: Option<&str>) -> bool {
+fn has_disallowed_cast(expr: &Expr, allowed_enum: Option<&str>, require_qualified: bool) -> bool {
     let mut bad = match expr {
         Expr::Cast {
             is_domain: true, ..
@@ -666,13 +727,13 @@ fn has_disallowed_cast(expr: &Expr, allowed_enum: Option<&str>) -> bool {
             matches!(data_type, DataType::Text)
                 && numeric_precision.is_none()
                 && numeric_scale.is_none()
-                && same_type_name(tn, col_enum)
+                && matches_enum_cast(tn, col_enum, require_qualified)
         }),
         _ => false,
     };
     if !bad {
         for_each_child(expr, &mut |child| {
-            bad = bad || has_disallowed_cast(child, allowed_enum);
+            bad = bad || has_disallowed_cast(child, allowed_enum, require_qualified);
         });
     }
     bad
@@ -777,6 +838,9 @@ mod tests {
             ("status = 'pending'::state", "status IS NOT NULL"),
             ("x = 'pending'::other_state", "x = 'pending'"),
             ("x = 'pending'::other_state", "x IS NOT NULL"),
+            // Unqualified `::state` in a filter means unresolved when `public` is absent from search_path.
+            ("x = 'pending'::state", "x = 'pending'"),
+            ("x < 'pending'::state", "x < 'pending'"),
             ("a", "a IS NOT NULL"),
         ];
         for (filter, condition) in cases {
@@ -787,5 +851,20 @@ mod tests {
                 "expected {filter} NOT to imply {condition}"
             );
         }
+        // Explicitly qualified `::public.state` in filter matches catalog `::state` or bare literal.
+        assert!(implies(
+            &parse_where("x = 'pending'::public.state"),
+            &parse_where("x = 'pending'"),
+            &schema,
+            None,
+            &env
+        ));
+        assert!(implies(
+            &parse_where("x = 'pending'"),
+            &parse_where("x = 'pending'::state"),
+            &schema,
+            None,
+            &env
+        ));
     }
 }

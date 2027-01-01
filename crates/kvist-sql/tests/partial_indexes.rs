@@ -371,7 +371,7 @@ fn on_conflict_validates_target_where() {
     );
     assert_eq!(
         code(&mut s, &insert("status = 'pending'::no_such_type::text")),
-        "42P10"
+        "42704"
     );
     assert_eq!(
         code(
@@ -638,6 +638,183 @@ fn enum_casts_in_partial_indexes_and_on_conflict() {
         .unwrap()
     });
     assert_eq!(found, scanned);
+}
+
+#[test]
+fn enum_search_path_shadowing_and_unresolved_casts() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TYPE public.state AS ENUM ('running', 'pending', 'done');
+         CREATE SCHEMA app;
+         CREATE TYPE app.state AS ENUM ('running', 'pending', 'done');
+         CREATE TABLE app.jobs (id INT PRIMARY KEY, k INT, x app.state);
+         INSERT INTO app.jobs (id, k) SELECT i, i FROM generate_series(1, 400) i;
+         INSERT INTO app.jobs SELECT 400 + i, i, (ARRAY['running', 'pending', 'done'])[i % 3 + 1]::app.state
+             FROM generate_series(1, 12) i;",
+    );
+
+    // 1. CREATE INDEX with unqualified `::state` under `search_path = app, public` must bind to
+    // `app.state` (not `public.state`), matching ON CONFLICT and SELECT.
+    run(&mut s, "SET search_path = app, public");
+    run(
+        &mut s,
+        "CREATE UNIQUE INDEX part_app_unqual ON app.jobs (k) WHERE x = 'pending'::state",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO app.jobs SELECT * FROM app.jobs WHERE false
+             ON CONFLICT (k) WHERE x = 'pending'::state DO NOTHING"
+        ),
+        "ok"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO app.jobs SELECT * FROM app.jobs WHERE false
+             ON CONFLICT (k) WHERE x = 'pending'::app.state DO NOTHING"
+        ),
+        "ok"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO app.jobs SELECT * FROM app.jobs WHERE false
+             ON CONFLICT (k) WHERE x = 'pending'::public.state DO NOTHING"
+        ),
+        "42P10"
+    );
+    assert!(
+        explain(&mut s, "SELECT * FROM app.jobs WHERE x = 'pending'::state")
+            .contains("using part_app_unqual")
+    );
+    assert!(
+        explain(
+            &mut s,
+            "SELECT * FROM app.jobs WHERE x = 'pending'::app.state"
+        )
+        .contains("using part_app_unqual")
+    );
+    assert!(
+        !explain(
+            &mut s,
+            "SELECT * FROM app.jobs WHERE x = 'pending'::public.state"
+        )
+        .contains("using part_app_unqual")
+    );
+
+    // 2. Cross-kind search_path shadowing: a domain in an earlier schema (`dom_schema.state`)
+    // shadows `public.state` enum and must not match the public enum index.
+    run(
+        &mut s,
+        "SET search_path = public;
+         CREATE TABLE public.jobs (id INT PRIMARY KEY, k INT, x public.state);
+         INSERT INTO public.jobs (id, k) SELECT i, i FROM generate_series(1, 400) i;
+         INSERT INTO public.jobs SELECT 400 + i, i, (ARRAY['running', 'pending', 'done'])[i % 3 + 1]::public.state
+             FROM generate_series(1, 12) i;
+         CREATE UNIQUE INDEX part_pub ON public.jobs (k) WHERE x = 'pending'::public.state;
+         CREATE UNIQUE INDEX part_pub_lt ON public.jobs (k) WHERE x < 'pending'::public.state;
+         CREATE SCHEMA dom_schema;
+         CREATE DOMAIN dom_schema.state AS TEXT CHECK (VALUE <> 'pending');",
+    );
+    run(&mut s, "SET search_path = dom_schema, public");
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO public.jobs SELECT * FROM public.jobs WHERE false
+             ON CONFLICT (k) WHERE x = 'pending'::state DO NOTHING"
+        ),
+        "42P10"
+    );
+    assert!(
+        !explain(
+            &mut s,
+            "SELECT * FROM public.jobs WHERE x = 'pending'::state"
+        )
+        .contains("using part_pub")
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT * FROM public.jobs WHERE x = 'pending'::state"
+        ),
+        "23514"
+    );
+    // Explicit `::public.state` still resolves to the public enum and matches `part_pub`.
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO public.jobs SELECT * FROM public.jobs WHERE false
+             ON CONFLICT (k) WHERE x = 'pending'::public.state DO NOTHING"
+        ),
+        "ok"
+    );
+    assert!(
+        explain(
+            &mut s,
+            "SELECT * FROM public.jobs WHERE x = 'pending'::public.state"
+        )
+        .contains("using part_pub")
+    );
+
+    // 3. Unresolved unqualified cast when `public` is absent from `search_path` must NOT match
+    // `public.state` (and ON CONFLICT / CREATE INDEX fail cleanly with 42704).
+    run(&mut s, "CREATE SCHEMA empty_schema");
+    run(&mut s, "SET search_path = empty_schema");
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO public.jobs SELECT * FROM public.jobs WHERE false
+             ON CONFLICT (k) WHERE x = 'pending'::state DO NOTHING"
+        ),
+        "42704"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE UNIQUE INDEX part_missing ON public.jobs (k) WHERE x = 'pending'::state"
+        ),
+        "42704"
+    );
+    assert!(
+        !explain(
+            &mut s,
+            "SELECT * FROM public.jobs WHERE x = 'pending'::state"
+        )
+        .contains("using part_pub")
+    );
+    assert!(
+        !explain(
+            &mut s,
+            "SELECT * FROM public.jobs WHERE x < 'pending'::state"
+        )
+        .contains("using part_pub_lt")
+    );
+    // Explicit `::public.state` still works even when `public` is excluded from `search_path`.
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO public.jobs SELECT * FROM public.jobs WHERE false
+             ON CONFLICT (k) WHERE x = 'pending'::public.state DO NOTHING"
+        ),
+        "ok"
+    );
+    assert!(
+        explain(
+            &mut s,
+            "SELECT * FROM public.jobs WHERE x = 'pending'::public.state"
+        )
+        .contains("using part_pub")
+    );
+    assert!(
+        explain(
+            &mut s,
+            "SELECT * FROM public.jobs WHERE x < 'pending'::public.state"
+        )
+        .contains("using part_pub_lt")
+    );
 }
 
 #[test]
