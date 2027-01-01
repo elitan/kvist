@@ -482,7 +482,7 @@ impl DataType {
             1001 => Self::Array(Box::new(Self::Bytea)),
             1005 => Self::Array(Box::new(Self::Int2)),
             1007 => Self::Array(Box::new(Self::Int4)),
-            1009 | 1015 => Self::Array(Box::new(Self::Text)),
+            1009 | 1015 | 4073 => Self::Array(Box::new(Self::Text)),
             1016 => Self::Array(Box::new(Self::Int8)),
             1021 => Self::Array(Box::new(Self::Float4)),
             1022 => Self::Array(Box::new(Self::Float8)),

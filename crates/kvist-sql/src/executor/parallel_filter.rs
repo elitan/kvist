@@ -29,6 +29,7 @@ const DEPTH_OF_FUNCTION: usize = 8;
 #[rustfmt::skip]
 const ROW_FUNCTIONS: &[&str] = &[
     "__kvist_compare_rows", "__kvist_distinct_from", "__kvist_enum_label", "__kvist_enum_rank",
+    "__kvist_jsonpath", "__kvist_jsonpath_array",
     "__kvist_like_escape", "__kvist_not_distinct_from", "__kvist_row", "__kvist_similar_to",
     "__kvist_slice", "__kvist_to_char_float4", "__kvist_to_hex_int8", "__kvist_variadic",
     "_pg_char_max_length", "_pg_truetypid", "_pg_truetypmod",

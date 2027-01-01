@@ -616,6 +616,8 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
         ("__kvist_regoperator_array", _) => cast("regoperator[]"),
         ("__kvist_regcollation", _) => cast("regcollation"),
         ("__kvist_regcollation_array", _) => cast("regcollation[]"),
+        ("__kvist_jsonpath", _) => cast("jsonpath"),
+        ("__kvist_jsonpath_array", _) => cast("jsonpath[]"),
         ("__kvist_distinct_from", [a, b]) => Some(compare(a, "", b)),
         ("__kvist_not_distinct_from", [a, b]) => Some(compare(a, "NOT ", b)),
         (COMPARE_ROWS, [Expr::Literal(Value::Text(op)), a, b]) => {

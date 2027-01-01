@@ -192,6 +192,14 @@ const BUILTINS: &[Builtin] = {
             BOOL,
             &[JSONB, TEXT, JSONB, BOOL],
         ),
+        B::imm(50_137, "jsonb_path_match", BOOL, &[JSONB, TEXT]),
+        B::imm(50_138, "jsonb_path_match", BOOL, &[JSONB, TEXT, JSONB]),
+        B::imm(
+            50_139,
+            "jsonb_path_match",
+            BOOL,
+            &[JSONB, TEXT, JSONB, BOOL],
+        ),
         B::imm(50_125, "jsonb_path_query", JSONB, &[JSONB, TEXT]).retset(),
         B::imm(50_134, "jsonb_path_query", JSONB, &[JSONB, TEXT, JSONB]).retset(),
         B::imm(

@@ -1383,7 +1383,15 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             Ok(Value::Uuid(Uuid::now_v7()))
         }
         "pg_typeof" => {
+            let is_jp = args.first().is_some_and(crate::typing::is_jsonpath);
+            let is_jp_arr = args.first().is_some_and(crate::typing::is_jsonpath_array);
             let v = eval_arg(args, 0, env)?;
+            if is_jp {
+                return Ok(Value::Text("jsonpath".into()));
+            }
+            if is_jp_arr {
+                return Ok(Value::Text("jsonpath[]".into()));
+            }
             Ok(Value::Text(match v {
                 Value::Null => "unknown".into(),
                 v => v.data_type().pg_display_name(),
@@ -1955,6 +1963,27 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 ))
             }
         },
+        "__kvist_jsonpath" => {
+            let v = eval_arg(args, 0, env)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Text(s) => {
+                    crate::jsonpath::check(&s)?;
+                    Ok(Value::Text(s))
+                }
+                other => Err(SqlError::Pg {
+                    code: "42846",
+                    message: format!(
+                        "cannot cast type {} to jsonpath",
+                        other.data_type().pg_display_name()
+                    ),
+                }),
+            }
+        }
+        "__kvist_jsonpath_array" => {
+            let v = eval_arg(args, 0, env)?;
+            check_jsonpath_array_value(v)
+        }
         "__kvist_row" => eval_row(args, env),
         "__kvist_compare_rows" => eval_compare_rows(args, env),
         "__kvist_like_escape" => {
@@ -2582,6 +2611,50 @@ fn estimate_value_bytes(v: &Value) -> usize {
         Value::Vector(v) => v.len() * 4,
         Value::TsVector(ts) => ts.lexemes().iter().map(|l| l.word.len() + 16).sum(),
         _ => 16,
+    }
+}
+
+#[inline(never)]
+pub(crate) fn check_jsonpath_array_value(v: Value) -> SqlResult<Value> {
+    fn check_items(items: &[Value]) -> SqlResult<()> {
+        for item in items {
+            match item {
+                Value::Null => {}
+                Value::Text(s) => crate::jsonpath::check(s)?,
+                Value::Array(nested) => check_items(nested)?,
+                other => {
+                    return Err(SqlError::Pg {
+                        code: "42846",
+                        message: format!(
+                            "cannot cast type {}[] to jsonpath[]",
+                            other.data_type().pg_display_name()
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::Text(_) => {
+            let arr = v.into_type(&DataType::Array(Box::new(DataType::Text)))?;
+            if let Value::Array(ref items) = arr {
+                check_items(items)?;
+            }
+            Ok(arr)
+        }
+        Value::Array(items) => {
+            check_items(&items)?;
+            Ok(Value::Array(items))
+        }
+        other => Err(SqlError::Pg {
+            code: "42846",
+            message: format!(
+                "cannot cast type {} to jsonpath[]",
+                other.data_type().pg_display_name()
+            ),
+        }),
     }
 }
 

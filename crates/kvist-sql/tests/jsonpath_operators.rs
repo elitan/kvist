@@ -80,6 +80,12 @@ fn types_of_parameters() {
             vec![&text, &text],
         ),
         ("SELECT $1 @@ '$.a'::jsonpath", vec![&jsonb]),
+        (
+            "SELECT $1 @@ ANY(ARRAY['$.a == 1']::jsonpath[])",
+            vec![&jsonb],
+        ),
+        ("SELECT $1 @@ ANY('{$.a == 1}'::jsonpath[])", vec![&jsonb]),
+        ("SELECT $1 @? ANY(ARRAY['$.a']::jsonpath[])", vec![&jsonb]),
         ("SELECT payload @? ANY($1) FROM docs", vec![&texts]),
         ("SELECT payload @@ ANY($1) FROM docs", vec![&texts]),
         ("SELECT jsonb_path_match($1, $2)", vec![&jsonb, &text]),
@@ -111,6 +117,16 @@ fn operators_for_other_types_do_not_exist() {
         "SELECT 'a'::tsvector @@ '{}'::jsonb",
         "SELECT 'a'::tsvector @? '$'",
         "SELECT '{}'::jsonb @> '{}' @? '$'",
+        r#"SELECT '{"a":1}'::text @@ '$.a == 1'::jsonpath"#,
+        "SELECT 'a'::tsvector @@ '$.a'::jsonpath",
+        "SELECT 'a'::tsquery @@ '$.a'::jsonpath",
+        "SELECT '$.a'::jsonpath @@ 'a'::tsvector",
+        "SELECT '$.a'::jsonpath @@ '{}'::jsonb",
+        r#"SELECT '{"a":1}'::text @@ ANY(ARRAY['$.a == 1']::jsonpath[])"#,
+        "SELECT 'a'::tsvector @@ ANY(ARRAY['$.a']::jsonpath[])",
+        r#"SELECT '{"a":1}'::text @? ANY(ARRAY['$.a']::jsonpath[])"#,
+        "SELECT '{}'::jsonb @@ ANY(ARRAY['a']::tsquery[])",
+        "SELECT '{}'::jsonb @? ANY(ARRAY[1])",
     ] {
         assert_eq!(code(&mut s, sql), "42883", "{sql}");
     }
@@ -209,5 +225,203 @@ fn both_kinds_of_match_on_one_table() {
         assert_eq!(rows(&mut s, sql), "7", "{sql}");
         let plan = rows(&mut s, &format!("EXPLAIN {sql}"));
         assert!(plan.contains(scan), "{sql}: {plan}");
+    }
+}
+
+#[test]
+fn jsonpath_any_all_and_casts_validate_types_and_syntax() {
+    let st = store();
+    let mut s = sess(&st);
+    for (sql, want) in [
+        (
+            r#"SELECT '{"a":1}' @@ ANY(ARRAY['$.a == 1']::jsonpath[])"#,
+            "t",
+        ),
+        (
+            r#"SELECT '{"a":1}' @@ ANY(ARRAY['$.a == 2']::jsonpath[])"#,
+            "f",
+        ),
+        (
+            r#"SELECT '{"a":1}' @@ ANY('{$.a == 1,$.a == 2}'::jsonpath[])"#,
+            "t",
+        ),
+        (
+            r#"SELECT '{"a":1}' @@ ANY(ARRAY['$.a == 1'::jsonpath])"#,
+            "t",
+        ),
+        (r#"SELECT '{"a":1}' @? ANY(ARRAY['$.a']::jsonpath[])"#, "t"),
+        (r#"SELECT '{"a":1}' @? ANY(ARRAY['$.b']::jsonpath[])"#, "f"),
+        ("SELECT pg_typeof('$.a'::jsonpath)::text", "jsonpath"),
+        ("SELECT pg_typeof(NULL::jsonpath)::text", "jsonpath"),
+        (
+            "SELECT pg_typeof(ARRAY['$.a']::jsonpath[])::text",
+            "jsonpath[]",
+        ),
+        (
+            "SELECT pg_typeof(ARRAY['$.a'::jsonpath])::text",
+            "jsonpath[]",
+        ),
+        ("SELECT ('$' || '.a')::jsonpath", "$.a"),
+        ("SELECT ARRAY['$' || '.a']::jsonpath[]", "{$.a}"),
+    ] {
+        assert_eq!(rows(&mut s, sql), want, "{sql}");
+    }
+    for sql in [
+        "SELECT pg_typeof(1::jsonpath)",
+        "SELECT ARRAY[1]::jsonpath[]",
+        "SELECT 1::jsonpath[]",
+        "SELECT '{$.a}'::text::jsonpath[]",
+    ] {
+        assert_eq!(code(&mut s, sql), "42846", "{sql}");
+    }
+    for sql in [
+        "SELECT pg_typeof('$.'::jsonpath)",
+        "SELECT pg_typeof('$.'::text::jsonpath)",
+        "SELECT pg_typeof(('$' || '.')::jsonpath)",
+        "SELECT '{$.}'::jsonpath[]",
+        "SELECT ARRAY['$.']::jsonpath[]",
+        "SELECT ARRAY['$.a'::jsonpath, '$.']",
+        "SELECT '$.'::text::jsonpath",
+        "SELECT ('$' || '.')::jsonpath",
+        "SELECT NULL::jsonb @? ('$' || '.')::jsonpath",
+        "SELECT NULL::jsonb @@ ('$' || '.')::jsonpath",
+        "SELECT NULL::jsonb @? '$.'::text::jsonpath",
+        "SELECT ARRAY['$' || '.']::jsonpath[]",
+        "SELECT NULL::jsonb @? ANY(ARRAY['$' || '.']::jsonpath[])",
+    ] {
+        assert_eq!(code(&mut s, sql), "42601", "{sql}");
+    }
+}
+
+#[test]
+fn exists_short_circuits_before_strict_errors() {
+    let st = store();
+    let mut s = sess(&st);
+    for (sql, want) in [
+        (
+            r#"SELECT '[{"a":true}, 2, {"a":true}]'::jsonb @? 'strict $[*].a'"#,
+            "t",
+        ),
+        (
+            r#"SELECT jsonb_path_exists('[{"a":true}, 2, {"a":true}]'::jsonb, 'strict $[*].a')"#,
+            "t",
+        ),
+        (
+            r#"SELECT jsonb_path_exists('[{"a":true}, 2, {"a":true}]'::jsonb, 'strict $[*].a', '{}', true)"#,
+            "t",
+        ),
+        (
+            r#"SELECT '[{"a":{"b":1}}, {"a":2}]'::jsonb @? 'strict $[*].a.b'"#,
+            "t",
+        ),
+        (
+            r#"SELECT jsonb_path_exists('[{"a":{"b":1}}, {"a":2}]'::jsonb, 'strict $[*].a.b')"#,
+            "t",
+        ),
+        (
+            r#"SELECT '[{"b":1}, 2, {"a":true}]'::jsonb @? 'strict $[*].a'"#,
+            "~",
+        ),
+        (r#"SELECT '[1,2,3]'::jsonb @? 'strict $[0,7,1]'"#, "t"),
+        (
+            r#"SELECT jsonb_path_exists('[1,2,3]'::jsonb, 'strict $[0,7,1]')"#,
+            "t",
+        ),
+        (r#"SELECT '[1,2,3]'::jsonb @? 'strict $[7,0]'"#, "~"),
+        (
+            r#"SELECT '[{"a":true}, 2]'::jsonb @@ 'strict exists($[*].a)'"#,
+            "t",
+        ),
+        (
+            r#"SELECT '[{"a":true}, 2, {"a":true}]'::jsonb @@ 'strict $[*].a'"#,
+            "t",
+        ),
+    ] {
+        assert_eq!(rows(&mut s, sql), want, "{sql}");
+    }
+    assert_eq!(
+        code(
+            &mut s,
+            r#"SELECT jsonb_path_exists('[{"b":1}, 2, {"a":true}]'::jsonb, 'strict $[*].a')"#
+        ),
+        "2203A"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            r#"SELECT jsonb_path_query_array('[{"a":true}, 2, {"a":true}]'::jsonb, 'strict $[*].a')"#
+        ),
+        "2203A"
+    );
+}
+
+#[test]
+fn catalog_ddl_subscript_overflow_and_case_insensitive_exists() {
+    let st = store();
+    let mut s = sess(&st);
+    // Major 4: jsonb_path_match in pg_proc
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM pg_catalog.pg_proc WHERE proname = 'jsonb_path_match'"
+        ),
+        "3"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT 'jsonb_path_match(jsonb,text)'::regprocedure::text"
+        ),
+        "jsonb_path_match(jsonb,text)"
+    );
+    assert_eq!(code(&mut s, "SELECT 'jsonb_path_match'::regproc"), "42725");
+
+    // Minor 5: DDL using jsonpath raises 0A000 instead of 42704
+    for sql in [
+        "CREATE TABLE t_jp (p jsonpath)",
+        "CREATE TABLE t_jp_arr (p jsonpath[])",
+        "CREATE TYPE c_jp AS (p jsonpath)",
+        "CREATE DOMAIN d_jp AS jsonpath",
+        "CREATE FUNCTION f_jp(p jsonpath) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    ] {
+        assert_eq!(code(&mut s, sql), "0A000", "{sql}");
+    }
+
+    // Minor 6: OID 4073 maps to text[]
+    assert_eq!(
+        DataType::from_pg_oid(4073),
+        DataType::Array(Box::new(DataType::Text))
+    );
+
+    // Minor 7: subscript overflow after .** in strict mode is skipped
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT jsonb_path_query_array('[[1,2]]'::jsonb, 'strict $.**[9223372036854775807 + 1]')"
+        ),
+        "[]"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            r#"SELECT jsonb_path_query_array('[[1,2]]'::jsonb, 'strict $.**[$x]', '{"x": 1e30}')"#
+        ),
+        "[]"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT jsonb_path_query_array('[1,2]'::jsonb, 'strict $[9223372036854775807 + 1]')"
+        ),
+        "22033"
+    );
+
+    // Nit 8: !EXISTS is case-insensitive
+    for (sql, want) in [
+        (r#"SELECT '{"a":1}'::jsonb @@ '!EXISTS($.a)'"#, "f"),
+        (r#"SELECT '{"a":1}'::jsonb @@ '!EXISTS($.b)'"#, "t"),
+        (r#"SELECT '{"a":1}'::jsonb @@ '!Exists($.b)'"#, "t"),
+    ] {
+        assert_eq!(rows(&mut s, sql), want, "{sql}");
     }
 }

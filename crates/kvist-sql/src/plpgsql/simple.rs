@@ -269,6 +269,8 @@ fn is_simple_builtin(name: &str) -> bool {
                     | "__kvist_not_distinct_from"
                     | "__kvist_like_escape"
                     | "__kvist_similar_to"
+                    | "__kvist_jsonpath"
+                    | "__kvist_jsonpath_array"
             );
     }
     if !is_builtin(name)
