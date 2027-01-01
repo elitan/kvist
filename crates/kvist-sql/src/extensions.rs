@@ -1,6 +1,8 @@
 //! The extensions that are built in. Their types, functions and operators always work, but like in
 //! PostgreSQL, `CREATE EXTENSION` decides what `pg_extension` lists.
 
+use std::collections::HashSet;
+
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -96,6 +98,15 @@ pub struct InstalledExtension {
     /// `plpgsql` is there without an entry, so dropping it needs one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dropped: bool,
+    /// The ids of the tables that it came with. They go when it is dropped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<u32>,
+}
+
+/// The ids of the tables that extensions came with.
+pub(crate) fn extension_table_ids<V: KvView + ?Sized>(view: &V) -> SqlResult<HashSet<u32>> {
+    let installed = list_extensions(view)?;
+    Ok(installed.into_iter().flat_map(|e| e.tables).collect())
 }
 
 pub fn extension_catalog_key(name: &str) -> Vec<u8> {
@@ -110,6 +121,7 @@ pub(crate) fn implicit_extension(name: &str) -> Option<InstalledExtension> {
         schema: e.schema.unwrap_or("public").into(),
         version: e.version.into(),
         dropped: false,
+        tables: Vec::new(),
     })
 }
 

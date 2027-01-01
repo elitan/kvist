@@ -626,7 +626,7 @@ fn spatial_columns_are_types_of_postgis() {
              JOIN pg_namespace n ON n.oid = t.typnamespace
              LEFT JOIN pg_depend d ON d.objid = t.oid AND d.deptype = 'e'
              LEFT JOIN pg_extension e ON e.oid = d.refobjid
-             WHERE a.attname <> 'id' ORDER BY c.relname, a.attnum"
+             WHERE a.attname <> 'id' AND c.relname <> 'spatial_ref_sys' ORDER BY c.relname, a.attnum"
         ),
         "places|at|public|geometry|geometry(Point,4326)|postgis;places|area|public|_geography|geography[]|NULL;\
          v|at|public|geometry|geometry(Point,4326)|postgis"

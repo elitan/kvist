@@ -530,7 +530,7 @@ impl Session {
             }
             return Err(undefined_schema(&name));
         }
-        let (tables, mut views, mut enums) =
+        let (mut tables, mut views, mut enums) =
             self.with_view(|v| Ok((tables_in_schema(v, &name)?, list_views(v)?, list_enums(v)?)))?;
         views.retain(|v| v.schema.eq_ignore_ascii_case(&name));
         enums.retain(|e| e.schema.eq_ignore_ascii_case(&name));
@@ -562,6 +562,8 @@ impl Session {
                 ),
             });
         }
+        // Their extensions drop these.
+        tables.retain(|t| !extensions.iter().any(|e| e.tables.contains(&t.id)));
         let message = format!("DROP SCHEMA {name}");
         self.run_atomic_stmt(&message, |sess| {
             for f in &functions {
@@ -1690,6 +1692,18 @@ impl Session {
         // Looking for what depends on nothing would read the whole catalog.
         if dropped.is_empty() {
             return Ok(QueryResult::empty("DROP TABLE"));
+        }
+        for extension in self.with_view(|v| list_extensions(v))? {
+            if let Some(t) = dropped.iter().find(|t| extension.tables.contains(&t.id)) {
+                return Err(SqlError::Pg {
+                    code: "2BP01",
+                    message: format!(
+                        "cannot drop table {} because extension {} requires it",
+                        self.shown_name(&t.schema, &t.name),
+                        extension.name
+                    ),
+                });
+            }
         }
         let list: Vec<&str> = dropped.iter().map(|t| t.name.as_str()).collect();
         let mut wb =
