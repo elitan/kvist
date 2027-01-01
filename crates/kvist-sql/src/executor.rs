@@ -61,7 +61,7 @@ use crate::numeric::PgNumeric;
 use crate::old_keys::{
     OddKeys, has_odd_keys, is_other_type, may_be_left_over, odd_entries, odd_keys,
 };
-use crate::parser::{VARIADIC_ARG, argument_value, base_name, call, parse_sql};
+use crate::parser::{NAMED_ARG, VARIADIC_ARG, argument_value, base_name, call, parse_sql};
 use crate::planner::{
     BoundExpr, ExplainTables, KeyValue, Planning, ScanPlan, extract_col_for_scan,
     format_explain_query, gives_text_vector, is_const_or_param, known_index_columns,
@@ -15899,6 +15899,11 @@ impl Session {
                     eval_args.push(match a {
                         Expr::Function { name, .. } if name == VARIADIC_ARG => {
                             call(VARIADIC_ARG, vec![v])
+                        }
+                        Expr::Function { name, args: na, .. }
+                            if name == NAMED_ARG && na.len() == 2 =>
+                        {
+                            call(NAMED_ARG, vec![na[0].clone(), v])
                         }
                         _ => v,
                     });

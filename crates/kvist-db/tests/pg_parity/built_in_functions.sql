@@ -45,7 +45,7 @@ select 'ab' ~~ any('{a%}')
 select "left"('abc',2), "right"('abc',2), "upper"('a')
 select "left"('abc',2), "right"('abc',2), "upper"('a'), "substring"('abc',2), "position"('b','abc'), "overlay"('abc','x',2)
 select "position"('abc','b')
-select "extract"('year', now())
+select "extract"('year', timestamptz '2026-06-15 12:00:00+00')
 select "current_user"()::text
 select "date"('2020-01-01'), date('2020-01-01'), date(timestamp '2020-01-01 10:00'), date(timestamptz '2020-01-01 10:00+05'), date('2020-02-02'::text), date(date '2020-01-01')
 select date(5)

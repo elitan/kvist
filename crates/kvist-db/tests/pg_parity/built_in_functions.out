@@ -155,7 +155,7 @@ SELECT 1
 position:23
  2
 SELECT 1
-# select "extract"('year', now())
+# select "extract"('year', timestamptz '2026-06-15 12:00:00+00')
 extract:1700
  2026
 SELECT 1

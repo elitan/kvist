@@ -808,11 +808,13 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "clock_timestamp"
         | "statement_timestamp"
         | "transaction_timestamp"
-        | "pg_postmaster_start_time" => T::Timestamptz,
-        "current_date" => T::Date,
+        | "pg_postmaster_start_time"
+        | "make_timestamptz" => T::Timestamptz,
+        "current_date" | "make_date" => T::Date,
         "current_time" => T::Timetz,
-        "localtime" => T::Time,
-        "localtimestamp" => T::Timestamp,
+        "localtime" | "make_time" => T::Time,
+        "localtimestamp" | "make_timestamp" => T::Timestamp,
+        "make_interval" => T::Interval,
         "pg_blocking_pids" => T::Array(Box::new(T::Int4)),
         "to_regclass"
         | "__kvist_to_regclass_oid"
@@ -1426,6 +1428,19 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                         expect_type(e, expected, env);
                     }
                 }
+                name if crate::datetime::named_params(name).is_some() => {
+                    if let Some(params) = crate::datetime::named_params(name) {
+                        for (i, arg) in args.iter().enumerate() {
+                            let param = match crate::parser::named_arg_parts(arg) {
+                                Some((pname, _)) => params.iter().find(|p| p.name == pname),
+                                None => params.get(i),
+                            };
+                            if let Some(param) = param {
+                                expect_type(argument_value(arg), Some(param.ty.data_type()), env);
+                            }
+                        }
+                    }
+                }
                 name if crate::scalar::is_function(name) => {
                     let types: Vec<_> = args.iter().map(type_of).collect();
                     for (e, t) in (args.iter())
@@ -1901,6 +1916,27 @@ fn resolve_core_builtin(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> Sq
     Ok(())
 }
 
+/// Check and convert positional / named arguments for `make_interval`, `make_date`, `make_time`,
+/// `make_timestamp`, and `make_timestamptz`.
+#[inline(never)]
+fn resolve_named_make(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
+    let slots = crate::datetime::bind_named_args(name, args, Some(&kids[..args.len()]))?;
+    let Some(params) = crate::datetime::named_params(name) else {
+        return Ok(());
+    };
+    for (slot_idx, param) in params.iter().enumerate() {
+        if let Some(arg_idx) = slots[slot_idx] {
+            let expected = param.ty.data_type();
+            let target = crate::parser::argument_value_mut(&mut args[arg_idx]);
+            literal_to(target, &Some(expected.clone()))?;
+            if kids[arg_idx].is_some() {
+                convert(target, &kids[arg_idx], &expected);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Check and convert the arguments of a function in [`crate::scalar`].
 #[inline(never)]
 fn resolve_scalar(name: &mut String, args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
@@ -2063,8 +2099,12 @@ pub(crate) fn needs_resolve(expr: &Expr) -> bool {
                 || name.eq_ignore_ascii_case("set_byte")
                 || name.eq_ignore_ascii_case("log")
                 || is_core_builtin_resolved(&name.to_ascii_lowercase())
+                || crate::datetime::named_params(&name.to_ascii_lowercase()).is_some()
                 || crate::scalar::is_function(&name.to_ascii_lowercase())
                 || shift_value_type(&name.to_ascii_lowercase()).is_some()
+                || args
+                    .iter()
+                    .any(|a| crate::parser::named_arg_parts(a).is_some())
         }
         _ => false,
     };
@@ -2202,6 +2242,16 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             name, args, filter, ..
         } => {
             let lname = name.to_ascii_lowercase();
+            if is_builtin(&lname)
+                && crate::datetime::named_params(&lname).is_none()
+                && args
+                    .iter()
+                    .any(|a| crate::parser::named_arg_parts(a).is_some())
+            {
+                return Err(SqlError::feature_not_supported(
+                    "names of arguments for built-in functions",
+                ));
+            }
             if lname == "pg_typeof"
                 && let [Some(t)] = kids
             {
@@ -2225,6 +2275,9 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             }
             if is_core_builtin_resolved(&lname) {
                 resolve_core_builtin(&lname, args, kids)?;
+            }
+            if crate::datetime::named_params(&lname).is_some() {
+                resolve_named_make(&lname, args, kids)?;
             }
             if crate::scalar::is_function(&lname) {
                 resolve_scalar(name, args, kids)?;
