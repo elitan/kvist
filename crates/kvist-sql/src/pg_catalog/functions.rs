@@ -414,6 +414,10 @@ const BUILTINS: &[Builtin] = {
         B::imm(50_536, "num_nonnulls", INT4, &[ANY])
             .non_strict()
             .variadic(ANY),
+        B::imm(50_537, "ln", FLOAT8, &[FLOAT8]),
+        B::imm(50_538, "ln", NUMERIC, &[NUMERIC]),
+        B::imm(50_539, "log10", FLOAT8, &[FLOAT8]),
+        B::imm(50_540, "log10", NUMERIC, &[NUMERIC]),
         // ---- Date/time (50_600..) ----
         B::stable(1299, "now", TIMESTAMPTZ, &[]),
         B::stable(50_601, "transaction_timestamp", TIMESTAMPTZ, &[]),
@@ -553,6 +557,10 @@ const BUILTINS: &[Builtin] = {
         B::volatile(50_807, "gen_salt", TEXT, &[TEXT]),
         B::volatile(50_808, "gen_salt", TEXT, &[TEXT, INT4]),
         B::imm(50_809, "crypt", TEXT, &[TEXT, TEXT]),
+        B::imm(50_810, "sha224", BYTEA, &[BYTEA]),
+        B::imm(50_811, "sha256", BYTEA, &[BYTEA]),
+        B::imm(50_812, "sha384", BYTEA, &[BYTEA]),
+        B::imm(50_813, "sha512", BYTEA, &[BYTEA]),
         // ---- Network (50_900..) ----
         B::imm(50_901, "abbrev", TEXT, &[INET]),
         B::imm(50_902, "family", INT4, &[INET]),
@@ -714,6 +722,7 @@ const BUILTINS: &[Builtin] = {
         B::agg(51_230, "bit_xor", INT8, &[INT8]),
         B::agg(51_231, "array_agg", ANYARRAY, &[ANYNONARRAY]),
         B::agg(51_232, "string_agg", TEXT, &[TEXT, TEXT]),
+        B::agg(51_240, "string_agg", BYTEA, &[BYTEA, BYTEA]),
         B::agg(51_233, "percentile_cont", FLOAT8, &[FLOAT8, FLOAT8]),
         B::agg(51_238, "percentile_cont", INTERVAL, &[FLOAT8, INTERVAL]),
         B::agg(51_234, "percentile_cont", FLOAT8_ARR, &[FLOAT8_ARR, FLOAT8]),

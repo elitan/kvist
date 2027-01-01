@@ -761,6 +761,14 @@ impl PgNumeric {
         ln.div_with_scale(&base.ln(base_scale)?, scale as u16)
     }
 
+    /// Natural logarithm (`ln(self)`), with as many digits as `ln_var` of PostgreSQL gives.
+    /// `self` must be strictly positive and finite.
+    pub fn ln_nat(&self) -> SqlResult<Self> {
+        let magnitude = self.ln_magnitude()?;
+        let scale = (16 - magnitude).max(i32::from(self.dscale)).clamp(0, 1000);
+        self.ln(scale)?.round(scale)
+    }
+
     /// About how many digits the natural logarithm has before the point, or, if negative, zeros
     /// after it: `estimate_ln_dweight` of PostgreSQL.
     fn ln_magnitude(&self) -> SqlResult<i32> {

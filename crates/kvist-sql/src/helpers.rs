@@ -217,30 +217,44 @@ fn is_numeric_one(n: &crate::numeric::PgNumeric) -> bool {
     n.is_finite() && !n.neg && n.weight == 0 && n.digits.as_slice() == [1]
 }
 
+/// Unary logarithm: natural (`ln`) when `natural` is true, base-10 (`log` / `log10`) otherwise.
+#[inline(never)]
+pub(crate) fn log_unary(name: &str, x: &Value, natural: bool) -> SqlResult<Value> {
+    use crate::numeric::{NumericSpecial, PgNumeric};
+    match x {
+        Value::Null => Ok(Value::Null),
+        Value::Numeric(n) => {
+            if n.is_nan() {
+                return Ok(Value::Numeric(PgNumeric::nan()));
+            }
+            check_log_domain_numeric(n)?;
+            if n.special == NumericSpecial::PosInf {
+                return Ok(Value::Numeric(PgNumeric::pos_inf()));
+            }
+            if natural {
+                n.ln_nat().map(Value::Numeric)
+            } else {
+                n.log(&PgNumeric::from_i64(10)).map(Value::Numeric)
+            }
+        }
+        Value::Int64(_) | Value::Float64(_) | Value::Text(_) => {
+            let f = x.as_f64()?.unwrap();
+            check_log_domain_f64(f)?;
+            Ok(Value::Float64(if natural { f.ln() } else { f.log10() }))
+        }
+        _ => Err(crate::extensions::undefined_function(
+            name,
+            std::slice::from_ref(x),
+        )),
+    }
+}
+
 /// `log(x)` (base-10 logarithm) and `log(base, x)` (base-`base` logarithm).
 #[inline(never)]
 pub(crate) fn log(args: &[Value]) -> SqlResult<Value> {
     use crate::numeric::{NumericSpecial, PgNumeric};
     match args {
-        [x] => match x {
-            Value::Null => Ok(Value::Null),
-            Value::Numeric(n) => {
-                if n.is_nan() {
-                    return Ok(Value::Numeric(PgNumeric::nan()));
-                }
-                check_log_domain_numeric(n)?;
-                if n.special == NumericSpecial::PosInf {
-                    return Ok(Value::Numeric(PgNumeric::pos_inf()));
-                }
-                n.log(&PgNumeric::from_i64(10)).map(Value::Numeric)
-            }
-            Value::Int64(_) | Value::Float64(_) | Value::Text(_) => {
-                let f = x.as_f64()?.unwrap();
-                check_log_domain_f64(f)?;
-                Ok(Value::Float64(f.log10()))
-            }
-            _ => Err(crate::extensions::undefined_function("log", args)),
-        },
+        [x] => log_unary("log", x, false),
         [base, x] => {
             if base.is_null() || x.is_null() {
                 return Ok(Value::Null);

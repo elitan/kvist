@@ -909,8 +909,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "regexp_match"
         | "regexp_matches"
         | "regexp_split_to_array" => T::Array(Box::new(T::Text)),
-        "string_agg"
-        | "concat"
+        "concat"
         | "acldefault"
         | "pg_get_ruledef"
         | "pg_get_partkeydef"
