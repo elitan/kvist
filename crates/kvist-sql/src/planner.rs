@@ -2676,14 +2676,10 @@ fn simplify_with(
             }
             _ => {
                 let type_name = type_name.as_ref().map(|tn| {
-                    let base = tn
-                        .split_once('.')
-                        .filter(|(s, _)| s.eq_ignore_ascii_case("pg_catalog"))
-                        .map_or(tn.as_str(), |(_, b)| b);
-                    if base.eq_ignore_ascii_case("jsonpath") {
-                        "jsonpath".to_string()
-                    } else if base.eq_ignore_ascii_case("jsonpath[]") {
-                        "jsonpath[]".to_string()
+                    if tn.eq_ignore_ascii_case("pg_catalog.jsonpath")
+                        || tn.eq_ignore_ascii_case("pg_catalog.jsonpath[]")
+                    {
+                        "pg_catalog.jsonpath".to_string()
                     } else {
                         tn.clone()
                     }
@@ -2713,7 +2709,7 @@ fn simplify_with(
                 },
                 numeric_precision: None,
                 numeric_scale: None,
-                type_name: Some(if is_array { "jsonpath[]" } else { "jsonpath" }.into()),
+                type_name: Some("pg_catalog.jsonpath".into()),
                 implicit: false,
                 is_domain: false,
             }
