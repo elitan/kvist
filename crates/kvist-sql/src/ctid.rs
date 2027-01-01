@@ -108,7 +108,19 @@ pub(crate) const SYSTEM_COLUMNS: [(&str, DataType); 6] = [
 ];
 
 pub(crate) fn is_system_column(name: &str) -> bool {
-    SYSTEM_COLUMNS.iter().any(|(n, _)| *n == name)
+    SYSTEM_COLUMNS
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn reject_system_column_name(name: &str) -> crate::error::SqlResult<()> {
+    if is_system_column(name) {
+        return Err(crate::error::SqlError::Pg {
+            code: "42701",
+            message: format!("column name \"{name}\" conflicts with a system column name"),
+        });
+    }
+    Ok(())
 }
 
 /// Only base tables have the contiguous block of hidden columns. A subquery
@@ -441,11 +453,13 @@ impl<'a> Finder<'a> {
         }
     }
 
-    /// `ctid` without the name of a table.
-    fn found_plain(&mut self) {
+    /// A system column without the name of a table. Only `ctid` depends on full-scan position.
+    fn found_plain(&mut self, positional: bool) {
         self.found.anywhere = true;
-        let tables = self.tables.iter().filter(|t| t.is_table);
-        (self.found.tables).extend(tables.map(|t| t.name.to_ascii_lowercase()));
+        if positional {
+            let tables = self.tables.iter().filter(|t| t.is_table);
+            (self.found.tables).extend(tables.map(|t| t.name.to_ascii_lowercase()));
+        }
     }
 
     fn tables(&mut self, from: &'a [TableFactor], joins: &'a [Join]) {
@@ -460,9 +474,9 @@ impl<'a> Finder<'a> {
         {
             self.table(right);
             self.exprs(on);
-            self.found.xmin |= using.iter().any(|c| c == "xmin");
+            self.found.xmin |= using.iter().any(|c| c.eq_ignore_ascii_case("xmin"));
             if using.iter().any(|c| is_system_column(c)) {
-                self.found_plain();
+                self.found_plain(using.iter().any(|c| is_ctid(c)));
             }
         }
     }
@@ -573,9 +587,9 @@ impl<'a> Finder<'a> {
     fn expr(&mut self, e: &'a Expr) {
         match e {
             Expr::Identifier(name) => {
-                self.found.xmin |= name == "xmin";
-                if (!self.shadowed || name != "ctid") && is_system_column(name) {
-                    self.found_plain();
+                self.found.xmin |= name.eq_ignore_ascii_case("xmin");
+                if (!self.shadowed || !is_ctid(name)) && is_system_column(name) {
+                    self.found_plain(is_ctid(name));
                 }
             }
             Expr::CompoundIdent(parts) => {
@@ -583,9 +597,11 @@ impl<'a> Finder<'a> {
                 if let [.., table, name] = &parts[..]
                     && is_system_column(name)
                 {
-                    self.found.xmin |= name == "xmin";
+                    self.found.xmin |= name.eq_ignore_ascii_case("xmin");
                     self.found.anywhere = true;
-                    self.found.tables.insert(table.to_ascii_lowercase());
+                    if is_ctid(name) {
+                        self.found.tables.insert(table.to_ascii_lowercase());
+                    }
                 }
             }
             Expr::Literal(_) | Expr::Param(_) | Expr::Wildcard | Expr::Default => {}

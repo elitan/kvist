@@ -1,5 +1,6 @@
 //! COMMENT updates the object itself so renames, drops and branches carry its metadata.
 use super::*;
+use crate::entry_search::table_with_id;
 
 impl Session {
     pub(super) fn exec_comment(
@@ -8,6 +9,7 @@ impl Session {
         comment: Option<String>,
     ) -> SqlResult<QueryResult> {
         let mut wb = WriteBatch::new(&self.branch).with_message("COMMENT");
+        let mut effects = Effects::default();
         match target {
             CommentTarget::Schema(name) => {
                 let mut schema =
@@ -95,8 +97,21 @@ impl Session {
                     }
                     "sequence" => {
                         let mut seq = self.lookup_sequence(Some(&s), name)?.ok_or_else(wrong)?;
+                        if seq.implicit.is_some() {
+                            let owner = seq.owner.as_ref().map(|o| o.0);
+                            if let Some(mut t) = owner
+                                .map(|id| self.with_view(|v| table_with_id(v, id)))
+                                .transpose()?
+                                .flatten()
+                            {
+                                self.adopt_implicit_sequences(&mut wb, &mut t)?;
+                                save_table_to_batch(&mut wb, &t)?;
+                                effects = Effects::redefining(&t);
+                            }
+                            seq.implicit = None;
+                        }
                         seq.comment = comment;
-                        wb.put(seq.catalog_key(), to_json(&seq)?);
+                        save_sequence(&mut wb, &seq)?;
                     }
                     _ => {
                         let bad_column = |col: &str| SqlError::undefined_column_of(name, col);
@@ -144,7 +159,7 @@ impl Session {
                 }
             }
         }
-        self.commit_or_stage(wb, Effects::default())?;
+        self.commit_or_stage(wb, effects)?;
         Ok(QueryResult::empty("COMMENT"))
     }
 

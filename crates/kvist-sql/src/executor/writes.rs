@@ -506,12 +506,22 @@ impl Session {
                  duplicate constrained values.",
             ));
         }
-        let old = ov
+        let raw = ov
             .kv_get(&key)?
             .ok_or_else(|| SqlError::internal("conflicting row vanished"))?;
-        let old = schema.decode_row(&old)?;
+        let old = schema.decode_row(&raw)?;
         writes.enforce_rls_using(self, super::rls::RlsCommand::Update, true, &old)?;
-        let values = [old.as_slice(), &row].concat();
+        let mut values = old.clone();
+        if self.needs_ctid.get() {
+            let xmin = if self.ctid_use.borrow().xmin {
+                crate::types::row_xmin(&raw)?
+            } else {
+                2
+            };
+            values.push(ctid(&key, schema.has_implicit_rowid(), 0));
+            system_columns::append(&mut values, schema, xmin, 0);
+        }
+        values.extend_from_slice(&row);
         let env = RowEnv {
             col_names: &update.names,
             values: &values,

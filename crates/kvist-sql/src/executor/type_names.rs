@@ -8,7 +8,21 @@ use crate::pg_catalog::{
 impl Session {
     /// The OID of the type with this name, or of a number in a text.
     pub(super) fn type_oid(&self, text: &str, enums: &[EnumSchema]) -> SqlResult<i64> {
-        if let Ok(oid) = text.trim().trim_matches('"').parse::<i64>() {
+        self.type_oid_lookup(text, enums, true)
+    }
+
+    pub(super) fn type_oid_lookup(
+        &self,
+        text: &str,
+        enums: &[EnumSchema],
+        allow_oid: bool,
+    ) -> SqlResult<i64> {
+        if text.bytes().filter(|&b| b == b'"').count() % 2 != 0 {
+            return Err(SqlError::syntax(format!(
+                "unterminated quoted identifier in \"{text}\""
+            )));
+        }
+        if allow_oid && let Ok(oid) = text.trim().trim_matches('"').parse::<i64>() {
             return Ok(oid);
         }
         let (name, modifiers) = split_modifiers(text)?;

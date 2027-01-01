@@ -1140,10 +1140,7 @@ fn relation_name(table: &str, column: &str, suffix: &str) -> String {
 /// Split a name that a string holds into its schema and the rest. Without quotes, upper case does
 /// not count.
 pub(super) fn parse_object_name(text: &str) -> SqlResult<(Option<String>, String)> {
-    let invalid = || SqlError::Pg {
-        code: "42602",
-        message: format!("invalid name syntax: \"{text}\""),
-    };
+    let invalid = || SqlError::syntax(format!("invalid name syntax: \"{text}\""));
     let mut parts: Vec<String> = Vec::new();
     let mut rest = text.trim();
     loop {
@@ -1165,6 +1162,9 @@ pub(super) fn parse_object_name(text: &str) -> SqlResult<(Option<String>, String
         } else {
             let end = rest.find('.').unwrap_or(rest.len());
             part = rest[..end].trim().to_ascii_lowercase();
+            if part.contains('"') {
+                return Err(invalid());
+            }
             rest = &rest[end..];
         }
         if part.is_empty() {

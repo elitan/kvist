@@ -1515,6 +1515,7 @@ impl Session {
                     let c = table
                         .col_index(old)
                         .ok_or_else(|| SqlError::undefined_column_of(&table.name, old))?;
+                    crate::ctid::reject_system_column_name(new)?;
                     if table.col_index(new).is_some_and(|i| i != c) {
                         return Err(SqlError::duplicate_column_of(&table.name, new));
                     }
@@ -2315,6 +2316,7 @@ impl Session {
                 constraints,
                 if_not_exists,
             } => {
+                crate::ctid::reject_system_column_name(&col.name)?;
                 if schema.col_index(&col.name).is_some() {
                     if *if_not_exists {
                         return Ok(());
@@ -2356,6 +2358,7 @@ impl Session {
                 let c = schema
                     .col_index(old)
                     .ok_or_else(|| SqlError::undefined_column(old))?;
+                crate::ctid::reject_system_column_name(new)?;
                 if schema.col_index(new).is_some_and(|i| i != c) {
                     return Err(SqlError::duplicate_column_of(&schema.name, new));
                 }

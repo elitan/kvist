@@ -744,3 +744,13 @@ fn write_data_row_and_single_col_match_encode_field_for_every_data_type() {
         }
     }
 }
+
+#[test]
+fn xid_binary_out_of_range_reports_xid() {
+    let err = encode_field(&Value::Int64(-1), &DataType::Xid, 1).unwrap_err();
+    assert!(err.to_string().contains("XID"), "got: {err}");
+    let err = encode_field(&Value::Int64(i64::from(u32::MAX) + 1), &DataType::Xid, 1).unwrap_err();
+    assert!(err.to_string().contains("XID"), "got: {err}");
+    let err = encode_field(&Value::Int64(-1), &DataType::Oid, 1).unwrap_err();
+    assert!(err.to_string().contains("OID"), "got: {err}");
+}

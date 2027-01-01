@@ -6912,8 +6912,12 @@ impl Session {
                 where_clause,
             }) => {
                 let mut names = column_bindings(schema, table);
+                let mut types = column_types(schema);
+                if self.needs_ctid.get() {
+                    system_columns::bind(&mut names, &mut types, table);
+                }
                 names.extend(column_bindings(schema, "excluded"));
-                let types = [column_types(schema), column_types(schema)].concat();
+                types.extend(column_types(schema));
                 let tables = [table, "excluded"];
                 let set = self.dml_with_enum_order(
                     &assignments[..],
@@ -13902,9 +13906,10 @@ impl Session {
             resolved_order_by.iter().map(bind).collect()
         });
         let effective_where = bound_where.as_ref().or(where_clause);
+        let where_uses_sys = effective_where.is_some_and(|w| expr_uses_ctid(w).anywhere);
         let mut columns = used.and_then(|u| u.columns_of(qual, tbl));
 
-        let filter = effective_where.filter(|_| used.is_some() && !by_position);
+        let filter = effective_where.filter(|_| used.is_some() && !by_position && !where_uses_sys);
         if let Some(where_clause) = filter {
             let all = || Columns::new(tbl.id, vec![true; tbl.columns.len()]);
             columns = Some(columns.unwrap_or_else(all).with_filter(LazyFilter {
@@ -13925,7 +13930,7 @@ impl Session {
         let order_by = bound_order_by
             .as_deref()
             .unwrap_or(resolved_order_by.as_ref());
-        let limit = limit_hint.filter(|_| !by_position);
+        let limit = limit_hint.filter(|_| !by_position && !where_uses_sys);
         let plan = |wc, order_by| plan_table_scan(&planning, tbl, alias, wc, order_by, limit);
         let (wc, order_by) = match by_position {
             true => (None, &[][..]),
@@ -13964,7 +13969,7 @@ impl Session {
                 Some(w) if ordered::expr_has_exists(w) => self.all_exists_read_only(w)?,
                 _ => false,
             };
-        let mut ordered = if !by_position {
+        let mut ordered = if !by_position && !where_uses_sys {
             if allow_exists {
                 ordered::plan_ordered_scan_with_exists(
                     Some(&planning),
@@ -13989,7 +13994,7 @@ impl Session {
         let own_where = if barrier_split && rls_needs_eval {
             None
         } else {
-            where_clause.filter(|_| !by_position)
+            where_clause.filter(|_| !by_position && !where_uses_sys)
         };
         let select = (asked.and_then(|a| a.select))
             .filter(|_| {
@@ -15191,9 +15196,11 @@ impl Session {
             return Ok(Value::Null);
         }
         let found = match name {
-            "to_regtype" => self.with_catalog(|c, v| self.type_oid(text, c.enums(v)?)),
-            "to_regnamespace" => self.resolve_namespace_oid(text),
-            "to_regrole" => resolve_other_reg_oid("__kvist_regrole", text),
+            "to_regtype" => {
+                self.with_catalog(|c, v| self.type_oid_lookup(text, c.enums(v)?, false))
+            }
+            "to_regnamespace" => self.resolve_namespace_oid_lookup(text, false),
+            "to_regrole" => resolve_role_lookup(text),
             "to_regproc" | "to_regprocedure" => {
                 self.function_with_name(text, name == "to_regprocedure")
             }
@@ -15207,7 +15214,7 @@ impl Session {
             Err(e)
                 if matches!(
                     e.sqlstate(),
-                    "42P01" | "3F000" | "42704" | "42883" | "42725" | "22P02" | "42601" | "42602"
+                    "42P01" | "3F000" | "42704" | "42883" | "42725" | "22P02"
                 ) =>
             {
                 Ok(Value::Null)
@@ -16039,15 +16046,32 @@ impl Session {
     }
 
     fn resolve_namespace_oid(&self, raw: &str) -> SqlResult<i64> {
-        let trimmed = raw.trim();
-        let sname = if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-            trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
+        self.resolve_namespace_oid_lookup(raw, true)
+    }
+
+    fn resolve_namespace_oid_lookup(&self, raw: &str, allow_oid: bool) -> SqlResult<i64> {
+        let sname = if allow_oid {
+            let trimmed = raw.trim();
+            let sname = if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2
+            {
+                trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
+            } else {
+                trimmed.to_ascii_lowercase()
+            };
+            if let Ok(oid) = sname.parse::<i64>() {
+                return Ok(oid);
+            }
+            sname
         } else {
-            trimmed.to_ascii_lowercase()
+            match sequences::parse_object_name(raw)? {
+                (None, name) => name,
+                (Some(_), _) => {
+                    return Err(SqlError::syntax(format!(
+                        "improper qualified name (too many dotted names): \"{raw}\""
+                    )));
+                }
+            }
         };
-        if let Ok(oid) = sname.parse::<i64>() {
-            return Ok(oid);
-        }
         let oid = self.with_view(|vw| {
             if sname.eq_ignore_ascii_case("pg_catalog") {
                 return Ok(Some(11i64));
@@ -19008,17 +19032,22 @@ fn has_odd_entries(
 pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
     match (v, dt) {
         // NaN is greater than all numbers.
-        (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Int8)
-            if f.is_nan() =>
-        {
-            Ok((Value::Int64(i64::MAX), false))
-        }
-        (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Int8) => {
+        (
+            Value::Float64(f),
+            DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Xid | DataType::Int8,
+        ) if f.is_nan() => Ok((Value::Int64(i64::MAX), false)),
+        (
+            Value::Float64(f),
+            DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Xid | DataType::Int8,
+        ) => {
             let down = f.floor();
             let i = down as i64;
             Ok((Value::Int64(i), down == f && i as f64 == f))
         }
-        (Value::Numeric(n), DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Int8) => {
+        (
+            Value::Numeric(n),
+            DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Xid | DataType::Int8,
+        ) => {
             let down = n.floor()?;
             Ok(match down.to_i64() {
                 Ok(i) => (Value::Int64(i), down == n),
@@ -19030,7 +19059,7 @@ pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
         // round what it stored.
         (v, DataType::Float4) => Ok((v.as_f64()?.map_or(Value::Null, Value::Float64), true)),
         // Out-of-range integers simply match nothing.
-        (v, DataType::Int2 | DataType::Int4 | DataType::Oid) => {
+        (v, DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Xid) => {
             Ok((v.cast_to(&DataType::Int8)?, true))
         }
         (Value::Timestamp(us), DataType::Date) => {
@@ -20904,6 +20933,24 @@ fn eval_reg_array(v: Value, mut resolve: impl FnMut(&str) -> SqlResult<i64>) -> 
         },
     };
     map_elements(arr, &mut resolve)
+}
+
+fn resolve_role_lookup(raw: &str) -> SqlResult<i64> {
+    let name = match sequences::parse_object_name(raw)? {
+        (None, name) => name,
+        (Some(_), _) => {
+            return Err(SqlError::syntax(format!(
+                "improper qualified name (too many dotted names): \"{raw}\""
+            )));
+        }
+    };
+    match name.as_str() {
+        "postgres" => Ok(10),
+        _ => Err(SqlError::Pg {
+            code: "42704",
+            message: format!("role \"{name}\" does not exist"),
+        }),
+    }
 }
 
 fn resolve_other_reg_oid(kind: &str, raw: &str) -> SqlResult<i64> {

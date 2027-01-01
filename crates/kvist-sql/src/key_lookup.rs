@@ -1130,7 +1130,7 @@ fn constants(
         Expr::AnyAll { right, .. } => {
             // The type of the column's values, which the filter goes by.
             let item = match dt {
-                DataType::Int2 | DataType::Int4 | DataType::Oid => DataType::Int8,
+                DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Xid => DataType::Int8,
                 DataType::Float4 => DataType::Float8,
                 dt => dt.clone(),
             };
@@ -1232,7 +1232,10 @@ pub(crate) fn has_one_key_per_value(dt: &DataType) -> bool {
 /// all of them are equal to it.
 pub(crate) fn is_rounded(v: &Value, dt: &DataType) -> bool {
     match (v, dt) {
-        (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Int8) => {
+        (
+            Value::Float64(f),
+            DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Xid | DataType::Int8,
+        ) => {
             let all_differ_below = (1i64 << f64::MANTISSA_DIGITS) as f64;
             f.is_nan() || f.abs() >= all_differ_below
         }

@@ -616,3 +616,304 @@ fn explicit_system_column_outputs_survive_derived_stars() {
     );
     assert_eq!(rows(&mut s, "SELECT count(*) FROM t WHERE xmin = 0"), "0");
 }
+
+#[test]
+fn to_regclass_compares_against_oid_columns_and_numeric_oids() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT);
+         COMMENT ON TABLE items IS 'item table';",
+    );
+    let oid = rows(&mut s, "SELECT 'items'::regclass::oid");
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT to_regclass('items') = 'items'::regclass::oid,
+                        to_regclass('items') = {oid},
+                        {oid} = to_regclass('items'),
+                        to_regclass('items') = 'items',
+                        to_regclass('nosuch') = {oid}"
+            )
+        ),
+        "t|t|t|t|~"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT description FROM pg_description WHERE objoid = to_regclass('items')"
+        ),
+        "item table"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT relname FROM pg_class WHERE oid = to_regclass('items')"
+        ),
+        "items"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT relname FROM pg_class WHERE oid IN (SELECT to_regclass('items'))"
+        ),
+        "items"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT relname FROM pg_class WHERE oid = to_regclass(relname) AND relname = 'items'"
+        ),
+        "items"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT relname FROM pg_class
+             WHERE oid IN (SELECT to_regclass(relname) FROM pg_class WHERE relname = 'items')"
+        ),
+        "items"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT relname FROM pg_class WHERE oid = (SELECT to_regclass('items'))"
+        ),
+        "items"
+    );
+}
+
+#[test]
+fn ddl_rejects_system_column_names() {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, "CREATE TABLE ok (id INT PRIMARY KEY, a TEXT)");
+
+    for col in [
+        "xmin", "xmax", "ctid", "cmin", "cmax", "tableoid", "\"XMIN\"", "\"CTID\"", "TableOid",
+    ] {
+        for sql in [
+            format!("CREATE TABLE bad ({col} INT)"),
+            format!("CREATE TABLE bad AS SELECT 1 AS {col}"),
+            format!("ALTER TABLE ok ADD COLUMN {col} INT"),
+            format!("ALTER TABLE ok RENAME COLUMN a TO {col}"),
+        ] {
+            let err = s.execute_sql(&sql).unwrap_err();
+            assert_eq!(err.sqlstate(), "42701", "{sql}: {err}");
+            assert!(
+                err.to_string()
+                    .contains("conflicts with a system column name"),
+                "{sql}: {err}"
+            );
+        }
+    }
+
+    // Views do not have system columns, so regular output columns may use those names.
+    run(&mut s, "CREATE VIEW v AS SELECT 1 AS xmin");
+    assert_eq!(rows(&mut s, "SELECT xmin FROM v"), "1");
+}
+
+#[test]
+fn comment_on_legacy_implicit_sequence_adopts_without_duplicates() {
+    use kvist_sql::catalog::{list_sequences, load_table};
+    use kvist_store::WriteBatch;
+
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, "CREATE TABLE t (id SERIAL PRIMARY KEY, v INT)");
+
+    // Rewrite into legacy implicit-sequence layout (before explicit sequence catalog entries).
+    let snap = st.read_branch("main").unwrap();
+    let mut t = load_table(&snap, "t").unwrap().unwrap();
+    let mut wb = WriteBatch::new("main");
+    for seq in list_sequences(&snap).unwrap() {
+        if seq.owner.as_ref().is_some_and(|o| o.0 == t.id) {
+            wb.delete(seq.catalog_key());
+            wb.delete(seq.state_key());
+        }
+    }
+    let c = t
+        .columns
+        .iter()
+        .position(|c| c.default_expr.is_some())
+        .unwrap();
+    t.columns[c].default_expr = None;
+    t.columns[c].auto_increment = true;
+    wb.put(t.catalog_key(), serde_json::to_vec(&t).unwrap());
+    let key = [
+        b"\x01cat/seq/",
+        &t.id.to_be_bytes()[..],
+        &(c as u32).to_be_bytes(),
+    ]
+    .concat();
+    wb.put(key, 8i64.to_le_bytes().to_vec());
+    st.commit(wb).unwrap();
+
+    run(&mut s, "COMMENT ON SEQUENCE t_id_seq IS 'legacy sequence'");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM pg_class WHERE relname = 't_id_seq' AND relkind = 'S'"
+        ),
+        "1"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM information_schema.sequences WHERE sequence_name = 't_id_seq'"
+        ),
+        "1"
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT obj_description('t_id_seq'::regclass)"),
+        "legacy sequence"
+    );
+    assert_eq!(
+        rows(&mut s, "INSERT INTO t (v) VALUES (10) RETURNING id"),
+        "8"
+    );
+}
+
+#[test]
+fn on_conflict_do_update_reads_target_system_columns() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT);
+         INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');",
+    );
+    let old_xid = rows(&mut s, "SELECT xmin FROM items WHERE id = 1");
+
+    // Qualified system column in SET and WHERE.
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "INSERT INTO items VALUES (1, 'gamma')
+                 ON CONFLICT (id) DO UPDATE
+                 SET name = excluded.name || ':' || items.xmin::text
+                 WHERE items.xmin = '{old_xid}'::xid AND items.xmin <> 0
+                 RETURNING id, name"
+            )
+        ),
+        format!("1|gamma:{old_xid}")
+    );
+
+    // False WHERE on system column skips the update.
+    assert_eq!(
+        rows(
+            &mut s,
+            "INSERT INTO items VALUES (2, 'delta')
+             ON CONFLICT (id) DO UPDATE SET name = excluded.name
+             WHERE items.xmin = 0
+             RETURNING id, name"
+        ),
+        ""
+    );
+    assert_eq!(rows(&mut s, "SELECT name FROM items WHERE id = 2"), "beta");
+
+    // Unqualified system column in WHERE also resolves to the target table.
+    assert_eq!(
+        rows(
+            &mut s,
+            "INSERT INTO items VALUES (2, 'delta')
+             ON CONFLICT (id) DO UPDATE SET name = excluded.name
+             WHERE xmin <> 0
+             RETURNING id, name"
+        ),
+        "2|delta"
+    );
+}
+
+#[test]
+fn safe_lookup_edge_cases_and_syntax_errors() {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, "CREATE TABLE items (id INT PRIMARY KEY)");
+
+    // Numeric OIDs (quoted or unquoted), '-', and 'public' role return NULL.
+    assert_eq!(
+        rows(
+            &mut s,
+            r#"SELECT to_regclass('123'), to_regclass('"123"'),
+                      to_regtype('123'), to_regtype('"123"'),
+                      to_regnamespace('123'), to_regnamespace('"123"'),
+                      to_regrole('10'), to_regrole('"10"'),
+                      to_regrole('public'), to_regrole('-'), to_regrole('"-"'),
+                      to_regrole('"POSTGRES"')"#
+        ),
+        "~|~|~|~|~|~|~|~|~|~|~|~"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            r#"SELECT to_regrole('postgres') = 10, to_regrole('"postgres"') = 10, to_regrole('POSTGRES') = 10"#
+        ),
+        "t|t|t"
+    );
+
+    // Syntax errors are not swallowed.
+    for sql in [
+        r#"SELECT to_regclass('foo"bar')"#,
+        r#"SELECT to_regclass('"foo')"#,
+        r#"SELECT to_regtype('int(')"#,
+        r#"SELECT to_regtype('foo"bar')"#,
+        r#"SELECT to_regnamespace('foo"bar')"#,
+        r#"SELECT to_regrole('foo"bar')"#,
+        "COMMENT ON SCHEMA a.b IS 'x'",
+    ] {
+        assert_eq!(code(&mut s, sql), "42601", "{sql}");
+    }
+}
+
+#[test]
+fn xid_parity_and_pk_lookup_for_xmin() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT);
+         INSERT INTO items SELECT i, 'n' || i FROM generate_series(1, 20) i;",
+    );
+    let xid = rows(&mut s, "SELECT xmin FROM items WHERE id = 1");
+    let xid_num: i64 = xid.parse().unwrap();
+
+    // Xid arithmetic, ANY array, and settle_types mixing Xid with wide Int8.
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT xmin + 1, 1 + xmin, xmin = ANY(ARRAY[{xid_num}, 999]),
+                        CASE WHEN id = 1 THEN xmin ELSE 5000000000 END
+                 FROM items WHERE id IN (1, 2) ORDER BY id"
+            )
+        ),
+        format!(
+            "{}|{}|t|{}\n{}|{}|t|5000000000",
+            xid_num + 1,
+            xid_num + 1,
+            xid_num,
+            xid_num + 1,
+            xid_num + 1
+        )
+    );
+
+    // Selecting xmin on a PK lookup does not force a full scan.
+    let plan = rows(&mut s, "EXPLAIN SELECT xmin FROM items WHERE id = 1");
+    assert!(
+        !plan.contains("Seq Scan"),
+        "expected PK lookup for SELECT xmin WHERE id = 1, got:\n{plan}"
+    );
+
+    // Combining PK filter, xmin filter, ORDER BY, and LIMIT works cleanly.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id, name FROM items WHERE id > 0 AND xmin <> 0 ORDER BY id LIMIT 1"
+        ),
+        "1|n1"
+    );
+}

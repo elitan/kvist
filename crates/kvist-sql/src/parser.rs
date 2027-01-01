@@ -380,30 +380,43 @@ struct RegType {
     text: &'static str,
     /// Always a number, also if it is made from one.
     oid: &'static str,
+    /// Coerce a peer operand to an OID (`to_regclass` compares with `regclass` rules so
+    /// numeric OIDs and relation names both work).
+    peer_oid: &'static str,
+}
+
+impl RegType {
+    fn is_class(&self) -> bool {
+        self.peer_oid == REGCLASS.oid
+    }
 }
 
 const REGCLASS: RegType = RegType {
     cast: "__kvist_regclass",
     text: "__kvist_regclass_text",
     oid: "__kvist_regclass_oid",
+    peer_oid: "__kvist_regclass_oid",
 };
 
 const REGPROC: RegType = RegType {
     cast: "__kvist_regproc",
     text: "__kvist_regproc_text",
     oid: "__kvist_regproc_oid",
+    peer_oid: "__kvist_regproc_oid",
 };
 
 const REGPROCEDURE: RegType = RegType {
     cast: "__kvist_regprocedure",
     text: "__kvist_regprocedure_text",
     oid: "__kvist_regprocedure_oid",
+    peer_oid: "__kvist_regprocedure_oid",
 };
 
 const TO_REGCLASS: RegType = RegType {
     cast: "to_regclass",
     text: "__kvist_to_regclass_text",
     oid: "__kvist_to_regclass_oid",
+    peer_oid: "__kvist_regclass_oid",
 };
 
 const REG_TYPES: [&RegType; 4] = [&REGCLASS, &REGPROC, &REGPROCEDURE, &TO_REGCLASS];
@@ -504,11 +517,11 @@ fn compare_regclasses_in(left: &mut Expr, query: &mut Query) {
             regclass_to_oid(item);
         } else if let Some(found) = found
             && let Some(reg) = reg_type(found)
-            && (!is_constant_regclass(found) || reg.cast != REGCLASS.cast)
+            && (!is_constant_regclass(found) || !reg.is_class())
         {
             // It may be the name that another query made of a number.
             let operand = std::mem::replace(item, Expr::Default);
-            *item = call(reg.oid, vec![operand]);
+            *item = call(reg.peer_oid, vec![operand]);
         }
     }
     for_each_output(query, regclass_to_oid);
@@ -533,14 +546,14 @@ fn compare_regclasses(left: &mut Expr, right: &mut Expr) {
         return;
     };
     // `pg_type.typinput` and the like are names of functions.
-    let any_varies = any_varies || reg.cast != REGCLASS.cast;
+    let any_varies = any_varies || !reg.is_class();
     for side in [left, right] {
         if is_regclass(side) {
             regclass_to_oid(side);
         } else if any_varies || matches!(side, Expr::Literal(Value::Text(_))) {
             // Not next to a constant: this would keep the other side from using an index.
             let operand = std::mem::replace(side, Expr::Default);
-            *side = call(reg.oid, vec![operand]);
+            *side = call(reg.peer_oid, vec![operand]);
         }
     }
 }
@@ -2019,7 +2032,14 @@ impl Parser {
         }
         let (mut schema, mut name) = self.parse_object_name()?;
         let target = match kind.as_str() {
-            "schema" if schema.is_none() => CommentTarget::Schema(name),
+            "schema" => {
+                if schema.is_some() {
+                    return Err(SqlError::syntax(
+                        "improper schema name (too many dotted names)",
+                    ));
+                }
+                CommentTarget::Schema(name)
+            }
             "type" | "domain" => CommentTarget::Type {
                 schema,
                 name,

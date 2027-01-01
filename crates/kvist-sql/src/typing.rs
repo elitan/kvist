@@ -551,8 +551,8 @@ fn arithmetic(op: BinaryOp, l: Option<&T>, r: Option<&T>) -> Option<T> {
         (T::Float4 | T::Float8, r) if is_number(r) => Some(T::Float8),
         (l, T::Float4 | T::Float8) if is_number(l) => Some(T::Float8),
         // Nobody calculates with those of the catalog, but the result may not fit.
-        (T::Oid, r) if is_int(r) => Some(T::Int8),
-        (l, T::Oid) if is_int(l) => Some(T::Int8),
+        (T::Oid | T::Xid, r) if is_int(r) => Some(T::Int8),
+        (l, T::Oid | T::Xid) if is_int(l) => Some(T::Int8),
         (l, r) if is_number(l) && is_number(r) => common_type(l, r),
         (T::Date, T::Date) if op == Sub => Some(T::Int4),
         (T::Date, r) if is_int(r) && matches!(op, Add | Sub) => Some(T::Date),

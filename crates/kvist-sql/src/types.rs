@@ -1987,7 +1987,10 @@ pub(crate) fn row_payload_len(raw: &[u8]) -> SqlResult<usize> {
 }
 
 /// The end of the row delimits the xid, so omit high zero bytes.
+/// Normal SQL transaction IDs are >= 3 (0 = invalid, 1 = bootstrap, 2 = frozen);
+/// an absent trailer decodes as FrozenTransactionId (2).
 pub(crate) fn append_xmin(raw: &mut Vec<u8>, xid: u32) {
+    debug_assert!(xid >= 3);
     let len = 4 - xid.leading_zeros() as usize / 8;
     raw.extend_from_slice(&xid.to_le_bytes()[..len]);
 }

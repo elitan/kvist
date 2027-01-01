@@ -853,9 +853,10 @@ fn write_field_payload_into(
             let i = val.as_i64()?.ok_or_else(mismatch)?;
             buf.put_i64(i);
         }
-        DataType::Oid | DataType::Xid => {
+        ty @ (DataType::Oid | DataType::Xid) => {
             let i = val.as_i64()?.ok_or_else(mismatch)?;
-            let oid = u32::try_from(i).map_err(|_| SqlError::out_of_range("OID"))?;
+            let label = if *ty == DataType::Xid { "XID" } else { "OID" };
+            let oid = u32::try_from(i).map_err(|_| SqlError::out_of_range(label))?;
             buf.put_u32(oid);
         }
         DataType::Float4 => {

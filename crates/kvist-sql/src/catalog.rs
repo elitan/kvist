@@ -1107,8 +1107,9 @@ impl TableSchema {
         mut columns: Vec<ColumnDef>,
         table_constraints: Vec<TableConstraint>,
     ) -> SqlResult<Self> {
-        // Check duplicate column names
+        // Reject system column names and duplicate column names
         for i in 0..columns.len() {
+            crate::ctid::reject_system_column_name(&columns[i].name)?;
             for j in (i + 1)..columns.len() {
                 if columns[i].name.eq_ignore_ascii_case(&columns[j].name) {
                     return Err(SqlError::duplicate_column(&columns[j].name));

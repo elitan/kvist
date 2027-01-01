@@ -1879,13 +1879,12 @@ impl Describer<'_> {
             } = &oc.action
             {
                 let mut both = table.clone();
-                both.0.extend(
-                    table
-                        .0
-                        .iter()
-                        .map(|(_, n)| (Some("excluded".into()), n.clone())),
-                );
-                both.1.extend(table.1.iter().cloned());
+                for (i, ((_, n), ty)) in table.0.iter().zip(&table.1).enumerate() {
+                    if !crate::ctid::hidden(&table.0, i) {
+                        both.0.push((Some("excluded".into()), n.clone()));
+                        both.1.push(ty.clone());
+                    }
+                }
                 let env = inner.env(&both, None, &subquery);
                 for (name, e) in assignments {
                     inner.visit_as(e, type_of(name), &env);
@@ -2152,7 +2151,10 @@ pub(super) fn settle_types(columns: Columns, rows: &mut [Vec<Value>]) -> Vec<Col
             match converted {
                 Some(v) => row[i] = v,
                 None if matches!(v, Value::Int64(_))
-                    && matches!(data_type, DataType::Int2 | DataType::Int4 | DataType::Oid) =>
+                    && matches!(
+                        data_type,
+                        DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Xid
+                    ) =>
                 {
                     data_type = DataType::Int8;
                 }
