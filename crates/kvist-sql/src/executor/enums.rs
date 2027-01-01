@@ -145,6 +145,11 @@ fn has_labels(ty: &Option<EnumType>) -> bool {
     ty.as_ref().is_some_and(EnumType::has_labels)
 }
 
+fn has_any_using(from: &[TableFactor], joins: &[Join]) -> bool {
+    let factor_has = |tf: &TableFactor| tf.as_joins().is_some_and(|(f, j)| has_any_using(f, j));
+    from.iter().any(factor_has) || joins.iter().any(|j| j.has_using() || factor_has(&j.right))
+}
+
 impl EnumType {
     fn of_enum(ty: EnumSchema, is_array: bool) -> Self {
         Self {
@@ -760,17 +765,7 @@ impl Walk<'_> {
             }
             Expr::Function { name, args, .. } => {
                 if name == COMPARE_ROWS {
-                    if let [Expr::Literal(op), left, right] = &mut args[..] {
-                        let has_order = !matches!(op, Value::Text(op) if op == "=" || op == "<>");
-                        for t in [of(left), of(right)].into_iter().flatten() {
-                            for e in [&mut *left, &mut *right] {
-                                self.constants(e, &t)?;
-                                if has_order {
-                                    self.rank(e, &t);
-                                }
-                            }
-                        }
-                    }
+                    self.compare_rows_enums(args, scope, ctes, of)?;
                 } else if is_any(
                     name,
                     &["__kvist_distinct_from", "__kvist_not_distinct_from"],
@@ -1032,6 +1027,100 @@ impl Walk<'_> {
             SetExpr::Values(rows) => {
                 for value in rows.iter_mut().flat_map(|r| r.first_mut()) {
                     self.rank(value, ty);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn compare_rows_enums(
+        &self,
+        args: &mut [Expr],
+        scope: &EnumScope<'_>,
+        ctes: Ctes<'_>,
+        of: &dyn Fn(&Expr) -> Option<EnumType>,
+    ) -> SqlResult<()> {
+        let [Expr::Literal(op), left, right] = args else {
+            return Ok(());
+        };
+        let has_order = !matches!(
+            op,
+            Value::Text(op)
+                if matches!(
+                    op.as_str(),
+                    "=" | "<>" | "IS DISTINCT FROM" | "IS NOT DISTINCT FROM"
+                )
+        );
+        if matches!(left, Expr::Subquery(_)) || matches!(right, Expr::Subquery(_)) {
+            let side_outputs = |e: &Expr| -> SqlResult<Option<Outputs>> {
+                Ok(match e {
+                    Expr::Subquery(q) => Some(self.session.query_enums(q, Some(scope), ctes)?),
+                    // Use `type_of` (not `of`/`enum_of`) so a `ROW(...)` containing only untyped
+                    // literals still yields its field slots and gets validated/ranked against the
+                    // subquery's enum columns.
+                    _ => match self.type_of(e, scope, ctes) {
+                        Some(EnumType {
+                            of: Of::Row(row), ..
+                        }) => Some(row.fields.clone()),
+                        _ => None,
+                    },
+                })
+            };
+            let (l_out, r_out) = (side_outputs(left)?, side_outputs(right)?);
+            let merged: Outputs = match (l_out, r_out) {
+                (Some(l), Some(r)) if !l.is_empty() && !r.is_empty() && l.len() == r.len() => l
+                    .into_iter()
+                    .zip(r)
+                    .map(|((name, lt), (_, rt))| (name, lt.or(rt)))
+                    .collect(),
+                // When a subquery uses `USING` / `NATURAL JOIN` bare `*`, `query_enums` returns
+                // empty outputs; fall back to the `ROW(...)` side so both sides are ranked.
+                (Some(l), Some(r)) if !l.is_empty() && r.is_empty() => l,
+                (Some(l), Some(r)) if l.is_empty() && !r.is_empty() => r,
+                (Some(l), None) if !l.is_empty() => l,
+                (None, Some(r)) if !r.is_empty() => r,
+                _ => Outputs::new(),
+            };
+            if merged.iter().any(|(_, ty)| has_labels(ty)) {
+                for side in [&mut *left, &mut *right] {
+                    match side {
+                        Expr::Subquery(q) => {
+                            self.output_constants(&mut q.body, &merged)?;
+                            if has_order {
+                                let t = row_of(merged.clone());
+                                self.rank(side, &t);
+                            }
+                        }
+                        Expr::Function { name, args, .. }
+                            if name == ROW && !args.iter().any(is_row_star) =>
+                        {
+                            for (arg, (_, ty)) in args.iter_mut().zip(&merged) {
+                                if let Some(ty) = ty {
+                                    self.constants(arg, ty)?;
+                                    if has_order {
+                                        self.rank(arg, ty);
+                                    }
+                                }
+                            }
+                        }
+                        other => {
+                            let t = row_of(merged.clone());
+                            self.constants(other, &t)?;
+                            if has_order {
+                                self.rank(other, &t);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for t in [of(left), of(right)].into_iter().flatten() {
+                for e in [&mut *left, &mut *right] {
+                    self.constants(e, &t)?;
+                    if has_order {
+                        self.rank(e, &t);
+                    }
                 }
             }
         }
@@ -1951,8 +2040,8 @@ impl Session {
         let mut out = Outputs::new();
         for item in &sel.projection {
             let row = match item {
-                // These columns come out in a different order.
-                SelectItem::Wildcard if sel.joins.iter().any(Join::has_using) => None,
+                // These columns come out in a different order (including parenthesized joins).
+                SelectItem::Wildcard if has_any_using(&sel.from, &sel.joins) => None,
                 SelectItem::Wildcard => {
                     let columns = scope.columns.iter();
                     out.extend(columns.map(|c| (c.name.clone(), c.ty.clone())));
