@@ -79,7 +79,18 @@ impl Side {
 
     fn data(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
         let head = self.st.read_branch("main").unwrap();
-        head.kv_range(None, None).unwrap()
+        head.kv_range(None, None)
+            .unwrap()
+            .into_iter()
+            .map(|(k, mut v)| {
+                if strip_db_namespace(&k).first() == Some(&PREFIX_ROW)
+                    && let Ok(len) = crate::types::row_payload_len(&v)
+                {
+                    v.truncate(len);
+                }
+                (k, v)
+            })
+            .collect()
     }
 }
 
@@ -344,7 +355,18 @@ impl DdlSide {
 
     fn data(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
         let head = self.st.read_branch("main").unwrap();
-        head.kv_range(None, None).unwrap()
+        head.kv_range(None, None)
+            .unwrap()
+            .into_iter()
+            .map(|(k, mut v)| {
+                if strip_db_namespace(&k).first() == Some(&PREFIX_ROW)
+                    && let Ok(len) = crate::types::row_payload_len(&v)
+                {
+                    v.truncate(len);
+                }
+                (k, v)
+            })
+            .collect()
     }
 }
 

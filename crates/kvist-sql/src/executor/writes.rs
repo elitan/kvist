@@ -276,7 +276,7 @@ impl<'a> Writes<'a> {
             self.enforce_rls_using(session, super::rls::RlsCommand::Select, false, &row)?;
         }
         let mut step = WriteBatch::new(&session.branch);
-        step.put(key.clone(), encode_row(&row));
+        step.put(key.clone(), session.encode_version(&row));
         insert_all_indexes(
             session,
             ov,
@@ -294,7 +294,12 @@ impl<'a> Writes<'a> {
             touched.insert(key.clone());
         }
         if let Some(returned) = &mut self.returned {
-            returned.push(row.clone());
+            let mut result = row.clone();
+            if session.needs_ctid.get() {
+                result.push(ctid(&key, self.schema.has_implicit_rowid(), returned.len()));
+                system_columns::append(&mut result, self.schema, session.xid(), 0);
+            }
+            returned.push(result);
         }
         if let Some(fired) = &mut self.fired {
             fired.push(RowChange {
@@ -334,7 +339,7 @@ impl<'a> Writes<'a> {
             &mut self.pending_unique,
             self.hnsw.as_deref_mut(),
         );
-        let new_key = replace_row(
+        let (new_key, row_xid) = replace_row(
             session,
             ov,
             batch,
@@ -348,7 +353,24 @@ impl<'a> Writes<'a> {
         self.maybe_spill_hnsw(ov, &session.interrupt)?;
         self.affected += 1;
         if let Some(returned) = &mut self.returned {
-            returned.push([&new, &values[schema.columns.len()..]].concat());
+            let width = schema.columns.len();
+            let mut result = new.clone();
+            if session.needs_ctid.get() {
+                let upsert = self.touched.is_some();
+                let tid = values
+                    .get(width)
+                    .cloned()
+                    .unwrap_or_else(|| ctid(&new_key, schema.has_implicit_rowid(), returned.len()));
+                result.push(tid);
+                let xmax = if upsert { session.xid() } else { 0 };
+                system_columns::append(&mut result, schema, row_xid, xmax);
+                if let Some(extra) = values.get(width + system_columns::COLUMNS.len()..) {
+                    result.extend_from_slice(extra);
+                }
+            } else {
+                result.extend_from_slice(&values[width..]);
+            }
+            returned.push(result);
         }
         if !schema.foreign_keys.is_empty() {
             if new_key.as_slice() != key {
@@ -484,12 +506,22 @@ impl Session {
                  duplicate constrained values.",
             ));
         }
-        let old = ov
+        let raw = ov
             .kv_get(&key)?
             .ok_or_else(|| SqlError::internal("conflicting row vanished"))?;
-        let old = schema.decode_row(&old)?;
+        let old = schema.decode_row(&raw)?;
         writes.enforce_rls_using(self, super::rls::RlsCommand::Update, true, &old)?;
-        let values = [old.as_slice(), &row].concat();
+        let mut values = old.clone();
+        if self.needs_ctid.get() {
+            let xmin = if self.ctid_use.borrow().xmin {
+                crate::types::row_xmin(&raw)?
+            } else {
+                2
+            };
+            values.push(ctid(&key, schema.has_implicit_rowid(), 0));
+            system_columns::append(&mut values, schema, xmin, 0);
+        }
+        values.extend_from_slice(&row);
         let env = RowEnv {
             col_names: &update.names,
             values: &values,
@@ -877,7 +909,7 @@ impl Cascade for InBatch<'_, '_> {
             validate_row(session, child, &new, &[])?;
             let old_key = key.clone();
             let row = (&key[..], &old[..]);
-            let key = replace_row(
+            let (key, _) = replace_row(
                 session,
                 self.ov,
                 self.batch,

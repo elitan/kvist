@@ -375,6 +375,11 @@ impl Session {
         }
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE VIEW {name}"));
         let view = ViewSchema {
+            comment: old.as_ref().and_then(|v| v.comment.clone()),
+            column_comments: old
+                .as_ref()
+                .map(|v| v.column_comments.clone())
+                .unwrap_or_default(),
             schema,
             name: name.to_string(),
             query: bound.query,

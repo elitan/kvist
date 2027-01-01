@@ -1139,17 +1139,31 @@ enum RawRow<'a> {
 }
 
 impl RawRow<'_> {
-    fn decode(&self, table: &Option<(&TableSchema, RowDecoder)>) -> SqlResult<Vec<Value>> {
-        let raw = match self {
-            Self::Shared(value) => value.read()?,
-            Self::Bytes(raw) => raw.to_vec(),
-        };
-        let row = table
-            .as_ref()
-            .and_then(|(_, decoder)| decoder.decode(&raw).ok());
-        // Show what is there if a row is damaged.
-        Ok(row.unwrap_or_else(|| vec![Value::Bytea(raw)]))
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Shared(value) => value.len(),
+            Self::Bytes(raw) => raw.len(),
+        }
     }
+
+    fn read(&self) -> SqlResult<Vec<u8>> {
+        match self {
+            Self::Shared(value) => Ok(value.read()?),
+            Self::Bytes(raw) => Ok(raw.to_vec()),
+        }
+    }
+
+    fn decode(&self, table: &Option<(&TableSchema, RowDecoder)>) -> SqlResult<Vec<Value>> {
+        Ok(decode_raw(self.read()?, table))
+    }
+}
+
+fn decode_raw(raw: Vec<u8>, table: &Option<(&TableSchema, RowDecoder)>) -> Vec<Value> {
+    let row = table
+        .as_ref()
+        .and_then(|(_, decoder)| decoder.decode(&raw).ok());
+    // Show what is there if a row is damaged.
+    row.unwrap_or_else(|| vec![Value::Bytea(raw)])
 }
 
 /// Counts the changed rows of a table.
@@ -1201,16 +1215,38 @@ impl<'a> RowDiff<'a> {
             self.truncated = true;
             return Ok(false);
         }
-        self.seen += 1;
         let change = change_of(old.is_some(), new.is_some());
         let wants_sample = self.samples[change as usize].len() < self.max_samples;
         let is_reshaped = self.columns.as_ref().is_some_and(|c| !c.are_same);
+        // Trailing xmin bytes are version metadata, not row data. Skip rows whose column payloads
+        // are byte-for-byte identical.
+        let (old_bytes, new_bytes) = if let (Some(o), Some(n)) = (&old, &new)
+            && o.byte_len().abs_diff(n.byte_len()) <= 4
+        {
+            let ob = o.read()?;
+            let nb = n.read()?;
+            if crate::types::row_payloads_equal(&ob, &nb) {
+                return Ok(true);
+            }
+            (Some(ob), Some(nb))
+        } else {
+            (None, None)
+        };
+        self.seen += 1;
         if !wants_sample && self.moved.is_none() && !(is_reshaped && change == Change::Modified) {
             self.counts[change as usize] += 1;
             return Ok(true);
         }
-        let old = old.map(|raw| raw.decode(&self.old)).transpose()?;
-        let new = new.map(|raw| raw.decode(&self.new)).transpose()?;
+        let old = match (old_bytes, old) {
+            (Some(raw), _) => Some(decode_raw(raw, &self.old)),
+            (None, Some(raw)) => Some(raw.decode(&self.old)?),
+            (None, None) => None,
+        };
+        let new = match (new_bytes, new) {
+            (Some(raw), _) => Some(decode_raw(raw, &self.new)),
+            (None, Some(raw)) => Some(raw.decode(&self.new)?),
+            (None, None) => None,
+        };
         if let Some(columns) = &self.columns {
             if let (Some(old), Some(new)) = (&old, &new)
                 && !columns.are_same

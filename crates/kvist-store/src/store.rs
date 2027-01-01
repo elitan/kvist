@@ -918,6 +918,7 @@ struct StoreCore {
     locks: Arc<LockTable>,
     /// Lock-free monotonic counter for keyless table implicit rowids (zero `seq_key` contention!).
     implicit_rowid_seq: AtomicU64,
+    sql_xid_seq: AtomicU64,
     /// Reactive commit listeners (powers live CDC, SSE invalidation, and PG `LISTEN`/`NOTIFY`).
     commit_listeners: RwLock<Vec<CommitListener>>,
     /// States of sequences per branch and key.
@@ -4201,9 +4202,20 @@ impl WriteBatch {
     /// were left out. `is_checked` says for which keys the caller makes sure of that. If it fails,
     /// so does this.
     pub fn net_changes<E: From<StoreError>>(
+        self,
+        base: &ReadSnapshot,
+        is_checked: impl FnMut(&[u8]) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<Self, E> {
+        self.net_changes_with(base, is_checked, |_, old, new| old == new)
+    }
+
+    /// Like [`Self::net_changes`], using `values_equal(key, old, new)` to decide whether a
+    /// replacement leaves the logical value unchanged (e.g. ignoring row version metadata).
+    pub fn net_changes_with<E: From<StoreError>>(
         mut self,
         base: &ReadSnapshot,
         mut is_checked: impl FnMut(&[u8]) -> std::result::Result<bool, E>,
+        mut values_equal: impl FnMut(&[u8], &[u8], &[u8]) -> bool,
     ) -> std::result::Result<Self, E> {
         self.lookup_index = None;
         if self
@@ -4211,7 +4223,7 @@ impl WriteBatch {
             .iter()
             .any(|op| matches!(op, KvOp::DeleteRange { .. }))
         {
-            return self.net_changes_with_ranges(base, is_checked);
+            return self.net_changes_with_ranges(base, is_checked, values_equal);
         }
         // The sort is stable, so the last write of a key stays the last.
         self.ops.sort_by(|a, b| a.key().cmp(b.key()));
@@ -4232,7 +4244,7 @@ impl WriteBatch {
                 KvOp::Delete { key } => (key, None),
                 KvOp::DeleteRange { .. } => return Ok(false),
             };
-            let is_same = |old: &[u8]| new.is_some_and(|new| new == old);
+            let is_same = |old: &[u8]| new.is_some_and(|new| values_equal(key, old, new));
             let (io, cache) = (&*base.shared.data_io, &base.shared.cache);
             let same = btree_get_ascending(io, cache, base.root_page, key, &mut gap, is_same)?;
             Ok(same.unwrap_or(new.is_none()))
@@ -4255,6 +4267,7 @@ impl WriteBatch {
         mut self,
         base: &ReadSnapshot,
         mut is_checked: impl FnMut(&[u8]) -> std::result::Result<bool, E>,
+        mut values_equal: impl FnMut(&[u8], &[u8], &[u8]) -> bool,
     ) -> std::result::Result<Self, E> {
         // Collapse chronological ops into merged deleted ranges (applied first) plus final
         // point writes (applied after the ranges).
@@ -4308,7 +4321,8 @@ impl WriteBatch {
                 continue;
             }
             if is_checked(&key)? {
-                let is_same = |old: &[u8]| new.as_deref().is_some_and(|n| n == old);
+                let is_same =
+                    |old: &[u8]| new.as_deref().is_some_and(|n| values_equal(&key, old, n));
                 let same = btree_get_ascending(io, cache, base.root_page, &key, &mut gap, is_same)?;
                 if same.unwrap_or(new.is_none()) {
                     continue;
@@ -4506,6 +4520,7 @@ impl KvistStore {
             history_prune_epoch: AtomicU64::new(0),
             config,
             cache,
+            sql_xid_seq: AtomicU64::new(dag.next_commit_id + 3),
             dag: RwLock::new(dag),
             pinned_readers: Mutex::default(),
             point_reads: PointReads(Default::default()),
@@ -5360,6 +5375,18 @@ impl KvistStore {
             .commit(commit)
             .ok()
             .map(|c| c.timestamp_ms)
+    }
+
+    /// Allocate a SQL transaction identifier before the commit is stamped.
+    /// Shared by all sessions and branches. This is a compatibility value,
+    /// not a visibility token: it can wrap or be reused after recovery.
+    pub fn next_sql_xid(&self) -> u32 {
+        loop {
+            let xid = self.shared.sql_xid_seq.fetch_add(1, Ordering::Relaxed) as u32;
+            if xid >= 3 {
+                return xid;
+            }
+        }
     }
 
     /// Lock-free unique monotonic implicit rowid for tables without an explicit PRIMARY KEY.

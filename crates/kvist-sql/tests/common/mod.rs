@@ -51,6 +51,8 @@ pub fn store_views(st: &KvistStore, views: &[(&str, &str)]) {
             panic!("{query}: not a query");
         };
         let view = kvist_sql::catalog::ViewSchema {
+            comment: None,
+            column_comments: Default::default(),
             schema: "public".into(),
             name: name.to_string(),
             query,

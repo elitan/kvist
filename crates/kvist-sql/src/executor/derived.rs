@@ -1560,7 +1560,7 @@ impl Session {
             for_each_column(e, &mut |q, name| {
                 own = own
                     && q.is_none_or(|q| own_name.is_some_and(|o| o.eq_ignore_ascii_case(q)))
-                    && !name.eq_ignore_ascii_case("ctid")
+                    && !crate::ctid::is_system_column(name)
                     && of_table.column(name).is_some();
             });
             own
@@ -1580,7 +1580,7 @@ impl Session {
         }
 
         let mut hidden = inner_names.clone();
-        hidden.push("ctid".into());
+        hidden.extend(crate::ctid::SYSTEM_COLUMNS.map(|(name, _)| name.to_string()));
         let of_query = Renamer {
             qualifier: qualifier.map(String::as_str),
             names: &names,

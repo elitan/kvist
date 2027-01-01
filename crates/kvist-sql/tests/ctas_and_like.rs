@@ -444,8 +444,15 @@ fn ctas_schemas_search_path_and_transactions() {
     assert_eq!(code(&mut s, "SELECT * FROM moved"), "42P01");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM src"), "2");
 
-    // ctid works in CTAS query
-    run(&mut s, "CREATE TABLE with_ctid AS SELECT ctid, id FROM src");
+    // Unaliased ctid in CTAS conflicts with the target table's system column; aliased works.
+    assert_eq!(
+        code(&mut s, "CREATE TABLE with_ctid AS SELECT ctid, id FROM src"),
+        "42701"
+    );
+    run(
+        &mut s,
+        "CREATE TABLE with_ctid AS SELECT ctid AS src_ctid, id FROM src",
+    );
     assert_eq!(rows(&mut s, "SELECT count(*) FROM with_ctid"), "2");
 }
 

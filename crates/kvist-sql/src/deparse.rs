@@ -589,6 +589,9 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
     };
     let cast = |ty: &str| args.first().map(|a| format!("({})::{ty}", sql(a)));
     match (name, args) {
+        ("__kvist_to_regclass_text" | "__kvist_to_regclass_oid", [arg]) => {
+            Some(format!("to_regclass({})", format_expr_sql(arg)))
+        }
         ("__kvist_regclass" | "__kvist_regclass_text", [Expr::Literal(Value::Text(name))]) => {
             Some(regclass_literal(name))
         }

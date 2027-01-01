@@ -2408,7 +2408,9 @@ impl Session {
                             *name = full_name;
                             *data_type = composite_type(row, is_array);
                             *is_domain = false;
-                        } else if strict && !is_builtin_named_cast(name) {
+                        } else if is_builtin_named_cast(name) {
+                            *name = "pg_catalog.jsonpath".into();
+                        } else if strict {
                             return Err(super::composites::undefined_type(name));
                         }
                     }

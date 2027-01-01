@@ -1417,6 +1417,7 @@ mod tests {
             .unwrap();
         let schema = session.require_table(None, "t").unwrap();
         let idx = IndexSchema {
+            comment: None,
             id: 1,
             name: "t_a".into(),
             columns: vec![1],

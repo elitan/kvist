@@ -20,7 +20,8 @@ use super::{CteMap, RowEnv, Session};
 pub(crate) fn is_builtin_srf(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "jsonb_array_elements"
+        "pg_control_system"
+            | "jsonb_array_elements"
             | "jsonb_array_elements_text"
             | "json_array_elements"
             | "json_array_elements_text"
@@ -113,6 +114,7 @@ pub(super) fn builtin_srf_arity(name: &str) -> Option<(usize, usize)> {
         | "jsonb_populate_record"
         | "json_populate_recordset"
         | "jsonb_populate_recordset" => Some((2, 2)),
+        "pg_control_system" => Some((0, 0)),
         "jsonb_path_query" => Some((2, 4)),
         "regexp_matches" | "regexp_split_to_table" | "string_to_table" => Some((2, 3)),
         _ => None,
@@ -165,6 +167,12 @@ pub(super) fn builtin_srf_param_type(name: &str, index: usize) -> Option<DataTyp
 pub(super) fn builtin_srf_schema(name: &str) -> Option<Vec<(&'static str, DataType)>> {
     let lower = name.to_ascii_lowercase();
     Some(match lower.as_str() {
+        "pg_control_system" => vec![
+            ("pg_control_version", DataType::Int4),
+            ("catalog_version_no", DataType::Int4),
+            ("system_identifier", DataType::Int8),
+            ("pg_control_last_modified", DataType::Timestamptz),
+        ],
         "jsonb_array_elements" | "json_array_elements" => vec![("value", DataType::Jsonb)],
         "jsonb_array_elements_text" | "json_array_elements_text" => vec![("value", DataType::Text)],
         "jsonb_each" | "json_each" => vec![("key", DataType::Text), ("value", DataType::Jsonb)],
@@ -953,6 +961,27 @@ impl Session {
         Ok(Row::new(out_type, row_vals).into())
     }
 
+    fn fixed_function_rows(&self, name: &str, values: &[Value]) -> SqlResult<Vec<Vec<Value>>> {
+        if !name.eq_ignore_ascii_case("pg_control_system") {
+            return eval_builtin_srf_rows(name, values);
+        }
+        if !values.is_empty() {
+            return Err(extensions::undefined_function(name, values));
+        }
+        // Kvist has no pg_control file. Report the advertised PostgreSQL 17
+        // format, this store's identity and the visible commit's timestamp.
+        let modified = self
+            .store
+            .commit_timestamp_ms(self.active_commit_id()?)
+            .unwrap_or_default();
+        Ok(vec![vec![
+            Value::Int64(1700),
+            Value::Int64(202406281),
+            Value::Int64(self.store.store_id() as i64),
+            Value::Timestamp((modified as i64).saturating_mul(1000)),
+        ]])
+    }
+
     /// Scan a built-in set-returning function in `FROM` (including `LATERAL`).
     /// Marked `#[inline(never)]` to keep `scan_table_factor`'s stack frame small.
     #[inline(never)]
@@ -1079,7 +1108,7 @@ impl Session {
                 values.push(self.eval_expr_full(&resolved, &env, ctes)?);
             }
         }
-        let mut rows = eval_builtin_srf_rows(name, &values)?;
+        let mut rows = self.fixed_function_rows(name, &values)?;
         if with_ordinality {
             for (i, row) in rows.iter_mut().enumerate() {
                 self.interrupt.tick()?;
@@ -1138,7 +1167,7 @@ impl Session {
         for arg in args {
             values.push(self.eval_expr_full(arg, env, ctes)?);
         }
-        let rows = eval_builtin_srf_rows(name, &values)?;
+        let rows = self.fixed_function_rows(name, &values)?;
         Ok(rows
             .into_iter()
             .map(|mut row| {

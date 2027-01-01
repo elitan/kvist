@@ -119,6 +119,7 @@ impl Session {
         }
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE TYPE {name}"));
         let ty = CompositeSchema {
+            comment: None,
             id: self.alloc_object_id(&mut wb, 1)?,
             schema,
             name: name.to_string(),
