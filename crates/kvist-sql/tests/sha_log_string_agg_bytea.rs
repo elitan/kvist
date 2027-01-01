@@ -472,14 +472,38 @@ fn string_agg_bytea_issue_516_and_type_resolution() {
     );
 
     // Mixed text/bytea arguments and invalid types fail with 42883 (matching PostgreSQL).
+    // Unknown-only CASE / COALESCE expressions default to text in PostgreSQL and must also
+    // fail with 42883 (never corrupting bytes or returning Value::Text with bytea pg_typeof).
     for bad in [
         "SELECT string_agg('\\x6865'::bytea, ','::text)",
         "SELECT string_agg('a'::text, ''::bytea)",
         "SELECT string_agg(1, ',')",
         "SELECT string_agg('a')",
+        "SELECT string_agg(CASE WHEN id > 0 THEN '\\x6865' END, '\\x00ff'::bytea) FROM (VALUES (1), (2)) AS t(id)",
+        "SELECT string_agg(CASE WHEN id > 0 THEN '\\x6865' END, '\\x00ff'::bytea) FROM (VALUES (1)) AS t(id) WHERE false",
+        "SELECT pg_typeof(string_agg(CASE WHEN id > 0 THEN '\\x6865' END, '\\x00ff'::bytea)) FROM (VALUES (1)) AS t(id)",
+        "SELECT string_agg(b, COALESCE(NULL, '\\x2d')) FROM (VALUES ('\\x6865'::bytea), ('\\x6c6c6f'::bytea)) AS t(b)",
+        "SELECT string_agg(COALESCE(NULL, '\\x6865'), ''::bytea) FROM (VALUES (1), (2)) AS t(id)",
+        "SELECT string_agg((SELECT '\\x6865'), ''::bytea) FROM (VALUES (1)) AS t(id)",
+        "SELECT string_agg(b, (SELECT '\\x2d')) FROM (VALUES ('\\x6865'::bytea), ('\\x6c6c6f'::bytea)) AS t(b)",
+        "SELECT sha256(COALESCE(NULL, 'hello'))",
+        "SELECT sha256(CASE WHEN true THEN 'hello' END)",
     ] {
         assert_eq!(code(&mut s, bad), "42883", "expected 42883 for: {bad}");
     }
+
+    // Explicitly typed bytea CASE / COALESCE expressions succeed and preserve raw bytes.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT
+                encode(string_agg(CASE WHEN id > 0 THEN '\\x6865'::bytea END, '\\x00ff'::bytea), 'hex'),
+                convert_from(string_agg(b, COALESCE(NULL, '\\x2d'::bytea)), 'UTF8'),
+                convert_from(string_agg(COALESCE(NULL, '\\x6865'::bytea), ''::bytea), 'UTF8')
+             FROM (VALUES (1, '\\x6865'::bytea), (2, '\\x6c6c6f'::bytea)) AS t(id, b)"
+        ),
+        "686500ff6865|he-llo|hehe"
+    );
 
     // NULL values, NULL separator, and empty group (all preserve bytea type).
     assert_eq!(

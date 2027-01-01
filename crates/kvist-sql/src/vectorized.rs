@@ -951,8 +951,9 @@ pub enum AggState {
         skip: usize,
         /// The separator of all values, for `update`. See `update_pair` for one per value.
         delim: Vec<u8>,
-        /// True when aggregating `bytea` values (`string_agg(bytea, bytea) -> bytea`).
-        is_bytea: bool,
+        /// `Some(true)` for `bytea`, `Some(false)` for `text`, `None` until a typed value or
+        /// separator is observed (e.g. `NULL` separator before the first non-NULL value).
+        is_bytea: Option<bool>,
     },
     /// `agg(DISTINCT x)`: hands each distinct value to `inner` once.
     Distinct(Box<DistinctAgg>),
@@ -963,7 +964,7 @@ pub enum AggState {
 const _: () = assert!(std::mem::size_of::<AggState>() <= 112);
 
 impl AggState {
-    pub fn new(name: &str, distinct: bool, delim: Option<(Vec<u8>, bool)>) -> Option<Self> {
+    pub fn new(name: &str, distinct: bool, delim: Option<(Vec<u8>, Option<bool>)>) -> Option<Self> {
         if distinct && name != "count" {
             return Some(Self::Distinct(Box::new(DistinctAgg {
                 seen: HashSet::new(),
@@ -999,7 +1000,7 @@ impl AggState {
                 map: serde_json::Map::new(),
             }),
             "string_agg" => {
-                let (delim, is_bytea) = delim.unwrap_or_else(|| (b",".to_vec(), false));
+                let (delim, is_bytea) = delim.unwrap_or_else(|| (b",".to_vec(), None));
                 Some(Self::StringAgg {
                     buf: None,
                     skip: 0,
@@ -1112,24 +1113,24 @@ impl AggState {
                 ..
             } => {
                 if !first.is_null() {
-                    match first {
-                        Value::Bytea(bytes) => {
-                            *is_bytea = true;
-                            match second {
-                                Value::Null => add_bytes(buf, skip, &[], bytes)?,
-                                Value::Bytea(sep) => add_bytes(buf, skip, sep, bytes)?,
-                                other => {
-                                    let Value::Bytea(sep) = other.cast_to(&DataType::Bytea)? else {
-                                        return Err(SqlError::internal(
-                                            "expected bytea separator in string_agg",
-                                        ));
-                                    };
-                                    add_bytes(buf, skip, &sep, bytes)?;
-                                }
-                            }
+                    match (first, second, *is_bytea) {
+                        (Value::Bytea(bytes), Value::Bytea(sep), None | Some(true)) => {
+                            *is_bytea = Some(true);
+                            add_bytes(buf, skip, sep, bytes)?;
                         }
-                        other => {
-                            let separator = match second {
+                        (Value::Bytea(bytes), Value::Null, None | Some(true)) => {
+                            *is_bytea = Some(true);
+                            add_bytes(buf, skip, &[], bytes)?;
+                        }
+                        (Value::Bytea(_), _, _) | (_, Value::Bytea(_), _) | (_, _, Some(true)) => {
+                            return Err(crate::extensions::undefined_function(
+                                "string_agg",
+                                &[first.clone(), second.clone()],
+                            ));
+                        }
+                        (other, sep, None | Some(false)) => {
+                            *is_bytea = Some(false);
+                            let separator = match sep {
                                 Value::Null => String::new(),
                                 s => s.to_pg_text(),
                             };
@@ -1238,12 +1239,25 @@ impl AggState {
                 is_bytea,
             } => {
                 if !val.is_null() {
-                    match val {
-                        Value::Bytea(bytes) => {
-                            *is_bytea = true;
+                    match (val, *is_bytea) {
+                        (Value::Bytea(bytes), None | Some(true)) => {
+                            *is_bytea = Some(true);
                             add_bytes(buf, skip, delim, bytes)?;
                         }
-                        other => {
+                        (Value::Bytea(_), Some(false)) => {
+                            return Err(crate::extensions::undefined_function(
+                                "string_agg",
+                                &[val.clone(), Value::Text(String::new())],
+                            ));
+                        }
+                        (other, Some(true)) => {
+                            return Err(crate::extensions::undefined_function(
+                                "string_agg",
+                                &[other.clone(), Value::Bytea(Vec::new())],
+                            ));
+                        }
+                        (other, None | Some(false)) => {
+                            *is_bytea = Some(false);
                             add_bytes(buf, skip, delim, other.to_pg_text().as_bytes())?;
                         }
                     }
@@ -1343,17 +1357,37 @@ impl AggState {
                     is_bytea: more_is_bytea,
                     ..
                 },
-            ) => match buf {
-                Some(buf) => {
-                    check_text_size(buf.len().saturating_add(more.len()))?;
-                    buf.extend_from_slice(&more);
+            ) => {
+                if let (Some(a), Some(b)) = (*is_bytea, more_is_bytea)
+                    && a != b
+                {
+                    let sample = |bytea| {
+                        if bytea {
+                            Value::Bytea(Vec::new())
+                        } else {
+                            Value::Text(String::new())
+                        }
+                    };
+                    return Err(crate::extensions::undefined_function(
+                        "string_agg",
+                        &[sample(a), sample(b)],
+                    ));
                 }
-                None => {
-                    *buf = Some(more);
-                    *skip = more_skip;
-                    *is_bytea = more_is_bytea;
+                match buf {
+                    Some(buf) => {
+                        check_text_size(buf.len().saturating_add(more.len()))?;
+                        buf.extend_from_slice(&more);
+                        if is_bytea.is_none() {
+                            *is_bytea = more_is_bytea;
+                        }
+                    }
+                    None => {
+                        *buf = Some(more);
+                        *skip = more_skip;
+                        *is_bytea = more_is_bytea;
+                    }
                 }
-            },
+            }
             _ => {}
         }
         Ok(())
@@ -1409,7 +1443,7 @@ impl AggState {
                 None => Value::Null,
                 Some(mut bytes) => {
                     bytes.drain(..skip);
-                    if is_bytea {
+                    if is_bytea == Some(true) {
                         Value::Bytea(bytes)
                     } else {
                         let text = String::from_utf8(bytes)
@@ -1470,7 +1504,7 @@ impl AggState {
                 None => Value::Null,
                 Some(bytes) => {
                     let slice = &bytes[*skip..];
-                    if *is_bytea {
+                    if *is_bytea == Some(true) {
                         Value::Bytea(slice.to_vec())
                     } else {
                         let text = std::str::from_utf8(slice)
