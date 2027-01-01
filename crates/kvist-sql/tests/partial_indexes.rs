@@ -815,6 +815,90 @@ fn enum_search_path_shadowing_and_unresolved_casts() {
         )
         .contains("using part_pub_lt")
     );
+
+    // 4. Nested/non-normalized casts (e.g. `('pending'::state)::text` and `x < ANY (ARRAY[...])`)
+    // must also reject unresolved unqualified casts when `public` is absent from `search_path`.
+    run(
+        &mut s,
+        "SET search_path = public;
+         CREATE TABLE public.t1 (id INT PRIMARY KEY, k INT, t TEXT, x public.state);
+         INSERT INTO public.t1 (id, k) SELECT i, i FROM generate_series(1, 400) i;
+         INSERT INTO public.t1 VALUES (500, 500, 'pending', 'running');
+         CREATE UNIQUE INDEX p_nested_cast ON public.t1 (k) WHERE t = ('pending'::public.state)::text;
+         CREATE UNIQUE INDEX p_any_lt ON public.t1 (k) WHERE x < ANY (ARRAY['pending'::public.state]);",
+    );
+    run(&mut s, "SET search_path = empty_schema");
+    assert!(
+        !explain(
+            &mut s,
+            "SELECT * FROM public.t1 WHERE t = ('pending'::state)::text"
+        )
+        .contains("using p_nested_cast")
+    );
+    assert!(
+        !explain(
+            &mut s,
+            "SELECT * FROM public.t1 WHERE x < ANY (ARRAY['pending'::state])"
+        )
+        .contains("using p_any_lt")
+    );
+    // Explicitly qualified `::public.state` still matches both indexes.
+    assert!(
+        explain(
+            &mut s,
+            "SELECT * FROM public.t1 WHERE t = ('pending'::public.state)::text"
+        )
+        .contains("using p_nested_cast")
+    );
+    assert!(
+        explain(
+            &mut s,
+            "SELECT * FROM public.t1 WHERE x < ANY (ARRAY['pending'::public.state])"
+        )
+        .contains("using p_any_lt")
+    );
+
+    // 5. Domain over composite in CREATE INDEX must keep the domain name (not clobber to base type).
+    run(
+        &mut s,
+        "SET search_path = public;
+         CREATE TYPE public.pt AS (x INT);
+         CREATE DOMAIN app.pt_dom AS public.pt CHECK ((VALUE).x > 0);
+         CREATE TABLE public.t2 (k INT, c public.pt);
+         CREATE UNIQUE INDEX p_comp_dom ON public.t2 (k) WHERE c = '(1)'::app.pt_dom;",
+    );
+    let def = q(
+        &mut s,
+        "SELECT pg_get_indexdef('public.p_comp_dom'::regclass)",
+    );
+    assert!(
+        def.contains("app.pt_dom"),
+        "expected domain name preserved in pg_get_indexdef, got: {def}"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO public.t2 SELECT * FROM public.t2 WHERE false
+             ON CONFLICT (k) WHERE c = '(1)'::app.pt_dom DO NOTHING"
+        ),
+        "ok"
+    );
+
+    // 6. Built-in `::jsonpath` cast remains accepted in CREATE INDEX and ON CONFLICT WHERE.
+    run(
+        &mut s,
+        "CREATE TABLE public.jdocs (k INT, doc JSONB);
+         CREATE UNIQUE INDEX p_jpath ON public.jdocs (k)
+             WHERE jsonb_path_exists(doc, '$.a'::jsonpath);",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO public.jdocs SELECT * FROM public.jdocs WHERE false
+             ON CONFLICT (k) WHERE jsonb_path_exists(doc, '$.a'::jsonpath) DO NOTHING"
+        ),
+        "ok"
+    );
 }
 
 #[test]

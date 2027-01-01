@@ -2522,8 +2522,8 @@ pub(crate) fn same_index_expr(
     alias: Option<&str>,
 ) -> bool {
     same_expr(
-        simplify_with(expr, schema, alias, false, false),
-        simplify_with(indexed, schema, alias, false, false),
+        simplify_with(expr, schema, alias, false),
+        simplify_with(indexed, schema, alias, false),
         schema,
     )
 }
@@ -2538,11 +2538,32 @@ pub(crate) fn same_partial_index_expr(
     schema: &TableSchema,
     alias: Option<&str>,
 ) -> bool {
+    if has_unqualified_named_cast(expr) {
+        return false;
+    }
     same_expr(
-        simplify_with(expr, schema, alias, true, true),
-        simplify_with(indexed, schema, alias, false, true),
+        simplify_with(expr, schema, alias, true),
+        simplify_with(indexed, schema, alias, false),
         schema,
     )
+}
+
+/// Returns true if `expr` contains any named cast whose `type_name` lacks a schema qualifier
+/// (meaning `qualify_query_types` could not resolve it in `search_path`).
+fn has_unqualified_named_cast(expr: &Expr) -> bool {
+    let mut found = matches!(
+        expr,
+        Expr::Cast {
+            type_name: Some(tn),
+            ..
+        } if !tn.contains('.') && !tn.trim_end_matches("[]").eq_ignore_ascii_case("jsonpath")
+    );
+    if !found {
+        for_each_child(expr, &mut |e| {
+            found = found || has_unqualified_named_cast(e)
+        });
+    }
+    found
 }
 
 fn same_expr(expr: Expr, indexed: Expr, schema: &TableSchema) -> bool {
@@ -2625,29 +2646,14 @@ fn simplify_with(
     schema: &TableSchema,
     alias: Option<&str>,
     require_qualified: bool,
-    normalize_catalog_public: bool,
 ) -> Expr {
     if let Some(value) = crate::executor::enum_call_argument(expr) {
-        return simplify_with(
-            value,
-            schema,
-            alias,
-            require_qualified,
-            normalize_catalog_public,
-        );
+        return simplify_with(value, schema, alias, require_qualified);
     }
     if let Some(name) = extract_col_for_scan(expr, schema, alias) {
         return Expr::Identifier(name.to_ascii_lowercase());
     }
-    let simplify = |e: &Expr| {
-        simplify_with(
-            e,
-            schema,
-            alias,
-            require_qualified,
-            normalize_catalog_public,
-        )
-    };
+    let simplify = |e: &Expr| simplify_with(e, schema, alias, require_qualified);
     match expr {
         Expr::Cast {
             expr: inner,
@@ -2668,24 +2674,15 @@ fn simplify_with(
             {
                 literal.clone()
             }
-            _ => {
-                let type_name = type_name.as_ref().map(|tn| {
-                    if normalize_catalog_public && !require_qualified && !tn.contains('.') {
-                        format!("public.{tn}")
-                    } else {
-                        tn.clone()
-                    }
-                });
-                Expr::Cast {
-                    expr: Box::new(simplify(inner)),
-                    data_type: data_type.clone(),
-                    numeric_precision: *numeric_precision,
-                    numeric_scale: *numeric_scale,
-                    type_name,
-                    implicit: false,
-                    is_domain: *is_domain,
-                }
-            }
+            _ => Expr::Cast {
+                expr: Box::new(simplify(inner)),
+                data_type: data_type.clone(),
+                numeric_precision: *numeric_precision,
+                numeric_scale: *numeric_scale,
+                type_name: type_name.clone(),
+                implicit: false,
+                is_domain: *is_domain,
+            },
         },
         Expr::Function { name, args, .. }
             if name == "__kvist_regconfig"
@@ -2698,15 +2695,8 @@ fn simplify_with(
             }
         }
         Expr::Binary { left, op, right } => {
-            let (left, right) = simplify_enum_comparison(
-                left,
-                *op,
-                right,
-                schema,
-                alias,
-                require_qualified,
-                normalize_catalog_public,
-            );
+            let (left, right) =
+                simplify_enum_comparison(left, *op, right, schema, alias, require_qualified);
             Expr::Binary {
                 left: Box::new(left),
                 op: *op,
@@ -2736,7 +2726,6 @@ fn simplify_with(
                     schema,
                     alias,
                     require_qualified,
-                    normalize_catalog_public,
                 )),
                 high: Box::new(simplify_enum_operand(
                     high,
@@ -2744,7 +2733,6 @@ fn simplify_with(
                     schema,
                     alias,
                     require_qualified,
-                    normalize_catalog_public,
                 )),
                 negated: *negated,
             }
@@ -2757,6 +2745,17 @@ fn simplify_with(
             expr: Box::new(simplify(expr)),
             list: list.iter().map(simplify).collect(),
             negated: *negated,
+        },
+        Expr::AnyAll {
+            expr,
+            op,
+            all,
+            right,
+        } => Expr::AnyAll {
+            expr: Box::new(simplify(expr)),
+            op: *op,
+            all: *all,
+            right: Box::new(simplify(right)),
         },
         Expr::ArrayLiteral(items) => Expr::ArrayLiteral(items.iter().map(simplify).collect()),
         Expr::Subscript { expr, index } => Expr::Subscript {
@@ -2809,7 +2808,6 @@ fn simplify_enum_operand(
     schema: &TableSchema,
     alias: Option<&str>,
     require_qualified: bool,
-    normalize_catalog_public: bool,
 ) -> Expr {
     let inner = crate::executor::enum_call_argument(expr).unwrap_or(expr);
     if let Some(col_enum) = enum_ty
@@ -2827,13 +2825,7 @@ fn simplify_enum_operand(
     {
         return (**lit).clone();
     }
-    simplify_with(
-        expr,
-        schema,
-        alias,
-        require_qualified,
-        normalize_catalog_public,
-    )
+    simplify_with(expr, schema, alias, require_qualified)
 }
 
 fn simplify_enum_comparison(
@@ -2843,48 +2835,21 @@ fn simplify_enum_comparison(
     schema: &TableSchema,
     alias: Option<&str>,
     require_qualified: bool,
-    normalize_catalog_public: bool,
 ) -> (Expr, Expr) {
     if !matches!(
         op,
         BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte
     ) {
         return (
-            simplify_with(
-                left,
-                schema,
-                alias,
-                require_qualified,
-                normalize_catalog_public,
-            ),
-            simplify_with(
-                right,
-                schema,
-                alias,
-                require_qualified,
-                normalize_catalog_public,
-            ),
+            simplify_with(left, schema, alias, require_qualified),
+            simplify_with(right, schema, alias, require_qualified),
         );
     }
     let left_enum = enum_col_of(left, schema, alias);
     let right_enum = enum_col_of(right, schema, alias);
     (
-        simplify_enum_operand(
-            left,
-            right_enum,
-            schema,
-            alias,
-            require_qualified,
-            normalize_catalog_public,
-        ),
-        simplify_enum_operand(
-            right,
-            left_enum,
-            schema,
-            alias,
-            require_qualified,
-            normalize_catalog_public,
-        ),
+        simplify_enum_operand(left, right_enum, schema, alias, require_qualified),
+        simplify_enum_operand(right, left_enum, schema, alias, require_qualified),
     )
 }
 

@@ -2270,6 +2270,21 @@ impl Session {
         else {
             return Ok(None);
         };
+        // Preserve already-resolved domain casts (especially domains over composite types, whose
+        // `data_type` is `DataType::Composite` and must not be overwritten with the base type name).
+        if *is_domain {
+            if let Some(dom) = self.find_domain(name)? {
+                let is_array = matches!(data_type, DataType::Array(_))
+                    && !matches!(dom.base_type, DataType::Array(_));
+                *name = dom.column_type_name();
+                *data_type = if is_array {
+                    DataType::Array(Box::new(dom.base_type))
+                } else {
+                    dom.base_type
+                };
+            }
+            return Ok(None);
+        }
         let ty = self.type_of_cast(name, data_type)?;
         if let Some(ty) = &ty {
             if let Some(full) = ty.type_name() {
@@ -2316,6 +2331,40 @@ impl Session {
         })
     }
 
+    /// Resolve a table or view row type strictly by `search_path`, returning both its
+    /// schema-qualified `"schema.name"` and its `RowType`.
+    fn resolve_relation_row_type(&self, name: &str) -> SqlResult<Option<(String, RowType)>> {
+        let (schema, base) = match name.split_once('.') {
+            Some((s, b)) => (Some(s), b),
+            None => (None, name),
+        };
+        for s in self.schemas_of(schema) {
+            if let Some(table) = self.resolve_table_cached(Some(&s), base)? {
+                let fields: Vec<crate::composite::RowField> = table
+                    .columns
+                    .iter()
+                    .map(crate::composite::RowField::from)
+                    .collect();
+                return Ok(Some((
+                    format!("{}.{}", table.schema, table.name),
+                    RowType::of_fields(fields),
+                )));
+            }
+            let view = self.with_view(|v| load_view_in_schema(v, &s, base))?;
+            if let Some(view) = view
+                && let Some(cols) = self.columns_of_relation(Some(&view.schema), &view.name)?
+            {
+                let fields: Vec<crate::composite::RowField> =
+                    cols.iter().map(crate::composite::RowField::from).collect();
+                return Ok(Some((
+                    format!("{}.{}", view.schema, view.name),
+                    RowType::of_fields(fields),
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     /// Resolve cast type names in a query or DML expression strictly by `search_path`, checking
     /// enum, domain, and composite within each schema before advancing to the next schema.
     ///
@@ -2355,10 +2404,11 @@ impl Session {
                         *is_domain = false;
                     }
                     None => {
-                        if let Some(row) = self.resolve_row_type_by_name(name)? {
+                        if let Some((full_name, row)) = self.resolve_relation_row_type(name)? {
+                            *name = full_name;
                             *data_type = composite_type(row, is_array);
                             *is_domain = false;
-                        } else if strict {
+                        } else if strict && !is_builtin_named_cast(name) {
                             return Err(super::composites::undefined_type(name));
                         }
                     }
@@ -2373,6 +2423,14 @@ impl Session {
         });
         res
     }
+}
+
+fn is_builtin_named_cast(name: &str) -> bool {
+    let base = name
+        .split_once('.')
+        .filter(|(s, _)| s.eq_ignore_ascii_case("pg_catalog"))
+        .map_or(name, |(_, b)| b);
+    base.trim_end_matches("[]").eq_ignore_ascii_case("jsonpath")
 }
 
 enum ResolvedCastType {
