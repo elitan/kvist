@@ -1,12 +1,24 @@
 //! `CREATE EXTENSION` and `DROP EXTENSION`.
 
-use super::ddl::undefined_object;
+use super::ddl::{ObjectName, undefined_object};
 use super::*;
 use crate::eval::pg_quote_ident;
 use crate::extensions::{
     InstalledExtension, exists_by_default, extension_catalog_key, find, list_extensions,
     unavailable,
 };
+use crate::parser::parse_one;
+
+/// The table that `postgis` comes with, for reference systems of your own. PostGIS fills it with
+/// thousands of them, but no function here reads it.
+const SPATIAL_REF_SYS: &str = "spatial_ref_sys";
+const CREATE_SPATIAL_REF_SYS: &str = "CREATE TABLE spatial_ref_sys (
+    srid INTEGER NOT NULL PRIMARY KEY CHECK (srid > 0 AND srid <= 998999),
+    auth_name VARCHAR(256),
+    auth_srid INTEGER,
+    srtext VARCHAR(2048),
+    proj4text VARCHAR(2048)
+)";
 
 /// Something that `DROP EXTENSION` takes along.
 enum Dependent {
@@ -45,9 +57,10 @@ impl Session {
         schema: Option<&str>,
         version: Option<&str>,
     ) -> SqlResult<()> {
-        if self.with_view(|v| Ok(list_extensions(v)?.iter().any(|e| e.name == name)))? {
+        let installed = self.with_view(|v| list_extensions(v))?;
+        if let Some(installed) = installed.into_iter().find(|e| e.name == name) {
             if if_not_exists {
-                return Ok(());
+                return self.add_missing_table(installed);
             }
             return Err(SqlError::Pg {
                 code: "42710",
@@ -65,15 +78,49 @@ impl Session {
             Some(fixed) => fixed.to_string(),
             None => self.schema_for_new(schema, &mut effects)?,
         };
-        let entry = InstalledExtension {
+        let mut entry = InstalledExtension {
             name: name.into(),
             schema,
             version: version.unwrap_or(known.version).into(),
             dropped: false,
+            tables: Vec::new(),
         };
+        if name == "postgis" {
+            entry
+                .tables
+                .push(self.create_spatial_ref_sys(&entry.schema)?);
+        }
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE EXTENSION {name}"));
         wb.put(extension_catalog_key(name), to_json(&entry)?);
         self.commit_or_stage(wb, effects)
+    }
+
+    /// The id of the new table.
+    fn create_spatial_ref_sys(&mut self, schema: &str) -> SqlResult<u32> {
+        let Statement::CreateTable(mut create) = parse_one(CREATE_SPATIAL_REF_SYS)? else {
+            return Err(SqlError::internal("not a CREATE TABLE"));
+        };
+        create.schema = Some(schema.into());
+        self.exec_create_table(&create)?;
+        Ok(self.require_table(Some(schema), SPATIAL_REF_SYS)?.id)
+    }
+
+    /// `postgis` that was installed by an older version has no table yet. One of that name which
+    /// someone made themselves stays theirs.
+    fn add_missing_table(&mut self, mut entry: InstalledExtension) -> SqlResult<()> {
+        let schema = entry.schema.clone();
+        if entry.name != "postgis"
+            || !entry.tables.is_empty()
+            || self.with_view(|v| Ok(load_schema(v, &schema)?.is_none()))?
+            || self.relation_exists(&schema, SPATIAL_REF_SYS)?
+        {
+            return Ok(());
+        }
+        entry.tables.push(self.create_spatial_ref_sys(&schema)?);
+        let message = format!("CREATE EXTENSION {}", entry.name);
+        let mut wb = WriteBatch::new(&self.branch).with_message(message);
+        wb.put(extension_catalog_key(&entry.name), to_json(&entry)?);
+        self.commit_or_stage(wb, Effects::default())
     }
 
     pub(super) fn exec_drop_extensions(
@@ -128,6 +175,7 @@ impl Session {
                 }
             }
         }
+        let owned = std::mem::take(&mut entry.tables);
         let message = format!("DROP EXTENSION {}", entry.name);
         let mut wb = WriteBatch::new(&self.branch).with_message(message);
         let key = extension_catalog_key(&entry.name);
@@ -137,7 +185,18 @@ impl Session {
         } else {
             wb.delete(key);
         }
-        self.commit_or_stage(wb, Effects::default())
+        // Its tables can only be dropped once it no longer needs them.
+        self.commit_or_stage(wb, Effects::default())?;
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let tables = self.with_view(|v| list_tables(v))?;
+        let names: Vec<ObjectName> = (tables.into_iter())
+            .filter(|t| owned.contains(&t.id))
+            .map(|t| (Some(t.schema), t.name))
+            .collect();
+        self.exec_drop_tables(&names, false, cascade)?;
+        Ok(())
     }
 
     /// Indexes and columns that need an extension, and why.
