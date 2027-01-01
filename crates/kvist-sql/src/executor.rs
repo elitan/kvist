@@ -21331,8 +21331,9 @@ fn is_volatile_call(expr: &Expr) -> bool {
     is_volatile_builtin(name) || !is_builtin(name)
 }
 
-/// The separator of a `string_agg`, if it is the same for all rows.
-fn constant_separator(call: &Expr, env: &RowEnv<'_>) -> Option<String> {
+/// The separator of a `string_agg`, if it is the same for all rows, along with whether it is
+/// `bytea` (`Some(true)`), `text` (`Some(false)`), or `NULL` (`None`).
+fn constant_separator(call: &Expr, env: &RowEnv<'_>) -> Option<(Vec<u8>, Option<bool>)> {
     let Expr::Function { name, args, .. } = call else {
         return None;
     };
@@ -21344,8 +21345,9 @@ fn constant_separator(call: &Expr, env: &RowEnv<'_>) -> Option<String> {
     }
     // An error is reported once there is a row.
     match eval_expr(separator, env).ok()? {
-        Value::Null => Some(String::new()),
-        v => Some(v.to_pg_text()),
+        Value::Null => Some((Vec::new(), None)),
+        Value::Bytea(b) => Some((b, Some(true))),
+        v => Some((v.to_pg_text().into_bytes(), Some(false))),
     }
 }
 

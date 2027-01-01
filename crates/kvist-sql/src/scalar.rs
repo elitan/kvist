@@ -8,7 +8,7 @@ use crate::error::{SqlError, SqlResult};
 use crate::executor::is_ordered_set;
 use crate::extensions::undefined_function;
 use crate::numeric::{NumericSpecial, PgNumeric};
-use crate::types::{DataType, Value};
+use crate::types::{DataType, ShownType, Value};
 use crate::typing::common_type;
 
 use DataType as T;
@@ -26,7 +26,9 @@ fn overloads(name: &str) -> &'static [Overload] {
             (&[T::Numeric, T::Numeric], T::Numeric),
         ],
         "sign" => &[(&[T::Float8], T::Float8), (&[T::Numeric], T::Numeric)],
+        "ln" | "log10" => &[(&[T::Float8], T::Float8), (&[T::Numeric], T::Numeric)],
         "div" => &[(&[T::Numeric, T::Numeric], T::Numeric)],
+        "sha224" | "sha256" | "sha384" | "sha512" => &[(&[T::Bytea], T::Bytea)],
         "initcap" => &[(&[T::Text], T::Text)],
         "ascii" => &[(&[T::Text], T::Int4)],
         "reverse" => &[(&[T::Text], T::Text), (&[T::Bytea], T::Bytea)],
@@ -70,6 +72,10 @@ fn overloads(name: &str) -> &'static [Overload] {
             (&[T::Int2], T::Int2),
             (&[T::Int4], T::Int4),
             (&[T::Int8], T::Int8),
+        ],
+        "string_agg" => &[
+            (&[T::Text, T::Text], T::Text),
+            (&[T::Bytea, T::Bytea], T::Bytea),
         ],
         _ => &[],
     }
@@ -135,19 +141,26 @@ enum Choice {
 /// Picks the form of a function for arguments of these types, by the rules in "Function Type
 /// Resolution" of the PostgreSQL manual.
 fn choose(name: &str, args: &[Option<T>]) -> Choice {
+    // Text-backed shown types (`varchar(n)`, enums) match `text` overloads in `describe()`.
+    fn norm(t: &T) -> &T {
+        match t {
+            T::Shown(s) if !s.is_vector() && *s != ShownType::VOID => &T::Text,
+            t => t,
+        }
+    }
     let mut left: Vec<&'static Overload> = overloads(name)
         .iter()
         .filter(|(params, _)| {
             params.len() == args.len()
                 && (args.iter().zip(*params))
-                    .all(|(arg, param)| arg.as_ref().is_none_or(|t| converts(t, param)))
+                    .all(|(arg, param)| arg.as_ref().is_none_or(|t| converts(norm(t), param)))
         })
         .collect();
     // Only those that have the most arguments for which `fits` holds.
     let keep_best = |left: &mut Vec<&'static Overload>, fits: &dyn Fn(&T, &T) -> bool| {
         let score = |o: &Overload| {
             (args.iter().zip(o.0))
-                .filter(|(arg, param)| arg.as_ref().is_some_and(|t| fits(t, param)))
+                .filter(|(arg, param)| arg.as_ref().is_some_and(|t| fits(norm(t), param)))
                 .count()
         };
         let best = left.iter().map(|o| score(o)).max().unwrap_or(0);
@@ -174,7 +187,7 @@ fn choose(name: &str, args: &[Option<T>]) -> Choice {
     }
     if left.len() > 1 {
         // Literals have the type of the other arguments.
-        let mut known = args.iter().flatten();
+        let mut known = args.iter().flatten().map(norm);
         if let Some(t) = known.next()
             && known.all(|other| other == t)
         {
@@ -349,6 +362,11 @@ pub(crate) fn call(name: &str, args: &[Value]) -> SqlResult<Value> {
         ("div", [a, b]) => {
             let (a, b) = (numeric(name, args, a)?, numeric(name, args, b)?);
             Value::Numeric(a.div_trunc(&b)?)
+        }
+        ("ln", [x]) => return crate::helpers::log_unary("ln", x, true),
+        ("log10", [x]) => return crate::helpers::log_unary("log10", x, false),
+        ("sha224" | "sha256" | "sha384" | "sha512", [Value::Bytea(data)]) => {
+            Value::Bytea(crate::extensions::sha2_digest(name, data).unwrap())
         }
         ("sign", [Value::Numeric(n)]) => Value::Numeric(numeric_sign(n)),
         ("sign", [v @ (Value::Int64(_) | Value::Float64(_) | Value::Text(_))]) => {

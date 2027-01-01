@@ -213,14 +213,25 @@ pub(crate) fn md5_hex(data: &[u8]) -> String {
     digits.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn digest(data: &[u8], kind: &str) -> SqlResult<Value> {
-    Ok(Value::Bytea(match kind.to_ascii_lowercase().as_str() {
-        "md5" => md5::Md5::digest(data).to_vec(),
-        "sha1" => sha1::Sha1::digest(data).to_vec(),
+/// Core PostgreSQL SHA-2 hash functions (`sha224`, `sha256`, `sha384`, `sha512`).
+pub(crate) fn sha2_digest(name: &str, data: &[u8]) -> Option<Vec<u8>> {
+    Some(match name {
         "sha224" => sha2::Sha224::digest(data).to_vec(),
         "sha256" => sha2::Sha256::digest(data).to_vec(),
         "sha384" => sha2::Sha384::digest(data).to_vec(),
         "sha512" => sha2::Sha512::digest(data).to_vec(),
+        _ => return None,
+    })
+}
+
+fn digest(data: &[u8], kind: &str) -> SqlResult<Value> {
+    let lower = kind.to_ascii_lowercase();
+    if let Some(bytes) = sha2_digest(&lower, data) {
+        return Ok(Value::Bytea(bytes));
+    }
+    Ok(Value::Bytea(match lower.as_str() {
+        "md5" => md5::Md5::digest(data).to_vec(),
+        "sha1" => sha1::Sha1::digest(data).to_vec(),
         _ => {
             return Err(SqlError::Pg {
                 code: "22023",

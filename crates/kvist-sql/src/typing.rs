@@ -919,8 +919,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "regexp_match"
         | "regexp_matches"
         | "regexp_split_to_array" => T::Array(Box::new(T::Text)),
-        "string_agg"
-        | "concat"
+        "concat"
         | "acldefault"
         | "pg_get_ruledef"
         | "pg_get_partkeydef"
@@ -2049,12 +2048,33 @@ fn resolve_named_make(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> SqlR
     Ok(())
 }
 
+/// Whether `expr` is a unifying expression (`CASE`, `COALESCE`, `GREATEST`, `LEAST`, `NULLIF`)
+/// whose all-unknown branches default to `text` in PostgreSQL rather than staying `unknown`.
+fn defaults_unknown_to_text(expr: &Expr) -> bool {
+    match expr {
+        Expr::Case { .. } => true,
+        Expr::Function { name, .. } => matches!(
+            name.to_ascii_lowercase().as_str(),
+            "coalesce" | "greatest" | "least" | "nullif"
+        ),
+        _ => false,
+    }
+}
+
 /// Check and convert the arguments of a function in [`crate::scalar`].
 #[inline(never)]
 fn resolve_scalar(name: &mut String, args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
     let lname = name.to_ascii_lowercase();
-    let types = crate::scalar::argument_types(&lname, &kids[..args.len()])?;
-    for ((arg, from), to) in args.iter_mut().zip(kids).zip(&types) {
+    let effective: Vec<Option<T>> = args
+        .iter()
+        .zip(kids)
+        .map(|(arg, kid)| match kid {
+            None if defaults_unknown_to_text(arg) => Some(T::Text),
+            _ => kid.clone(),
+        })
+        .collect();
+    let types = crate::scalar::argument_types(&lname, &effective)?;
+    for ((arg, from), to) in args.iter_mut().zip(&effective).zip(&types) {
         literal_to(arg, &Some(to.clone()))?;
         if from.is_some() {
             convert(arg, from, to);
