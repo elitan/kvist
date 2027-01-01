@@ -779,6 +779,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         "bool_and"
         | "bool_or"
         | "jsonb_path_exists"
+        | "jsonb_path_match"
         | "every"
         | "fts_match"
         | "pg_is_in_recovery"
@@ -857,8 +858,10 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         "__kvist_regclass_text"
         | "__kvist_regproc_text"
         | "__kvist_regprocedure_text"
+        | "__kvist_jsonpath"
         | "pg_get_serial_sequence"
         | "pg_tablespace_location" => T::Text,
+        "__kvist_jsonpath_array" => T::Array(Box::new(T::Text)),
         "pg_partition_ancestors" => first?,
         // With a time zone.
         "date_trunc" if args.len() == 3 => T::Timestamptz,
@@ -1187,6 +1190,98 @@ pub(crate) fn expect_type(expr: &Expr, t: Option<T>, env: &TypeEnv<'_>) {
     }
 }
 
+/// The name of the type `jsonpath`. Kvist has these as texts.
+pub(crate) fn is_jsonpath_name(name: &str) -> bool {
+    ["jsonpath", "pg_catalog.jsonpath"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+}
+
+/// Is this `...::jsonpath` (before or after `resolve`)?
+pub(crate) fn is_jsonpath(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Cast { data_type: T::Text, type_name: Some(name), .. } if is_jsonpath_name(name)
+    ) || matches!(
+        expr,
+        Expr::Function { name, .. } if name == "__kvist_jsonpath"
+    )
+}
+
+/// Is this `...::jsonpath[]` or `ARRAY[...::jsonpath]` (before or after `resolve`)?
+pub(crate) fn is_jsonpath_array(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Cast { data_type: T::Array(el), type_name: Some(name), .. }
+            if **el == T::Text && is_jsonpath_name(name)
+    ) || matches!(
+        expr,
+        Expr::Function { name, .. } if name == "__kvist_jsonpath_array"
+    ) || matches!(
+        expr,
+        Expr::ArrayLiteral(items) if !items.is_empty() && items.iter().any(is_jsonpath)
+    )
+}
+
+/// Fails for a literal that is not a valid `jsonpath`, also if no row needs it.
+fn check_jsonpath(expr: &Expr) -> SqlResult<()> {
+    match expr {
+        Expr::Literal(Value::Text(path)) => crate::jsonpath::check(path),
+        _ => Ok(()),
+    }
+}
+
+/// Fails for a literal `jsonpath[]` (text array literal or `ARRAY[...]` with literal items)
+/// containing any invalid `jsonpath`, also if no row needs it.
+fn check_jsonpath_array_expr(expr: &Expr) -> SqlResult<()> {
+    match expr {
+        Expr::Literal(v @ (Value::Text(_) | Value::Array(_))) => {
+            crate::eval::check_jsonpath_array_value(v.clone()).map(drop)
+        }
+        Expr::ArrayLiteral(items) => {
+            for item in items {
+                match item {
+                    Expr::ArrayLiteral(_) => check_jsonpath_array_expr(item)?,
+                    _ => check_jsonpath(item)?,
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn wrap_jsonpath(name: &str, arg: Expr) -> Expr {
+    Expr::Function {
+        name: name.into(),
+        function_id: None,
+        args: vec![arg],
+        distinct: false,
+        over: None,
+        filter: None,
+        order_by: Vec::new(),
+    }
+}
+
+/// Is this operator, with these operands, one between a `jsonb` and a `jsonpath`? `@@` is also one
+/// of text search.
+fn takes_jsonpath(op: BinaryOp, left: Option<&T>, right: &Expr) -> bool {
+    match op {
+        BinaryOp::JsonPathExists => true,
+        BinaryOp::TsMatch => left == Some(&T::Jsonb) || left.is_none() && is_jsonpath(right),
+        _ => false,
+    }
+}
+
+/// Same as [`takes_jsonpath`], for `op ANY/ALL (jsonpath[])`.
+fn takes_jsonpath_array(op: BinaryOp, left: Option<&T>, right: &Expr) -> bool {
+    match op {
+        BinaryOp::JsonPathExists => true,
+        BinaryOp::TsMatch => left == Some(&T::Jsonb) || left.is_none() && is_jsonpath_array(right),
+        _ => false,
+    }
+}
+
 /// Find the types of the parameters that are direct operands of `expr`.
 pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
     use BinaryOp::*;
@@ -1212,6 +1307,10 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
             op: UnaryOp::Not,
             expr,
         } => expect_type(expr, Some(T::Bool), env),
+        Expr::Binary { left, op, right } if takes_jsonpath(*op, type_of(left).as_ref(), right) => {
+            expect_type(left, Some(T::Jsonb), env);
+            expect_type(right, Some(T::Text), env);
+        }
         Expr::Binary { left, op, right } => {
             let (l, r) = (type_of(left), type_of(right));
             let other = |t: Option<T>| match (op, t) {
@@ -1258,6 +1357,12 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
             for (e, t) in row_items(expr).iter().zip((env.subquery)(subquery, env)) {
                 expect_type(e, t, env);
             }
+        }
+        Expr::AnyAll {
+            expr, op, right, ..
+        } if takes_jsonpath_array(*op, type_of(expr).as_ref(), right) => {
+            expect_type(expr, Some(T::Jsonb), env);
+            expect_type(right, Some(T::Array(Box::new(T::Text))), env);
         }
         Expr::AnyAll { expr, right, .. } => {
             let element = match type_of(right) {
@@ -1405,6 +1510,7 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                     }
                 }
                 "jsonb_path_exists"
+                | "jsonb_path_match"
                 | "jsonb_path_query"
                 | "jsonb_path_query_array"
                 | "jsonb_path_query_first" => {
@@ -1483,10 +1589,10 @@ fn takes_left(op: BinaryOp, l: &T) -> bool {
         NetWithinEq | NetContainsEq => is_network(l),
         BitAnd | BitOr | BitXor => is_int(l),
         JsonGet | JsonGetText | JsonPath | JsonPathText | JsonKeyExists | JsonKeyAny
-        | JsonKeyAll => *l == T::Jsonb,
+        | JsonKeyAll | JsonPathExists => *l == T::Jsonb,
         ArrayOverlap if *l == T::TsQuery => true,
         JsonContains | ContainedBy | ArrayOverlap => matches!(l, T::Jsonb | T::Array(_)),
-        TsMatch => matches!(l, T::TsVector | T::TsQuery | T::Text),
+        TsMatch => matches!(l, T::TsVector | T::TsQuery | T::Text | T::Jsonb),
         ShiftLeft | ShiftRight => is_int(l),
         Similar | WordSimilar | HasSimilarWord | StrictWordSimilar | HasStrictSimilarWord => {
             *l == T::Text
@@ -1545,8 +1651,11 @@ fn is_operator(op: BinaryOp, l: &T, r: &T) -> bool {
         },
         TsMatch => matches!(
             (l, r),
-            (T::TsVector | T::Text, T::TsQuery | T::Text) | (T::TsQuery, T::TsVector | T::Text)
+            (T::TsVector | T::Text, T::TsQuery | T::Text)
+                | (T::TsQuery, T::TsVector | T::Text)
+                | (T::Jsonb, T::Text)
         ),
+        JsonPathExists => (l, r) == (&T::Jsonb, &T::Text),
         _ => takes_left(op, l),
     }
 }
@@ -1784,6 +1893,7 @@ fn is_core_builtin_resolved(name: &str) -> bool {
             | "array_fill"
             | "tsvector_to_array"
             | "jsonb_path_exists"
+            | "jsonb_path_match"
             | "jsonb_path_query"
             | "jsonb_path_query_array"
             | "jsonb_path_query_first"
@@ -1882,6 +1992,7 @@ fn resolve_core_builtin(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> Sq
             literal_to(&mut args[0], &Some(T::TsVector))?;
         }
         "jsonb_path_exists"
+        | "jsonb_path_match"
         | "jsonb_path_query"
         | "jsonb_path_query_array"
         | "jsonb_path_query_first" => {
@@ -1894,6 +2005,7 @@ fn resolve_core_builtin(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> Sq
                 return Err(bad());
             }
             literal_to(&mut args[0], &Some(T::Jsonb))?;
+            check_jsonpath(&args[1])?;
             if let Some(vars) = args.get_mut(2) {
                 literal_to(vars, &Some(T::Jsonb))?;
             }
@@ -2140,6 +2252,41 @@ pub(crate) fn resolve(expr: &mut Expr, env: &TypeEnv<'_>) -> SqlResult<Option<T>
 fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlResult<Option<T>> {
     let is_literal = |e: &Expr| matches!(e, Expr::Literal(_));
     match (&*expr, kids) {
+        (
+            Expr::Binary {
+                op: BinaryOp::TsMatch,
+                right,
+                ..
+            },
+            [Some(l), _],
+        ) if is_jsonpath(right) && *l != T::Jsonb => {
+            return Err(SqlError::undefined_operator(format!(
+                "{} @@ jsonpath",
+                l.pg_display_name()
+            )));
+        }
+        (
+            Expr::Binary {
+                left,
+                op: BinaryOp::TsMatch,
+                ..
+            },
+            [_, r],
+        ) if is_jsonpath(left) => {
+            let r = r
+                .as_ref()
+                .map_or_else(|| "unknown".into(), T::pg_display_name);
+            return Err(SqlError::undefined_operator(format!("jsonpath @@ {r}")));
+        }
+        (
+            Expr::Binary {
+                op: BinaryOp::JsonPathExists,
+                ..
+            },
+            [None, Some(r)],
+        ) if *r != T::Text => {
+            return Err(undefined_operator(&T::Jsonb, BinaryOp::JsonPathExists, r));
+        }
         (Expr::Binary { op, .. }, [Some(l), Some(r)]) if !is_operator(*op, l, r) => {
             return Err(undefined_operator(l, *op, r));
         }
@@ -2151,6 +2298,41 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             if op.is_shift() && !is_network(r) && shift_type(None, Some(r)).is_none() =>
         {
             return Err(undefined_operator(&T::Text, *op, r));
+        }
+        (
+            Expr::AnyAll {
+                op: BinaryOp::TsMatch,
+                right,
+                ..
+            },
+            [Some(l), _],
+        ) if is_jsonpath_array(right) && *l != T::Jsonb => {
+            return Err(SqlError::undefined_operator(format!(
+                "{} @@ jsonpath",
+                l.pg_display_name()
+            )));
+        }
+        (
+            Expr::AnyAll {
+                expr: left,
+                op: BinaryOp::TsMatch,
+                ..
+            },
+            _,
+        ) if is_jsonpath(left) => {
+            return Err(SqlError::undefined_operator("jsonpath @@ unknown".into()));
+        }
+        (
+            Expr::AnyAll {
+                op: BinaryOp::JsonPathExists,
+                ..
+            },
+            [Some(l), _],
+        ) if *l != T::Jsonb => {
+            return Err(SqlError::undefined_operator(format!(
+                "{} @? jsonpath",
+                l.pg_display_name()
+            )));
         }
         (Expr::AnyAll { op, .. }, [left, ..])
             if !gives_bool(*op) && !(op.is_shift() && left.as_ref().is_some_and(is_network)) =>
@@ -2242,11 +2424,14 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
                     "names of arguments for built-in functions",
                 ));
             }
-            if lname == "pg_typeof"
-                && let [Some(t)] = kids
-            {
-                *expr = Expr::Literal(Value::Text(t.pg_display_name()));
-                return Ok(Some(T::Text));
+            if lname == "pg_typeof" && args.len() == 1 {
+                if is_jsonpath(&args[0]) || is_jsonpath_array(&args[0]) {
+                    return Ok(Some(T::Text));
+                }
+                if let [Some(t)] = kids {
+                    *expr = Expr::Literal(Value::Text(t.pg_display_name()));
+                    return Ok(Some(T::Text));
+                }
             }
             if lname == "encode" && kids.first() == Some(&Some(T::Text)) {
                 return Err(SqlError::Pg {
@@ -2335,8 +2520,57 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
                     convert(item, from, &common);
                 }
             }
+            if items.iter().any(is_jsonpath) {
+                for item in items.iter() {
+                    if !is_jsonpath(item) {
+                        check_jsonpath(item)?;
+                    }
+                }
+            }
         }
         Expr::Field { .. } => resolve_field(expr, kids[0].as_ref(), env)?,
+        Expr::Cast {
+            expr: inner,
+            data_type: to,
+            type_name,
+            ..
+        } if type_name.as_deref().is_some_and(is_jsonpath_name) => {
+            if *to == T::Text {
+                match &kids[0] {
+                    None | Some(T::Text) => check_jsonpath(inner)?,
+                    Some(from) => {
+                        return Err(SqlError::Pg {
+                            code: "42846",
+                            message: format!(
+                                "cannot cast type {} to jsonpath",
+                                from.pg_display_name()
+                            ),
+                        });
+                    }
+                }
+                let inner = std::mem::replace(inner.as_mut(), Expr::Default);
+                *expr = wrap_jsonpath("__kvist_jsonpath", inner);
+                return Ok(Some(T::Text));
+            }
+            if matches!(to, T::Array(el) if **el == T::Text) {
+                match &kids[0] {
+                    None => check_jsonpath_array_expr(inner)?,
+                    Some(T::Array(el)) if **el == T::Text => check_jsonpath_array_expr(inner)?,
+                    Some(from) => {
+                        return Err(SqlError::Pg {
+                            code: "42846",
+                            message: format!(
+                                "cannot cast type {} to jsonpath[]",
+                                from.pg_display_name()
+                            ),
+                        });
+                    }
+                }
+                let inner = std::mem::replace(inner.as_mut(), Expr::Default);
+                *expr = wrap_jsonpath("__kvist_jsonpath_array", inner);
+                return Ok(Some(T::Array(Box::new(T::Text))));
+            }
+        }
         Expr::Cast {
             data_type: to,
             type_name,
@@ -2425,10 +2659,41 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
                 literal_to(right, &Some(T::Array(Box::new(t.clone()))))?;
             }
         }
+        Expr::AnyAll {
+            expr: left,
+            op,
+            right,
+            ..
+        } if takes_jsonpath_array(*op, kids[0].as_ref(), right) => {
+            match &kids[1] {
+                Some(t) if matches!(**right, Expr::Subquery(_)) && *t != T::Text => {
+                    return Err(undefined_operator(&T::Jsonb, *op, t));
+                }
+                Some(T::Array(el)) if **el != T::Text => {
+                    return Err(undefined_operator(&T::Jsonb, *op, el));
+                }
+                Some(t) if !matches!(**right, Expr::Subquery(_)) && !matches!(t, T::Array(_)) => {
+                    return Err(SqlError::Pg {
+                        code: "42809",
+                        message: "op ANY/ALL (array) requires array on right side".into(),
+                    });
+                }
+                _ => {}
+            }
+            literal_to(left, &Some(T::Jsonb))?;
+            if is_text_literal(right) {
+                literal_to(right, &Some(T::Array(Box::new(T::Text))))?;
+            }
+            check_jsonpath_array_expr(right)?;
+        }
         Expr::Binary { left, op, right } if matches!(op, BinaryOp::And | BinaryOp::Or) => {
             let what = if *op == BinaryOp::And { "AND" } else { "OR" };
             condition(left, &kids[0], what)?;
             condition(right, &kids[1], what)?;
+        }
+        Expr::Binary { left, op, right } if takes_jsonpath(*op, kids[0].as_ref(), right) => {
+            literal_to(left, &Some(T::Jsonb))?;
+            check_jsonpath(right)?;
         }
         Expr::Binary { left, op, right } if is_comparison(*op) => {
             literal_to(left, &kids[1])?;

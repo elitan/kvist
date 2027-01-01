@@ -531,6 +531,11 @@ impl Session {
             return Ok(());
         }
         let Some(name) = &ty.name else { return Ok(()) };
+        if crate::typing::is_jsonpath_name(name) {
+            return Err(SqlError::feature_not_supported(
+                "function parameter or return type jsonpath is not supported",
+            ));
+        }
         if ["record", "void", "trigger"].contains(&name.as_str()) {
             ty.data_type = match name.as_str() {
                 "record" => DataType::Jsonb,

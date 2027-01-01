@@ -192,6 +192,14 @@ const BUILTINS: &[Builtin] = {
             BOOL,
             &[JSONB, TEXT, JSONB, BOOL],
         ),
+        B::imm(50_137, "jsonb_path_match", BOOL, &[JSONB, TEXT]),
+        B::imm(50_138, "jsonb_path_match", BOOL, &[JSONB, TEXT, JSONB]),
+        B::imm(
+            50_139,
+            "jsonb_path_match",
+            BOOL,
+            &[JSONB, TEXT, JSONB, BOOL],
+        ),
         B::imm(50_125, "jsonb_path_query", JSONB, &[JSONB, TEXT]).retset(),
         B::imm(50_134, "jsonb_path_query", JSONB, &[JSONB, TEXT, JSONB]).retset(),
         B::imm(
@@ -828,6 +836,7 @@ const TYPE_FUNCTIONS: &[TypeFunctions] = {
         of(3734, "regconfig", [3736, 3737, 3738, 3739], ""),
         of(3769, "regdictionary", [3771, 3772, 3773, 3774], ""),
         of(3802, "jsonb_", [3806, 3804, 3805, 3803], ""),
+        of(4072, "jsonpath_", [4001, 4003, 4002, 4004], ""),
         of(4089, "regnamespace", [4084, 4085, 4087, 4088], ""),
         of(4096, "regrole", [4091, 4092, 4094, 4095], ""),
         of(4191, "regcollation", [4187, 4188, 4189, 4190], ""),

@@ -325,6 +325,10 @@ impl Session {
         if !is_array && name.eq_ignore_ascii_case("unknown") {
             return Ok(None);
         }
+        // Kvist has these as texts.
+        if crate::typing::is_jsonpath_name(name) {
+            return Ok(Some(pt.data_type.clone()));
+        }
         if let Some(found) = self.find_enum(name)? {
             pt.type_name = Some(format!("{}.{}", found.schema, found.name));
             return Ok(Some(match is_array {
