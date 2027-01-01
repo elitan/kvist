@@ -51,6 +51,7 @@ pub enum Token {
     NotLike,         // !~~
     NotILike,        // !~~*
     AtAt,            // @@
+    AtQuestion,      // @?
     BangBang,        // !!
     Concat,          // ||
     Plus,
@@ -354,6 +355,7 @@ fn scan_token(input: &str, idx: &mut usize) -> SqlResult<Token> {
         Some((b'-', b'>')) => Some(Token::Arrow),
         Some((b'@', b'>')) => Some(Token::AtGt),
         Some((b'@', b'@')) => Some(Token::AtAt),
+        Some((b'@', b'?')) => Some(Token::AtQuestion),
         Some((b'!', b'!')) => Some(Token::BangBang),
         Some((b'^', b'@')) => Some(Token::CaretAt),
         Some((b'<', b'@')) => Some(Token::LtAt),

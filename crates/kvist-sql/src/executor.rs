@@ -15884,6 +15884,16 @@ impl Session {
                 self.eval_populate_record_scalar(name, args, env, ctes)
             }
             Expr::Function { name, args, .. } if args.iter().any(contains_subquery) => {
+                if name.eq_ignore_ascii_case("pg_typeof") && args.len() == 1 {
+                    let is_jp = crate::typing::is_jsonpath(&args[0]);
+                    let is_jp_arr = crate::typing::is_jsonpath_array(&args[0]);
+                    if is_jp || is_jp_arr {
+                        self.eval_expr_full(&args[0], env, ctes)?;
+                        return Ok(Value::Text(
+                            if is_jp { "jsonpath" } else { "jsonpath[]" }.into(),
+                        ));
+                    }
+                }
                 if name.eq_ignore_ascii_case("coalesce") {
                     // A function that is not needed must not run.
                     for a in args {

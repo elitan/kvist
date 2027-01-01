@@ -454,6 +454,11 @@ impl Session {
         let mut numeric_scale = stmt.numeric_scale;
 
         if let Some(given) = base_type_name.clone() {
+            if crate::typing::is_jsonpath_name(&given) {
+                return Err(SqlError::feature_not_supported(
+                    "domain over type jsonpath is not supported",
+                ));
+            }
             let (b_schema, b_name) = match given.split_once('.') {
                 Some((s, n)) => (Some(s), n),
                 None => (None, given.as_str()),

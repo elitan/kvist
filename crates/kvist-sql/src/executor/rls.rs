@@ -1034,6 +1034,7 @@ fn is_safe_columnless_expr(expr: &Expr, params: &[Value], settings_fixed: bool) 
                 | BinaryOp::VecCosine
                 | BinaryOp::VecIp
                 | BinaryOp::TsMatch
+                | BinaryOp::JsonPathExists
                 | BinaryOp::Similar
                 | BinaryOp::WordSimilar
                 | BinaryOp::HasSimilarWord
@@ -1596,6 +1597,7 @@ fn rewrite_leakproof_predicate(ctx: &RlsSplitCtx<'_>, expr: &Expr) -> SqlResult<
             | BinaryOp::JsonGetText
             | BinaryOp::JsonPath
             | BinaryOp::JsonPathText
+            | BinaryOp::JsonPathExists
             | BinaryOp::ContainedBy
             | BinaryOp::ArrayOverlap
             | BinaryOp::JsonKeyExists
@@ -1733,6 +1735,7 @@ fn rewrite_leakproof_predicate(ctx: &RlsSplitCtx<'_>, expr: &Expr) -> SqlResult<
                 | BinaryOp::VecCosine
                 | BinaryOp::VecIp
                 | BinaryOp::TsMatch
+                | BinaryOp::JsonPathExists
                 | BinaryOp::Similar
                 | BinaryOp::WordSimilar
                 | BinaryOp::HasSimilarWord

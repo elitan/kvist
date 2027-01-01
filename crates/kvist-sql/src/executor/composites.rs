@@ -55,6 +55,11 @@ impl Session {
         data_type: &mut DataType,
     ) -> SqlResult<()> {
         let Some(given) = name else { return Ok(()) };
+        if crate::typing::is_jsonpath_name(given) {
+            return Err(SqlError::feature_not_supported(
+                "type jsonpath is not supported in table or composite definitions",
+            ));
+        }
         let (schema, base) = match given.split_once('.') {
             Some((schema, base)) => (Some(schema), base),
             None => (None, given.as_str()),

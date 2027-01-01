@@ -3818,6 +3818,8 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
         2951 => "uuid[]".into(),
         3802 => "jsonb".into(),
         3807 => "jsonb[]".into(),
+        4072 => "jsonpath".into(),
+        4073 => "jsonpath[]".into(),
         _ => match DataType::from_pg_oid(type_oid) {
             DataType::Spatial(t) => GeometryTypeConstraint::from_typmod(t.kind, typmod).to_string(),
             DataType::Array(item) if let DataType::Spatial(t) = *item => {

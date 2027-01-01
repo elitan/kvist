@@ -1794,7 +1794,8 @@ pub enum BinaryOp {
     VecL2,          // <->
     VecCosine,      // <=>
     VecIp,          // <#>
-    TsMatch,        // @@
+    /// `@@`. With a `jsonb` on its left, the right side is a `jsonpath`.
+    TsMatch,
     /// `%` between texts. The parser can't tell it from `Mod`.
     Similar,
     WordSimilar,          // <%
@@ -1812,6 +1813,8 @@ pub enum BinaryOp {
     NetContainsEq, // >>=
     /// Text prefix check (`^@`).
     StartsWith, // ^@
+    /// The `jsonpath` finds something (`@?`).
+    JsonPathExists, // @?
 }
 
 impl BinaryOp {
@@ -1853,6 +1856,7 @@ impl BinaryOp {
             Self::VecCosine => "<=>",
             Self::VecIp => "<#>",
             Self::TsMatch => "@@",
+            Self::JsonPathExists => "@?",
             Self::Similar => "%",
             Self::WordSimilar => "<%",
             Self::HasSimilarWord => "%>",

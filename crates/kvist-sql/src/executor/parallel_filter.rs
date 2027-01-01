@@ -29,6 +29,7 @@ const DEPTH_OF_FUNCTION: usize = 8;
 #[rustfmt::skip]
 const ROW_FUNCTIONS: &[&str] = &[
     "__kvist_compare_rows", "__kvist_distinct_from", "__kvist_enum_label", "__kvist_enum_rank",
+    "__kvist_jsonpath", "__kvist_jsonpath_array",
     "__kvist_like_escape", "__kvist_not_distinct_from", "__kvist_row", "__kvist_similar_to",
     "__kvist_slice", "__kvist_to_char_float4", "__kvist_to_hex_int8", "__kvist_variadic",
     "_pg_char_max_length", "_pg_truetypid", "_pg_truetypmod",
@@ -43,7 +44,8 @@ const ROW_FUNCTIONS: &[&str] = &[
     "json_array_length", "json_build_array", "json_build_object", "json_extract_path",
     "json_extract_path_text", "json_strip_nulls", "json_typeof", "jsonb_array_length",
     "jsonb_build_array", "jsonb_build_object", "jsonb_extract_path", "jsonb_extract_path_text",
-    "jsonb_path_exists", "jsonb_path_query_array", "jsonb_path_query_first", "jsonb_pretty",
+    "jsonb_path_exists", "jsonb_path_match", "jsonb_path_query_array", "jsonb_path_query_first",
+    "jsonb_pretty",
     "jsonb_set", "jsonb_strip_nulls", "jsonb_typeof", "justify_days", "justify_hours",
     "justify_interval", "least", "left", "length", "log", "lower",
     "lpad", "ltrim", "make_date", "make_interval", "make_time", "make_timestamp",
