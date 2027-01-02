@@ -3,8 +3,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   api,
   navigate,
-  type BranchCloneStrategy,
-  type BranchListItem,
   type HistoryCommit,
   type Snapshot,
 } from "northstack";
@@ -20,7 +18,6 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import {
   Select,
   SelectContent,
@@ -32,7 +29,6 @@ import { Switch } from "@/components/ui/switch";
 import { describePhases, formatDateTime, formatMoment, formatMs, previewSlug } from "@/lib/format";
 import { refreshUntil } from "@/lib/steady-query";
 import { offsetLabel, pastMoments, toWallInput, zoneName } from "@/lib/timezone";
-import { cn } from "@/lib/utils";
 import { FormError } from "./confirm-dialog";
 import { TTL_PRESETS } from "./expiry-dialog";
 import { ClocksWentBack } from "./clocks-went-back";
@@ -41,34 +37,7 @@ import { Segmented } from "./segmented";
 import { StatusDot } from "./status";
 import { useNow } from "./time";
 import { isBranchListed, useProjectBranches } from "./use-active-project";
-import { useIsNativeEngine } from "./use-native-engine";
 import { useTimeZone } from "./use-time-zone";
-
-const STRATEGIES: Array<{
-  value: BranchCloneStrategy;
-  label: string;
-  typical: string;
-  detail: string;
-}> = [
-  {
-    value: "warm_standby",
-    label: "Warm standby",
-    typical: "~22 ms",
-    detail: "Promotes a replica that is already streaming. No staleness.",
-  },
-  {
-    value: "checkpoint_cow",
-    label: "Checkpoint COW",
-    typical: "~70 ms",
-    detail: "Checkpoints the parent, clones its files, then boots.",
-  },
-  {
-    value: "crash_cow",
-    label: "Crash COW",
-    typical: "skips checkpoint",
-    detail: "Clones live files as they are and replays WAL on boot.",
-  },
-];
 
 const NO_TTL = "none";
 
@@ -96,16 +65,13 @@ export function CreateBranchDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const client = useQueryClient();
-  const isNative = useIsNativeEngine();
   const branches = useProjectBranches(projectId);
   const root = branches.find((b) => b.branch.isRoot);
 
   const [name, setName] = useState("");
   const [parent, setParent] = useState(parentId ?? root?.branch.id ?? "");
-  const [strategy, setStrategy] = useState<BranchCloneStrategy>("warm_standby");
   const [ttl, setTtl] = useState(NO_TTL);
   const [autoScaleToZero, setAutoScaleToZero] = useState(true);
-  const [durable, setDurable] = useState(false);
   const { zone } = useTimeZone();
   const [source, setSource] = useState<Source>(fromPast ? "past" : "latest");
   const [at, setAt] = useState(() => toWallInput(Math.floor(Date.now() / 1000) - 300, zone));
@@ -126,7 +92,7 @@ export function CreateBranchDialog({
 
   const slug = previewSlug(name);
   const selectedParent = branches.find((b) => b.branch.id === parent);
-  const isPast = isNative && !snapshot && !commit && source === "past";
+  const isPast = !snapshot && !commit && source === "past";
   const snapshotOwner = branches.find((b) => b.branch.id === snapshot?.branchId);
 
   function submit(event: FormEvent) {
@@ -142,7 +108,6 @@ export function CreateBranchDialog({
       name: name.trim(),
       ttlHours: ttl === NO_TTL ? undefined : Number(ttl),
       autoScaleToZero,
-      durable: isNative ? undefined : durable || undefined,
     };
     create.mutate(
       snapshot
@@ -150,7 +115,6 @@ export function CreateBranchDialog({
         : {
             ...options,
             parentBranchId: parent || undefined,
-            strategy: isNative ? undefined : strategy,
             atCommit: commit?.id,
             atTimestamp:
               isPast && atSecs !== undefined ? new Date(atSecs * 1000).toISOString() : undefined,
@@ -203,7 +167,7 @@ export function CreateBranchDialog({
             <div className="flex items-center justify-between gap-4 rounded-md border bg-muted/40 px-3 py-2 text-sm">
               <span className="truncate font-mono text-xs">{snapshot.name}</span>
               <span className="font-mono text-xs whitespace-nowrap text-muted-foreground tabular-nums">
-                {isNative ? "instant CoW" : "clean clone ~28 ms"}
+                instant CoW
               </span>
             </div>
           ) : commit ? (
@@ -231,24 +195,20 @@ export function CreateBranchDialog({
                   </SelectContent>
                 </Select>
               </div>
-              {isNative ? (
-                <SourcePicker
-                  value={source}
-                  onChange={setSource}
-                  at={at}
-                  onAtChange={(next) => {
-                    setBadTime(false);
-                    setWantsFirst(false);
-                    setAt(next);
-                  }}
-                  wantsFirst={wantsFirst}
-                  onWantsFirstChange={setWantsFirst}
-                  zone={zone}
-                  parentId={parent}
-                />
-              ) : (
-                <StrategyPicker value={strategy} onChange={setStrategy} parent={selectedParent} />
-              )}
+              <SourcePicker
+                value={source}
+                onChange={setSource}
+                at={at}
+                onAtChange={(next) => {
+                  setBadTime(false);
+                  setWantsFirst(false);
+                  setAt(next);
+                }}
+                wantsFirst={wantsFirst}
+                onWantsFirstChange={setWantsFirst}
+                zone={zone}
+                parentId={parent}
+              />
             </>
           )}
 
@@ -273,9 +233,7 @@ export function CreateBranchDialog({
               <div>
                 <Label htmlFor="branch-scale">Scale to zero</Label>
                 <p id="branch-scale-hint" className="mt-1 text-xs text-muted-foreground">
-                  {isNative
-                    ? "Close the idle wire listener and wake on the next connection."
-                    : "Freeze, then stop, when idle."}
+                  Close the idle wire listener and wake on the next connection.
                 </p>
               </div>
               <Switch
@@ -286,23 +244,6 @@ export function CreateBranchDialog({
               />
             </div>
           </div>
-
-          {isNative ? null : (
-            <div className="flex items-start justify-between gap-3 rounded-md border px-3 py-2.5">
-              <div>
-                <Label htmlFor="branch-durable">Crash-safe durability (fsync)</Label>
-                <p id="branch-durable-hint" className="mt-1 text-xs text-muted-foreground">
-                  Keep fsync enabled for long-lived staging branches.
-                </p>
-              </div>
-              <Switch
-                id="branch-durable"
-                aria-describedby="branch-durable-hint"
-                checked={durable}
-                onCheckedChange={setDurable}
-              />
-            </div>
-          )}
 
           <FormError
             message={
@@ -389,53 +330,5 @@ function SourcePicker({
         </>
       ) : null}
     </div>
-  );
-}
-
-function StrategyPicker({
-  value,
-  onChange,
-  parent,
-}: {
-  value: BranchCloneStrategy;
-  onChange: (value: BranchCloneStrategy) => void;
-  parent: BranchListItem | undefined;
-}) {
-  const noStandby = value === "warm_standby" && parent && !parent.warmStandbyReady;
-  return (
-    <fieldset className="flex min-w-0 flex-col gap-2">
-      <legend className="mb-2 text-sm leading-none font-medium">Clone strategy</legend>
-      <RadioGroup
-        value={value}
-        onValueChange={(next) => onChange(next as BranchCloneStrategy)}
-        className="gap-0 divide-y overflow-hidden rounded-md border"
-      >
-        {STRATEGIES.map((option) => (
-          <Label
-            key={option.value}
-            htmlFor={`strategy-${option.value}`}
-            className={cn(
-              "grid cursor-pointer grid-cols-[auto_1fr_auto] items-start gap-x-3 gap-y-1 px-3 py-2.5 font-normal transition-colors hover:bg-accent/50",
-              option.value === value && "bg-accent/70",
-            )}
-          >
-            <RadioGroupItem id={`strategy-${option.value}`} value={option.value} />
-            <span className="text-sm leading-4 font-medium">{option.label}</span>
-            <span className="font-mono text-xs leading-4 text-muted-foreground tabular-nums">
-              {option.typical}
-            </span>
-            <span className="col-span-2 col-start-2 text-xs leading-snug text-muted-foreground">
-              {option.detail}
-            </span>
-          </Label>
-        ))}
-      </RadioGroup>
-      {noStandby ? (
-        <p className="text-xs text-warn">
-          No standby is streaming from {parent.branch.slug} right now, so this falls back to a file
-          clone.
-        </p>
-      ) : null}
-    </fieldset>
   );
 }

@@ -13,7 +13,7 @@ kvistdb branch create agent_1                  # prints the connection string
 kvistdb branch create agent_2 --from agent_1   # branch from another branch
 kvistdb branch create before --at -5m          # branch from five minutes ago
 kvistdb branch create test_1 --ttl 2h          # deletes itself after two hours
-kvistdb branch list
+kvistdb branch list                            # when each one expires, and if it is protected
 kvistdb branch info agent_1                    # when it was created and expires
 kvistdb branch diff agent_1                    # what changed compared to main
 kvistdb branch url agent_1                     # print the connection string again
@@ -124,6 +124,8 @@ The command gets the branch's connection string as `DATABASE_URL` and its name a
 With `--ephemeral`, the branch is deleted when the command ends, fails or is stopped. It must be a new branch, so this never deletes one that you already had. Add `--ttl` so the branch also goes away if `kvistdb` itself is killed.
 
 ## Use it in scripts
+
+`branch list` shows a table in a terminal. In a pipe or a file it prints only the names, one on each line.
 
 Add `--json` to `import` or any `branch` command to get JSON. Errors are printed as `{"error": "..."}` on standard error, with exit code 1, or 2 for a mistake in the command. `branch exec` uses 127 if your command isn't found and 126 if it can't be started. With `branch exec --json`, the output of your command goes to standard error and standard output only has the report.
 

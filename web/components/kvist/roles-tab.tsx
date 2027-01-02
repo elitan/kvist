@@ -1,12 +1,6 @@
 import { useState } from "react";
-import { DatabaseIcon, KeyRoundIcon, PlusIcon, Trash2Icon } from "lucide-react";
-import {
-  api,
-  type BranchView,
-  type CreateRoleOutput,
-  type DatabaseInfo,
-  type RoleInfo,
-} from "northstack";
+import { DatabaseIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
+import { api, type BranchView, type DatabaseInfo, type RoleInfo } from "northstack";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -20,35 +14,25 @@ import {
 } from "@/components/ui/table";
 import { formatBytes } from "@/lib/format";
 import { ConfirmDialog } from "./confirm-dialog";
+import { useOpenDialog } from "./dialogs";
 import { GuardedButton } from "./guarded-button";
+import { NewDatabaseDialog } from "./new-database-dialog";
 import { PanelBoundary, SkeletonRows } from "./panel-boundary";
-import { NewDatabaseDialog, NewRoleDialog, RoleSecretDialog, type RoleSecret } from "./role-dialogs";
 import { Section } from "./section";
 import { isAwake, useLiveQuery } from "./use-live-query";
 import { LiveGate } from "./wake-gate";
 
-/** Postgres' own superuser and database. Kvist connects through both. */
+/** The database that every branch has. Kvist itself connects to it. */
 const BUILT_IN = "postgres";
 
-type Request =
-  | { kind: "new-role" }
-  | { kind: "reset-password"; role: RoleInfo }
-  | { kind: "delete-role"; role: RoleInfo }
-  | { kind: "new-database" }
-  | { kind: "delete-database"; database: DatabaseInfo };
+type Request = { kind: "new-database" } | { kind: "delete-database"; database: DatabaseInfo };
 
 type TabProps = { view: BranchView; onRequest: (request: Request) => void };
 
 export function RolesTab({ view }: { view: BranchView }) {
   const branchId = view.branch.id;
   const [request, setRequest] = useState<Request | null>(null);
-  const [secret, setSecret] = useState<RoleSecret | null>(null);
   const props = { view, onRequest: setRequest };
-
-  function showSecret(created: CreateRoleOutput, isNew: boolean) {
-    setRequest(null);
-    setSecret({ ...created, isNew });
-  }
 
   return (
     <>
@@ -59,26 +43,14 @@ export function RolesTab({ view }: { view: BranchView }) {
         reason="Roles and databases are read from a running server."
         action="Wake and show roles"
       >
-        <RolesSection {...props} />
+        <RolesSection view={view} />
         <DatabasesSection {...props} />
       </LiveGate>
-      {/* Outside the gate: a branch that falls asleep must not take a one-time password with it. */}
+      {/* Outside the gate: a branch that falls asleep must not take a half-filled form with it. */}
       {request ? (
         <PanelBoundary fallback={null}>
-          <RequestDialog
-            view={view}
-            request={request}
-            onClose={() => setRequest(null)}
-            onSecret={showSecret}
-          />
+          <RequestDialog view={view} request={request} onClose={() => setRequest(null)} />
         </PanelBoundary>
-      ) : null}
-      {secret ? (
-        <RoleSecretDialog
-          secret={secret}
-          connection={view.connection}
-          onClose={() => setSecret(null)}
-        />
       ) : null}
     </>
   );
@@ -95,42 +67,45 @@ function useDatabases(view: BranchView) {
 
 const HEAD = "h-9 text-xs font-normal text-muted-foreground";
 
-function RolesSection(props: TabProps) {
+function RolesSection({ view }: { view: BranchView }) {
+  const openDialog = useOpenDialog();
+  const hasPassword = view.connection.password !== null;
   return (
     <Section
       title="Roles"
-      description="Who can sign in to this branch. A child branch starts with a copy of its parent's roles."
+      description={
+        hasPassword
+          ? "Access is per branch, not per role. To cut off access, rotate the branch password."
+          : "Access is per branch, not per role. Branches have no password on this server."
+      }
       actions={
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={!isAwake(props.view)}
-          onClick={() => props.onRequest({ kind: "new-role" })}
-        >
-          <PlusIcon />
-          New role
-        </Button>
+        hasPassword ? (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => openDialog({ kind: "rotate-password", view })}
+          >
+            <RefreshCwIcon />
+            Rotate password
+          </Button>
+        ) : undefined
       }
     >
       <PanelBoundary fallback={<SkeletonRows rows={2} />}>
-        <RoleTable {...props} />
+        <RoleTable view={view} />
       </PanelBoundary>
     </Section>
   );
 }
 
-function RoleTable({ view, onRequest }: TabProps) {
+function RoleTable({ view }: { view: BranchView }) {
   const roles = useRoles(view);
-  const isAsleep = !isAwake(view);
   return (
     <Table>
       <TableHeader>
         <TableRow className="hover:bg-transparent">
           <TableHead className={`pl-4 ${HEAD}`}>Name</TableHead>
           <TableHead className={`w-full ${HEAD}`}>Can</TableHead>
-          <TableHead>
-            <span className="sr-only">Actions</span>
-          </TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -141,34 +116,6 @@ function RoleTable({ view, onRequest }: TabProps) {
             </TableCell>
             <TableCell className="whitespace-normal">
               <RoleAttributes role={role} />
-            </TableCell>
-            <TableCell className="pr-3">
-              <div className="flex justify-end gap-1">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="text-muted-foreground"
-                  aria-label={`Reset password for ${role.name}`}
-                  disabled={isAsleep}
-                  onClick={() => onRequest({ kind: "reset-password", role })}
-                >
-                  <KeyRoundIcon />
-                  <span className="hidden sm:inline">Reset password</span>
-                </Button>
-                <GuardedButton
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={`Delete role ${role.name}`}
-                  className="text-muted-foreground hover:text-destructive"
-                  disabled={isAsleep}
-                  blockedReason={
-                    role.name === BUILT_IN ? "Built in. Kvist itself signs in with it." : undefined
-                  }
-                  onClick={() => onRequest({ kind: "delete-role", role })}
-                >
-                  <Trash2Icon />
-                </GuardedButton>
-              </div>
             </TableCell>
           </TableRow>
         ))}
@@ -294,25 +241,14 @@ function RequestDialog({
   view,
   request,
   onClose,
-  onSecret,
 }: {
   view: BranchView;
   request: Request;
   onClose: () => void;
-  onSecret: (created: CreateRoleOutput, isNew: boolean) => void;
 }) {
   const roles = useRoles(view);
   const databases = useDatabases(view);
   switch (request.kind) {
-    case "new-role":
-      return (
-        <NewRoleDialog
-          view={view}
-          taken={roles.map((role) => role.name)}
-          onClose={onClose}
-          onCreated={(created) => onSecret(created, true)}
-        />
-      );
     case "new-database":
       return (
         <NewDatabaseDialog
@@ -322,112 +258,9 @@ function RequestDialog({
           onClose={onClose}
         />
       );
-    case "reset-password":
-      return (
-        <ResetPasswordDialog
-          view={view}
-          role={request.role}
-          onClose={onClose}
-          onReset={(created) => onSecret(created, false)}
-        />
-      );
-    case "delete-role":
-      return (
-        <DeleteRoleDialog
-          view={view}
-          role={request.role}
-          owned={databases.filter((database) => database.owner === request.role.name)}
-          onClose={onClose}
-        />
-      );
     case "delete-database":
       return <DeleteDatabaseDialog view={view} database={request.database} onClose={onClose} />;
   }
-}
-
-function closeOn(onClose: () => void) {
-  return function onOpenChange(open: boolean) {
-    if (!open) onClose();
-  };
-}
-
-function ResetPasswordDialog({
-  view,
-  role,
-  onClose,
-  onReset,
-}: {
-  view: BranchView;
-  role: RoleInfo;
-  onClose: () => void;
-  onReset: (created: CreateRoleOutput) => void;
-}) {
-  const reset = api.observability.resetRolePassword.useMutation({ onSuccess: onReset });
-  return (
-    <ConfirmDialog
-      open
-      onOpenChange={closeOn(onClose)}
-      title={`Reset the password for ${role.name}?`}
-      description={
-        <p>
-          Kvist makes a new password and shows it once. The old one stops working for new
-          connections. Open connections stay up.
-        </p>
-      }
-      confirmLabel="Reset password"
-      pendingLabel="Resetting…"
-      pending={reset.isPending}
-      error={reset.error?.message}
-      onConfirm={() => reset.mutate({ branchId: view.branch.id, name: role.name })}
-    />
-  );
-}
-
-function DeleteRoleDialog({
-  view,
-  role,
-  owned,
-  onClose,
-}: {
-  view: BranchView;
-  role: RoleInfo;
-  owned: DatabaseInfo[];
-  onClose: () => void;
-}) {
-  const remove = api.observability.deleteRole.useMutation({
-    onSuccess: () => {
-      onClose();
-      toast.success(`Deleted role ${role.name}`);
-    },
-  });
-  const isOwner = owned.length > 0;
-  return (
-    <ConfirmDialog
-      open
-      onOpenChange={closeOn(onClose)}
-      title={isOwner ? `${role.name} still owns databases` : `Delete role ${role.name}?`}
-      description={
-        isOwner ? (
-          <p>
-            Delete {owned.map((database) => database.name).join(", ")} first, or give{" "}
-            {owned.length === 1 ? "it" : "them"} another owner.
-          </p>
-        ) : (
-          <p>
-            Nobody can sign in to {view.branch.slug} as {role.name} anymore. Postgres refuses if the
-            role still owns tables or has been granted access to something.
-          </p>
-        )
-      }
-      confirmLabel="Delete role"
-      pendingLabel="Deleting…"
-      destructive
-      blocked={isOwner}
-      pending={remove.isPending}
-      error={remove.error?.message}
-      onConfirm={() => remove.mutate({ branchId: view.branch.id, name: role.name })}
-    />
-  );
 }
 
 function DeleteDatabaseDialog({
@@ -448,7 +281,7 @@ function DeleteDatabaseDialog({
   return (
     <ConfirmDialog
       open
-      onOpenChange={closeOn(onClose)}
+      onOpenChange={(open) => !open && onClose()}
       title={`Delete database ${database.name}?`}
       description={
         <>

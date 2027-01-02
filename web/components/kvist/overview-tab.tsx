@@ -1,7 +1,7 @@
 import { api, type BranchView } from "northstack";
 import { Button } from "@/components/ui/button";
 import { changedObjects } from "@/lib/branch-diff";
-import { formatBranchDelta, formatBytes, formatCount, plural, strategyLabel } from "@/lib/format";
+import { formatBranchDelta, formatBytes, formatCount, plural } from "@/lib/format";
 import { ConnectCard } from "./connect-card";
 import { ChangeCounts } from "./data-diff";
 import { CliCard } from "./cli-card";
@@ -24,7 +24,7 @@ export function OverviewTab({ view }: { view: BranchView }) {
         </PanelBoundary>
       ) : null}
       <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border md:grid-cols-3 xl:grid-cols-6">
-        <Stat label="Created in" detail={strategyLabel(branch.cloneStrategy)}>
+        <Stat label="Created in" detail={<TimeAgo iso={branch.createdAt} />}>
           <Ms value={branch.lastCreateMs} />
         </Stat>
         <Stat

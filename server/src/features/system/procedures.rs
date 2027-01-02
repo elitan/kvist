@@ -217,8 +217,6 @@ pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<SystemOvervie
         proxy_bind_port: ctx.state.config.proxy_port,
         freeze_timeout_secs: 0,
         idle_timeout_secs: ctx.state.config.idle_timeout_secs,
-        warm_pool_enabled: false,
-        warm_standbys_ready: 0,
         project_count,
         branch_count: branch_counts.total,
         running_branches: branch_counts.running,

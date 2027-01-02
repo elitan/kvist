@@ -57,7 +57,6 @@ pub struct BranchListItem {
     pub parent_slug: Option<String>,
     pub active_connections: u32,
     pub snapshot_count: i64,
-    pub warm_standby_ready: bool,
     pub cow_delta_bytes: Option<u64>,
     pub max_branch_bytes: Option<u64>,
 }

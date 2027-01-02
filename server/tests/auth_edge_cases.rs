@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use server::KvistRuntimeConfig;
 use server::alerts::{AlertSeverity, send_alert};
 use server::features::api_keys::types::CreateApiKeyOutput;
-use server::features::observability::types::{CreateRoleInput, ResetRolePasswordInput};
 use server::features::system::types::SetupAdminInput;
 use server::ops::build_connection_info;
 
@@ -188,7 +187,6 @@ async fn debug_output_has_no_secrets() {
     made.token = SECRET.into();
     let mut s3 = S3Config::new("host", "bucket", "region", "id", SECRET);
     s3.timeout = Duration::from_secs(1);
-    let id = uuid::Uuid::nil();
     for shown in [
         format!("{config:?}"),
         format!("{made:?}"),
@@ -203,24 +201,6 @@ async fn debug_output_has_no_secrets() {
                 email: "a@example.com".into(),
                 password: SECRET.into(),
                 name: None,
-            }
-        ),
-        format!(
-            "{:?}",
-            CreateRoleInput {
-                branch_id: id,
-                name: "r".into(),
-                password: secret(),
-                superuser: None,
-                can_create_db: None,
-            }
-        ),
-        format!(
-            "{:?}",
-            ResetRolePasswordInput {
-                branch_id: id,
-                name: "r".into(),
-                password: secret(),
             }
         ),
     ] {

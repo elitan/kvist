@@ -24,6 +24,10 @@ struct Cli {
 
 impl Cli {
     async fn run(&self, args: &[&str]) -> Result<(u8, String), String> {
+        self.run_on(false, args).await
+    }
+
+    async fn run_on(&self, is_terminal: bool, args: &[&str]) -> Result<(u8, String), String> {
         let args: Vec<OsString> = ["branch"].iter().chain(args).map(OsString::from).collect();
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -41,7 +45,7 @@ impl Cli {
                 panic!("not a branch command");
             };
             let mut out = Vec::new();
-            let code = run_branch(&target, json, &action, &mut out)?;
+            let code = run_branch(&target, json, &action, is_terminal, &mut out)?;
             Ok((code, String::from_utf8(out).unwrap().trim().to_string()))
         })
         .await
@@ -141,6 +145,18 @@ async fn cli_and_mcp_drive_a_remote_server() {
     assert!(conn.starts_with("postgresql://"));
     assert_eq!(created["url"], conn);
     assert_eq!(cli.text(&["list"]).await, "main\nagent-1");
+    // A person gets a table, and JSON stays the same.
+    let (_, table) = cli.run_on(true, &["list"]).await.unwrap();
+    let rows: Vec<Vec<&str>> = (table.lines())
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(rows[0], ["NAME", "PARENT", "EXPIRES", "PROTECTED"]);
+    assert_eq!(rows[1], ["main", "-", "never", "yes"]);
+    assert_eq!(rows[2][..4], ["agent-1", "main", "in", "1h"], "{table}");
+    assert_eq!(rows[2].last(), Some(&"no"));
+    assert_eq!(rows.len(), 3);
+    let (_, on_terminal) = cli.run_on(true, &["list", "--json"]).await.unwrap();
+    assert_eq!(on_terminal, cli.text(&["list", "--json"]).await);
     assert_eq!(
         cli.json(&["info", "agent-1", "--project", "app"]).await,
         created

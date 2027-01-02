@@ -795,51 +795,6 @@ pub async fn list_roles(backend: &BranchBackend, password: Option<&str>) -> Resu
         .collect())
 }
 
-pub async fn create_role(
-    _backend: &BranchBackend,
-    _branch_password: Option<&str>,
-    role_name: &str,
-    _password: &str,
-    _superuser: bool,
-    _can_create_db: bool,
-) -> Result<()> {
-    let _ = validate_identifier(role_name)?;
-    Err(KvistError::InvalidInput(
-        "SQL role management (CREATE ROLE) is not supported in KvistDB; use per-branch passwords instead"
-            .into(),
-    ))
-}
-
-pub async fn reset_role_password(
-    _backend: &BranchBackend,
-    _branch_password: Option<&str>,
-    role_name: &str,
-    _new_password: &str,
-) -> Result<()> {
-    let _ = validate_identifier(role_name)?;
-    Err(KvistError::InvalidInput(
-        "SQL role management (ALTER ROLE) is not supported in KvistDB; rotate the branch password instead"
-            .into(),
-    ))
-}
-
-pub async fn delete_role(
-    _backend: &BranchBackend,
-    _branch_password: Option<&str>,
-    role_name: &str,
-) -> Result<()> {
-    let name = validate_identifier(role_name)?;
-    if name == "postgres" {
-        return Err(KvistError::InvalidInput(
-            "cannot delete built-in 'postgres' role".into(),
-        ));
-    }
-    Err(KvistError::InvalidInput(
-        "SQL role management (DROP ROLE) is not supported in KvistDB; use per-branch passwords instead"
-            .into(),
-    ))
-}
-
 pub async fn list_databases_detailed(
     backend: &BranchBackend,
     password: Option<&str>,

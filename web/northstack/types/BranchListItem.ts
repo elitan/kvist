@@ -4,4 +4,4 @@ import type { ListedBranch } from "./ListedBranch";
 /**
  * The part of [`BranchView`] that a list shows.
  */
-export type BranchListItem = { branch: ListedBranch, projectSlug: string, parentSlug: string | null, activeConnections: number, snapshotCount: number, warmStandbyReady: boolean, cowDeltaBytes: number | null, maxBranchBytes: number | null, };
+export type BranchListItem = { branch: ListedBranch, projectSlug: string, parentSlug: string | null, activeConnections: number, snapshotCount: number, cowDeltaBytes: number | null, maxBranchBytes: number | null, };

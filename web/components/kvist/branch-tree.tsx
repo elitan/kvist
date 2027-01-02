@@ -13,7 +13,6 @@ import {
   SnowflakeIcon,
   SquareIcon,
   Trash2Icon,
-  ZapIcon,
 } from "lucide-react";
 import { call, type BranchListItem, type BranchStatus } from "northstack";
 import { Button } from "@/components/ui/button";
@@ -43,7 +42,6 @@ import {
   formatDuration,
   formatPercent,
   plural,
-  strategyLabel,
 } from "@/lib/format";
 import { flattenTree, withAncestors, type TreeNode } from "@/lib/tree";
 import { cn } from "@/lib/utils";
@@ -274,7 +272,6 @@ const BranchRow = memo(function BranchRow({
                 {branch.name}
               </a>
               {branch.protected ? <ProtectedBadge /> : null}
-              {view.warmStandbyReady ? <StandbyBolt slug={branch.slug} /> : null}
               {branch.expiresAt ? <ExpiryPill iso={branch.expiresAt} /> : null}
             </div>
             <span className="truncate text-xs text-muted-foreground">
@@ -312,7 +309,7 @@ const BranchRow = memo(function BranchRow({
         <StatusText status={branch.status} />
       </TableCell>
       <TableCell className="hidden px-4 py-0 md:table-cell">
-        <div className="flex flex-col gap-0.5" title={strategyLabel(branch.cloneStrategy)}>
+        <div className="flex flex-col gap-0.5">
           <TimeAgo iso={branch.createdAt} className="tabular-nums" />
           {branch.lastCreateMs === null ? null : (
             <span className="text-xs text-muted-foreground">
@@ -418,21 +415,6 @@ function TreeGuides({ node }: { node: TreeNode }) {
         </span>
       </span>
     </div>
-  );
-}
-
-export function StandbyBolt({ slug }: { slug: string }) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span className="relative z-10 inline-flex shrink-0 rounded-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50" tabIndex={0} aria-label="Warm standby ready">
-          <ZapIcon className="size-3.5 fill-live/25 text-live" />
-        </span>
-      </TooltipTrigger>
-      <TooltipContent>
-        Warm standby ready. The next branch from {slug} takes ~22 ms.
-      </TooltipContent>
-    </Tooltip>
   );
 }
 

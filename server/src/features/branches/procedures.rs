@@ -81,7 +81,6 @@ pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<BranchOvervie
             parent_slug: (branch.parent_branch_id).and_then(|id| slugs.get(&id).cloned()),
             active_connections: *connections.get(&branch.id.to_string()).unwrap_or(&0),
             snapshot_count: *snapshots.get(&branch.id).unwrap_or(&0),
-            warm_standby_ready: false,
             cow_delta_bytes: deltas.get(idx).copied().flatten(),
             max_branch_bytes,
             branch,
