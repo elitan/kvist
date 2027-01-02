@@ -1,4 +1,5 @@
-//! PostgreSQL regular expressions (`~`, `substring(s FROM pattern)`), run by the `regex` crate.
+//! PostgreSQL regular expressions (`~`, `substring(s FROM pattern)`), run by the `regex` crate
+//! with a bounded `fancy-regex` fallback for lookarounds and backreferences.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -13,13 +14,42 @@ use crate::helpers::check_text_size;
 const GLOBAL_MAX_ENTRIES: usize = 256;
 /// Maximum estimated compiled NFA byte budget kept in the process-global cache (32 MiB).
 const GLOBAL_MAX_BYTES: usize = 32 << 20;
-/// Fast per-thread cache size pointing at the same shared `Arc<Regex>` instances.
+/// Fast per-thread cache size pointing at the same shared `Arc<CompiledRegex>` instances.
 const TLS_CACHE_SIZE: usize = 4;
 /// Tiered compiled-size bounds so typical patterns account cleanly against `GLOBAL_MAX_BYTES`.
 const SMALL_BYTES: usize = 64 << 10;
 const MEDIUM_BYTES: usize = 1 << 20;
 /// Maximum compiled NFA size allowed for complex patterns like `\w{1,255}`.
 const MAX_BYTES: usize = 16 << 20;
+/// Maximum backtracking steps per `fancy-regex` match to guard against ReDoS worker hangs.
+const FANCY_BACKTRACK_LIMIT: usize = 200_000;
+/// Lazy DFA cache cap per delegated sub-regex inside `fancy-regex`.
+const FANCY_DFA_SIZE_LIMIT: usize = 2 << 20;
+/// Maximum VM instructions for a compiled `fancy-regex` program.
+const FANCY_MAX_PROG_SIZE: usize = 65_536;
+/// Work units charged per match iteration on the backtracking `fancy-regex` path so long
+/// multi-match calls periodically check `statement_timeout` and client cancellation.
+const FANCY_ITER_WORK: usize = 1024;
+
+pub(crate) enum CompiledRegex {
+    Fast(Regex),
+    Fancy(fancy_regex::Regex),
+}
+
+impl CompiledRegex {
+    #[inline]
+    fn is_fancy(&self) -> bool {
+        matches!(self, Self::Fancy(_))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_match_str(&self, text: &str) -> SqlResult<bool> {
+        match self {
+            Self::Fast(re) => Ok(re.is_match(text)),
+            Self::Fancy(re) => re.is_match(text).map_err(fancy_runtime_error),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CompileFlags {
@@ -48,17 +78,22 @@ type CacheKey = (String, CompileFlags);
 
 #[derive(Default)]
 struct GlobalCache {
-    entries: HashMap<CacheKey, (Arc<Regex>, usize)>,
+    entries: HashMap<CacheKey, (Arc<CompiledRegex>, usize)>,
     order: VecDeque<CacheKey>,
     total_bytes: usize,
 }
 
 impl GlobalCache {
-    fn get(&self, key: &CacheKey) -> Option<(Arc<Regex>, usize)> {
+    fn get(&self, key: &CacheKey) -> Option<(Arc<CompiledRegex>, usize)> {
         self.entries.get(key).map(|(re, sz)| (Arc::clone(re), *sz))
     }
 
-    fn insert_or_get(&mut self, key: CacheKey, re: Arc<Regex>, est_bytes: usize) -> Arc<Regex> {
+    fn insert_or_get(
+        &mut self,
+        key: CacheKey,
+        re: Arc<CompiledRegex>,
+        est_bytes: usize,
+    ) -> Arc<CompiledRegex> {
         if let Some((existing, _)) = self.entries.get(&key) {
             return Arc::clone(existing);
         }
@@ -102,11 +137,11 @@ fn check_inline_regex(text: &str, pattern: &str) -> SqlResult<()> {
 }
 
 thread_local! {
-    /// Tiny lock-free per-thread MRU ring of shared `Arc<Regex>` handles and estimated NFA bytes.
-    static CACHE: RefCell<VecDeque<(CacheKey, Arc<Regex>, usize)>> = const { RefCell::new(VecDeque::new()) };
+    /// Tiny lock-free per-thread MRU ring of shared `Arc<CompiledRegex>` handles and estimated NFA bytes.
+    static CACHE: RefCell<VecDeque<(CacheKey, Arc<CompiledRegex>, usize)>> = const { RefCell::new(VecDeque::new()) };
 }
 
-fn tls_get(pattern: &str, compile: CompileFlags) -> Option<(Arc<Regex>, usize)> {
+fn tls_get(pattern: &str, compile: CompileFlags) -> Option<(Arc<CompiledRegex>, usize)> {
     CACHE.with_borrow(|cache| {
         cache
             .iter()
@@ -115,7 +150,7 @@ fn tls_get(pattern: &str, compile: CompileFlags) -> Option<(Arc<Regex>, usize)> 
     })
 }
 
-fn tls_put(key: CacheKey, re: Arc<Regex>, est_bytes: usize) {
+fn tls_put(key: CacheKey, re: Arc<CompiledRegex>, est_bytes: usize) {
     CACHE.with_borrow_mut(|cache| {
         if let Some(pos) = cache.iter().position(|(k, _, _)| *k == key) {
             cache.remove(pos);
@@ -127,37 +162,135 @@ fn tls_put(key: CacheKey, re: Arc<Regex>, est_bytes: usize) {
     });
 }
 
-fn compile_regex(pattern: &str, compile: CompileFlags) -> SqlResult<(Arc<Regex>, usize)> {
-    let translated = if compile.pretranslated {
-        pattern.to_string()
-    } else if compile.literal {
-        regex::escape(pattern)
-    } else {
-        translate(pattern, compile.expanded)?
-    };
+fn is_unsupported_fast_feature(msg: &str) -> bool {
+    msg.contains("look-around") || msg.contains("backreference")
+}
+
+fn fancy_runtime_error(err: fancy_regex::Error) -> SqlError {
+    match err {
+        fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::BacktrackLimitExceeded) => {
+            SqlError::Pg {
+                code: "2201B",
+                message: "regular expression is too complex: backtrack limit exceeded".into(),
+            }
+        }
+        fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::StackOverflow) => {
+            SqlError::Pg {
+                code: "2201B",
+                message: "regular expression is too complex: backtrack stack overflow".into(),
+            }
+        }
+        _ => invalid("execution failed"),
+    }
+}
+
+fn compile_fancy(
+    pattern: &str,
+    translated: &str,
+    compile: CompileFlags,
+    ignore_ws: bool,
+) -> SqlResult<(Arc<CompiledRegex>, usize)> {
     let build = |max_bytes| {
-        RegexBuilder::new(&translated)
+        fancy_regex::RegexBuilder::new(translated)
             .case_insensitive(compile.ignore_case)
             .multi_line(compile.multi_line)
             .dot_matches_new_line(compile.dot_matches_new_line)
-            .ignore_whitespace(compile.expanded && !compile.literal && !compile.pretranslated)
-            .size_limit(max_bytes)
+            .ignore_whitespace(ignore_ws)
+            .backtrack_limit(FANCY_BACKTRACK_LIMIT)
+            .delegate_size_limit(max_bytes)
+            .delegate_dfa_size_limit(FANCY_DFA_SIZE_LIMIT)
+            .delegate_dfa_skip_cache_capacity_check(false)
+            .max_prog_size(FANCY_MAX_PROG_SIZE)
             .build()
     };
     for &limit in &[SMALL_BYTES, MEDIUM_BYTES, MAX_BYTES] {
         match build(limit) {
-            Ok(re) => return Ok((Arc::new(re), limit)),
-            Err(regex::Error::CompiledTooBig(_)) if limit < MAX_BYTES => continue,
-            Err(regex::Error::CompiledTooBig(_)) => return Err(invalid("it is too complex")),
+            Ok(re) => return Ok((Arc::new(CompiledRegex::Fancy(re)), limit)),
+            Err(fancy_regex::Error::CompileError(err)) => match err.as_ref() {
+                fancy_regex::CompileError::InnerError(inner) if inner.size_limit().is_some() => {
+                    if limit < MAX_BYTES {
+                        continue;
+                    }
+                    return Err(invalid("it is too complex"));
+                }
+                fancy_regex::CompileError::PatternTooComplex
+                | fancy_regex::CompileError::DfaBuildError(..) => {
+                    return Err(invalid("it is too complex"));
+                }
+                fancy_regex::CompileError::InvalidBackref(_) => {
+                    return Err(invalid("invalid backreference number"));
+                }
+                fancy_regex::CompileError::FeatureNotYetSupported(msg) => {
+                    return Err(SqlError::feature_not_supported(msg.clone()));
+                }
+                _ => return Err(invalid(&format!("\"{pattern}\""))),
+            },
+            Err(fancy_regex::Error::ParseError(_, fancy_regex::ParseError::InvalidBackref)) => {
+                return Err(invalid("invalid backreference number"));
+            }
+            Err(fancy_regex::Error::ParseError(
+                _,
+                fancy_regex::ParseError::TargetNotRepeatable,
+            )) => {
+                return Err(invalid("quantifier operand invalid"));
+            }
+            Err(fancy_regex::Error::ParseError(_, fancy_regex::ParseError::RecursionExceeded)) => {
+                return Err(invalid("it is too complex"));
+            }
             Err(_) => return Err(invalid(&format!("\"{pattern}\""))),
         }
     }
     Err(invalid("it is too complex"))
 }
 
-fn get_or_compile_with(pattern: &str, compile: CompileFlags) -> SqlResult<Arc<Regex>> {
+fn compile_regex(pattern: &str, compile: CompileFlags) -> SqlResult<(Arc<CompiledRegex>, usize)> {
+    let translated = if compile.pretranslated {
+        Translated {
+            pattern: pattern.to_string(),
+            maybe_fancy: false,
+        }
+    } else if compile.literal {
+        Translated {
+            pattern: regex::escape(pattern),
+            maybe_fancy: false,
+        }
+    } else {
+        translate(pattern, compile.expanded)?
+    };
+    let ignore_ws = compile.expanded && !compile.literal && !compile.pretranslated;
+    let build = |max_bytes| {
+        RegexBuilder::new(&translated.pattern)
+            .case_insensitive(compile.ignore_case)
+            .multi_line(compile.multi_line)
+            .dot_matches_new_line(compile.dot_matches_new_line)
+            .ignore_whitespace(ignore_ws)
+            .size_limit(max_bytes)
+            .build()
+    };
+    let mut try_fancy = translated.maybe_fancy;
+    for &limit in &[SMALL_BYTES, MEDIUM_BYTES, MAX_BYTES] {
+        match build(limit) {
+            Ok(re) => return Ok((Arc::new(CompiledRegex::Fast(re)), limit)),
+            Err(regex::Error::CompiledTooBig(_)) if limit < MAX_BYTES => continue,
+            Err(regex::Error::CompiledTooBig(_)) => return Err(invalid("it is too complex")),
+            Err(regex::Error::Syntax(msg)) => {
+                if is_unsupported_fast_feature(&msg) {
+                    try_fancy = true;
+                }
+                break;
+            }
+            Err(_) => return Err(invalid(&format!("\"{pattern}\""))),
+        }
+    }
+    if !try_fancy {
+        return Err(invalid(&format!("\"{pattern}\"")));
+    }
+    compile_fancy(pattern, &translated.pattern, compile, ignore_ws)
+}
+
+fn get_or_compile_with(pattern: &str, compile: CompileFlags) -> SqlResult<Arc<CompiledRegex>> {
     if let Some((re, est_bytes)) = tls_get(pattern, compile) {
-        if est_bytes > SMALL_BYTES && kvist_store::is_inline_attempt() {
+        if (est_bytes > SMALL_BYTES || re.is_fancy()) && kvist_store::is_inline_attempt() {
             return Err(SqlError::needs_offload());
         }
         return Ok(re);
@@ -169,7 +302,7 @@ fn get_or_compile_with(pattern: &str, compile: CompileFlags) -> SqlResult<Arc<Re
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((re, est_bytes)) = cache.get(&key) {
             drop(cache);
-            if est_bytes > SMALL_BYTES && kvist_store::is_inline_attempt() {
+            if (est_bytes > SMALL_BYTES || re.is_fancy()) && kvist_store::is_inline_attempt() {
                 return Err(SqlError::needs_offload());
             }
             if est_bytes <= MEDIUM_BYTES {
@@ -197,11 +330,15 @@ fn get_or_compile_with(pattern: &str, compile: CompileFlags) -> SqlResult<Arc<Re
 }
 
 #[cfg(test)]
-pub(crate) fn get_or_compile(pattern: &str, flags: Flags) -> SqlResult<Arc<Regex>> {
+pub(crate) fn get_or_compile(pattern: &str, flags: Flags) -> SqlResult<Arc<CompiledRegex>> {
     get_or_compile_with(pattern, CompileFlags::from(flags))
 }
 
-fn with_regex<T>(pattern: &str, ignore_case: bool, f: impl Fn(&Regex) -> T) -> SqlResult<T> {
+fn with_regex<T>(
+    pattern: &str,
+    ignore_case: bool,
+    f: impl FnOnce(&CompiledRegex) -> SqlResult<T>,
+) -> SqlResult<T> {
     with_regex_flags(
         pattern,
         Flags {
@@ -212,22 +349,32 @@ fn with_regex<T>(pattern: &str, ignore_case: bool, f: impl Fn(&Regex) -> T) -> S
     )
 }
 
-fn with_regex_flags<T>(pattern: &str, flags: Flags, f: impl Fn(&Regex) -> T) -> SqlResult<T> {
+fn with_regex_flags<T>(
+    pattern: &str,
+    flags: Flags,
+    f: impl FnOnce(&CompiledRegex) -> SqlResult<T>,
+) -> SqlResult<T> {
     with_regex_compile(pattern, CompileFlags::from(flags), f)
 }
 
 fn with_regex_compile<T>(
     pattern: &str,
     compile: CompileFlags,
-    f: impl Fn(&Regex) -> T,
+    f: impl FnOnce(&CompiledRegex) -> SqlResult<T>,
 ) -> SqlResult<T> {
     let re = get_or_compile_with(pattern, compile)?;
-    Ok(f(&re))
+    if re.is_fancy() {
+        crate::interrupt::check_running()?;
+    }
+    f(&re)
 }
 
 pub fn is_match(text: &str, pattern: &str, ignore_case: bool) -> SqlResult<bool> {
     check_inline_regex(text, pattern)?;
-    with_regex(pattern, ignore_case, |re| re.is_match(text))
+    with_regex(pattern, ignore_case, |re| match re {
+        CompiledRegex::Fast(re) => Ok(re.is_match(text)),
+        CompiledRegex::Fancy(re) => re.is_match(text).map_err(fancy_runtime_error),
+    })
 }
 
 /// Validate the escape string and ensure `pattern` does not end with an unescaped escape char.
@@ -510,20 +657,47 @@ pub fn is_similar_match(text: &str, translated: &str) -> SqlResult<bool> {
         literal: false,
         pretranslated: true,
     };
-    with_regex_compile(translated, compile, |re| re.is_match(text))
+    with_regex_compile(translated, compile, |re| match re {
+        CompiledRegex::Fast(re) => Ok(re.is_match(text)),
+        CompiledRegex::Fancy(re) => re.is_match(text).map_err(fancy_runtime_error),
+    })
 }
 
 /// The first match, or its first group if the pattern has one.
 pub fn first_match(text: &str, pattern: &str) -> SqlResult<Option<String>> {
     check_inline_regex(text, pattern)?;
-    with_regex(pattern, false, |re| {
-        let found = re.captures(text)?;
-        let part = found.get(usize::from(found.len() > 1))?;
-        Some(part.as_str().to_string())
+    with_regex(pattern, false, |re| match re {
+        CompiledRegex::Fast(re) => {
+            let Some(found) = re.captures(text) else {
+                return Ok(None);
+            };
+            let part = found.get(usize::from(found.len() > 1));
+            Ok(part.map(|m| m.as_str().to_string()))
+        }
+        CompiledRegex::Fancy(re) => {
+            let Some(found) = re.captures(text).map_err(fancy_runtime_error)? else {
+                return Ok(None);
+            };
+            let part = found.get(usize::from(found.len() > 1));
+            Ok(part.map(|m| m.as_str().to_string()))
+        }
     })
 }
 
 fn extract_groups(re: &Regex, found: &Captures<'_>) -> Vec<Option<String>> {
+    if re.captures_len() > 1 {
+        (1..re.captures_len())
+            .map(|i| found.get(i).map(|m| m.as_str().to_string()))
+            .collect()
+    } else {
+        vec![found.get(0).map(|m| m.as_str().to_string())]
+    }
+}
+
+fn extract_fancy_groups(
+    re: &fancy_regex::Regex,
+    found: &fancy_regex::Captures<'_, str>,
+) -> Vec<Option<String>> {
     if re.captures_len() > 1 {
         (1..re.captures_len())
             .map(|i| found.get(i).map(|m| m.as_str().to_string()))
@@ -540,25 +714,47 @@ pub fn match_first(
     flags: Flags,
 ) -> SqlResult<Option<Vec<Option<String>>>> {
     check_inline_regex(text, pattern)?;
-    with_regex_flags(pattern, flags, |re| {
-        let found = re.captures(text)?;
-        Some(extract_groups(re, &found))
+    with_regex_flags(pattern, flags, |re| match re {
+        CompiledRegex::Fast(re) => Ok(re.captures(text).map(|found| extract_groups(re, &found))),
+        CompiledRegex::Fancy(re) => Ok(re
+            .captures(text)
+            .map_err(fancy_runtime_error)?
+            .map(|found| extract_fancy_groups(re, &found))),
     })
 }
 
 /// All matches (or just the first if `!flags.global`), each as its capturing groups.
 pub fn match_all(text: &str, pattern: &str, flags: Flags) -> SqlResult<Vec<Vec<Option<String>>>> {
     check_inline_regex(text, pattern)?;
-    with_regex_flags(pattern, flags, |re| {
-        if !flags.global {
-            return re
-                .captures(text)
-                .map(|found| vec![extract_groups(re, &found)])
-                .unwrap_or_default();
+    with_regex_flags(pattern, flags, |re| match re {
+        CompiledRegex::Fast(re) => {
+            if !flags.global {
+                return Ok(re
+                    .captures(text)
+                    .map(|found| vec![extract_groups(re, &found)])
+                    .unwrap_or_default());
+            }
+            Ok(re
+                .captures_iter(text)
+                .map(|found| extract_groups(re, &found))
+                .collect())
         }
-        re.captures_iter(text)
-            .map(|found| extract_groups(re, &found))
-            .collect()
+        CompiledRegex::Fancy(re) => {
+            if !flags.global {
+                return Ok(re
+                    .captures(text)
+                    .map_err(fancy_runtime_error)?
+                    .map(|found| vec![extract_fancy_groups(re, &found)])
+                    .unwrap_or_default());
+            }
+            let mut out = Vec::new();
+            for item in re.captures_iter(text) {
+                crate::interrupt::count_work(FANCY_ITER_WORK)?;
+                let found = item.map_err(fancy_runtime_error)?;
+                out.push(extract_fancy_groups(re, &found));
+            }
+            Ok(out)
+        }
     })
 }
 
@@ -573,29 +769,39 @@ pub fn split(text: &str, pattern: &str, flags: Flags) -> SqlResult<Vec<String>> 
         let mut prev_end = 0;
         let mut search = 0;
         while search <= text.len() {
-            let Some(m) = re.find_at(text, search) else {
+            let found = match re {
+                CompiledRegex::Fast(re) => re.find_at(text, search).map(|m| (m.start(), m.end())),
+                CompiledRegex::Fancy(re) => {
+                    crate::interrupt::count_work(FANCY_ITER_WORK)?;
+                    re.find_from_pos(text, search)
+                        .map_err(fancy_runtime_error)?
+                        .map(|m| (m.start(), m.end()))
+                }
+            };
+            let Some((start, end)) = found else {
                 break;
             };
-            if m.is_empty() && (m.start() == prev_end || m.start() == text.len()) {
-                let Some(c) = text[m.end()..].chars().next() else {
+            let is_empty = start == end;
+            if is_empty && (start == prev_end || start == text.len()) {
+                let Some(c) = text[end..].chars().next() else {
                     break;
                 };
-                search = m.end() + c.len_utf8();
+                search = end + c.len_utf8();
                 continue;
             }
-            out.push(text[prev_end..m.start()].to_string());
-            prev_end = m.end();
-            if m.is_empty() {
-                let Some(c) = text[m.end()..].chars().next() else {
+            out.push(text[prev_end..start].to_string());
+            prev_end = end;
+            if is_empty {
+                let Some(c) = text[end..].chars().next() else {
                     break;
                 };
-                search = m.end() + c.len_utf8();
+                search = end + c.len_utf8();
             } else {
-                search = m.end();
+                search = end;
             }
         }
         out.push(text[prev_end..].to_string());
-        out
+        Ok(out)
     })
 }
 
@@ -686,34 +892,77 @@ pub fn replace(
             next = Some(text.len());
         }
         let mut count = 0;
-        while let Some(at) = next {
-            let Some(found) = re.captures_at(text, at) else {
-                break;
-            };
-            let whole = found.get_match();
-            next = match whole.is_empty() {
-                // The same one would be found again.
-                true => (text[whole.end()..].chars().next()).map(|c| whole.end() + c.len_utf8()),
-                false => Some(whole.end()),
-            };
-            count += 1;
-            if nth > 0 && count < nth {
-                continue;
+        match re {
+            CompiledRegex::Fast(re) => {
+                while let Some(at) = next {
+                    let Some(found) = re.captures_at(text, at) else {
+                        break;
+                    };
+                    let whole = found.get_match();
+                    next = match whole.is_empty() {
+                        // The same one would be found again.
+                        true => {
+                            (text[whole.end()..].chars().next()).map(|c| whole.end() + c.len_utf8())
+                        }
+                        false => Some(whole.end()),
+                    };
+                    count += 1;
+                    if nth > 0 && count < nth {
+                        continue;
+                    }
+                    out.push_str(&text[copied..whole.start()]);
+                    expand_with(replacement, |g| found.get(g).map(|m| m.as_str()), &mut out)?;
+                    copied = whole.end();
+                    if nth > 0 {
+                        break;
+                    }
+                }
             }
-            out.push_str(&text[copied..whole.start()]);
-            expand(replacement, &found, &mut out)?;
-            copied = whole.end();
-            if nth > 0 {
-                break;
+            CompiledRegex::Fancy(re) => {
+                while let Some(at) = next {
+                    crate::interrupt::count_work(FANCY_ITER_WORK)?;
+                    let Some(found) = re
+                        .captures_from_pos(text, at)
+                        .map_err(fancy_runtime_error)?
+                    else {
+                        break;
+                    };
+                    let Some(whole) = found.get(0) else {
+                        break;
+                    };
+                    let is_empty = whole.start() == whole.end();
+                    next = match is_empty {
+                        // The same one would be found again.
+                        true => {
+                            (text[whole.end()..].chars().next()).map(|c| whole.end() + c.len_utf8())
+                        }
+                        false => Some(whole.end()),
+                    };
+                    count += 1;
+                    if nth > 0 && count < nth {
+                        continue;
+                    }
+                    out.push_str(&text[copied..whole.start()]);
+                    expand_with(replacement, |g| found.get(g).map(|m| m.as_str()), &mut out)?;
+                    copied = whole.end();
+                    if nth > 0 {
+                        break;
+                    }
+                }
             }
         }
         out.push_str(&text[copied..]);
+        check_text_size(out.len())?;
         Ok(out)
-    })?
+    })
 }
 
 /// `replacement` with what `\1` and `\&` stand for.
-fn expand(replacement: &str, found: &Captures<'_>, out: &mut String) -> SqlResult<()> {
+fn expand_with<'a>(
+    replacement: &str,
+    get_group: impl Fn(usize) -> Option<&'a str>,
+    out: &mut String,
+) -> SqlResult<()> {
     let mut rest = replacement;
     while let Some(at) = rest.find('\\') {
         out.push_str(&rest[..at]);
@@ -732,7 +981,7 @@ fn expand(replacement: &str, found: &Captures<'_>, out: &mut String) -> SqlResul
                 continue;
             }
         };
-        out.push_str(found.get(group).map_or("", |m| m.as_str()));
+        out.push_str(get_group(group).unwrap_or(""));
         check_text_size(out.len())?;
         rest = &rest[1..];
     }
@@ -747,9 +996,15 @@ fn invalid(problem: &str) -> SqlError {
     }
 }
 
+struct Translated {
+    pattern: String,
+    maybe_fancy: bool,
+}
+
 /// Rewrite PostgreSQL's syntax where the `regex` crate has another one.
-fn translate(pattern: &str, expanded: bool) -> SqlResult<String> {
+fn translate(pattern: &str, expanded: bool) -> SqlResult<Translated> {
     let mut out = String::with_capacity(pattern.len() + 8);
+    let mut maybe_fancy = false;
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
     // `*` and the like need something to repeat.
@@ -798,10 +1053,9 @@ fn translate(pattern: &str, expanded: bool) -> SqlResult<String> {
                 Some('M') if !in_class => out.push_str(r"\b{end}"),
                 Some('Z') if !in_class => out.push_str(r"\z"),
                 Some('e') => out.push_str(r"\x1B"),
-                Some('1'..='9') if !in_class => {
-                    return Err(SqlError::feature_not_supported(
-                        "back references in regular expressions are not supported",
-                    ));
+                Some(d @ '1'..='9') if !in_class => {
+                    maybe_fancy = true;
+                    out.extend(['\\', d]);
                 }
                 Some(c) if c.is_ascii_alphanumeric() => out.extend(['\\', c]),
                 // Itself, also if it means something after a backslash to the crate, like `\<`.
@@ -838,22 +1092,34 @@ fn translate(pattern: &str, expanded: bool) -> SqlResult<String> {
             '&' | '~' if in_class => out.extend(['\\', c]),
             // Not before a digit, which would start a repetition.
             '{' if !in_class => out.push_str(r"\{"),
-            // `(?:...)` and flags.
+            // `(?:...)`, flags, and lookarounds (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`).
             '(' if !in_class => {
                 out.push('(');
                 if chars.next_if_eq(&'?').is_some() {
                     out.push('?');
-                    if matches!(chars.peek(), Some('=' | '!' | '<')) {
-                        return Err(SqlError::feature_not_supported(
-                            "lookaround in regular expressions is not supported",
-                        ));
+                    match chars.peek() {
+                        Some('=' | '!') => {
+                            maybe_fancy = true;
+                            out.extend(chars.next());
+                        }
+                        Some('<') => {
+                            out.extend(chars.next());
+                            if matches!(chars.peek(), Some('=' | '!')) {
+                                maybe_fancy = true;
+                                out.extend(chars.next());
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
             c => out.push(c),
         }
     }
-    Ok(out)
+    Ok(Translated {
+        pattern: out,
+        maybe_fancy,
+    })
 }
 
 #[cfg(test)]
@@ -883,8 +1149,21 @@ mod tests {
             ("a", "b|+", Err("2201B")),
             ("a", "(*a)", Err("2201B")),
             ("a", "(a", Err("2201B")),
-            ("a", "a(?=b)", Err("0A000")),
-            ("a", r"(a)\1", Err("0A000")),
+            ("ab", "a(?=b)", Ok(true)),
+            ("ac", "a(?=b)", Ok(false)),
+            ("ab", "a(?!b)", Ok(false)),
+            ("ac", "a(?!b)", Ok(true)),
+            ("ab", "(?<=a)b", Ok(true)),
+            ("xb", "(?<=a)b", Ok(false)),
+            ("xb", "(?<!a)b", Ok(true)),
+            ("ab", "(?<!a)b", Ok(false)),
+            ("aa", r"(a)\1", Ok(true)),
+            ("ab", r"(a)\1", Ok(false)),
+            ("a", r"(a)\2", Err("2201B")),
+            ("ab", "(?=a)*", Err("2201B")),
+            ("ab", "(?=*a)", Err("2201B")),
+            ("ab", "(?<=*a)", Err("2201B")),
+            ("ab", "a(?=b", Err("2201B")),
         ] {
             let found = is_match(text, pattern, false);
             assert_eq!(
@@ -918,6 +1197,19 @@ mod tests {
             ("a\nb", "$", "n", vec!["a", "\nb"]),
             ("a b", r"\y", "", vec!["a", " ", "b"]),
             ("aXa", "x", "i", vec!["a", "a"]),
+            ("a,b,c", "(?<=,)", "", vec!["a,", "b,", "c"]),
+            ("a,,b", "(?<=,)", "", vec!["a,", ",", "b"]),
+            ("a,b,", "(?<=,)", "", vec!["a,", "b,"]),
+            (
+                "camelCaseWord",
+                "(?=[A-Z])",
+                "",
+                vec!["camel", "Case", "Word"],
+            ),
+            ("CamelCase", "(?=[A-Z])", "", vec!["Camel", "Case"]),
+            ("AB", "(?=[A-Z])", "", vec!["A", "B"]),
+            ("a11b22c", r"(\d)\1", "", vec!["a", "b", "c"]),
+            ("åÄöÖ", "(?=[ÄÖ])", "", vec!["å", "Äö", "Ö"]),
         ] {
             let parsed = Flags::parse(flags).unwrap();
             let got = split(text, pattern, parsed).unwrap();
@@ -949,7 +1241,11 @@ mod tests {
         for i in 0..(GLOBAL_MAX_ENTRIES + 64) {
             let pat = format!("^kvist_evict_pat_{i}_[a-z]+$");
             let re = get_or_compile(&pat, Flags::default()).unwrap();
-            assert!(re.is_match(&format!("kvist_evict_pat_{i}_abc")));
+            assert!(!re.is_fancy(), "plain pattern must use linear-time engine");
+            assert!(
+                re.is_match_str(&format!("kvist_evict_pat_{i}_abc"))
+                    .unwrap()
+            );
         }
 
         let (entries, order, bytes) = {
@@ -975,6 +1271,55 @@ mod tests {
         assert!(
             bytes_after_large <= GLOBAL_MAX_BYTES,
             "bytes after large patterns {bytes_after_large} > {GLOBAL_MAX_BYTES}"
+        );
+    }
+
+    #[test]
+    fn fast_path_vs_fancy_fallback_and_caching() {
+        // Plain patterns (including comments mentioning lookarounds/backrefs, and literal 'q' mode)
+        // stay on the linear-time `regex` fast path.
+        for (pat, flags) in [
+            (r"^item:\d+$", ""),
+            (r"(?x) a # a(?=b) (a)\1\n b", ""),
+            ("a(?=b)", "q"),
+            (r"(a)\1", "q"),
+        ] {
+            let re = get_or_compile(pat, Flags::parse(flags).unwrap()).unwrap();
+            assert!(!re.is_fancy(), "expected fast path for {pat:?} ({flags:?})");
+        }
+
+        // Lookarounds and backreferences use the bounded `fancy-regex` fallback and are cached
+        // across threads just like fast regexes.
+        for pat in [r"item:42(?!\d)", "a(?=b)", "(?<=a)b", "(?<!a)b", r"(\w)\1"] {
+            let first = get_or_compile(pat, Flags::default()).unwrap();
+            assert!(first.is_fancy(), "expected fancy fallback for {pat:?}");
+            let pat_owned = pat.to_string();
+            let other =
+                std::thread::spawn(move || get_or_compile(&pat_owned, Flags::default()).unwrap())
+                    .join()
+                    .unwrap();
+            assert!(
+                Arc::ptr_eq(&first, &other),
+                "threads must share the same compiled Arc<CompiledRegex> for {pat:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fancy_backtrack_limit_guards_against_redos() {
+        let t0 = std::time::Instant::now();
+        // Ambiguous alternation + backreference with literal 'X' present so seek cannot skip the VM.
+        let err =
+            is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaXY", r"^((a|aa)+)X\1$", false).unwrap_err();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "ReDoS guard took too long: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(err.sqlstate(), "2201B");
+        assert!(
+            err.to_string().contains("backtrack limit exceeded"),
+            "unexpected error: {err}"
         );
     }
 }
