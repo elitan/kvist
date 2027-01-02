@@ -71,6 +71,7 @@ impl Session {
             || !sel.distinct_on.is_empty()
             || sel.from.len() != 1
             || !sel.joins.is_empty()
+            || self.select_may_contain_srf(sel)
         {
             return Ok(None);
         }

@@ -25,9 +25,13 @@ use super::describe::{
     Columns as DescribeColumns, Describer, Relation as DescribeRelation, values_types,
 };
 use super::select::{
-    for_each_child, for_each_child_mut, item_name, merge_using_columns_for, natural_common_columns,
+    Bindings, canonical, collect_aggregates, collect_groupings, collect_leaf_srfs_matching,
+    contains_srf_matching, for_each_child, for_each_child_mut, is_srf_call, item_name,
+    merge_using_columns_for, natural_common_columns, placeholder, rewrite_canonical_srfs,
 };
 use super::{CteMap, RowEnv, Session, default_expr_name};
+use crate::builtins::is_builtin;
+use crate::memory::{self, MemoryReservation};
 
 /// Whether `name` (case-insensitive) is one of the built-in table/SRF functions handled here.
 pub(crate) fn is_builtin_srf(name: &str) -> bool {
@@ -2078,17 +2082,8 @@ impl ScalarSrfResolver<'_> {
         let subquery = |sq: &Query, env: &TypeEnv<'_>| d.query_types_in(sq, env);
         let env = d.env(&rel, parent, &subquery);
 
-        // Explicit SELECT output aliases take precedence over table aliases in GROUP BY.
-        let select_aliases: Vec<String> = sel
-            .projection
-            .iter()
-            .filter_map(|item| match item {
-                SelectItem::Expr {
-                    alias: Some(alias), ..
-                } => Some(alias.clone()),
-                _ => None,
-            })
-            .collect();
+        // Explicit or implicit SELECT output names take precedence over table aliases in GROUP BY.
+        let select_aliases: Vec<String> = sel.projection.iter().filter_map(item_name).collect();
 
         for item in &mut sel.projection {
             self.select_item(d, item, &env);
@@ -2362,5 +2357,280 @@ impl ScalarSrfResolver<'_> {
             _ => {}
         }
         for_each_child_mut(expr, &mut |child| self.expr(d, child, env));
+    }
+}
+
+impl Session {
+    /// Fast O(1)-catalog pre-check: whether `expr` contains a built-in SRF or a call to any
+    /// user-defined function name that has a set-returning overload.
+    pub(super) fn expr_may_contain_srf(&self, expr: &Expr) -> bool {
+        contains_srf_matching(expr, &|e| {
+            is_srf_call(e)
+                || matches!(e, Expr::Function { name, over: None, .. }
+                    if !is_builtin(name) && self.function_may_return_set(name))
+        })
+    }
+
+    /// Fast pre-check: whether `sel` mentions any built-in or user-defined SRF in its
+    /// projection, `WHERE`, `GROUP BY`, or `HAVING`.
+    pub(super) fn select_may_contain_srf(&self, sel: &SelectStmt) -> bool {
+        if sel
+            .where_clause
+            .as_ref()
+            .is_some_and(|w| self.expr_may_contain_srf(w))
+            || sel
+                .having
+                .as_ref()
+                .is_some_and(|h| self.expr_may_contain_srf(h))
+            || sel
+                .projection
+                .iter()
+                .any(|item| matches!(item, SelectItem::Expr { expr, .. } if self.expr_may_contain_srf(expr)))
+        {
+            return true;
+        }
+        let mut found = false;
+        sel.for_each_group_expr(&mut |g| {
+            if !found && self.expr_may_contain_srf(g) {
+                found = true;
+            }
+        });
+        found
+    }
+
+    /// Whether a single AST node is a built-in or user-defined set-returning function call.
+    pub(super) fn is_expr_srf(
+        &self,
+        expr: &Expr,
+        names: &Bindings,
+        types: &[DataType],
+        ctes: &CteMap,
+    ) -> bool {
+        if is_srf_call(expr) {
+            return true;
+        }
+        if let Expr::Function {
+            name,
+            function_id,
+            args,
+            over: None,
+            ..
+        } = expr
+            && !is_builtin(name)
+        {
+            return self.is_user_srf_call(name, *function_id, args, names, types, ctes);
+        }
+        false
+    }
+
+    /// Exact check: whether `expr` contains a built-in or user-defined SRF.
+    pub(super) fn expr_contains_srf(
+        &self,
+        expr: &Expr,
+        names: &Bindings,
+        types: &[DataType],
+        ctes: &CteMap,
+    ) -> bool {
+        if !self.expr_may_contain_srf(expr) {
+            return false;
+        }
+        contains_srf_matching(expr, &|e| self.is_expr_srf(e, names, types, ctes))
+    }
+
+    /// Collect innermost (leaf) built-in and user-defined SRF calls in `expr`.
+    pub(super) fn collect_leaf_srfs(
+        &self,
+        expr: &Expr,
+        names: &Bindings,
+        types: &[DataType],
+        ctes: &CteMap,
+        out: &mut Vec<Expr>,
+    ) {
+        if !self.expr_may_contain_srf(expr) {
+            return;
+        }
+        collect_leaf_srfs_matching(expr, &|e| self.is_expr_srf(e, names, types, ctes), out);
+    }
+
+    /// Reject PostgreSQL-disallowed SRF placements in grouped/aggregated queries:
+    /// - SRFs in `HAVING` (`0A000: set-returning functions are not allowed in HAVING`)
+    /// - SRFs inside aggregate or `GROUPING(...)` arguments
+    ///   (`0A000: aggregate function calls cannot contain set-returning function calls`)
+    #[inline(never)]
+    pub(super) fn check_group_srf_placement(
+        &self,
+        sel: &SelectStmt,
+        outer_aggs: &[Expr],
+        names: &Bindings,
+        types: &[DataType],
+        ctes: &CteMap,
+    ) -> SqlResult<()> {
+        if let Some(h) = &sel.having
+            && self.expr_contains_srf(h, names, types, ctes)
+        {
+            return Err(SqlError::feature_not_supported(
+                "set-returning functions are not allowed in HAVING",
+            ));
+        }
+        let mut aggs = Vec::new();
+        let mut groupings = Vec::new();
+        for item in &sel.projection {
+            if let SelectItem::Expr { expr, .. } = item {
+                collect_aggregates(expr, &mut aggs);
+                collect_groupings(expr, &mut groupings);
+            }
+        }
+        for oa in outer_aggs {
+            if matches!(oa, Expr::Grouping(_)) {
+                groupings.push(oa.clone());
+            } else {
+                aggs.push(oa.clone());
+            }
+        }
+        for agg in &aggs {
+            if self.expr_contains_srf(agg, names, types, ctes) {
+                return Err(SqlError::feature_not_supported(
+                    "aggregate function calls cannot contain set-returning function calls",
+                ));
+            }
+        }
+        for gf in &groupings {
+            if self.expr_contains_srf(gf, names, types, ctes) {
+                return Err(SqlError::feature_not_supported(
+                    "aggregate function calls cannot contain set-returning function calls",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Pre-aggregation `ProjectSet` for `GROUP BY` expressions containing set-returning functions.
+    ///
+    /// Matches PostgreSQL 10+ semantics: evaluates leaf SRFs referenced by `GROUP BY` in lockstep
+    /// (padding shorter sets with `NULL`, emitting 0 rows when all SRFs return 0 rows), repeats
+    /// for nested SRFs (e.g. `unnest(regexp_matches(...))`), attaches each SRF output as a hidden
+    /// column (`\0gsrf<n>`), and rewrites matching canonical expressions in `group_exprs` and
+    /// `sel.projection` (outside aggregate / `GROUPING` calls) to reference those columns.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(super) fn expand_group_by_srfs(
+        &self,
+        sel: &SelectStmt,
+        group_exprs: &mut [Expr],
+        names: &Bindings,
+        types: &[DataType],
+        rows: &[Vec<Value>],
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<(
+        SelectStmt,
+        Vec<(Option<String>, String)>,
+        Vec<DataType>,
+        Vec<Vec<Value>>,
+    )> {
+        let mut cur_sel = sel.clone();
+        // Preserve original output column names before rewriting expressions to placeholders.
+        for item in &mut cur_sel.projection {
+            if let SelectItem::Expr { expr, alias } = item
+                && alias.is_none()
+            {
+                *alias = Some(default_expr_name(expr));
+            }
+        }
+        let mut cur_names = names.to_vec();
+        let mut cur_types = types.to_vec();
+        let mut cur_rows = rows.to_vec();
+        let mut next_slot = 0usize;
+        let outer = self.outer();
+        let track_mem = memory::is_tracking_active();
+
+        loop {
+            let mut calls: Vec<Expr> = Vec::new();
+            let mut call_canons: Vec<(String, usize)> = Vec::new();
+            for g in group_exprs.iter() {
+                let mut found = Vec::new();
+                self.collect_leaf_srfs(g, &cur_names, &cur_types, ctes, &mut found);
+                for call in found {
+                    let canon = canonical(&call, &cur_names);
+                    if !call_canons.iter().any(|(c, _)| *c == canon) {
+                        let slot = next_slot;
+                        next_slot += 1;
+                        calls.push(call);
+                        call_canons.push((canon, slot));
+                    }
+                }
+            }
+            if calls.is_empty() {
+                break;
+            }
+
+            let old_width = cur_names.len();
+            let mut unknown_slots: Vec<usize> = Vec::new();
+            for (call, &(_, slot)) in calls.iter().zip(&call_canons) {
+                let known =
+                    self.with_types(&cur_names, &cur_types, ctes, |env| static_type(call, env));
+                if known.is_none() {
+                    unknown_slots.push(cur_names.len());
+                }
+                cur_names.push((None, placeholder("gsrf", slot)));
+                cur_types.push(known.unwrap_or(DataType::Text));
+            }
+
+            let mut expanded_rows: Vec<Vec<Value>> = Vec::new();
+            let mut mem = MemoryReservation::new();
+            for r in &cur_rows {
+                self.interrupt.tick()?;
+                let env = RowEnv {
+                    col_names: &cur_names[..old_width],
+                    values: r,
+                    types: &cur_types[..old_width],
+                    params,
+                    active_branch: &self.branch,
+                    outer: &outer,
+                };
+                let mut lists = calls
+                    .iter()
+                    .map(|call| {
+                        Ok(self
+                            .eval_srf(call, &env, &cur_types[..old_width], None, ctes)?
+                            .into_iter())
+                    })
+                    .collect::<SqlResult<Vec<_>>>()?;
+                let max_len = lists.iter().map(ExactSizeIterator::len).max().unwrap_or(0);
+                for _ in 0..max_len {
+                    self.interrupt.check()?;
+                    let mut out_row = Vec::with_capacity(old_width + calls.len());
+                    out_row.extend_from_slice(r);
+                    out_row.extend(lists.iter_mut().map(|l| l.next().unwrap_or(Value::Null)));
+                    if track_mem {
+                        mem.try_grow_row(&out_row)?;
+                    }
+                    expanded_rows.push(out_row);
+                }
+            }
+
+            for col_idx in unknown_slots {
+                if let Some(v) = expanded_rows
+                    .iter()
+                    .map(|r| &r[col_idx])
+                    .find(|v| !v.is_null())
+                {
+                    cur_types[col_idx] = v.data_type();
+                }
+            }
+
+            let orig_names = &cur_names[..old_width];
+            for g in group_exprs.iter_mut() {
+                *g = rewrite_canonical_srfs(g, &call_canons, "gsrf", orig_names, true);
+            }
+            for item in &mut cur_sel.projection {
+                if let SelectItem::Expr { expr, .. } = item {
+                    *expr = rewrite_canonical_srfs(expr, &call_canons, "gsrf", orig_names, true);
+                }
+            }
+            cur_rows = expanded_rows;
+        }
+
+        Ok((cur_sel, cur_names, cur_types, cur_rows))
     }
 }

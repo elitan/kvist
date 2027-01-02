@@ -226,7 +226,7 @@ pub(crate) fn contains_window(expr: &Expr) -> bool {
 }
 
 /// Does it return several rows?
-fn is_srf_call(expr: &Expr) -> bool {
+pub(super) fn is_srf_call(expr: &Expr) -> bool {
     matches!(expr, Expr::Function { name, over: None, .. }
         if ["unnest", "generate_series", "generate_subscripts"]
             .iter()
@@ -238,13 +238,95 @@ pub(super) fn contains_srf(expr: &Expr) -> bool {
     contains(expr, is_srf_call)
 }
 
-pub(super) fn collect_srfs(expr: &Expr, out: &mut Vec<Expr>) {
-    collect(expr, is_srf_call, out);
+pub(super) fn contains_srf_matching(expr: &Expr, is_srf: &dyn Fn(&Expr) -> bool) -> bool {
+    if is_srf(expr) {
+        return true;
+    }
+    let mut found = false;
+    for_each_child(expr, &mut |e| {
+        if !found && contains_srf_matching(e, is_srf) {
+            found = true;
+        }
+    });
+    found
 }
 
-pub(super) fn rewrite_srfs(expr: &Expr, calls: &[Expr]) -> Expr {
+/// Collect innermost (leaf) set-returning function calls whose arguments do not contain
+/// another set-returning call. Calling in passes handles nested SRFs such as
+/// `unnest(regexp_matches(...))` just like PostgreSQL's `ProjectSet` pipeline.
+pub(super) fn collect_leaf_srfs_matching(
+    expr: &Expr,
+    is_srf: &dyn Fn(&Expr) -> bool,
+    out: &mut Vec<Expr>,
+) {
+    fn walk(expr: &Expr, is_srf: &dyn Fn(&Expr) -> bool, out: &mut Vec<Expr>) -> bool {
+        let mut child_has_srf = false;
+        for_each_child(expr, &mut |child| {
+            if walk(child, is_srf, out) {
+                child_has_srf = true;
+            }
+        });
+        if child_has_srf {
+            return true;
+        }
+        if is_srf(expr) {
+            out.push(expr.clone());
+            return true;
+        }
+        false
+    }
+    walk(expr, is_srf, out);
+}
+
+/// Replace subexpressions whose canonical form (under `bindings`) matches an entry in `calls`
+/// with `Expr::Identifier(placeholder(prefix, slot))`.
+pub(super) fn rewrite_canonical_srfs(
+    expr: &Expr,
+    calls: &[(String, usize)],
+    prefix: &str,
+    bindings: &Bindings,
+    skip_agg_and_grouping: bool,
+) -> Expr {
+    fn replace(
+        expr: &mut Expr,
+        calls: &[(String, usize)],
+        prefix: &str,
+        bindings: &Bindings,
+        skip_agg_and_grouping: bool,
+    ) {
+        if skip_agg_and_grouping && (is_aggregate_call(expr) || matches!(expr, Expr::Grouping(_))) {
+            return;
+        }
+        let canon = canonical(expr, bindings);
+        if let Some(&(_, slot)) = calls.iter().find(|(c, _)| *c == canon) {
+            *expr = Expr::Identifier(placeholder(prefix, slot));
+            return;
+        }
+        for_each_child_mut(expr, &mut |e| {
+            replace(e, calls, prefix, bindings, skip_agg_and_grouping)
+        });
+    }
+    let mut expr = expr.clone();
+    if !calls.is_empty() {
+        replace(&mut expr, calls, prefix, bindings, skip_agg_and_grouping);
+    }
+    expr
+}
+
+pub(super) fn rewrite_srfs_at(expr: &Expr, calls: &[Expr], offset: usize) -> Expr {
+    fn replace(expr: &mut Expr, calls: &[String], offset: usize) {
+        let text = format!("{expr:?}");
+        match calls.iter().position(|c| *c == text) {
+            Some(i) => *expr = Expr::Identifier(placeholder("srf", offset + i)),
+            None => for_each_child_mut(expr, &mut |e| replace(e, calls, offset)),
+        }
+    }
     let calls: Vec<String> = calls.iter().map(|c| format!("{c:?}")).collect();
-    replace_calls(expr, &calls, "srf")
+    let mut expr = expr.clone();
+    if !calls.is_empty() {
+        replace(&mut expr, &calls, offset);
+    }
+    expr
 }
 
 pub(super) fn collect_aggregates(expr: &Expr, out: &mut Vec<Expr>) {
@@ -523,14 +605,25 @@ fn resolve_group_expr(g: &Expr, sel: &SelectStmt, bindings: &Bindings) -> SqlRes
         }
         // Unlike in ORDER BY, columns of the tables come first.
         Expr::Identifier(name) if column_of(g, bindings).is_none() => {
-            let named = sel.projection.iter().find_map(|i| match i {
-                SelectItem::Expr {
-                    expr,
-                    alias: Some(alias),
-                } if alias.eq_ignore_ascii_case(name) => Some(expr),
+            let mut matches = sel.projection.iter().filter_map(|i| match i {
+                SelectItem::Expr { expr, .. }
+                    if item_name(i).is_some_and(|n| n.eq_ignore_ascii_case(name)) =>
+                {
+                    Some(expr)
+                }
                 _ => None,
             });
-            named.unwrap_or(g)
+            if let Some(first) = matches.next() {
+                if matches.any(|other| canonical(other, bindings) != canonical(first, bindings)) {
+                    return Err(pg_error(
+                        "42702",
+                        format!("GROUP BY \"{name}\" is ambiguous"),
+                    ));
+                }
+                first
+            } else {
+                g
+            }
         }
         _ => g,
     };
