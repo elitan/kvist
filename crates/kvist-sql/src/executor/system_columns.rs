@@ -25,13 +25,29 @@ pub(super) fn append(row: &mut Vec<Value>, table: &TableSchema, xmin: u32, xmax:
     ]);
 }
 
+pub(super) fn ensure_xid(
+    transaction_id: &OnceCell<u32>,
+    store: &KvistStore,
+    registration: Option<&kvist_store::SessionRegistration>,
+) -> u32 {
+    *transaction_id.get_or_init(|| {
+        let id = store.next_sql_xid();
+        if let Some(reg) = registration {
+            reg.set_backend_xid(Some(id));
+        }
+        id
+    })
+}
+
 impl Session {
     /// Commit IDs are allocated after RETURNING. Assign an independent SQL
     /// transaction ID on demand, shared by every row written by the transaction.
     pub(super) fn xid(&self) -> u32 {
-        *self
-            .transaction_id
-            .get_or_init(|| self.store.next_sql_xid())
+        ensure_xid(
+            &self.transaction_id,
+            &self.store,
+            self.registration.as_ref(),
+        )
     }
 
     /// Rebuilding keys or indexes does not create a new logical row.

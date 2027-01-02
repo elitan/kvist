@@ -36,7 +36,10 @@ use crate::gc::{
     Pruned,
 };
 use crate::io::{Clock, DirLock, OsFileIo, StorageIo, SystemClock, sync_dir};
-use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard};
+use crate::locks::{
+    AdvisoryKey, BranchLocksSnapshot, LockKey, LockTable, LockWaitSnapshot, RowLockFuture,
+    RowLockGuard, SessionRegistration, SessionRegistry, SessionSnapshot, next_backend_pid,
+};
 use crate::page::{PAGE_SIZE, Page, PageId, PageKind};
 use crate::reactive::{CommitEvent, KeyRange, ReactiveRegistry};
 use crate::read_ahead::PagesAhead;
@@ -916,6 +919,8 @@ struct StoreCore {
     main_root_page: CacheLine<AtomicU64>,
     /// 64-shard per-row lock table for `READ COMMITTED` EvalPlanQual concurrency.
     locks: Arc<LockTable>,
+    /// Branch-scoped live SQL session registry (Level 10 leaf lock).
+    sessions: Arc<SessionRegistry>,
     /// Lock-free monotonic counter for keyless table implicit rowids (zero `seq_key` contention!).
     implicit_rowid_seq: AtomicU64,
     sql_xid_seq: AtomicU64,
@@ -4538,6 +4543,7 @@ impl KvistStore {
             writable_fast: AtomicBool::new(init_writable),
             main_root_page: CacheLine(AtomicU64::new(init_main_root)),
             locks: Arc::new(LockTable::new()),
+            sessions: Arc::new(SessionRegistry::default()),
             implicit_rowid_seq: AtomicU64::new(0),
             commit_listeners: RwLock::new(Vec::new()),
             sequences: Mutex::default(),
@@ -5464,6 +5470,58 @@ impl KvistStore {
     pub fn new_lock_owner() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Allocate a unique positive `i32` backend PID for a SQL session.
+    pub fn next_backend_pid() -> i32 {
+        next_backend_pid()
+    }
+
+    /// Register a live SQL session on `branch_id` with an RAII guard that removes it on `Drop`.
+    pub fn register_session(
+        &self,
+        branch_id: u64,
+        pid: i32,
+        lock_owner: u64,
+        datname: &str,
+        usename: &str,
+        application_name: &str,
+    ) -> SessionRegistration {
+        self.shared.sessions.register(
+            branch_id,
+            pid,
+            lock_owner,
+            datname,
+            usename,
+            application_name,
+        )
+    }
+
+    /// Snapshot all active SQL sessions on `branch_id` (strictly branch-isolated).
+    pub fn branch_sessions(&self, branch_id: u64) -> Vec<SessionSnapshot> {
+        self.shared.sessions.branch_sessions(branch_id)
+    }
+
+    /// Look up the lock owner ID for `pid` on `branch_id`, or `None` if not on this branch.
+    pub fn session_lock_owner_on_branch(&self, branch_id: u64, pid: i32) -> Option<u64> {
+        self.shared
+            .sessions
+            .session_lock_owner_on_branch(branch_id, pid)
+    }
+
+    /// Snapshot all granted locks and active lock waits on `branch_id` (strictly branch-isolated).
+    pub fn branch_locks_snapshot(&self, branch_id: u64) -> BranchLocksSnapshot {
+        self.shared.locks.branch_snapshot(branch_id)
+    }
+
+    /// Snapshot all active lock waits on `branch_id` (strictly branch-isolated).
+    pub fn branch_lock_waits(&self, branch_id: u64) -> Vec<LockWaitSnapshot> {
+        self.shared.locks.branch_waits(branch_id)
+    }
+
+    /// Lock owners currently blocking `owner` on `branch_id`.
+    pub fn blocking_lock_owners(&self, branch_id: u64, owner: u64) -> Vec<u64> {
+        self.shared.locks.blocking_owners(branch_id, owner)
     }
 
     /// Acquire an exclusive per-row lock for `READ COMMITTED` EvalPlanQual updates, waiting as long

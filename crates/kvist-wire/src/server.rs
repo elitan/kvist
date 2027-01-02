@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -237,7 +237,31 @@ fn max_copy_bytes() -> usize {
         .unwrap_or(DEFAULT_MAX_COPY_BYTES)
 }
 
-static NEXT_BACKEND_PID: AtomicI32 = AtomicI32::new(1000);
+const MAX_ACTIVITY_SQL_BYTES: usize = 4096;
+
+fn truncate_activity_sql(sql: &str) -> Arc<str> {
+    if sql.len() <= MAX_ACTIVITY_SQL_BYTES {
+        return Arc::from(sql);
+    }
+    let mut end = MAX_ACTIVITY_SQL_BYTES;
+    while end > 0 && !sql.is_char_boundary(end) {
+        end -= 1;
+    }
+    Arc::from(&sql[..end])
+}
+
+fn parse_client_addr_port(addr: Option<&str>) -> (Option<String>, Option<i32>) {
+    let Some(raw) = addr.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    if let Ok(sa) = raw.parse::<SocketAddr>() {
+        return (Some(sa.ip().to_string()), Some(i32::from(sa.port())));
+    }
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        return (Some(ip.to_string()), None);
+    }
+    (None, None)
+}
 
 /// Prefix for internal fail-closed post-clone masking staging branches.
 /// External PG-wire clients and normal branch commands must never see or connect to these.
@@ -704,7 +728,7 @@ struct CancelKey(i32, i32);
 
 impl CancelKey {
     fn register(session: &Session) -> Self {
-        let pid = NEXT_BACKEND_PID.fetch_add(1, Ordering::Relaxed);
+        let pid = session.backend_pid();
         let key = Self(pid, rand::random());
         let mut keys = CANCEL_KEYS.lock().unwrap();
         keys.insert((key.0, key.1), session.interrupt());
@@ -2391,6 +2415,7 @@ fn param_type(session: &Session, oid: i32) -> SqlResult<Option<DataType>> {
 /// What a client asked for, and the types of its parameters.
 struct Prepared {
     stmt: Statement,
+    sql: Arc<str>,
     tracked: Option<TrackedQuery>,
     param_oids: Vec<i32>,
     /// The same, without those that are just text: PostgreSQL's `unknown`.
@@ -3508,6 +3533,8 @@ async fn log_in(
         stream.write_all(&out).await?;
         return Ok(None);
     }
+    let (client_addr, client_port) = parse_client_addr_port(addr.as_deref());
+    session.set_client_info(&user, client_addr, client_port);
     write_auth_ok(&mut out);
     stream.write_all(&out).await?;
     Ok(Some(Client {
@@ -4136,6 +4163,7 @@ fn parse_frame_into_prepared(
     let inline_eligible = sql_len <= INLINE_MAX_SQL_BYTES && Session::stmt_can_try_inline(&stmt);
     let source = Arc::new(Prepared {
         stmt,
+        sql: truncate_activity_sql(sql),
         tracked: None,
         param_oids: oids,
         param_types,
@@ -4844,6 +4872,7 @@ impl Connection {
         }
         self.check_can_report()?;
         self.link.tracker.ready(&self.session);
+        self.session.finish_wire_query();
         (self.reported).write_changes(&self.session, &mut self.link.out);
         write_ready_for_query(&mut self.link.out, status);
         self.link.flush().await?;
@@ -4947,7 +4976,7 @@ impl Connection {
     async fn run_simple_query(&mut self, body: Range<usize>) -> Result<(), Stop> {
         self.forget_statement("");
         let sql_fits_inline = body.len() <= INLINE_MAX_SQL_BYTES;
-        let (mut stmts, queries) = if sql_fits_inline {
+        let (mut stmts, queries, raw_sql) = if sql_fits_inline {
             let mut msg = Fields {
                 buf: &self.link.read_buf[body],
             };
@@ -4959,26 +4988,29 @@ impl Connection {
                 0 => Vec::new(),
                 n => self.link.tracker.queries(sql, n),
             };
-            (stmts, queries)
+            let raw_sql = truncate_activity_sql(sql);
+            (stmts, queries, raw_sql)
         } else {
             let raw = self.link.read_buf[body.clone()].to_vec();
             let track = self.link.tracker.is_enabled();
             let parsed = OffloadPool::global()
-                .run_normal(move || -> SqlResult<(Vec<Statement>, Vec<String>)> {
-                    let mut msg = Fields { buf: &raw };
-                    let sql = msg.text()?;
-                    msg.end()?;
-                    let stmts = kvist_sql::parse_sql(sql)?;
-                    let normalized = if track && !stmts.is_empty() {
-                        normalize_all(sql, stmts.len())
-                    } else {
-                        Vec::new()
-                    };
-                    Ok((stmts, normalized))
-                })
+                .run_normal(
+                    move || -> SqlResult<(Vec<Statement>, Vec<String>, Arc<str>)> {
+                        let mut msg = Fields { buf: &raw };
+                        let sql = msg.text()?;
+                        msg.end()?;
+                        let stmts = kvist_sql::parse_sql(sql)?;
+                        let normalized = if track && !stmts.is_empty() {
+                            normalize_all(sql, stmts.len())
+                        } else {
+                            Vec::new()
+                        };
+                        Ok((stmts, normalized, truncate_activity_sql(sql)))
+                    },
+                )
                 .await;
-            let (stmts, normalized) = match parsed {
-                Ok(pair) => pair,
+            let (stmts, normalized, raw_sql) = match parsed {
+                Ok(triple) => triple,
                 Err(e) => {
                     let mut msg = Fields {
                         buf: &self.link.read_buf[body],
@@ -4990,7 +5022,7 @@ impl Connection {
                 }
             };
             let queries = self.link.tracker.queries_normalized(normalized);
-            (stmts, queries)
+            (stmts, queries, raw_sql)
         };
         if stmts.is_empty() {
             stmts.push(Statement::Empty);
@@ -5010,6 +5042,7 @@ impl Connection {
             self.check_revoked()?;
             let query = queries.get(i);
             let running = self.link.tracker.begin(query, &self.session);
+            self.session.begin_wire_query(&raw_sql);
             let is_copy = is_copy(stmt);
             let is_upload = matches!(stmt, Statement::CopyFromStdin { .. });
             // Statements that came before it without a Sync still wait for theirs.
@@ -5139,6 +5172,7 @@ impl Connection {
         let inline_eligible = Session::stmt_can_try_inline(&stmt);
         let source = Arc::new(Prepared {
             stmt,
+            sql: Arc::from(format!("EXECUTE {name}")),
             tracked: None,
             param_oids,
             param_types,
@@ -5703,6 +5737,7 @@ impl Connection {
                                     let inline_eligible = Session::stmt_can_try_inline(&stmt);
                                     let source = Arc::new(Prepared {
                                         stmt,
+                                        sql: Arc::from(format!("EXECUTE {n}")),
                                         tracked: None,
                                         param_oids,
                                         param_types,
@@ -5835,6 +5870,7 @@ impl Connection {
                                 let inline_eligible = Session::stmt_can_try_inline(&stmt);
                                 let source = Arc::new(Prepared {
                                     stmt,
+                                    sql: Arc::from(format!("EXECUTE {name_owned}")),
                                     tracked: None,
                                     param_oids,
                                     param_types,
@@ -6032,6 +6068,7 @@ impl Connection {
         self.check_revoked()?;
         // Fetching more rows of a portal, as above, is not another call of its query.
         let running = self.link.tracker.begin(ps.tracked.as_ref(), &self.session);
+        self.session.begin_wire_query(&ps.sql);
         let res = self
             .run_portal(body, &ps, max_rows, shares_transaction)
             .await;

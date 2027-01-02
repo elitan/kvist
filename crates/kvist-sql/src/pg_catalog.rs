@@ -2915,28 +2915,56 @@ pub(crate) fn resolve_virtual_table(
             }
             "pg_stat_activity" => {
                 let cols = vec![
-                    col("pid", DataType::Int4),
+                    col("datid", DataType::Oid),
                     col("datname", DataType::Text),
+                    col("pid", DataType::Int4),
+                    col("leader_pid", DataType::Int4),
+                    col("usesysid", DataType::Oid),
                     col("usename", DataType::Text),
                     col("application_name", DataType::Text),
-                    col("state", DataType::Text),
-                    col("wait_event_type", DataType::Text),
-                    col("query", DataType::Text),
+                    col("client_addr", DataType::Inet),
+                    col("client_hostname", DataType::Text),
+                    col("client_port", DataType::Int4),
+                    col("backend_start", DataType::Timestamptz),
+                    col("xact_start", DataType::Timestamptz),
                     col("query_start", DataType::Timestamptz),
+                    col("state_change", DataType::Timestamptz),
+                    col("wait_event_type", DataType::Text),
+                    col("wait_event", DataType::Text),
+                    col("state", DataType::Text),
+                    col("backend_xid", DataType::Xid),
+                    col("backend_xmin", DataType::Xid),
+                    col("query_id", DataType::Int8),
+                    col("query", DataType::Text),
+                    col("backend_type", DataType::Text),
                 ];
-                let rows = vec![vec![
-                    Value::Int64(std::process::id() as i64),
-                    Value::Text(active_database.to_string()),
-                    Value::Text("postgres".into()),
-                    Value::Text("kvist".into()),
-                    Value::Text("active".into()),
-                    Value::Null,
-                    Value::Text("SELECT * FROM pg_stat_activity".into()),
-                    Value::Timestamp(chrono::Utc::now().timestamp_micros()),
-                ]];
                 return Ok(Some(VirtualTable {
                     columns: cols,
-                    rows,
+                    rows: Vec::new(),
+                }));
+            }
+            "pg_locks" => {
+                let cols = vec![
+                    col("locktype", DataType::Text),
+                    col("database", DataType::Oid),
+                    col("relation", DataType::Oid),
+                    col("page", DataType::Int4),
+                    col("tuple", DataType::Int2),
+                    col("virtualxid", DataType::Text),
+                    col("transactionid", DataType::Xid),
+                    col("classid", DataType::Oid),
+                    col("objid", DataType::Oid),
+                    col("objsubid", DataType::Int2),
+                    col("virtualtransaction", DataType::Text),
+                    col("pid", DataType::Int4),
+                    col("mode", DataType::Text),
+                    col("granted", DataType::Bool),
+                    col("fastpath", DataType::Bool),
+                    col("waitstart", DataType::Timestamptz),
+                ];
+                return Ok(Some(VirtualTable {
+                    columns: cols,
+                    rows: Vec::new(),
                 }));
             }
             "pg_settings" => {
@@ -3824,14 +3852,6 @@ fn empty_catalog(name: &str) -> Option<Vec<ColumnInfo>> {
             col("objsubid", DataType::Int4),
             col("privtype", DataType::Text),
             col("initprivs", DataType::Array(Box::new(DataType::Text))),
-        ],
-        "pg_locks" => vec![
-            col("locktype", DataType::Text),
-            col("database", DataType::Int4),
-            col("relation", DataType::Int4),
-            col("pid", DataType::Int4),
-            col("mode", DataType::Text),
-            col("granted", DataType::Bool),
         ],
         "pg_operator" => vec![
             col("oid", DataType::Int4),

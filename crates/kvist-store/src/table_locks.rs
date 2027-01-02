@@ -39,6 +39,19 @@ impl TableLockMode {
         })
     }
 
+    pub fn pg_name(self) -> &'static str {
+        match self {
+            Self::AccessShare => "AccessShareLock",
+            Self::RowShare => "RowShareLock",
+            Self::RowExclusive => "RowExclusiveLock",
+            Self::ShareUpdateExclusive => "ShareUpdateExclusiveLock",
+            Self::Share => "ShareLock",
+            Self::ShareRowExclusive => "ShareRowExclusiveLock",
+            Self::Exclusive => "ExclusiveLock",
+            Self::AccessExclusive => "AccessExclusiveLock",
+        }
+    }
+
     pub fn conflicts_with(self, other: Self) -> bool {
         /// A bit for every mode, the weakest first.
         const CONFLICTS: [u8; 8] = [
@@ -63,6 +76,16 @@ pub(crate) struct TableRequest {
     mode: TableLockMode,
     /// Whoever came earlier has a smaller one.
     ticket: u64,
+}
+
+impl TableRequest {
+    pub(crate) fn key(&self) -> &LockKey {
+        &self.key
+    }
+
+    pub(crate) fn mode(&self) -> TableLockMode {
+        self.mode
+    }
 }
 
 #[derive(Default)]
@@ -112,6 +135,21 @@ impl TableLocks {
         let entries = self.entries.lock();
         let entry = entries.get(&request.key);
         entry.map_or_else(Vec::new, |e| e.blockers(request).collect())
+    }
+
+    /// Snapshot all granted table locks on `branch_id` without holding any other lock.
+    pub fn held_on_branch(&self, branch_id: u64) -> Vec<(u64, Vec<u8>, TableLockMode)> {
+        let entries = self.entries.lock();
+        let mut out = Vec::new();
+        for (key, entry) in entries.iter() {
+            let Some(raw) = key.key_for_branch(branch_id) else {
+                continue;
+            };
+            for &(owner, mode) in &entry.held {
+                out.push((owner, raw.to_vec(), mode));
+            }
+        }
+        out
     }
 
     fn change(&self, key: &LockKey, f: impl FnOnce(&mut TableEntry)) {

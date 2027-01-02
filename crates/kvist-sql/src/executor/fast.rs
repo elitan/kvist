@@ -286,6 +286,9 @@ impl Session {
 
     /// Hold a lock until the end of the transaction, or of the statement if there is none.
     pub(super) fn keep_lock(&mut self, key: Vec<u8>, guard: Guard) {
+        if crate::commit::table_lock_table_id(&key).is_none() {
+            let _ = self.xid();
+        }
         match &mut self.tx {
             Some(tx) => tx.held_locks.insert(key, guard),
             None => self.statement_locks.insert(key, guard),
@@ -430,6 +433,10 @@ impl Session {
         // Of rows that a deferred constraint had to wait for.
         self.earlier_locks.get_mut().clear();
         self.store.advisory_unlock_xact(self.lock_owner, &[]);
+        self.transaction_id.take();
+        if let Some(reg) = &self.registration {
+            reg.end_transaction();
+        }
         self.on_own_branch(res)
     }
 
