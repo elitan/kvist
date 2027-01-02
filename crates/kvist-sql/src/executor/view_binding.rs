@@ -53,6 +53,9 @@ struct Item {
     name: String,
     /// Its name in the bound query.
     new: String,
+    /// For a single-column scalar-returning function in `FROM`, the name of that output column so
+    /// bare references to the table alias resolve to `new.col` instead of a whole-row composite.
+    scalar_col: Option<String>,
 }
 
 struct Column {
@@ -152,6 +155,15 @@ fn is_same(relation: (&str, &str), source: &Source) -> bool {
 /// `table.*` as a value. The name alone would be a column if the table got one that is called so.
 fn whole_row(item: &Item) -> Expr {
     Expr::CompoundIdent(vec![item.new.clone(), "*".into()])
+}
+
+/// For a single-column scalar-returning function in `FROM`, bare alias references resolve to the
+/// single scalar output column (`item.col`), matching PostgreSQL; otherwise to the whole row.
+fn whole_row_or_scalar(item: &Item) -> Expr {
+    match &item.scalar_col {
+        Some(col) => Expr::CompoundIdent(vec![item.new.clone(), col.clone()]),
+        None => whole_row(item),
+    }
 }
 
 /// Whether this is `table.*`.
@@ -718,6 +730,7 @@ impl Binder<'_> {
         let relation = d.factor(tf, left, outer_env);
         let subquery = |q: &Query, env: &TypeEnv<'_>| d.query_types_in(q, env);
         let env = d.env(left, outer_env, &subquery);
+        let scalar_col = self.session.scalar_srf_column(tf, &relation, &env);
         let mut real_names = None;
         if let Some((table, _)) = aliased_table(tf)
             && let TableFactor::Table { alias: Some(a), .. } = &table
@@ -862,6 +875,7 @@ impl Binder<'_> {
                 // The query can't name one that has got its name just now.
                 name: name.unwrap_or_default(),
                 new,
+                scalar_col,
             });
         }
         Ok(relation)
@@ -1037,7 +1051,7 @@ impl Binder<'_> {
                     continue;
                 }
                 if let Some(item) = scope.item(name) {
-                    *expr = whole_row(item);
+                    *expr = whole_row_or_scalar(item);
                 }
                 return true;
             };
@@ -1054,7 +1068,7 @@ impl Binder<'_> {
         let Some(item) = scope.chain().find_map(|s| s.item(name)) else {
             return false;
         };
-        *expr = whole_row(item);
+        *expr = whole_row_or_scalar(item);
         true
     }
 
@@ -1071,7 +1085,7 @@ impl Binder<'_> {
                 continue;
             };
             if name == "*" {
-                *expr = whole_row(item);
+                *expr = whole_row_or_scalar(item);
                 return true;
             }
             let mut columns = scope.columns_of(item);

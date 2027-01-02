@@ -304,7 +304,7 @@ impl TypeEnv<'_> {
     }
 
     /// Whether `name` is that of a table here, and so of its whole row.
-    fn is_table(&self, name: &str) -> bool {
+    pub(crate) fn is_table(&self, name: &str) -> bool {
         let is_it = |q: Option<&str>, _: &str| q.is_some_and(|q| q.eq_ignore_ascii_case(name));
         self.any_column(&is_it) && !self.any_column(&|_, n| n.eq_ignore_ascii_case(name))
     }

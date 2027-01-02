@@ -55,37 +55,61 @@ impl Session {
     /// `stmt` with names that say which table they mean. See [`crate::same_names`].
     pub(super) fn settled<'s>(&self, stmt: &'s Statement) -> SqlResult<Cow<'s, Statement>> {
         let is_about_own = is_about_own(stmt);
-        if !is_about_own && !statement_uses_ctid(stmt).has_open_names {
+        let use_info = statement_uses_ctid(stmt);
+        let need_srf = use_info.has_from_func && self.stmt_may_need_scalar_srf_rewrite(stmt);
+        if !is_about_own && !use_info.has_open_names && !need_srf {
             return Ok(Cow::Borrowed(stmt));
         }
         let mut settled = stmt.clone();
-        if !is_about_own {
-            settle(&mut settled, self)?;
-        } else if let Some((schema, table, exprs)) = own_exprs(&mut settled) {
-            let schema = match (schema, stmt) {
-                (Some(schema), _) => Some(schema),
-                (None, Statement::CreateTable(_)) => Some(self.default_create_schema()),
-                (None, _) => self.schema_of(&table)?,
-            };
-            // If there is no such table, the statement fails for that.
-            if let Some(schema) = schema {
-                let db = self.database();
-                for e in exprs {
-                    settle_own(e, Some(db), Some(&schema), &table)?;
+        let mut modified = false;
+        if use_info.has_open_names || is_about_own {
+            modified = true;
+            if !is_about_own {
+                settle(&mut settled, self)?;
+            } else if let Some((schema, table, exprs)) = own_exprs(&mut settled) {
+                let schema = match (schema, stmt) {
+                    (Some(schema), _) => Some(schema),
+                    (None, Statement::CreateTable(_)) => Some(self.default_create_schema()),
+                    (None, _) => self.schema_of(&table)?,
+                };
+                // If there is no such table, the statement fails for that.
+                if let Some(schema) = schema {
+                    let db = self.database();
+                    for e in exprs {
+                        settle_own(e, Some(db), Some(&schema), &table)?;
+                    }
                 }
             }
         }
-        Ok(Cow::Owned(settled))
+        if need_srf && self.resolve_scalar_srf_aliases(&mut settled) {
+            modified = true;
+        }
+        match modified {
+            true => Ok(Cow::Owned(settled)),
+            false => Ok(Cow::Borrowed(stmt)),
+        }
     }
 
     /// The same for an expression outside of a statement.
     pub(super) fn settled_expr<'e>(&self, expr: &'e Expr) -> SqlResult<Cow<'e, Expr>> {
-        if !expr_uses_ctid(expr).has_open_names {
+        let use_info = expr_uses_ctid(expr);
+        let need_srf = use_info.has_from_func && self.expr_may_need_scalar_srf_rewrite(expr);
+        if !use_info.has_open_names && !need_srf {
             return Ok(Cow::Borrowed(expr));
         }
-        let mut expr = expr.clone();
-        settle_expr(&mut expr, self)?;
-        Ok(Cow::Owned(expr))
+        let mut expr_copy = expr.clone();
+        let mut modified = false;
+        if use_info.has_open_names {
+            settle_expr(&mut expr_copy, self)?;
+            modified = true;
+        }
+        if need_srf && self.resolve_scalar_srf_aliases_in_expr(&mut expr_copy) {
+            modified = true;
+        }
+        match modified {
+            true => Ok(Cow::Owned(expr_copy)),
+            false => Ok(Cow::Borrowed(expr)),
+        }
     }
 }
 

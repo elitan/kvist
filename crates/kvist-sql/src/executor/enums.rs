@@ -1831,6 +1831,7 @@ impl Session {
                     }
                 }
                 exprs => {
+                    let out_name = srf::builtin_unnest_out_name(exprs, *without_unnest);
                     for e in exprs {
                         let ty = walk.type_of(e, scope, ctes).and_then(|t| t.element());
                         match ty {
@@ -1838,7 +1839,10 @@ impl Session {
                             Some(EnumType {
                                 of: Of::Row(row), ..
                             }) => columns.extend(row.fields.iter().cloned()),
-                            ty => columns.push((table.to_string(), ty)),
+                            ty => {
+                                let col_name = out_name.unwrap_or(table).to_string();
+                                columns.push((col_name, ty));
+                            }
                         }
                     }
                 }

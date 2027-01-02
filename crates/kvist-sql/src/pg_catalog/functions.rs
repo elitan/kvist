@@ -30,6 +30,9 @@ struct Builtin {
     variadic: i64,
     ret: i64,
     args: &'static [i64],
+    all_arg_types: Option<&'static [i64]>,
+    arg_modes: Option<&'static [&'static str]>,
+    arg_names: Option<&'static [&'static str]>,
 }
 
 impl Builtin {
@@ -50,6 +53,9 @@ impl Builtin {
             variadic: 0,
             ret,
             args,
+            all_arg_types: None,
+            arg_modes: None,
+            arg_names: None,
         }
     }
 
@@ -92,6 +98,18 @@ impl Builtin {
 
     const fn variadic(mut self, elem_oid: i64) -> Self {
         self.variadic = elem_oid;
+        self
+    }
+
+    const fn with_out_params(
+        mut self,
+        all_arg_types: &'static [i64],
+        arg_modes: &'static [&'static str],
+        arg_names: &'static [&'static str],
+    ) -> Self {
+        self.all_arg_types = Some(all_arg_types);
+        self.arg_modes = Some(arg_modes);
+        self.arg_names = Some(arg_names);
         self
     }
 }
@@ -162,10 +180,26 @@ const BUILTINS: &[Builtin] = {
             .variadic(ANY),
         B::imm(50_112, "jsonb_extract_path", JSONB, &[JSONB, TEXT_ARR]).variadic(TEXT),
         B::imm(50_113, "jsonb_extract_path_text", TEXT, &[JSONB, TEXT_ARR]).variadic(TEXT),
-        B::imm(50_114, "jsonb_array_elements", JSONB, &[JSONB]).retset(),
-        B::imm(50_115, "jsonb_array_elements_text", TEXT, &[JSONB]).retset(),
-        B::imm(50_116, "jsonb_each", RECORD, &[JSONB]).retset(),
-        B::imm(50_117, "jsonb_each_text", RECORD, &[JSONB]).retset(),
+        B::imm(50_114, "jsonb_array_elements", JSONB, &[JSONB])
+            .retset()
+            .with_out_params(&[JSONB, JSONB], &["i", "o"], &["from_json", "value"]),
+        B::imm(50_115, "jsonb_array_elements_text", TEXT, &[JSONB])
+            .retset()
+            .with_out_params(&[JSONB, TEXT], &["i", "o"], &["from_json", "value"]),
+        B::imm(50_116, "jsonb_each", RECORD, &[JSONB])
+            .retset()
+            .with_out_params(
+                &[JSONB, TEXT, JSONB],
+                &["i", "o", "o"],
+                &["from_json", "key", "value"],
+            ),
+        B::imm(50_117, "jsonb_each_text", RECORD, &[JSONB])
+            .retset()
+            .with_out_params(
+                &[JSONB, TEXT, TEXT],
+                &["i", "o", "o"],
+                &["from_json", "key", "value"],
+            ),
         B::imm(50_118, "jsonb_object_keys", TEXT, &[JSONB]).retset(),
         B::stable(50_119, "jsonb_to_record", RECORD, &[JSONB]),
         B::stable(50_120, "jsonb_to_recordset", RECORD, &[JSONB]).retset(),
@@ -255,10 +289,26 @@ const BUILTINS: &[Builtin] = {
             .variadic(ANY),
         B::imm(50_212, "json_extract_path", JSON, &[JSON, TEXT_ARR]).variadic(TEXT),
         B::imm(50_213, "json_extract_path_text", TEXT, &[JSON, TEXT_ARR]).variadic(TEXT),
-        B::imm(50_214, "json_array_elements", JSON, &[JSON]).retset(),
-        B::imm(50_215, "json_array_elements_text", TEXT, &[JSON]).retset(),
-        B::imm(50_216, "json_each", RECORD, &[JSON]).retset(),
-        B::imm(50_217, "json_each_text", RECORD, &[JSON]).retset(),
+        B::imm(50_214, "json_array_elements", JSON, &[JSON])
+            .retset()
+            .with_out_params(&[JSON, JSON], &["i", "o"], &["from_json", "value"]),
+        B::imm(50_215, "json_array_elements_text", TEXT, &[JSON])
+            .retset()
+            .with_out_params(&[JSON, TEXT], &["i", "o"], &["from_json", "value"]),
+        B::imm(50_216, "json_each", RECORD, &[JSON])
+            .retset()
+            .with_out_params(
+                &[JSON, TEXT, JSON],
+                &["i", "o", "o"],
+                &["from_json", "key", "value"],
+            ),
+        B::imm(50_217, "json_each_text", RECORD, &[JSON])
+            .retset()
+            .with_out_params(
+                &[JSON, TEXT, TEXT],
+                &["i", "o", "o"],
+                &["from_json", "key", "value"],
+            ),
         B::imm(50_218, "json_object_keys", TEXT, &[JSON]).retset(),
         B::stable(50_219, "json_to_record", RECORD, &[JSON]),
         B::stable(50_220, "json_to_recordset", RECORD, &[JSON]).retset(),
@@ -657,7 +707,13 @@ const BUILTINS: &[Builtin] = {
         B::stable(51_155, "pg_relation_is_publishable", BOOL, &[OID]),
         B::stable(51_156, "pg_relation_is_updatable", INT4, &[REGCLASS, BOOL]),
         B::stable(51_157, "pg_sequence_last_value", INT8, &[REGCLASS]),
-        B::stable(51_158, "pg_partition_ancestors", REGCLASS, &[REGCLASS]).retset(),
+        B::stable(51_158, "pg_partition_ancestors", REGCLASS, &[REGCLASS])
+            .retset()
+            .with_out_params(
+                &[REGCLASS, REGCLASS],
+                &["i", "o"],
+                &["partitionid", "relid"],
+            ),
         B::stable(51_159, "obj_description", TEXT, &[OID, NAME]),
         B::stable(51_160, "obj_description", TEXT, &[OID]),
         B::stable(51_161, "col_description", TEXT, &[OID, INT4]),
@@ -699,7 +755,16 @@ const BUILTINS: &[Builtin] = {
         B::stable(51_197, "has_parameter_privilege", BOOL, &[NAME, TEXT, TEXT]),
         B::stable(51_198, "has_parameter_privilege", BOOL, &[OID, TEXT, TEXT]),
         B::volatile(51_199, "pg_blocking_pids", INT4_ARR, &[INT4]),
-        B::volatile(51_200, "pg_control_system", RECORD, &[]),
+        B::volatile(51_200, "pg_control_system", RECORD, &[]).with_out_params(
+            &[INT4, INT4, INT8, TIMESTAMPTZ],
+            &["o", "o", "o", "o"],
+            &[
+                "pg_control_version",
+                "catalog_version_no",
+                "system_identifier",
+                "pg_control_last_modified",
+            ],
+        ),
         // ---- Aggregates (51_200..) ----
         B::agg(51_201, "count", INT8, &[]),
         B::agg(51_202, "count", INT8, &[ANY]),
@@ -1053,9 +1118,18 @@ pub(super) fn pg_proc<V: KvView + ?Sized>(view: &V) -> SqlResult<VirtualTable> {
             Value::Int64(0),
             Value::Int64(b.ret),
             Value::Array(types.collect()),
-            Value::Null,
-            Value::Null,
-            Value::Null,
+            match b.all_arg_types {
+                Some(all) => Value::Array(all.iter().map(|&oid| Value::Int64(oid)).collect()),
+                None => Value::Null,
+            },
+            match b.arg_modes {
+                Some(modes) => Value::Array(modes.iter().map(|m| text(m)).collect()),
+                None => Value::Null,
+            },
+            match b.arg_names {
+                Some(names) => Value::Array(names.iter().map(|n| text(n)).collect()),
+                None => Value::Null,
+            },
             Value::Null,
             Value::Null,
             text(b.name),

@@ -830,3 +830,670 @@ fn deferrable_savepoint_set_constraints_and_edge_cases() {
         "a=1,b=2"
     );
 }
+
+fn col_names(s: &mut kvist_sql::Session, sql: &str) -> Vec<String> {
+    let res = s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    res.last()
+        .unwrap()
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+fn describe_col_names(s: &kvist_sql::Session, sql: &str) -> Vec<String> {
+    let stmt = kvist_sql::parse_one(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    s.describe(&stmt, &[]).into_iter().map(|c| c.name).collect()
+}
+
+#[test]
+fn srf_out_parameter_column_names_and_scalar_aliases() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        r#"CREATE TABLE items (id INT PRIMARY KEY, tags JSONB NOT NULL);
+           INSERT INTO items VALUES (1, '["a", "b"]'::jsonb);"#,
+    );
+
+    // Issue #518: all four json[b]_array_elements[_text] functions preserve OUT `value` when aliased without a column list
+    for (sql, expected) in [
+        (
+            "SELECT t.value FROM items i CROSS JOIN LATERAL jsonb_array_elements_text(i.tags) AS t",
+            "a;b",
+        ),
+        (
+            "SELECT t.value FROM items i CROSS JOIN LATERAL jsonb_array_elements(i.tags) AS t",
+            "\"a\";\"b\"",
+        ),
+        (
+            "SELECT t.value FROM items i CROSS JOIN LATERAL json_array_elements_text(i.tags::json) AS t",
+            "a;b",
+        ),
+        (
+            "SELECT t.value FROM items i CROSS JOIN LATERAL json_array_elements(i.tags::json) AS t",
+            "\"a\";\"b\"",
+        ),
+    ] {
+        assert_eq!(q(&mut s, sql), expected, "{sql}");
+        assert_eq!(col_names(&mut s, sql), vec!["value"], "{sql}");
+        assert_eq!(describe_col_names(&s, sql), vec!["value"], "{sql}");
+    }
+
+    // SELECT * exposes `value` (NOT the table alias `t`) in both execution and Describe (RowDescription)
+    for func in [
+        "jsonb_array_elements_text(i.tags)",
+        "jsonb_array_elements(i.tags)",
+        "json_array_elements_text(i.tags::json)",
+        "json_array_elements(i.tags::json)",
+    ] {
+        let sql = format!("SELECT * FROM items i CROSS JOIN LATERAL {func} AS t");
+        assert_eq!(
+            col_names(&mut s, &sql),
+            vec!["id", "tags", "value"],
+            "{sql}"
+        );
+        assert_eq!(
+            describe_col_names(&s, &sql),
+            vec!["id", "tags", "value"],
+            "{sql}"
+        );
+    }
+
+    // Qualified wildcard `t.*`, unqualified `value`, and bare scalar alias `t`
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t.value, value, t.*, t, t || '!' FROM items i CROSS JOIN LATERAL jsonb_array_elements_text(i.tags) AS t"
+        ),
+        "a|a|a|a|a!;b|b|b|b|b!"
+    );
+    assert_eq!(
+        col_names(
+            &mut s,
+            "SELECT t.value, value, t.*, t FROM items i CROSS JOIN LATERAL jsonb_array_elements_text(i.tags) AS t"
+        ),
+        vec!["value", "value", "value", "t"]
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT pg_typeof(t), to_jsonb(t), to_jsonb(t.*) FROM jsonb_array_elements_text('[\"a\"]'::jsonb) AS t"
+        ),
+        "text|\"a\"|\"a\""
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(t), count(t.*) FROM jsonb_array_elements_text('[\"a\", null]'::jsonb) AS t"
+        ),
+        "1|1"
+    );
+    // `t.t` does not exist when the column is `value`; `(t).value` fails because `t` is scalar text
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT t.t FROM items i CROSS JOIN LATERAL jsonb_array_elements_text(i.tags) AS t"
+        ),
+        "42703"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT (t).value FROM items i CROSS JOIN LATERAL jsonb_array_elements_text(i.tags) AS t"
+        ),
+        "42809"
+    );
+
+    // Bare (unaliased) call exposes `value`, qualifier is function name, bare function name resolves to scalar
+    assert_eq!(
+        col_names(
+            &mut s,
+            "SELECT * FROM jsonb_array_elements_text('[\"a\"]'::jsonb)"
+        ),
+        vec!["value"]
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT value, jsonb_array_elements_text.value, jsonb_array_elements_text FROM jsonb_array_elements_text('[\"a\"]'::jsonb)"
+        ),
+        "a|a|a"
+    );
+    assert_eq!(
+        col_names(
+            &mut s,
+            "SELECT jsonb_array_elements_text FROM jsonb_array_elements_text('[\"a\"]'::jsonb)"
+        ),
+        vec!["jsonb_array_elements_text"]
+    );
+
+    // Explicit column alias overrides OUT parameter name; bare `t` still resolves to scalar
+    assert_eq!(
+        col_names(
+            &mut s,
+            "SELECT * FROM jsonb_array_elements_text('[\"a\"]'::jsonb) AS t(v)"
+        ),
+        vec!["v"]
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t, t.v, v, pg_typeof(t) FROM jsonb_array_elements_text('[\"a\"]'::jsonb) AS t(v) WHERE t = 'a'"
+        ),
+        "a|a|a|text"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT t.value FROM jsonb_array_elements_text('[\"a\"]'::jsonb) AS t(v)"
+        ),
+        "42703"
+    );
+
+    // WITH ORDINALITY: preserves `value` + `ordinality`, and bare `t` becomes a 2-column composite record
+    assert_eq!(
+        col_names(
+            &mut s,
+            "SELECT * FROM jsonb_array_elements_text('[\"a\", \"b\"]'::jsonb) WITH ORDINALITY AS t"
+        ),
+        vec!["value", "ordinality"]
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t.value, t.ordinality, t, pg_typeof(t) FROM jsonb_array_elements_text('[\"a\", \"b\"]'::jsonb) WITH ORDINALITY AS t"
+        ),
+        "a|1|(a,1)|record;b|2|(b,2)|record"
+    );
+    assert_eq!(
+        col_names(
+            &mut s,
+            "SELECT * FROM jsonb_array_elements_text('[\"a\"]'::jsonb) WITH ORDINALITY AS t(v)"
+        ),
+        vec!["v", "ordinality"]
+    );
+    assert_eq!(
+        col_names(
+            &mut s,
+            "SELECT * FROM jsonb_array_elements_text('[\"a\"]'::jsonb) WITH ORDINALITY AS t(v, ord)"
+        ),
+        vec!["v", "ord"]
+    );
+
+    // Built-in SRFs WITHOUT OUT parameters still name their column after the table alias (or function name if bare)
+    for (sql, expected_cols) in [
+        (
+            "SELECT * FROM jsonb_object_keys('{\"a\":1}'::jsonb) AS t",
+            vec!["t"],
+        ),
+        (
+            "SELECT * FROM jsonb_object_keys('{\"a\":1}'::jsonb)",
+            vec!["jsonb_object_keys"],
+        ),
+        (
+            "SELECT * FROM jsonb_object_keys('{\"a\":1}'::jsonb) WITH ORDINALITY AS t",
+            vec!["t", "ordinality"],
+        ),
+        (
+            "SELECT * FROM json_object_keys('{\"a\":1}'::json) AS t",
+            vec!["t"],
+        ),
+        (
+            "SELECT * FROM jsonb_path_query('{\"a\":1}'::jsonb, '$.a') AS t",
+            vec!["t"],
+        ),
+        ("SELECT * FROM regexp_matches('abc', '(a)') AS t", vec!["t"]),
+        (
+            "SELECT * FROM regexp_split_to_table('a,b', ',') AS t",
+            vec!["t"],
+        ),
+        ("SELECT * FROM string_to_table('a,b', ',') AS t", vec!["t"]),
+        ("SELECT * FROM unnest(ARRAY[1, 2]) AS t", vec!["t"]),
+        (
+            "SELECT * FROM unnest(ARRAY[1, 2]) WITH ORDINALITY AS t",
+            vec!["t", "ordinality"],
+        ),
+        (
+            "SELECT * FROM unnest(ARRAY[1, 2], ARRAY['a', 'b']) AS t",
+            vec!["unnest", "unnest"],
+        ),
+        ("SELECT * FROM generate_series(1, 2) AS t", vec!["t"]),
+        (
+            "SELECT * FROM generate_subscripts(ARRAY[1, 2], 1) AS t",
+            vec!["t"],
+        ),
+        // pg_partition_ancestors has OUT `relid` in pg_proc
+        (
+            "SELECT * FROM pg_partition_ancestors('items'::regclass) AS a",
+            vec!["relid"],
+        ),
+        (
+            "SELECT * FROM pg_partition_ancestors('items'::regclass)",
+            vec!["relid"],
+        ),
+    ] {
+        assert_eq!(col_names(&mut s, sql), expected_cols, "{sql}");
+        assert_eq!(describe_col_names(&s, sql), expected_cols, "{sql}");
+    }
+
+    // Scalar alias also works on unnest/generate_series with explicit column alias
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t, t.v, pg_typeof(t) FROM unnest(ARRAY['a']) AS t(v)"
+        ),
+        "a|a|text"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t, t.v, pg_typeof(t) FROM generate_series(1, 2) AS t(v)"
+        ),
+        "1|1|integer;2|2|integer"
+    );
+
+    // pg_proc exposes accurate proargmodes and proargnames for built-in SRFs with OUT params
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT proname, proargmodes, proargnames
+             FROM pg_proc
+             WHERE proname IN (
+                 'jsonb_array_elements', 'jsonb_array_elements_text',
+                 'json_array_elements', 'json_array_elements_text',
+                 'jsonb_each', 'jsonb_each_text', 'jsonb_object_keys',
+                 'pg_partition_ancestors'
+             )
+             ORDER BY proname"
+        ),
+        "json_array_elements|{i,o}|{from_json,value};\
+         json_array_elements_text|{i,o}|{from_json,value};\
+         jsonb_array_elements|{i,o}|{from_json,value};\
+         jsonb_array_elements_text|{i,o}|{from_json,value};\
+         jsonb_each|{i,o,o}|{from_json,key,value};\
+         jsonb_each_text|{i,o,o}|{from_json,key,value};\
+         jsonb_object_keys|NULL|NULL;\
+         pg_partition_ancestors|{i,o}|{partitionid,relid}"
+    );
+}
+
+#[test]
+fn srf_out_columns_udf_lateral_views_ctes_prepare_and_shadowing() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        r#"CREATE TYPE single_c AS (x INT);
+           CREATE TABLE jtest (id INT PRIMARY KEY, arr JSONB);
+           INSERT INTO jtest VALUES
+               (1, '[null]'::jsonb),
+               (2, '[]'::jsonb),
+               (3, '["x", "y"]'::jsonb);
+           CREATE TABLE shadow_t (id INT PRIMARY KEY, t TEXT, tags JSONB);
+           INSERT INTO shadow_t VALUES (1, 'from_col', '["from_srf"]'::jsonb);
+
+           CREATE FUNCTION f_out_named(OUT x INT) RETURNS SETOF INT LANGUAGE sql AS 'SELECT 1 UNION ALL SELECT 2';
+           CREATE FUNCTION f_out_unnamed(OUT INT) RETURNS SETOF INT LANGUAGE sql AS 'SELECT 1 UNION ALL SELECT 2';
+           CREATE FUNCTION f_table_one() RETURNS TABLE(x INT) LANGUAGE sql AS 'SELECT 1 UNION ALL SELECT 2';
+           CREATE FUNCTION f_ret_comp() RETURNS SETOF single_c LANGUAGE sql AS 'SELECT 1';
+           CREATE FUNCTION f_plpgsql_read(j JSONB) RETURNS TEXT LANGUAGE plpgsql AS $$
+           DECLARE
+               res TEXT;
+           BEGIN
+               SELECT string_agg(t.value, ',' ORDER BY t.value)
+               INTO res
+               FROM jsonb_array_elements_text(j) AS t;
+               RETURN res;
+           END;
+           $$;"#,
+    );
+
+    // UDF with named OUT / RETURNS TABLE preserves OUT name when aliased, and bare `t` is scalar
+    assert_eq!(
+        col_names(&mut s, "SELECT * FROM f_out_named() AS t"),
+        vec!["x"]
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t, t.x, pg_typeof(t) FROM f_out_named() AS t"
+        ),
+        "1|1|integer;2|2|integer"
+    );
+    assert_eq!(
+        col_names(&mut s, "SELECT * FROM f_table_one() AS t"),
+        vec!["x"]
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t, t + 1, t.x FROM f_table_one() AS t WHERE t = 1"
+        ),
+        "1|2|1"
+    );
+    // Single unnamed OUT parameter takes table alias (or function name when unaliased), NOT `column1`
+    assert_eq!(
+        col_names(&mut s, "SELECT * FROM f_out_unnamed() AS t"),
+        vec!["t"]
+    );
+    assert_eq!(
+        col_names(&mut s, "SELECT * FROM f_out_unnamed()"),
+        vec!["f_out_unnamed"]
+    );
+    // Composite-returning UDF and json[b]_populate_recordset / json[b]_to_recordset keep composite bare `t`
+    assert_eq!(
+        q(&mut s, "SELECT t, pg_typeof(t) FROM f_ret_comp() AS t"),
+        "(1)|record"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t FROM jsonb_populate_recordset(NULL::single_c, '[{\"x\": 7}]'::jsonb) AS t"
+        ),
+        "(7)"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t FROM jsonb_to_recordset('[{\"a\": 9}]'::jsonb) AS t(a INT)"
+        ),
+        "(9)"
+    );
+
+    // LEFT JOIN LATERAL with [null], [], and non-empty array
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT j.id, t, t.value, t IS NULL, t.value IS NULL
+             FROM jtest j
+             LEFT JOIN LATERAL jsonb_array_elements_text(j.arr) AS t ON true
+             ORDER BY j.id, t.value"
+        ),
+        "1|NULL|NULL|t|t;2|NULL|NULL|t|t;3|x|x|f|f;3|y|y|f|f"
+    );
+
+    // Column named `t` takes precedence over table alias `t`, while `t.value` resolves to the SRF
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t, t.value FROM shadow_t i CROSS JOIN LATERAL jsonb_array_elements_text(i.tags) AS t"
+        ),
+        "from_col|from_srf"
+    );
+    // Outer column `t` also wins over inner scalar SRF alias `t` (matches PostgreSQL)
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (SELECT t FROM jsonb_array_elements_text('[\"inner\"]'::jsonb) AS t) FROM shadow_t"
+        ),
+        "from_col"
+    );
+    // Correlated subquery referencing outer scalar SRF alias `t`
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (SELECT t), (SELECT t.value) FROM jsonb_array_elements_text('[\"a\", \"b\"]'::jsonb) AS t"
+        ),
+        "a|a;b|b"
+    );
+
+    // Chained LATERAL + JOIN ON + GROUP BY + ORDER BY
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t.value, t2.value
+             FROM (VALUES ('[[\"a\",\"b\"],[\"c\"]]'::jsonb)) AS v(j)
+             CROSS JOIN LATERAL jsonb_array_elements(v.j) AS t
+             CROSS JOIN LATERAL jsonb_array_elements_text(t) AS t2"
+        ),
+        "[\"a\", \"b\"]|a;[\"a\", \"b\"]|b;[\"c\"]|c"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT j.id, t.value
+             FROM jtest j
+             JOIN LATERAL jsonb_array_elements_text(j.arr) AS t ON t = 'x'"
+        ),
+        "3|x"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t.value, count(*)
+             FROM jtest j CROSS JOIN LATERAL jsonb_array_elements_text(j.arr) AS t
+             WHERE t IS NOT NULL
+             GROUP BY t
+             ORDER BY t.value"
+        ),
+        "x|1;y|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT upper(t.value) AS t, count(*)
+             FROM jtest j CROSS JOIN LATERAL jsonb_array_elements_text(j.arr) AS t
+             WHERE t IS NOT NULL
+             GROUP BY t
+             ORDER BY t"
+        ),
+        "X|1;Y|1"
+    );
+
+    // CTEs, Views (including pg_get_viewdef round-trip), PREPARE/EXECUTE, and PL/pgSQL
+    assert_eq!(
+        q(
+            &mut s,
+            "WITH tags AS (
+                 SELECT * FROM jtest j CROSS JOIN LATERAL jsonb_array_elements_text(j.arr) AS t
+             )
+             SELECT id, value FROM tags WHERE value IS NOT NULL ORDER BY value"
+        ),
+        "3|x;3|y"
+    );
+    run(
+        &mut s,
+        "CREATE VIEW v_srf_star AS
+         SELECT * FROM jtest j CROSS JOIN LATERAL jsonb_array_elements_text(j.arr) AS t;
+         CREATE VIEW v_srf_alias AS
+         SELECT j.id, t, t.value AS val
+         FROM jtest j LEFT JOIN LATERAL jsonb_array_elements_text(j.arr) AS t ON true;",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT column_name, data_type FROM information_schema.columns
+             WHERE table_name = 'v_srf_star' ORDER BY ordinal_position"
+        ),
+        "id|integer;arr|jsonb;value|text"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id, value FROM v_srf_star WHERE value IS NOT NULL ORDER BY value"
+        ),
+        "3|x;3|y"
+    );
+    let viewdef = q(&mut s, "SELECT pg_get_viewdef('v_srf_alias'::regclass)");
+    run(
+        &mut s,
+        &format!("DROP VIEW v_srf_alias; CREATE VIEW v_srf_alias AS {viewdef}"),
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id, t, val FROM v_srf_alias ORDER BY id, val"
+        ),
+        "1|NULL|NULL;2|NULL|NULL;3|x|x;3|y|y"
+    );
+
+    run(
+        &mut s,
+        "PREPARE p_srf(jsonb) AS SELECT t.value FROM jsonb_array_elements_text($1) AS t ORDER BY t.value",
+    );
+    assert_eq!(q(&mut s, "EXECUTE p_srf('[\"b\", \"a\"]'::jsonb)"), "a;b");
+    assert_eq!(
+        col_names(&mut s, "EXECUTE p_srf('[\"b\", \"a\"]'::jsonb)"),
+        vec!["value"]
+    );
+    assert_eq!(
+        q(&mut s, "SELECT f_plpgsql_read('[\"b\", \"a\"]'::jsonb)"),
+        "a,b"
+    );
+}
+
+#[test]
+fn srf_review_regressions_aliases_procedures_and_merge() {
+    let st = store();
+    let mut s = sess(&st);
+
+    // 1. Per-item rewrite tracking preserves aliases on EVERY rewritten SELECT/RETURNING item
+    for (sql, expected_cols, expected_rows) in [
+        (
+            "SELECT t1, t2
+             FROM jsonb_array_elements_text('[\"a\"]'::jsonb) AS t1
+             CROSS JOIN jsonb_array_elements_text('[\"b\"]'::jsonb) AS t2",
+            vec!["t1", "t2"],
+            "a|b",
+        ),
+        (
+            "SELECT t, t FROM jsonb_array_elements_text('[\"a\"]'::jsonb) AS t",
+            vec!["t", "t"],
+            "a|a",
+        ),
+        (
+            "SELECT t
+             FROM (VALUES ('[\"x\", \"y\"]'::jsonb)) AS j(arr)
+             JOIN LATERAL jsonb_array_elements_text(j.arr) AS t ON t = 'x'",
+            vec!["t"],
+            "x",
+        ),
+    ] {
+        assert_eq!(col_names(&mut s, sql), expected_cols, "{sql}");
+        assert_eq!(describe_col_names(&s, sql), expected_cols, "{sql}");
+        assert_eq!(q(&mut s, sql), expected_rows, "{sql}");
+    }
+
+    run(
+        &mut s,
+        "CREATE TABLE upd_t (id INT PRIMARY KEY, label TEXT);
+         INSERT INTO upd_t VALUES (1, 'old');",
+    );
+    let upd_sql = "UPDATE upd_t SET label = s
+                   FROM jsonb_array_elements_text('[\"new\"]'::jsonb) AS s
+                   WHERE upd_t.id = 1
+                   RETURNING s";
+    assert_eq!(describe_col_names(&s, upd_sql), vec!["s"]);
+    assert_eq!(col_names(&mut s, upd_sql), vec!["s"]);
+    assert_eq!(q(&mut s, "SELECT label FROM upd_t WHERE id = 1"), "new");
+
+    // 2. PROCEDURE OUT parameters: single composite OUT stays 1 composite column; unnamed OUT is `column1`
+    run(
+        &mut s,
+        r#"CREATE TYPE pair_c AS (a INT, b TEXT);
+           CREATE PROCEDURE make_pair_p(n INT, OUT p pair_c) LANGUAGE plpgsql AS $$
+           BEGIN
+               p := ROW(n, 'ok')::pair_c;
+           END;
+           $$;
+           CREATE PROCEDURE p_out_unnamed(OUT INT) LANGUAGE plpgsql AS $$
+           BEGIN
+               $1 := 42;
+           END;
+           $$;"#,
+    );
+    assert_eq!(
+        describe_col_names(&s, "CALL make_pair_p(3, NULL)"),
+        vec!["p"]
+    );
+    assert_eq!(col_names(&mut s, "CALL make_pair_p(3, NULL)"), vec!["p"]);
+    assert_eq!(q(&mut s, "CALL make_pair_p(3, NULL)"), "(3,ok)");
+
+    assert_eq!(
+        describe_col_names(&s, "CALL p_out_unnamed(NULL)"),
+        vec!["column1"]
+    );
+    assert_eq!(
+        col_names(&mut s, "CALL p_out_unnamed(NULL)"),
+        vec!["column1"]
+    );
+    assert_eq!(q(&mut s, "CALL p_out_unnamed(NULL)"), "42");
+
+    // 3. MERGE WHEN NOT MATCHED: target column `s` must NOT shadow source scalar SRF alias `s`
+    run(
+        &mut s,
+        "CREATE TABLE merge_t (id INT PRIMARY KEY, s TEXT);
+         INSERT INTO merge_t VALUES (1, 'existing');
+         MERGE INTO merge_t AS tgt
+         USING jsonb_array_elements_text('[\"existing\", \"m1\", \"m2\"]'::jsonb) AS s
+         ON tgt.s = s.value
+         WHEN NOT MATCHED THEN
+             INSERT (id, s) VALUES (CASE WHEN s = 'm1' THEN 2 ELSE 3 END, s);",
+    );
+    assert_eq!(
+        q(&mut s, "SELECT id, s FROM merge_t ORDER BY id"),
+        "1|existing;2|m1;3|m2"
+    );
+
+    // 4. Linear subquery output propagation: USING/NATURAL join merging, VALUES typing,
+    //    LATERAL parent correlation, and UNION/INTERSECT/EXCEPT type unification
+    run(
+        &mut s,
+        "CREATE TABLE join_a (id INT, x INT);
+         CREATE TABLE join_b (id INT, t INT);
+         INSERT INTO join_a VALUES (1, 10);
+         INSERT INTO join_b VALUES (1, 20);
+         CREATE FUNCTION f_ov(x INT) RETURNS TABLE(v INT) LANGUAGE sql AS 'SELECT $1';
+         CREATE FUNCTION f_ov(x TEXT) RETURNS TABLE(p TEXT, q TEXT) LANGUAGE sql AS 'SELECT $1, $1';",
+    );
+    // JOIN ... USING merges duplicate join columns so col_aliases align and `t` is renamed away
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t
+             FROM (SELECT * FROM join_a JOIN join_b USING (id)) AS sub(c1, c2, c3),
+                  jsonb_array_elements('[42]'::jsonb) AS t"
+        ),
+        "42"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t
+             FROM (SELECT * FROM join_a NATURAL JOIN join_b) AS sub(c1, c2, c3),
+                  jsonb_array_elements('[42]'::jsonb) AS t"
+        ),
+        "42"
+    );
+    // VALUES subquery preserves integer type when feeding an overloaded LATERAL UDF
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT fn FROM (VALUES (7)) AS s(x), LATERAL f_ov(s.x) AS fn"
+        ),
+        "7"
+    );
+    // LATERAL subquery preserves correlated outer column type via `parent`
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT fn
+             FROM (SELECT 7 AS a) AS o,
+                  LATERAL (SELECT o.a) AS s(x),
+                  LATERAL f_ov(s.x) AS fn"
+        ),
+        "7"
+    );
+    // UNION ALL unifies NULL (unknown) on left branch with INT on right branch
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT fn
+             FROM (SELECT NULL AS x UNION ALL SELECT 7) AS s,
+                  LATERAL f_ov(s.x) AS fn
+             ORDER BY 1 NULLS LAST"
+        ),
+        "7;NULL"
+    );
+}

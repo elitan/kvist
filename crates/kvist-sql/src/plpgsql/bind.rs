@@ -1193,7 +1193,11 @@ impl<'a> Binder<'a> {
                     }
                 } else {
                     let alias = alias.clone().unwrap_or_else(|| "unnest".into());
-                    let mut columns = vec![Column::Named(alias.clone())];
+                    let default_col =
+                        crate::executor::builtin_unnest_out_name(exprs, *without_unnest)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| alias.clone());
+                    let mut columns = vec![Column::Named(default_col)];
                     if *with_ordinality {
                         columns.push(Column::Named("ordinality".into()));
                     }

@@ -274,7 +274,7 @@ pub(crate) use constants::is_never_true;
 pub use copy::{CopyIn, CopyOut};
 use derived::Derived;
 pub use describe::StatementCheckCache;
-use describe::{series_name, settle_types, unnest_names, values_types};
+use describe::{series_name, settle_types, values_types};
 use enums::{EnumType, label_position};
 pub(crate) use enums::{enum_call_argument, row_exprs};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
@@ -312,7 +312,9 @@ pub(crate) use select::{
 use sequences::{UsedSequences, save_sequence, sequence_columns};
 pub(crate) use sequences::{for_each_sequence_name, is_sequence_function};
 use settings::Settings;
-pub(crate) use srf::{builtin_srf_columns, is_builtin_srf, is_populate_record_srf};
+pub(crate) use srf::{
+    builtin_srf_columns, builtin_unnest_out_name, is_builtin_srf, is_populate_record_srf,
+};
 use stream::Offer;
 pub(crate) use stream::only_needs_row;
 pub use stream::{PART_BYTES, RowStream, is_pure_stream_function};
@@ -5223,9 +5225,13 @@ impl Session {
     ) -> SqlResult<QueryResult> {
         let outer_settings_may_change = self.settings_may_change.replace(true);
         let mut ctid_use = statement_uses_ctid(stmt);
-        let settled = match ctid_use.has_open_names || own_names::is_about_own(stmt) {
+        let settled = match ctid_use.has_open_names
+            || ctid_use.has_from_func
+            || own_names::is_about_own(stmt)
+        {
             true => match as_written(self.settled(stmt)) {
-                Ok(s) => Some(s),
+                Ok(Cow::Owned(s)) => Some(s),
+                Ok(Cow::Borrowed(_)) => None,
                 Err(e) => {
                     self.settings_may_change.set(outer_settings_may_change);
                     return Err(e);
@@ -5238,7 +5244,7 @@ impl Session {
             // The rest of its rows can't be read by the names that were written.
             Some(settled) => {
                 ctid_use = statement_uses_ctid(settled);
-                (&**settled, None)
+                (settled, None)
             }
         };
         let res = as_written(self.execute_settled(stmt, params, offer, ctid_use, check_cache));
@@ -13120,6 +13126,44 @@ impl Session {
         Ok((comb_names, comb_types, out_rows))
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn scan_generate_series(
+        &self,
+        start: &Expr,
+        stop: &Expr,
+        step: &Option<Expr>,
+        alias: &Option<String>,
+        column: &Option<String>,
+        where_clause: Option<&Expr>,
+        order_by: &[OrderByExpr],
+        limit_hint: Option<usize>,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<(
+        Vec<(Option<String>, String)>,
+        Vec<DataType>,
+        Vec<Vec<Value>>,
+    )> {
+        let outer = self.outer();
+        let env = RowEnv {
+            col_names: &[],
+            values: &[],
+            types: &[],
+            params,
+            active_branch: &self.branch,
+            outer: &outer,
+        };
+        let args: Vec<&Expr> = [Some(start), Some(stop), step.as_ref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let limit = limit_hint.filter(|_| where_clause.is_none() && order_by.is_empty());
+        let (data_type, values) = self.generate_series(&args, &env, &[], limit, ctes)?;
+        let rows = values.into_iter().map(|v| vec![v]).collect();
+        Ok((vec![series_name(alias, column)], vec![data_type], rows))
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn scan_table_factor(
         &self,
@@ -13151,25 +13195,18 @@ impl Session {
                 alias,
                 column,
                 ..
-            } => {
-                let outer = self.outer();
-                let env = RowEnv {
-                    col_names: &[],
-                    values: &[],
-                    types: &[],
-                    params,
-                    active_branch: &self.branch,
-                    outer: &outer,
-                };
-                let args: Vec<&Expr> = [Some(start), Some(stop), step.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                let limit = limit_hint.filter(|_| where_clause.is_none() && order_by.is_empty());
-                let (data_type, values) = self.generate_series(&args, &env, &[], limit, ctes)?;
-                let rows = values.into_iter().map(|v| vec![v]).collect();
-                Ok((vec![series_name(alias, column)], vec![data_type], rows))
-            }
+            } => self.scan_generate_series(
+                start,
+                stop,
+                step,
+                alias,
+                column,
+                where_clause,
+                order_by,
+                limit_hint,
+                params,
+                ctes,
+            ),
             TableFactor::Unnest {
                 exprs,
                 is_call: true,
@@ -13215,60 +13252,22 @@ impl Session {
             }
             TableFactor::Unnest {
                 exprs,
+                without_unnest,
                 with_ordinality,
                 alias,
                 col_aliases,
                 col_defs,
                 ..
-            } => {
-                if !col_defs.is_empty() {
-                    return Err(SqlError::syntax(
-                        "a column definition list is only allowed for functions returning \"record\"",
-                    ));
-                }
-                let outer = self.outer();
-                let env = RowEnv {
-                    col_names: &[],
-                    values: &[],
-                    types: &[],
-                    params,
-                    active_branch: &self.branch,
-                    outer: &outer,
-                };
-                let mut arrays: Vec<Vec<Value>> = Vec::with_capacity(exprs.len());
-                let mut col_types: Vec<DataType> = Vec::with_capacity(exprs.len());
-                for e in exprs {
-                    let known = self.with_types(&[], &[], ctes, |env| static_type(e, env));
-                    let v =
-                        self.eval_expr_full(&*self.resolve_expr(e, &[], &[], ctes)?, &env, ctes)?;
-                    let items = unnest(v);
-                    let sample = || items.iter().find(|v| !v.is_null()).map(Value::data_type);
-                    let known = known.map(|t| match t {
-                        DataType::Array(inner) => *inner,
-                        t => t,
-                    });
-                    col_types.push(known.or_else(sample).unwrap_or(DataType::Text));
-                    arrays.push(items);
-                }
-                let max_len = arrays.iter().map(|a| a.len()).max().unwrap_or(0);
-                let names = unnest_names(exprs.len(), *with_ordinality, alias, col_aliases);
-                if *with_ordinality {
-                    col_types.push(DataType::Int8);
-                }
-                let mut rows = Vec::with_capacity(max_len);
-                for r_i in 0..max_len {
-                    self.interrupt.tick()?;
-                    let mut r = Vec::with_capacity(names.len());
-                    for arr in &arrays {
-                        r.push(arr.get(r_i).cloned().unwrap_or(Value::Null));
-                    }
-                    if *with_ordinality {
-                        r.push(Value::Int64((r_i + 1) as i64));
-                    }
-                    rows.push(r);
-                }
-                Ok((names, col_types, rows))
-            }
+            } => self.scan_unnest(
+                exprs,
+                *without_unnest,
+                *with_ordinality,
+                alias,
+                col_aliases,
+                col_defs,
+                params,
+                ctes,
+            ),
             TableFactor::Subquery {
                 query,
                 alias,

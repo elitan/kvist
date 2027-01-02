@@ -190,6 +190,9 @@ struct Problems {
     first: Option<SqlError>,
     /// The columns that were not found.
     names: Vec<(Option<String>, String)>,
+    /// Bare identifiers that resolved only as a local table alias (whole row), not a local column.
+    /// An outer query's column with the same name takes precedence in PostgreSQL.
+    has_bare_table_ref: bool,
     /// The columns of some table are not known, so a missing name says nothing.
     unsure: bool,
 }
@@ -455,6 +458,11 @@ impl<'a> Describer<'a> {
     pub(super) fn outputs(&self, items: &[SelectItem], from: &Relation) -> Columns {
         let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
         self.select(items, &self.env(from, None, &subquery))
+    }
+
+    /// The columns of a select list in an already-constructed `TypeEnv` (preserving `parent`).
+    pub(super) fn outputs_in(&self, items: &[SelectItem], env: &TypeEnv<'_>) -> Columns {
+        self.select(items, env)
     }
 
     fn report(&self, problem: SqlError) {
@@ -779,6 +787,7 @@ impl<'a> Describer<'a> {
             }
             TableFactor::Unnest {
                 exprs,
+                without_unnest,
                 with_ordinality,
                 alias,
                 col_aliases,
@@ -791,7 +800,9 @@ impl<'a> Describer<'a> {
                     ));
                     self.unsure();
                 }
-                let names = unnest_names(exprs.len(), *with_ordinality, alias, col_aliases);
+                let out_name = srf::builtin_unnest_out_name(exprs, *without_unnest);
+                let names =
+                    unnest_names(exprs.len(), *with_ordinality, alias, col_aliases, out_name);
                 let mut types: Vec<DataType> = (exprs.iter())
                     .map(|e| match static_type(e, &env) {
                         Some(DataType::Array(inner)) => *inner,
@@ -806,7 +817,7 @@ impl<'a> Describer<'a> {
         }
     }
 
-    fn table(&self, schema: Option<&str>, name: &str) -> Vec<ColumnInfo> {
+    pub(super) fn table(&self, schema: Option<&str>, name: &str) -> Vec<ColumnInfo> {
         if schema.is_none() {
             let key = name.to_ascii_lowercase();
             if let Some(columns) = self.ctes.get(&key) {
@@ -1263,6 +1274,24 @@ impl Describer<'_> {
         }
     }
 
+    #[inline(never)]
+    fn check_expr_name(&self, expr: &Expr, env: &TypeEnv<'_>) {
+        if let Err(problem) = env.check_name(expr) {
+            if let Some(scopes) = &self.scopes {
+                scopes.explain(&problem, expr);
+            }
+            for_each_column(expr, &mut |table, name| {
+                let name = (table.map(str::to_string), name.to_string());
+                self.problems.borrow_mut().names.push(name);
+            });
+            self.report(problem);
+        } else if let Expr::Identifier(name) = expr
+            && env.is_table(name)
+        {
+            self.problems.borrow_mut().has_bare_table_ref = true;
+        }
+    }
+
     fn visit(&self, expr: &Expr, env: &TypeEnv<'_>) {
         if let Expr::Function { name, args, .. } = expr
             && name == crate::parser::COMPARE_ROWS
@@ -1274,16 +1303,7 @@ impl Describer<'_> {
             return;
         }
         for_each_child(expr, &mut |e| self.visit(e, env));
-        if let Err(problem) = env.check_name(expr) {
-            if let Some(scopes) = &self.scopes {
-                scopes.explain(&problem, expr);
-            }
-            for_each_column(expr, &mut |table, name| {
-                let name = (table.map(str::to_string), name.to_string());
-                self.problems.borrow_mut().names.push(name);
-            });
-            self.report(problem);
-        }
+        self.check_expr_name(expr, env);
         if let Expr::Subquery(q)
         | Expr::Exists { subquery: q, .. }
         | Expr::InSubquery { subquery: q, .. } = expr
@@ -1306,7 +1326,14 @@ impl Describer<'_> {
             }
         }
         infer_params(expr, env);
-        if let Expr::Function {
+        if matches!(expr, Expr::Function { .. }) {
+            self.visit_function_checks(expr, env);
+        }
+    }
+
+    #[inline(never)]
+    fn visit_function_checks(&self, expr: &Expr, env: &TypeEnv<'_>) {
+        let Expr::Function {
             name,
             args,
             distinct,
@@ -1315,8 +1342,10 @@ impl Describer<'_> {
             order_by,
             ..
         } = expr
-            && name.eq_ignore_ascii_case("merge_action")
-        {
+        else {
+            return;
+        };
+        if name.eq_ignore_ascii_case("merge_action") {
             if !self.in_merge_returning {
                 self.problems.borrow_mut().first.get_or_insert_with(|| {
                     SqlError::Pg {
@@ -1336,16 +1365,10 @@ impl Describer<'_> {
                     .get_or_insert_with(|| SqlError::syntax("MERGE_ACTION() takes no arguments"));
             }
         }
-        if let Expr::Function { name, .. } = expr
-            && !self.flags.get().has_stable_session
-            && is_stable_session_function(name)
-        {
+        if !self.flags.get().has_stable_session && is_stable_session_function(name) {
             self.mark_stable_session();
         }
-        if let Expr::Function { name, args, .. } = expr
-            && self.check_types
-            && !is_builtin(name)
-        {
+        if self.check_types && !is_builtin(name) {
             self.mark_user_function();
             let types = args.iter().map(|e| static_type(e, env)).collect();
             (self.session.check_function(name, args, types)).unwrap_or_else(|e| self.report(e));
@@ -2158,11 +2181,15 @@ pub(super) fn unnest_names(
     with_ordinality: bool,
     alias: &Option<String>,
     col_aliases: &[String],
+    out_name: Option<&str>,
 ) -> Vec<(Option<String>, String)> {
     let name = |i: usize| match col_aliases.get(i) {
         Some(name) => name.clone(),
         None if i == arrays => "ordinality".into(),
-        None if arrays == 1 => alias.clone().unwrap_or_else(|| "unnest".into()),
+        None if arrays == 1 => match out_name {
+            Some(out) => out.to_string(),
+            None => alias.clone().unwrap_or_else(|| "unnest".into()),
+        },
         None => "unnest".into(),
     };
     (0..arrays + usize::from(with_ordinality))
@@ -2608,7 +2635,7 @@ impl Session {
         self.interrupt.check()?;
         let problems = describer.problems.take();
         Ok((!problems.unsure).then(|| Needs {
-            outer_row: problems.first.is_some(),
+            outer_row: problems.first.is_some() || problems.has_bare_table_ref,
             ctes: describer.read_ctes.take(),
         }))
     }

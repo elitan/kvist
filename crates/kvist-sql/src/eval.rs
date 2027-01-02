@@ -131,7 +131,47 @@ impl<'a> RowEnv<'a> {
         }
     }
 
+    #[inline(never)]
     pub fn lookup(&self, qualifier: Option<&str>, name: &str) -> SqlResult<Value> {
+        if qualifier.is_none() {
+            // Columns in any enclosing scope take precedence over whole-row table references
+            // (matches PostgreSQL, `typing.rs`, and `view_binding.rs`).
+            if let Some(value) = self.own_column(None, name)? {
+                return Ok(value.clone());
+            }
+            for row in self.outer.iter().rev() {
+                let env = RowEnv {
+                    col_names: &row.names,
+                    values: &row.values,
+                    types: &row.types,
+                    params: self.params,
+                    active_branch: self.active_branch,
+                    outer: &[],
+                };
+                if let Some(value) = env.own_column(None, name)? {
+                    row.was_read.set();
+                    return Ok(value.clone());
+                }
+            }
+            if let Some(row_val) = self.lookup_whole_row(name)? {
+                return Ok(row_val);
+            }
+            for row in self.outer.iter().rev() {
+                let env = RowEnv {
+                    col_names: &row.names,
+                    values: &row.values,
+                    types: &row.types,
+                    params: self.params,
+                    active_branch: self.active_branch,
+                    outer: &[],
+                };
+                if let Some(row_val) = env.lookup_whole_row(name)? {
+                    row.was_read.set();
+                    return Ok(row_val);
+                }
+            }
+            return Err(SqlError::undefined_column(name));
+        }
         // Only a missing name can belong to a surrounding query.
         let is_missing = |r: &SqlResult<Value>| r.as_ref().is_err_and(|e| e.sqlstate() == "42703");
         let own = self.lookup_own(qualifier, name);
@@ -166,6 +206,24 @@ impl<'a> RowEnv<'a> {
             .transpose()
     }
 
+    fn lookup_whole_row(&self, table: &str) -> SqlResult<Option<Value>> {
+        let mut fields = Vec::new();
+        let mut values = Vec::new();
+        for i in whole_row(self.col_names, table) {
+            let value = self.values[i].loaded()?;
+            let data_type = self.types.get(i).cloned();
+            fields.push(RowField::of_type(
+                &self.col_names[i].1,
+                data_type.unwrap_or_else(|| value.data_type()),
+            ));
+            values.push(value.clone());
+        }
+        if !fields.is_empty() {
+            return Ok(Some(Row::new(RowType::of_fields(fields), values).into()));
+        }
+        Ok(None)
+    }
+
     fn lookup_own(&self, qualifier: Option<&str>, name: &str) -> SqlResult<Value> {
         let name = match qualifier {
             // `t.*` as an argument is the whole row, like `t`.
@@ -177,19 +235,8 @@ impl<'a> RowEnv<'a> {
             },
         };
         // The name of a table stands for its whole row.
-        let mut fields = Vec::new();
-        let mut values = Vec::new();
-        for i in whole_row(self.col_names, name) {
-            let value = self.values[i].loaded()?;
-            let data_type = self.types.get(i).cloned();
-            fields.push(RowField::of_type(
-                &self.col_names[i].1,
-                data_type.unwrap_or_else(|| value.data_type()),
-            ));
-            values.push(value.clone());
-        }
-        if !fields.is_empty() {
-            return Ok(Row::new(RowType::of_fields(fields), values).into());
+        if let Some(row_val) = self.lookup_whole_row(name)? {
+            return Ok(row_val);
         }
         Err(SqlError::undefined_column(name))
     }
