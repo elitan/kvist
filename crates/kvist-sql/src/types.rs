@@ -90,9 +90,15 @@ impl ShownType {
     /// The type of a column of the catalog that is a list like `1 2`. Kvist has an array there.
     pub(crate) fn of_vector_column(name: &str) -> Option<Self> {
         let is_one_of = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
-        if is_one_of(&["indkey", "indoption", "tgattr", "stxkeys"]) {
+        if is_one_of(&["indkey", "indoption", "tgattr", "stxkeys", "partattrs"]) {
             Some(Self::INT2VECTOR)
-        } else if is_one_of(&["indclass", "indcollation", "proargtypes"]) {
+        } else if is_one_of(&[
+            "indclass",
+            "indcollation",
+            "proargtypes",
+            "partclass",
+            "partcollation",
+        ]) {
             Some(Self::OIDVECTOR)
         } else {
             None

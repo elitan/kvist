@@ -819,12 +819,14 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         "pg_blocking_pids" => T::Array(Box::new(T::Int4)),
         "to_regclass"
         | "__kvist_to_regclass_oid"
+        | "pg_partition_root"
+        | "__kvist_pg_partition_root_oid"
         | "to_regproc"
         | "to_regprocedure"
         | "to_regtype"
         | "to_regnamespace"
         | "to_regrole" => T::Oid,
-        "__kvist_to_regclass_text" => T::Text,
+        "__kvist_to_regclass_text" | "__kvist_pg_partition_root_text" => T::Text,
         "__kvist_regclass"
         | "__kvist_regclass_oid"
         | "__kvist_regproc"
@@ -915,13 +917,13 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
                 (None, array) => array?,
             }
         }
-        "string_to_array"
+        "acldefault"
+        | "string_to_array"
         | "current_schemas"
         | "regexp_match"
         | "regexp_matches"
         | "regexp_split_to_array" => T::Array(Box::new(T::Text)),
         "concat"
-        | "acldefault"
         | "pg_get_ruledef"
         | "pg_get_partkeydef"
         | "concat_ws"
@@ -984,10 +986,9 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "_pg_truetypid"
         | "_pg_truetypmod"
         | "_pg_char_max_length" => T::Int4,
-        "__kvist_row" | "jsonb_each" | "json_each" | "jsonb_each_text" | "json_each_text"
-        | "json_to_record" | "jsonb_to_record" | "json_to_recordset" | "jsonb_to_recordset" => {
-            T::Composite(RowType::RECORD)
-        }
+        "__kvist_row" | "aclexplode" | "pg_partition_tree" | "jsonb_each" | "json_each"
+        | "jsonb_each_text" | "json_each_text" | "json_to_record" | "jsonb_to_record"
+        | "json_to_recordset" | "jsonb_to_recordset" => T::Composite(RowType::RECORD),
         "json_populate_record"
         | "jsonb_populate_record"
         | "json_populate_recordset"

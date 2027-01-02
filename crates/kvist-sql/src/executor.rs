@@ -2002,6 +2002,8 @@ fn fixed_setting(name: &str) -> Option<&'static str> {
         "in_hot_standby" => "off",
         "max_identifier_length" => "63",
         "max_connections" => "100",
+        "max_locks_per_transaction" => "64",
+        "max_prepared_transactions" => "0",
         "extra_float_digits" => "1",
         "bytea_output" => "hex",
         "block_size" => "8192",
@@ -15342,6 +15344,42 @@ impl Session {
         }
     }
 
+    #[inline(never)]
+    fn eval_pg_partition_root(&self, name: &str, vals: &[Value]) -> SqlResult<Value> {
+        let [arg] = vals else {
+            return Err(crate::extensions::undefined_function(
+                "pg_partition_root",
+                vals,
+            ));
+        };
+        if arg.is_null() {
+            return Ok(Value::Null);
+        }
+        let oid = match arg {
+            Value::Int64(oid) => *oid,
+            Value::Text(text) => {
+                if text.trim() == "-" {
+                    return Ok(Value::Null);
+                }
+                self.relation_oid(text)?
+            }
+            _ => {
+                return Err(crate::extensions::undefined_function(
+                    "pg_partition_root",
+                    vals,
+                ));
+            }
+        };
+        if oid <= 0 || !self.relation_exists_by_oid(oid)? {
+            return Ok(Value::Null);
+        }
+        if name == "__kvist_pg_partition_root_text" {
+            self.visible_relation_name(oid).map(Value::Text)
+        } else {
+            Ok(Value::Int64(oid))
+        }
+    }
+
     fn eval_session_function(
         &self,
         name: &str,
@@ -15363,6 +15401,9 @@ impl Session {
             | "to_regproc"
             | "to_regprocedure"
             | "to_regrole" => self.safe_lookup(&lname, &vals),
+            "pg_partition_root"
+            | "__kvist_pg_partition_root_text"
+            | "__kvist_pg_partition_root_oid" => self.eval_pg_partition_root(&lname, &vals),
             "txid_current" | "pg_current_xact_id" => {
                 interrupt::before_side_effect("txid_current")?;
                 count_volatile_call();
@@ -15917,6 +15958,9 @@ impl Session {
                     "to_regclass"
                         | "__kvist_to_regclass_text"
                         | "__kvist_to_regclass_oid"
+                        | "pg_partition_root"
+                        | "__kvist_pg_partition_root_text"
+                        | "__kvist_pg_partition_root_oid"
                         | "to_regtype"
                         | "to_regnamespace"
                         | "to_regproc"
@@ -21503,6 +21547,9 @@ pub(crate) fn is_session_function(name: &str) -> bool {
             | "to_regclass"
             | "__kvist_to_regclass_text"
             | "__kvist_to_regclass_oid"
+            | "pg_partition_root"
+            | "__kvist_pg_partition_root_text"
+            | "__kvist_pg_partition_root_oid"
             | "to_regtype"
             | "to_regnamespace"
             | "to_regproc"
@@ -21954,6 +22001,9 @@ pub(crate) fn default_expr_name(expr: &Expr) -> String {
                     None => strong(base_name(&name)),
                     Some("slice") => find(args.first()?),
                     Some("to_regclass_text" | "to_regclass_oid") => strong("to_regclass"),
+                    Some("pg_partition_root_text" | "pg_partition_root_oid") => {
+                        strong("pg_partition_root")
+                    }
                     Some("array_subquery") => strong("array"),
                     Some("row") => strong("row"),
                     Some(cast) if cast.starts_with("reg") => (args.first().and_then(find))

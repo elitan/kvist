@@ -250,7 +250,10 @@ pub(crate) fn check_value(name: &str, value: &str) -> SqlResult<String> {
             let message = format!("parameter \"{name}\" cannot be changed");
             return Err(error("55P02", message));
         }
-        "max_connections" | "wal_level" => {
+        "max_connections"
+        | "max_locks_per_transaction"
+        | "max_prepared_transactions"
+        | "wal_level" => {
             let message =
                 format!("parameter \"{name}\" cannot be changed without restarting the server");
             return Err(error("55P02", message));

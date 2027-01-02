@@ -592,6 +592,9 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
         ("__kvist_to_regclass_text" | "__kvist_to_regclass_oid", [arg]) => {
             Some(format!("to_regclass({})", format_expr_sql(arg)))
         }
+        ("__kvist_pg_partition_root_text" | "__kvist_pg_partition_root_oid", [arg]) => {
+            Some(format!("pg_partition_root({})", format_expr_sql(arg)))
+        }
         ("__kvist_regclass" | "__kvist_regclass_text", [Expr::Literal(Value::Text(name))]) => {
             Some(regclass_literal(name))
         }

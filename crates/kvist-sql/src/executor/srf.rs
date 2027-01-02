@@ -39,6 +39,8 @@ pub(crate) fn is_builtin_srf(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "pg_control_system"
+            | "pg_partition_tree"
+            | "aclexplode"
             | "jsonb_array_elements"
             | "jsonb_array_elements_text"
             | "json_array_elements"
@@ -127,7 +129,9 @@ pub(super) fn builtin_srf_arity(name: &str) -> Option<(usize, usize)> {
         | "json_to_record"
         | "jsonb_to_record"
         | "json_to_recordset"
-        | "jsonb_to_recordset" => Some((1, 1)),
+        | "jsonb_to_recordset"
+        | "pg_partition_tree"
+        | "aclexplode" => Some((1, 1)),
         "json_populate_record"
         | "jsonb_populate_record"
         | "json_populate_recordset"
@@ -174,6 +178,12 @@ pub(super) fn builtin_srf_param_type(name: &str, index: usize) -> Option<DataTyp
     if is_populate_record_srf(name) {
         return (index == 1).then_some(DataType::Jsonb);
     }
+    if name.eq_ignore_ascii_case("pg_partition_tree") {
+        return (index == 0).then_some(DataType::Oid);
+    }
+    if name.eq_ignore_ascii_case("aclexplode") {
+        return (index == 0).then_some(DataType::Array(Box::new(DataType::Text)));
+    }
     if takes_json_first_arg(name) {
         (index == 0).then_some(DataType::Jsonb)
     } else {
@@ -200,6 +210,18 @@ pub(super) fn builtin_srf_schema(name: &str) -> Option<Vec<(Option<&'static str>
             (Some("catalog_version_no"), DataType::Int4),
             (Some("system_identifier"), DataType::Int8),
             (Some("pg_control_last_modified"), DataType::Timestamptz),
+        ],
+        "pg_partition_tree" => vec![
+            (Some("relid"), DataType::Int4),
+            (Some("parentrelid"), DataType::Int4),
+            (Some("isleaf"), DataType::Bool),
+            (Some("level"), DataType::Int4),
+        ],
+        "aclexplode" => vec![
+            (Some("grantor"), DataType::Int4),
+            (Some("grantee"), DataType::Int4),
+            (Some("privilege_type"), DataType::Text),
+            (Some("is_grantable"), DataType::Bool),
         ],
         "jsonb_array_elements" | "json_array_elements" => vec![(Some("value"), DataType::Jsonb)],
         "jsonb_array_elements_text" | "json_array_elements_text" => {
@@ -544,6 +566,12 @@ fn eval_json_arg(name: &str, args: &[Value]) -> SqlResult<Option<serde_json::Val
 pub(super) fn eval_builtin_srf_rows(name: &str, args: &[Value]) -> SqlResult<Vec<Vec<Value>>> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
+        "pg_partition_tree" | "aclexplode" => {
+            if args.len() != 1 {
+                return Err(extensions::undefined_function(&lower, args));
+            }
+            Ok(Vec::new())
+        }
         "jsonb_array_elements"
         | "json_array_elements"
         | "jsonb_array_elements_text"
