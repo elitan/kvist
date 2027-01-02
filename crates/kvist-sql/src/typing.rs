@@ -1507,6 +1507,11 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                         expect_type(e, int_arr.clone(), env);
                     }
                 }
+                "pg_blocking_pids" => {
+                    if let Some(e) = args.first() {
+                        expect_type(e, Some(T::Int4), env);
+                    }
+                }
                 "tsvector_to_array" => {
                     if let Some(e) = args.first() {
                         expect_type(e, Some(T::TsVector), env);

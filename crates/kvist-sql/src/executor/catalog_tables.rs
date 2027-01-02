@@ -170,9 +170,404 @@ impl Session {
             self.show_last_values(&mut rows)?;
         } else if name.eq_ignore_ascii_case("pg_prepared_statements") {
             self.fill_prepared_statements(&mut rows);
+        } else if name.eq_ignore_ascii_case("pg_stat_activity") {
+            self.fill_stat_activity(reader, &mut rows)?;
+        } else if name.eq_ignore_ascii_case("pg_locks") {
+            self.fill_locks(reader, &mut rows)?;
         }
         let (names, types) = bindings(&table.columns, qual);
         Ok(Some((names, types, rows)))
+    }
+
+    fn db_oid_map(root: &dyn KvView) -> SqlResult<HashMap<String, i64>> {
+        let mut oids = HashMap::new();
+        oids.insert("postgres".to_string(), 1);
+        for db in crate::catalog::list_databases(root)? {
+            if !db.name.eq_ignore_ascii_case("postgres") {
+                oids.insert(db.name.to_ascii_lowercase(), 16384 + db.id as i64);
+            }
+        }
+        Ok(oids)
+    }
+
+    fn db_oid_from_key(raw_key: &[u8], db_oids: &HashMap<String, i64>) -> i64 {
+        let (prefix, _) = crate::catalog::split_db_namespace(raw_key);
+        if prefix.len() < 2 {
+            return 1;
+        }
+        std::str::from_utf8(&prefix[1..prefix.len() - 1])
+            .ok()
+            .and_then(|name| db_oids.get(&name.to_ascii_lowercase()).copied())
+            .unwrap_or(1)
+    }
+
+    fn tuple_location(raw_key: &[u8]) -> (i64, i64) {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in raw_key {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let page = i64::from((h & 0x7fff_ffff) as i32);
+        let tuple = i64::from(((h >> 32) % 32_766) as i16 + 1);
+        (page, tuple)
+    }
+
+    fn fill_stat_activity(
+        &self,
+        reader: &CatalogReader<'_>,
+        rows: &mut Vec<Vec<Value>>,
+    ) -> SqlResult<()> {
+        let Some(branch_id) = self.branch_id else {
+            return Ok(());
+        };
+        let sessions = self.store.branch_sessions(branch_id);
+        let waits = self.store.branch_lock_waits(branch_id);
+        let db_oids = Self::db_oid_map(reader.root)?;
+        let wait_by_owner: HashMap<u64, &kvist_store::LockWaitSnapshot> =
+            waits.iter().map(|w| (w.waiter, w)).collect();
+        let owner_xid: HashMap<u64, Option<u32>> = sessions
+            .iter()
+            .map(|s| (s.lock_owner, s.backend_xid))
+            .collect();
+        let now_us = chrono::Utc::now().timestamp_micros();
+
+        for s in sessions {
+            let (wait_event_type, wait_event) = match wait_by_owner.get(&s.lock_owner) {
+                Some(w) => {
+                    let event = match &w.kind {
+                        kvist_store::LockWaitKind::Row {
+                            holder,
+                            ahead_waiters,
+                            ..
+                        } => {
+                            if !ahead_waiters.is_empty() {
+                                "tuple"
+                            } else if holder
+                                .and_then(|h| owner_xid.get(&h).copied().flatten())
+                                .is_some()
+                            {
+                                "transactionid"
+                            } else {
+                                "tuple"
+                            }
+                        }
+                        kvist_store::LockWaitKind::Table { .. } => "relation",
+                        kvist_store::LockWaitKind::Advisory { .. } => "advisory",
+                    };
+                    (Value::Text("Lock".into()), Value::Text(event.into()))
+                }
+                None => (Value::Null, Value::Null),
+            };
+            let is_self = s.pid == self.backend_pid;
+            let state = if is_self {
+                kvist_store::SessionActivityState::Active
+            } else {
+                s.state
+            };
+            let query_start = s
+                .query_start_us
+                .or_else(|| is_self.then_some(now_us))
+                .map(Value::Timestamp)
+                .unwrap_or(Value::Null);
+            let datid = db_oids
+                .get(&s.datname.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(1);
+            let usesysid = crate::pg_catalog::role_oid(&s.usename);
+            let client_addr = s
+                .client_addr
+                .as_deref()
+                .and_then(|a| crate::net::PgInet::parse_inet(a).ok())
+                .map(Value::Inet)
+                .unwrap_or(Value::Null);
+            rows.push(vec![
+                Value::Int64(datid),
+                Value::Text(s.datname),
+                Value::Int64(i64::from(s.pid)),
+                Value::Null,
+                Value::Int64(usesysid),
+                Value::Text(s.usename),
+                Value::Text(s.application_name),
+                client_addr,
+                Value::Null,
+                s.client_port
+                    .map(|p| Value::Int64(i64::from(p)))
+                    .unwrap_or(Value::Null),
+                Value::Timestamp(s.backend_start_us),
+                s.xact_start_us.map(Value::Timestamp).unwrap_or(Value::Null),
+                query_start,
+                Value::Timestamp(s.state_change_us),
+                wait_event_type,
+                wait_event,
+                Value::Text(state.as_str().into()),
+                s.backend_xid
+                    .map(|x| Value::Int64(i64::from(x)))
+                    .unwrap_or(Value::Null),
+                s.backend_xmin
+                    .map(|x| Value::Int64(i64::from(x)))
+                    .unwrap_or(Value::Null),
+                Value::Null,
+                Value::Text(s.query),
+                Value::Text(s.backend_type.into()),
+            ]);
+        }
+        Ok(())
+    }
+
+    fn fill_locks(&self, reader: &CatalogReader<'_>, rows: &mut Vec<Vec<Value>>) -> SqlResult<()> {
+        let Some(branch_id) = self.branch_id else {
+            return Ok(());
+        };
+        let sessions = self.store.branch_sessions(branch_id);
+        let snap = self.store.branch_locks_snapshot(branch_id);
+        let db_oids = Self::db_oid_map(reader.root)?;
+        let owner_to_session: HashMap<u64, &kvist_store::SessionSnapshot> =
+            sessions.iter().map(|s| (s.lock_owner, s)).collect();
+        let vxid = |s: &kvist_store::SessionSnapshot| format!("{}/{}", s.pid, s.vxid_seq.max(1));
+
+        // 1. Granted transactionid self-locks for active write / row-lock transactions.
+        for s in &sessions {
+            if let Some(xid) = s.backend_xid {
+                rows.push(vec![
+                    Value::Text("transactionid".into()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Int64(i64::from(xid)),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Text(vxid(s)),
+                    Value::Int64(i64::from(s.pid)),
+                    Value::Text("ExclusiveLock".into()),
+                    Value::Bool(true),
+                    Value::Bool(false),
+                    Value::Null,
+                ]);
+            }
+        }
+
+        // 2. Granted table (relation) locks (coalesce repeated identical locks per owner/table/mode).
+        let mut seen_table_locks: HashSet<(u64, i64, u32, u8)> = HashSet::new();
+        for t in &snap.tables {
+            let Some(s) = owner_to_session.get(&t.owner) else {
+                continue;
+            };
+            let Some(table_id) = crate::commit::table_lock_table_id(&t.key) else {
+                continue;
+            };
+            let db_oid = Self::db_oid_from_key(&t.key, &db_oids);
+            if !seen_table_locks.insert((t.owner, db_oid, table_id, t.mode as u8)) {
+                continue;
+            }
+            let fastpath = matches!(
+                t.mode,
+                kvist_store::TableLockMode::AccessShare
+                    | kvist_store::TableLockMode::RowShare
+                    | kvist_store::TableLockMode::RowExclusive
+            );
+            rows.push(vec![
+                Value::Text("relation".into()),
+                Value::Int64(db_oid),
+                Value::Int64(crate::pg_catalog::table_oid(table_id)),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Text(vxid(s)),
+                Value::Int64(i64::from(s.pid)),
+                Value::Text(t.mode.pg_name().into()),
+                Value::Bool(true),
+                Value::Bool(fastpath),
+                Value::Null,
+            ]);
+        }
+
+        // 3. Granted row (tuple) locks.
+        for r in &snap.rows {
+            let Some(s) = owner_to_session.get(&r.owner) else {
+                continue;
+            };
+            let (_, inner) = crate::catalog::split_db_namespace(&r.key);
+            let Some(table_id) = crate::catalog::row_key_table_id(inner) else {
+                continue;
+            };
+            let db_oid = Self::db_oid_from_key(&r.key, &db_oids);
+            let (page, tuple) = Self::tuple_location(&r.key);
+            rows.push(vec![
+                Value::Text("tuple".into()),
+                Value::Int64(db_oid),
+                Value::Int64(crate::pg_catalog::table_oid(table_id)),
+                Value::Int64(page),
+                Value::Int64(tuple),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Text(vxid(s)),
+                Value::Int64(i64::from(s.pid)),
+                Value::Text("ExclusiveLock".into()),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Null,
+            ]);
+        }
+
+        // 4. Granted advisory locks.
+        for a in &snap.advisories {
+            let Some(s) = owner_to_session.get(&a.owner) else {
+                continue;
+            };
+            let db_oid = db_oids
+                .get(&a.key.database.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(1);
+            let raw = a.key.key as u64;
+            let classid = i64::from((raw >> 32) as u32);
+            let objid = i64::from((raw & 0xffff_ffff) as u32);
+            let objsubid = if a.key.is_pair { 2 } else { 1 };
+            rows.push(vec![
+                Value::Text("advisory".into()),
+                Value::Int64(db_oid),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Int64(classid),
+                Value::Int64(objid),
+                Value::Int64(objsubid),
+                Value::Text(vxid(s)),
+                Value::Int64(i64::from(s.pid)),
+                Value::Text("ExclusiveLock".into()),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Null,
+            ]);
+        }
+
+        // 5. Ungranted lock waits (granted = false, waitstart = Some(ts)).
+        for w in &snap.waits {
+            let Some(s) = owner_to_session.get(&w.waiter) else {
+                continue;
+            };
+            match &w.kind {
+                kvist_store::LockWaitKind::Row {
+                    key,
+                    holder,
+                    ahead_waiters,
+                } => {
+                    let holder_xid = holder
+                        .and_then(|h| owner_to_session.get(&h))
+                        .and_then(|hs| hs.backend_xid);
+                    if ahead_waiters.is_empty()
+                        && let Some(hxid) = holder_xid
+                    {
+                        rows.push(vec![
+                            Value::Text("transactionid".into()),
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Int64(i64::from(hxid)),
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Text(vxid(s)),
+                            Value::Int64(i64::from(s.pid)),
+                            Value::Text("ShareLock".into()),
+                            Value::Bool(false),
+                            Value::Bool(false),
+                            Value::Timestamp(w.waitstart_us),
+                        ]);
+                    } else {
+                        let (_, inner) = crate::catalog::split_db_namespace(key);
+                        let rel = crate::catalog::row_key_table_id(inner)
+                            .map(|tid| Value::Int64(crate::pg_catalog::table_oid(tid)))
+                            .unwrap_or(Value::Null);
+                        let db_oid = Self::db_oid_from_key(key, &db_oids);
+                        let (page, tuple) = Self::tuple_location(key);
+                        rows.push(vec![
+                            Value::Text("tuple".into()),
+                            Value::Int64(db_oid),
+                            rel,
+                            Value::Int64(page),
+                            Value::Int64(tuple),
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Text(vxid(s)),
+                            Value::Int64(i64::from(s.pid)),
+                            Value::Text("ExclusiveLock".into()),
+                            Value::Bool(false),
+                            Value::Bool(false),
+                            Value::Timestamp(w.waitstart_us),
+                        ]);
+                    }
+                }
+                kvist_store::LockWaitKind::Table { key, mode, .. } => {
+                    let rel = crate::commit::table_lock_table_id(key)
+                        .map(|tid| Value::Int64(crate::pg_catalog::table_oid(tid)))
+                        .unwrap_or(Value::Null);
+                    let db_oid = Self::db_oid_from_key(key, &db_oids);
+                    rows.push(vec![
+                        Value::Text("relation".into()),
+                        Value::Int64(db_oid),
+                        rel,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Text(vxid(s)),
+                        Value::Int64(i64::from(s.pid)),
+                        Value::Text(mode.pg_name().into()),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Timestamp(w.waitstart_us),
+                    ]);
+                }
+                kvist_store::LockWaitKind::Advisory { key, .. } => {
+                    let db_oid = db_oids
+                        .get(&key.database.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(1);
+                    let raw = key.key as u64;
+                    let classid = i64::from((raw >> 32) as u32);
+                    let objid = i64::from((raw & 0xffff_ffff) as u32);
+                    let objsubid = if key.is_pair { 2 } else { 1 };
+                    rows.push(vec![
+                        Value::Text("advisory".into()),
+                        Value::Int64(db_oid),
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Int64(classid),
+                        Value::Int64(objid),
+                        Value::Int64(objsubid),
+                        Value::Text(vxid(s)),
+                        Value::Int64(i64::from(s.pid)),
+                        Value::Text("ExclusiveLock".into()),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Timestamp(w.waitstart_us),
+                    ]);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The rows of a catalog table outside a join, as seen by the views of its database and of all.

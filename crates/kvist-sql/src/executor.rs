@@ -1552,6 +1552,12 @@ pub struct Session {
     pub(crate) missed_column: RefCell<String>,
     /// Owner of this session's row locks and advisory locks.
     lock_owner: u64,
+    /// Unique per-session backend PID (`pg_backend_pid()`, `BackendKeyData`, `pg_locks.pid`, `pg_stat_activity.pid`).
+    backend_pid: i32,
+    /// RAII registration in `store`'s branch-scoped session registry (`None` for forked sessions or unknown branches).
+    registration: Option<kvist_store::SessionRegistration>,
+    /// True while an outer caller (`kvist-wire` or `execute_sql`) manages the active/idle query window.
+    activity_managed_externally: bool,
     used_sequences: RefCell<UsedSequences>,
     /// Position of the row that `insert_rows` is at, for errors of `COPY`.
     inserting: Cell<Option<usize>>,
@@ -2196,8 +2202,14 @@ impl Session {
         let checked_deletes = Cell::new(store.branch_deletes());
         // Both at once, or they could belong to two branches with the same name.
         let info = store.branch_info(&branch);
+        let branch_id = info.as_ref().map(|b| b.id);
+        let lock_owner = KvistStore::new_lock_owner();
+        let backend_pid = KvistStore::next_backend_pid();
+        let registration = branch_id.map(|bid| {
+            store.register_session(bid, backend_pid, lock_owner, &database, "postgres", "")
+        });
         Self {
-            branch_id: info.as_ref().map(|b| b.id),
+            branch_id,
             catalog: info.map(|b| b.catalog),
             schema_cache: RefCell::default(),
             stats_cache: RefCell::default(),
@@ -2261,7 +2273,10 @@ impl Session {
             forget_column: None,
             #[cfg(test)]
             missed_column: RefCell::default(),
-            lock_owner: KvistStore::new_lock_owner(),
+            lock_owner,
+            backend_pid,
+            registration,
+            activity_managed_externally: false,
             used_sequences: RefCell::default(),
             inserting: Cell::default(),
             interrupt: Arc::default(),
@@ -4019,11 +4034,130 @@ impl Session {
         Ok((snap, ver))
     }
 
+    /// Unique per-session PostgreSQL backend PID (`pg_backend_pid()`).
+    pub fn backend_pid(&self) -> i32 {
+        self.backend_pid
+    }
+
+    /// Override this session's backend PID (rekeying its live registry entry atomically).
+    pub fn set_backend_pid(&mut self, pid: i32) {
+        self.backend_pid = pid;
+        if let Some(reg) = &mut self.registration {
+            reg.rekey_pid(pid);
+        }
+    }
+
+    /// Update wire-level client metadata (`usename`, `client_addr`, `client_port`, `application_name`).
+    pub fn set_client_info(
+        &mut self,
+        usename: &str,
+        client_addr: Option<String>,
+        client_port: Option<i32>,
+    ) {
+        let app = self.cleaned_application_name();
+        if let Some(reg) = &self.registration {
+            reg.set_client_info(usename, client_addr, client_port, app);
+        }
+    }
+
+    fn cleaned_application_name(&self) -> &str {
+        self.setting("application_name")
+            .unwrap_or_default()
+            .trim_matches('\'')
+    }
+
+    fn current_activity_state(&self) -> kvist_store::SessionActivityState {
+        match self.tx_status_byte() {
+            b'I' => kvist_store::SessionActivityState::Idle,
+            b'E' => kvist_store::SessionActivityState::IdleInTransactionAborted,
+            _ => kvist_store::SessionActivityState::IdleInTransaction,
+        }
+    }
+
+    fn current_backend_xmin(&self) -> Option<u32> {
+        self.tx
+            .as_ref()
+            .map(|tx| tx.snapshot.commit_id().0 as u32)
+            .filter(|&x| x > 0)
+    }
+
+    /// Mark this session as actively executing `sql` in `pg_stat_activity`.
+    pub fn begin_wire_query(&mut self, sql: &str) {
+        self.activity_managed_externally = true;
+        let in_tx = self.tx.is_some();
+        let xmin = self.current_backend_xmin();
+        if let Some(reg) = &self.registration {
+            reg.begin_query(sql, in_tx, xmin);
+        }
+    }
+
+    /// Zero-allocation variant of [`Self::begin_wire_query`] for pre-truncated `Arc<str>` queries.
+    pub fn begin_wire_query_arc(&mut self, sql: &Arc<str>) {
+        self.activity_managed_externally = true;
+        let in_tx = self.tx.is_some();
+        let xmin = self.current_backend_xmin();
+        if let Some(reg) = &self.registration {
+            reg.begin_query_arc(sql, in_tx, xmin);
+        }
+    }
+
+    /// Transition this session out of `active` back to `idle` / `idle in transaction` / aborted.
+    pub fn finish_wire_query(&mut self) {
+        self.activity_managed_externally = false;
+        self.sync_activity_after_query();
+    }
+
+    fn sync_activity_after_query(&self) {
+        if let Some(reg) = &self.registration {
+            let state = self.current_activity_state();
+            let xid = self.transaction_id.get().copied();
+            let xmin = self.current_backend_xmin();
+            let app = self.cleaned_application_name();
+            reg.finish_query(state, xid, xmin, app);
+        }
+    }
+
+    /// Return deduplicated, sorted backend PIDs on this branch blocking `target_pid`.
+    fn blocking_pids_for(&self, target_pid: i32) -> Vec<i32> {
+        let Some(branch_id) = self.branch_id else {
+            return Vec::new();
+        };
+        let Some(target_owner) = self
+            .store
+            .session_lock_owner_on_branch(branch_id, target_pid)
+        else {
+            return Vec::new();
+        };
+        let blocking_owners = self.store.blocking_lock_owners(branch_id, target_owner);
+        if blocking_owners.is_empty() {
+            return Vec::new();
+        }
+        let sessions = self.store.branch_sessions(branch_id);
+        let mut pids = Vec::new();
+        for owner in blocking_owners {
+            if let Some(s) = sessions.iter().find(|s| s.lock_owner == owner)
+                && s.pid != target_pid
+                && !pids.contains(&s.pid)
+            {
+                pids.push(s.pid);
+            }
+        }
+        pids.sort_unstable();
+        pids
+    }
+
     /// Run one statement: fresh snapshot, automatic retry after lost races, and transaction abort
     /// on error. `f` must not have side effects before its final `commit_or_stage`.
     fn run_statement<T>(&mut self, mut f: impl FnMut(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
-        if self.tx.is_none() {
-            self.transaction_id.take();
+        if self.tx.is_none()
+            && self.transaction_id.take().is_some()
+            && let Some(reg) = &self.registration
+        {
+            reg.set_backend_xid(None);
+        }
+        let mark_local_active = !self.activity_managed_externally && !self.is_fork;
+        if mark_local_active && let Some(reg) = &self.registration {
+            reg.mark_active(self.tx.is_some(), self.current_backend_xmin());
         }
         let predicted_udfs = if !self.is_fork && self.udf_guess_active.replace(false) {
             let g = self.udf_inline_guess.get_mut();
@@ -4237,6 +4371,9 @@ impl Session {
                 saved?;
             }
         }
+        if mark_local_active {
+            self.sync_activity_after_query();
+        }
         res
     }
 
@@ -4390,6 +4527,10 @@ impl Session {
         if let Some(tx) = self.tx.take() {
             self.restore_tx_settings(tx, true);
         }
+        self.transaction_id.take();
+        if let Some(reg) = &self.registration {
+            reg.end_transaction();
+        }
         self.statement_locks.clear();
         self.earlier_locks.get_mut().clear();
         self.store.advisory_unlock_xact(self.lock_owner, &[]);
@@ -4516,6 +4657,10 @@ impl Session {
                 tx.held_locks.clear();
                 self.store.advisory_unlock_xact(self.lock_owner, &[]);
                 tx.has_xact_advisory_locks.set(false);
+                self.transaction_id.take();
+                if let Some(reg) = &self.registration {
+                    reg.set_backend_xid(None);
+                }
             }
         }
     }
@@ -4558,12 +4703,22 @@ impl Session {
 
     /// Parse and execute one or more semicolon-separated SQL statements.
     pub fn execute_sql(&mut self, sql: &str) -> SqlResult<Vec<QueryResult>> {
-        let stmts = parse_sql(sql).inspect_err(|_| self.fail_transaction())?;
-        let mut results = Vec::new();
-        for stmt in stmts {
-            results.push(self.execute_stmt(&stmt, &[])?);
+        let prev_managed = self.activity_managed_externally;
+        if !prev_managed {
+            self.begin_wire_query(sql);
         }
-        Ok(results)
+        let res = (|| {
+            let stmts = parse_sql(sql).inspect_err(|_| self.fail_transaction())?;
+            let mut results = Vec::new();
+            for stmt in stmts {
+                results.push(self.execute_stmt(&stmt, &[])?);
+            }
+            Ok(results)
+        })();
+        if !prev_managed {
+            self.finish_wire_query();
+        }
+        res
     }
 
     /// Execute a single parsed statement with positional `$1, $2, ...` parameters.
@@ -4622,6 +4777,7 @@ impl Session {
         let isolation = isolation.unwrap_or_else(|| self.default_isolation_level());
         let read_only = read_only.unwrap_or_else(|| self.default_read_only());
         let snapshot = self.open_read_snapshot()?;
+        let xmin = (snapshot.0.commit_id().0 as u32).max(1);
         self.transaction_id.take();
         self.tx = Some(TxState::new(
             isolation,
@@ -4629,6 +4785,9 @@ impl Session {
             snapshot,
             self.track_reads,
         ));
+        if let Some(reg) = &self.registration {
+            reg.begin_transaction(Some(xmin));
+        }
         Ok(())
     }
 
@@ -4824,6 +4983,10 @@ impl Session {
                 }
                 if let Some(tx) = self.tx.take() {
                     self.restore_tx_settings(tx, true);
+                }
+                self.transaction_id.take();
+                if let Some(reg) = &self.registration {
+                    reg.end_transaction();
                 }
                 self.store.advisory_unlock_xact(self.lock_owner, &[]);
                 // If this fails, nothing of the transaction is left anyway.
@@ -5166,6 +5329,7 @@ impl Session {
     ) -> SqlResult<T> {
         interrupt::before_side_effect("run_in_own_tx")?;
         let snapshot = self.statement_snapshot()?;
+        let xmin = (snapshot.0.commit_id().0 as u32).max(1);
         let one_snapshot = self.default_isolation_level() != IsolationLevel::ReadCommitted;
         let (level, read_only) = (IsolationLevel::ReadCommitted, self.is_read_only_tx());
         self.tx = Some(TxState {
@@ -5173,6 +5337,9 @@ impl Session {
             one_snapshot,
             ..TxState::new(level, read_only, snapshot, false)
         });
+        if let Some(reg) = &self.registration {
+            reg.begin_transaction(Some(xmin));
+        }
         // Taken by an attempt to run it without a transaction.
         let locks = std::mem::take(&mut self.statement_locks);
         self.earlier_locks.get_mut().extend(locks);
@@ -5197,6 +5364,10 @@ impl Session {
             self.earlier_locks
                 .get_mut()
                 .extend(std::mem::take(&mut tx.held_locks));
+        }
+        self.transaction_id.take();
+        if let Some(reg) = &self.registration {
+            reg.end_transaction();
         }
         let (settings, actions) = match res {
             Ok(_) => (tx.local_settings, tx.channel_actions),
@@ -6139,6 +6310,11 @@ impl Session {
                 earlier: &self.earlier_locks,
             };
             ws.lock(&locker, &mut tx.held_locks)?;
+            let _ = system_columns::ensure_xid(
+                &self.transaction_id,
+                &self.store,
+                self.registration.as_ref(),
+            );
             let (head, cat_ver) = self.store.read_branch_versioned(&self.branch)?;
             if !ws.still_valid(&self.store, &head, cat_ver, &self.interrupt)? {
                 // A tracking transaction keeps its snapshot, so trying again cannot help.
@@ -7920,6 +8096,11 @@ impl Session {
                 };
                 let guard = locker.lock(&lock_key)?;
                 tx.held_locks.insert(lock_key, guard);
+                let _ = system_columns::ensure_xid(
+                    &self.transaction_id,
+                    &self.store,
+                    self.registration.as_ref(),
+                );
                 // Refresh snapshot after acquiring lock so we see the commit that just released it!
                 let (snap, ver) = self.store.read_branch_versioned(&self.branch)?;
                 if ver != tx.cat_ver {
@@ -7941,6 +8122,7 @@ impl Session {
             let seen_ver = self.statement_snapshot()?.1;
             let guard = self.locker().lock(&lock_key)?;
             self.statement_locks.insert(lock_key, guard);
+            let _ = self.xid();
             self.statement.get_mut().snapshot = None;
             if self.statement_snapshot()?.1 != seen_ver {
                 // `schema` may be out of date.
@@ -9443,6 +9625,9 @@ impl Session {
                     }
                 }
                 taken.push(key);
+            }
+            if !guards.is_empty() {
+                let _ = self.xid();
             }
             self.share_locks(&guards);
             self.pending_locks.borrow_mut().guards.extend(guards);
@@ -15294,7 +15479,7 @@ impl Session {
     /// The value of an expression that belongs to a table, for one of its rows.
     #[inline(never)]
     fn eval_table_expr(&self, expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
-        match functions::has_user_call(expr) {
+        match functions::has_user_call(expr) || uses_session(expr) {
             true => self.eval_expr_full(expr, env, &CteMap::new()),
             false => eval_expr(expr, env),
         }
@@ -15363,6 +15548,31 @@ impl Session {
             | "to_regproc"
             | "to_regprocedure"
             | "to_regrole" => self.safe_lookup(&lname, &vals),
+            "pg_backend_pid" => {
+                if !vals.is_empty() {
+                    return Err(crate::extensions::undefined_function(&lname, &vals));
+                }
+                Ok(Value::Int64(i64::from(self.backend_pid)))
+            }
+            "pg_blocking_pids" => {
+                count_volatile_call();
+                let [pid_val] = vals.as_slice() else {
+                    return Err(crate::extensions::undefined_function(&lname, &vals));
+                };
+                let Some(pid_i64) = pid_val.cast_to(&DataType::Int4)?.as_i64()? else {
+                    return Ok(Value::Null);
+                };
+                let Ok(target_pid) = i32::try_from(pid_i64) else {
+                    return Ok(Value::Array(Vec::new()));
+                };
+                let blockers = self.blocking_pids_for(target_pid);
+                Ok(Value::Array(
+                    blockers
+                        .into_iter()
+                        .map(|p| Value::Int64(i64::from(p)))
+                        .collect(),
+                ))
+            }
             "txid_current" | "pg_current_xact_id" => {
                 interrupt::before_side_effect("txid_current")?;
                 count_volatile_call();
@@ -15922,6 +16132,8 @@ impl Session {
                         | "to_regproc"
                         | "to_regprocedure"
                         | "to_regrole"
+                        | "pg_backend_pid"
+                        | "pg_blocking_pids"
                         | "txid_current"
                         | "pg_current_xact_id"
                         | "obj_description"
@@ -21508,6 +21720,8 @@ pub(crate) fn is_session_function(name: &str) -> bool {
             | "to_regproc"
             | "to_regprocedure"
             | "to_regrole"
+            | "pg_backend_pid"
+            | "pg_blocking_pids"
             | "txid_current"
             | "pg_current_xact_id"
             | "obj_description"
@@ -21559,6 +21773,7 @@ pub(super) fn is_stable_session_function(name: &str) -> bool {
         || name.eq_ignore_ascii_case("current_user")
         || name.eq_ignore_ascii_case("current_role")
         || name.eq_ignore_ascii_case("session_user")
+        || name.eq_ignore_ascii_case("pg_backend_pid")
 }
 
 /// Whether `expr` calls one of the four stable session functions.

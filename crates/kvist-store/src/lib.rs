@@ -50,7 +50,11 @@ pub use io::{
     Clock, DirLock, OsFileIo, SimClock, SimFaultConfig, SimFaultStats, SimIo, StorageIo,
     SystemClock,
 };
-pub use locks::{AdvisoryKey, LOCK_POLL, RowLockFuture, RowLockGuard};
+pub use locks::{
+    AdvisoryKey, BranchLocksSnapshot, HeldAdvisoryLock, HeldRowLock, HeldTableLock, LOCK_POLL,
+    LockWaitKind, LockWaitSnapshot, RowLockFuture, RowLockGuard, SessionActivityState,
+    SessionRegistration, SessionSnapshot,
+};
 pub use page::{PAGE_SIZE, PageId};
 pub use reactive::{CommitEvent, KeyRange, ReactiveRegistry, ReadSet, RegisterSummary};
 pub use read_ahead::{PagesAhead, pages_read};

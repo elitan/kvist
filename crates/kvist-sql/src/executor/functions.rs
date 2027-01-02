@@ -3957,6 +3957,9 @@ impl Session {
             #[cfg(test)]
             missed_column: RefCell::default(),
             lock_owner: self.lock_owner,
+            backend_pid: self.backend_pid,
+            registration: None,
+            activity_managed_externally: false,
             used_sequences: RefCell::default(),
             inserting: Cell::default(),
             interrupt: Arc::clone(&self.interrupt),

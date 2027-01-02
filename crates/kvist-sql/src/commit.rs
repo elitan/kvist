@@ -108,6 +108,15 @@ pub(crate) fn table_lock_key(db_prefix: &[u8], table_id: u32, mode: TableLockMod
     .concat()
 }
 
+/// The table ID encoded in a key made by [`table_lock_key`] (with or without the trailing mode byte).
+pub(crate) fn table_lock_table_id(key: &[u8]) -> Option<u32> {
+    let suffix = strip_db_namespace(key).strip_prefix(TABLE_LOCK)?;
+    if suffix.len() < 4 {
+        return None;
+    }
+    Some(u32::from_be_bytes(suffix[..4].try_into().ok()?))
+}
+
 /// The mode of a key made by [`table_lock_key`], or `None` for a row lock key.
 #[cfg(test)]
 pub(crate) fn table_lock_mode(key: &[u8]) -> Option<TableLockMode> {
