@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kvist_db::admin::{
-    AdminServer, BranchPasswords, HaHttpServer, MAX_POST_CLONE_SQL_BYTES, is_internal_mask_branch,
-    load_mask_sql_file, prepare_data_dir,
+    AdminServer, BranchPasswords, HaHttpServer, MAX_POST_CLONE_SQL_BYTES,
+    classify_branch_write_tiers, is_internal_mask_branch, load_mask_sql_file, prepare_data_dir,
 };
 use kvist_db::cli::mcp::McpServer;
 use kvist_db::cli::{
@@ -22,9 +22,9 @@ use kvist_db::handoff::{
 };
 use kvist_db::{
     AutoAnalyzeConfig, AutoAnalyzer, GlobalMemoryBudget, HaCoordinator, HaCoordinatorConfig,
-    HaRole, KvistDb, NodeEndpoint, QueryAdmission,
+    HaRole, KvistDb, NodeEndpoint, QueryAdmission, SessionLimits,
 };
-use kvist_store::{HistoryPolicy, KvistStore, StoreConfig, TieredRetention};
+use kvist_store::{HistoryPolicy, KvistStore, StoreConfig, TieredRetention, WriteTier};
 use kvist_wire::{
     AuthMode, DEFAULT_MAX_CONNECTIONS, PgWireServer, StoreResolver, load_tls_acceptor,
     server_runtime,
@@ -113,6 +113,9 @@ fn main() -> ExitCode {
 }
 
 async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<dyn Error>> {
+    let standard_limits = opts.standard_branch_limits();
+    let admission = opts.query_admission();
+    let memory_budget = opts.global_memory_budget();
     let data_dir = opts.data_dir;
     let listen = opts.listen;
     let cannot_listen = |e: std::io::Error| format!("cannot listen on {listen}: {e}");
@@ -183,6 +186,9 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
             opts.drain_timeout,
             opts.http_listen,
             opts.admin_token,
+            standard_limits,
+            admission,
+            memory_budget,
             *ha_opts,
             upgrades,
             lock,
@@ -191,9 +197,9 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
     }
 
     let db = KvistDb::open_with_config(&data_dir, config)?;
-    let admission = Arc::new(QueryAdmission::default());
-    let memory_budget = Arc::new(GlobalMemoryBudget::unlimited());
+    classify_branch_write_tiers(db.store());
     let mut server = PgWireServer::new(db.store().clone())
+        .with_per_branch_limits(standard_limits)
         .with_admission(Arc::clone(&admission))
         .with_memory_budget(Arc::clone(&memory_budget));
     if let Some(tls) = tls {
@@ -355,6 +361,9 @@ impl StoreResolver for HaStoreResolver {
         store
             .branch_head(&branch)
             .map_err(|e| format!("branch \"{branch}\" not found: {e}"))?;
+        if branch != "main" {
+            let _ = store.set_branch_write_tier(&branch, WriteTier::Standard);
+        }
         Ok((store, branch))
     }
 }
@@ -382,6 +391,9 @@ async fn serve_ha(
     drain_timeout: Duration,
     http_listen: Option<SocketAddr>,
     admin_token: Option<String>,
+    standard_limits: SessionLimits,
+    admission: Arc<QueryAdmission>,
+    memory_budget: Arc<GlobalMemoryBudget>,
     ha_opts: HaServeOptions,
     upgrades: Upgrades,
     mut lock: DataDirLock,
@@ -413,6 +425,9 @@ async fn serve_ha(
     ha_cfg.store_config = store_config;
 
     let coord = Arc::new(HaCoordinator::start(ha_cfg, config_store, Some(object_store)).await?);
+    if let Some(store) = coord.store() {
+        classify_branch_write_tiers(&store);
+    }
     let (session_epoch_tx, session_epoch_rx) = watch::channel(0u64);
     let epoch_coord = Arc::clone(&coord);
     let epoch_task = tokio::spawn(async move {
@@ -424,6 +439,11 @@ async fn serve_ha(
         while rx.changed().await.is_ok() {
             let snap = rx.borrow().clone();
             let role = snap.role;
+            if matches!(role, HaRole::Primary | HaRole::Standby)
+                && let Some(store) = epoch_coord.store()
+            {
+                classify_branch_write_tiers(&store);
+            }
             // Evict active PG sessions whenever the node steps down, is fenced, stops, rejoins
             // from fenced, or retargets a standby follower so no idle connection pins a stale
             // `KvistStore` / `DirLock`. (`Standby -> Primary` promotion is intentionally kept
@@ -449,9 +469,8 @@ async fn serve_ha(
         coord: Arc::clone(&coord),
         default_branch: "main".to_string(),
     });
-    let admission = Arc::new(QueryAdmission::default());
-    let memory_budget = Arc::new(GlobalMemoryBudget::unlimited());
     let mut server = PgWireServer::with_resolver(resolver)
+        .with_per_branch_limits(standard_limits)
         .with_session_epoch(session_epoch_rx)
         .with_commit_durability(coord.clone())
         .with_admission(Arc::clone(&admission))
