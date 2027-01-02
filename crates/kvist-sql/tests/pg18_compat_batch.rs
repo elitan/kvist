@@ -567,7 +567,7 @@ fn pg_proc_lists_implemented_builtins_without_collisions() {
                  'jsonb_typeof', 'jsonb_array_elements', 'jsonb_agg',
                  'json_build_object', 'row_number', 'array_agg', 'unnest', 'uuidv7'
              )
-             ORDER BY proname, pronargs"
+             ORDER BY proname, pronargs, oid"
         ),
         "array_agg|11|a|f|anyarray|i;\
          json_build_object|11|f|f|json|s;\
@@ -577,6 +577,7 @@ fn pg_proc_lists_implemented_builtins_without_collisions() {
          jsonb_typeof|11|f|f|text|i;\
          row_number|11|w|f|bigint|i;\
          unnest|11|f|t|anyelement|i;\
+         unnest|11|f|t|record|i;\
          uuidv7|11|f|f|uuid|v"
     );
 

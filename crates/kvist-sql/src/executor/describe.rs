@@ -800,19 +800,23 @@ impl<'a> Describer<'a> {
                     ));
                     self.unsure();
                 }
-                let out_name = srf::builtin_unnest_out_name(exprs, *without_unnest);
-                let names =
-                    unnest_names(exprs.len(), *with_ordinality, alias, col_aliases, out_name);
-                let mut types: Vec<DataType> = (exprs.iter())
-                    .map(|e| match static_type(e, &env) {
-                        Some(DataType::Array(inner)) => *inner,
-                        other => other.unwrap_or(DataType::Text),
-                    })
-                    .collect();
-                if *with_ordinality {
-                    types.push(DataType::Int8);
+                let arg_types: Vec<Option<DataType>> =
+                    exprs.iter().map(|e| static_type(e, &env)).collect();
+                match srf::unnest_columns(
+                    exprs,
+                    &arg_types,
+                    *without_unnest,
+                    *with_ordinality,
+                    alias,
+                    col_aliases,
+                ) {
+                    Ok(rel) => rel,
+                    Err(e) => {
+                        self.report(e);
+                        self.unsure();
+                        Relation::default()
+                    }
                 }
-                (names, types)
             }
         }
     }
@@ -1721,6 +1725,53 @@ impl Describer<'_> {
         }
     }
 
+    #[inline(never)]
+    fn visit_unnest_args(&self, exprs: &[Expr], env: &TypeEnv<'_>) {
+        if self.check_types && exprs.is_empty() {
+            self.report(
+                SqlError::Pg {
+                    code: "42883",
+                    message: "function unnest() does not exist".into(),
+                }
+                .with_hint(
+                    "No function matches the given name and argument types. You might need to add \
+                     explicit type casts.",
+                ),
+            );
+        }
+        for e in exprs {
+            self.visit_as(e, None, env);
+            if self.check_types {
+                match static_type(e, env) {
+                    Some(t)
+                        if !matches!(
+                            crate::typing::plain(&t),
+                            DataType::Array(_) | DataType::TsVector
+                        ) =>
+                    {
+                        self.report(
+                            SqlError::Pg {
+                                code: "42883",
+                                message: format!(
+                                    "function unnest({}) does not exist",
+                                    t.pg_display_name()
+                                ),
+                            }
+                            .with_hint(
+                                "No function matches the given name and argument types. You might \
+                                 need to add explicit type casts.",
+                            ),
+                        );
+                    }
+                    None if matches!(e, Expr::Literal(Value::Text(_) | Value::Null)) => {
+                        self.report(srf::unnest_ambiguous_unknown());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn visit_row(&self, row: &[Expr], wanted: &[Option<DataType>], env: &TypeEnv<'_>) {
         for (i, e) in row.iter().enumerate() {
             self.visit_as(e, wanted.get(i).cloned().flatten(), env);
@@ -1881,8 +1932,17 @@ impl Describer<'_> {
                     self.visit_builtin_srf(name, args, &env);
                 }
             }
-            TableFactor::Unnest { exprs, .. } => {
-                exprs.iter().for_each(|e| self.visit_as(e, None, &env));
+            TableFactor::Unnest {
+                exprs,
+                is_call,
+                without_unnest,
+                ..
+            } => {
+                if !*is_call && !*without_unnest {
+                    self.visit_unnest_args(exprs, &env);
+                } else {
+                    exprs.iter().for_each(|e| self.visit_as(e, None, &env));
+                }
             }
             TableFactor::GenerateSeries {
                 start, stop, step, ..

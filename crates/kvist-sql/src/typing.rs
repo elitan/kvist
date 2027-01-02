@@ -895,6 +895,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         },
         "unnest" => match first? {
             T::Array(inner) => *inner,
+            T::TsVector => T::Composite(crate::executor::tsvector_unnest_row_type()),
             t => t,
         },
         "array_agg" => match first? {
@@ -2046,6 +2047,7 @@ fn is_core_builtin_resolved(name: &str) -> bool {
             | "hashtext"
             | "hashtextextended"
             | "array_fill"
+            | "unnest"
             | "tsvector_to_array"
             | "jsonb_path_exists"
             | "jsonb_path_match"
@@ -2139,6 +2141,19 @@ fn resolve_core_builtin(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> Sq
                 return Err(bad());
             }
             literal_to(&mut args[1], &Some(T::Int4))?;
+        }
+        "unnest" => {
+            if k.len() != 1 {
+                return Err(bad());
+            }
+            match &k[0] {
+                Some(t) if matches!(plain(t), T::Array(_) | T::TsVector) => {}
+                Some(_) => return Err(bad()),
+                None if matches!(args[0], Expr::Literal(Value::Text(_) | Value::Null)) => {
+                    return Err(crate::executor::unnest_ambiguous_unknown());
+                }
+                None => {}
+            }
         }
         "tsvector_to_array" => {
             if k.len() != 1 || !matches!(k[0], None | Some(T::TsVector)) {
@@ -2604,7 +2619,9 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
                 if is_jsonpath(&args[0]) || is_jsonpath_array(&args[0]) {
                     return Ok(Some(T::Text));
                 }
-                if let [Some(t)] = kids {
+                if let [Some(t)] = kids
+                    && !crate::executor::contains_srf(&args[0])
+                {
                     *expr = Expr::Literal(Value::Text(t.pg_display_name()));
                     return Ok(Some(T::Text));
                 }

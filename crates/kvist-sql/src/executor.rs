@@ -299,21 +299,21 @@ pub(crate) use select::explain_hints;
 use select::{
     ExpandedGroupingSets, Grouping, JoinLimit, OutputPlan, SortKey, active_columns_for_set,
     canonical, check_unambiguous, collect_aggregates, collect_groupings, collect_srfs,
-    collect_windows, column_of, contains_srf, expand_grouping_sets, has_aggregates,
-    has_grouping_funcs, is_grouping_call, merge_using_columns, merge_using_columns_for,
-    natural_common_columns, placeholder, resolve_group_by, rewrite_aggregates,
-    rewrite_grouping_exprs, rewrite_groupings, rewrite_srfs, rewrite_windows, rows_limit,
-    scan_limit, star_columns,
+    collect_windows, column_of, expand_grouping_sets, has_aggregates, has_grouping_funcs,
+    is_grouping_call, merge_using_columns, merge_using_columns_for, natural_common_columns,
+    placeholder, resolve_group_by, rewrite_aggregates, rewrite_grouping_exprs, rewrite_groupings,
+    rewrite_srfs, rewrite_windows, rows_limit, scan_limit, star_columns,
 };
 pub(crate) use select::{
-    contains_aggregate, contains_grouping, contains_window, for_each_child, for_each_child_mut,
-    is_aggregate_call,
+    contains_aggregate, contains_grouping, contains_srf, contains_window, for_each_child,
+    for_each_child_mut, is_aggregate_call,
 };
 use sequences::{UsedSequences, save_sequence, sequence_columns};
 pub(crate) use sequences::{for_each_sequence_name, is_sequence_function};
 use settings::Settings;
 pub(crate) use srf::{
-    builtin_srf_columns, builtin_unnest_out_name, is_builtin_srf, is_populate_record_srf,
+    builtin_srf_columns, builtin_unnest_out_name, expr_is_tsvector, is_builtin_srf,
+    is_populate_record_srf, tsvector_unnest_row_type, unnest_ambiguous_unknown,
 };
 use stream::Offer;
 pub(crate) use stream::only_needs_row;
@@ -18011,13 +18011,19 @@ impl Session {
         }
         let items: Vec<SelectItem> = (projection.iter())
             .map(|item| match item {
-                SelectItem::Expr { expr, alias } => SelectItem::Expr {
-                    expr: rewrite_srfs(expr, calls),
-                    alias: (alias.clone()).or_else(|| Some(default_expr_name(expr))),
-                },
-                other => other.clone(),
+                SelectItem::Expr { expr, alias } => {
+                    let rewritten = rewrite_srfs(expr, calls);
+                    let resolved = self
+                        .resolve_expr(&rewritten, &ext_names, &ext_types, ctes)?
+                        .into_owned();
+                    Ok(SelectItem::Expr {
+                        expr: resolved,
+                        alias: (alias.clone()).or_else(|| Some(default_expr_name(expr))),
+                    })
+                }
+                other => Ok(other.clone()),
             })
-            .collect();
+            .collect::<SqlResult<Vec<_>>>()?;
         let star = star_columns(&ext_names);
         let out_cols = self.select_columns(&items, &ext_names, &ext_types, ctes);
         let outer = self.outer();
@@ -18112,15 +18118,29 @@ impl Session {
                 let args: Vec<&Expr> = args.iter().collect();
                 Ok(self.generate_series(&args, env, types, limit, ctes)?.1)
             }
-            Expr::Function { name, args, .. } if name.eq_ignore_ascii_case("unnest") => {
-                match &args[..] {
-                    [array] => Ok(unnest(self.eval_expr_full(array, env, ctes)?)),
-                    _ => Err(SqlError::Pg {
-                        code: "42883",
-                        message: "unnest() takes one array here".into(),
-                    }),
+            Expr::Function { name, args, .. } if name.eq_ignore_ascii_case("unnest") => match &args
+                [..]
+            {
+                [arg] => {
+                    let known = self.with_types(env.col_names, env.types, ctes, |tenv| {
+                        static_type(arg, tenv)
+                    });
+                    if known.is_none() && matches!(arg, Expr::Literal(Value::Text(_) | Value::Null))
+                    {
+                        return Err(srf::unnest_ambiguous_unknown());
+                    }
+                    match self.eval_expr_full(arg, env, ctes)? {
+                        Value::TsVector(tv) => srf::unnest_tsvector_records(&tv),
+                        Value::Null => Ok(Vec::new()),
+                        v @ Value::Array(_) => Ok(unnest(v)),
+                        other => Err(crate::extensions::undefined_function("unnest", &[other])),
+                    }
                 }
-            }
+                _ => Err(SqlError::Pg {
+                    code: "42883",
+                    message: "unnest() takes one argument here".into(),
+                }),
+            },
             Expr::Function { name, args, .. } if srf::is_builtin_srf(name) => {
                 self.eval_builtin_srf(name, args, env, ctes)
             }

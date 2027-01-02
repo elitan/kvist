@@ -1196,8 +1196,27 @@ impl<'a> Binder<'a> {
                     let default_col =
                         crate::executor::builtin_unnest_out_name(exprs, *without_unnest)
                             .map(str::to_string)
-                            .unwrap_or_else(|| alias.clone());
-                    let mut columns = vec![Column::Named(default_col)];
+                            .unwrap_or_else(|| {
+                                if exprs.len() == 1 {
+                                    alias.clone()
+                                } else {
+                                    "unnest".into()
+                                }
+                            });
+                    let mut columns = Vec::new();
+                    if *without_unnest {
+                        columns.push(Column::Named(default_col));
+                    } else {
+                        for e in exprs {
+                            if crate::executor::expr_is_tsvector(e) {
+                                columns.push(Column::Named("lexeme".into()));
+                                columns.push(Column::Named("positions".into()));
+                                columns.push(Column::Named("weights".into()));
+                            } else {
+                                columns.push(Column::Named(default_col.clone()));
+                            }
+                        }
+                    }
                     if *with_ordinality {
                         columns.push(Column::Named("ordinality".into()));
                     }

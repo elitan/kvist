@@ -1497,3 +1497,553 @@ fn srf_review_regressions_aliases_procedures_and_merge() {
         "7;NULL"
     );
 }
+
+fn describe_col_oids(s: &kvist_sql::Session, sql: &str) -> Vec<(String, i32)> {
+    let stmt = kvist_sql::parse_one(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    s.describe(&stmt, &[])
+        .into_iter()
+        .map(|c| (c.name, c.data_type.pg_oid()))
+        .collect()
+}
+
+fn result_col_oids(s: &mut kvist_sql::Session, sql: &str) -> Vec<(String, i32)> {
+    let res = s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    res[0]
+        .columns
+        .iter()
+        .map(|c| (c.name.clone(), c.data_type.pg_oid()))
+        .collect()
+}
+
+#[test]
+fn unnest_tsvector_out_columns_aliasing_and_edge_cases() {
+    let st = store();
+    let mut s = sess(&st);
+
+    // Issue #511 exact repros
+    let expected_cols = vec![
+        ("lexeme".to_string(), 25),
+        ("positions".to_string(), 1005),
+        ("weights".to_string(), 1009),
+    ];
+    for sql in [
+        "SELECT word.lexeme, word.positions, word.weights
+         FROM unnest(to_tsvector('simple', 'hello world')) AS word(lexeme, positions, weights)",
+        "SELECT * FROM unnest(to_tsvector('simple', 'hello world'))",
+        "SELECT lexeme, positions, weights
+         FROM unnest(to_tsvector('simple', 'hello world'))",
+        "SELECT word.lexeme, word.positions, word.weights
+         FROM unnest(to_tsvector('simple', 'hello world')) AS word",
+        "SELECT unnest.lexeme, unnest.positions, unnest.weights
+         FROM unnest(to_tsvector('simple', 'hello world'))",
+        "SELECT unnest.* FROM unnest(to_tsvector('simple', 'hello world'))",
+        "SELECT * FROM pg_catalog.unnest(to_tsvector('simple', 'hello world'))",
+    ] {
+        assert_eq!(q(&mut s, sql), "hello|{1}|{D};world|{2}|{D}", "{sql}");
+        assert_eq!(result_col_oids(&mut s, sql), expected_cols, "{sql}");
+        assert_eq!(describe_col_oids(&s, sql), expected_cols, "{sql}");
+    }
+
+    // pg_typeof of the three OUT columns
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT pg_typeof(lexeme), pg_typeof(positions), pg_typeof(weights)
+             FROM unnest(to_tsvector('simple', 'hello world')) LIMIT 1"
+        ),
+        "text|smallint[]|text[]"
+    );
+
+    // Partial and full column alias lists, WITH ORDINALITY, and whole-row record references
+    for (sql, want_cols) in [
+        (
+            "SELECT * FROM unnest(to_tsvector('simple', 'hello world')) AS word",
+            vec!["lexeme", "positions", "weights"],
+        ),
+        (
+            "SELECT * FROM unnest(to_tsvector('simple', 'hello world')) AS word(a)",
+            vec!["a", "positions", "weights"],
+        ),
+        (
+            "SELECT * FROM unnest(to_tsvector('simple', 'hello world')) AS word(a, b)",
+            vec!["a", "b", "weights"],
+        ),
+        (
+            "SELECT * FROM unnest(to_tsvector('simple', 'hello world')) AS word(a, b, c)",
+            vec!["a", "b", "c"],
+        ),
+        (
+            "SELECT * FROM unnest(to_tsvector('simple', 'hello world')) WITH ORDINALITY",
+            vec!["lexeme", "positions", "weights", "ordinality"],
+        ),
+        (
+            "SELECT * FROM unnest(to_tsvector('simple', 'hello world')) WITH ORDINALITY AS word",
+            vec!["lexeme", "positions", "weights", "ordinality"],
+        ),
+        (
+            "SELECT * FROM unnest(to_tsvector('simple', 'hello world')) WITH ORDINALITY AS word(a, b)",
+            vec!["a", "b", "weights", "ordinality"],
+        ),
+        (
+            "SELECT * FROM unnest(to_tsvector('simple', 'hello world')) WITH ORDINALITY AS word(l, p, w, ord)",
+            vec!["l", "p", "w", "ord"],
+        ),
+    ] {
+        assert_eq!(col_names(&mut s, sql), want_cols, "{sql}");
+        assert_eq!(describe_col_names(&s, sql), want_cols, "{sql}");
+    }
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT l, p, w, ord
+             FROM unnest(to_tsvector('simple', 'hello world')) WITH ORDINALITY AS word(l, p, w, ord)"
+        ),
+        "hello|{1}|{D}|1;world|{2}|{D}|2"
+    );
+    assert_eq!(
+        describe_col_oids(
+            &s,
+            "SELECT * FROM unnest(to_tsvector('simple', 'hello world')) WITH ORDINALITY"
+        ),
+        vec![
+            ("lexeme".to_string(), 25),
+            ("positions".to_string(), 1005),
+            ("weights".to_string(), 1009),
+            ("ordinality".to_string(), 20),
+        ]
+    );
+    // Whole-row references return record (not collapsed to scalar)
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT word, pg_typeof(word) FROM unnest(to_tsvector('simple', 'hello world')) AS word"
+        ),
+        "(hello,{1},{D})|record;(world,{2},{D})|record"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest, pg_typeof(unnest) FROM unnest(to_tsvector('simple', 'hello world'))"
+        ),
+        "(hello,{1},{D})|record;(world,{2},{D})|record"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT w FROM unnest(to_tsvector('simple', 'hello world')) WITH ORDINALITY AS w"
+        ),
+        "(hello,{1},{D},1);(world,{2},{D},2)"
+    );
+
+    // Too many column aliases -> 42P10
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT * FROM unnest(to_tsvector('simple', 'hello world')) AS word(a, b, c, d)"
+        ),
+        "42P10"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT * FROM unnest(to_tsvector('simple', 'hello world')) WITH ORDINALITY AS word(a, b, c, d, e)"
+        ),
+        "42P10"
+    );
+
+    // Empty and NULL tsvectors -> 0 rows with accurate column schema
+    for sql in [
+        "SELECT * FROM unnest(''::tsvector)",
+        "SELECT * FROM unnest(NULL::tsvector)",
+        "SELECT * FROM unnest(COALESCE(NULL::tsvector, ''::tsvector))",
+    ] {
+        assert_eq!(q(&mut s, sql), "", "{sql}");
+        assert_eq!(result_col_oids(&mut s, sql), expected_cols, "{sql}");
+        assert_eq!(describe_col_oids(&s, sql), expected_cols, "{sql}");
+    }
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT * FROM unnest(COALESCE(NULL::tsvector, to_tsvector('simple', 'x')))"
+        ),
+        "x|{1}|{D}"
+    );
+
+    // Stripped / positionless lexemes yield NULL positions & NULL weights (PG 18 behavior)
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT lexeme, positions, positions IS NULL, weights, weights IS NULL
+             FROM unnest('a b'::tsvector)"
+        ),
+        "a|NULL|t|NULL|t;b|NULL|t|NULL|t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT lexeme, positions IS NULL, weights IS NULL
+             FROM unnest(strip(to_tsvector('simple', 'hello world')))"
+        ),
+        "hello|t|t;world|t|t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT * FROM unnest(to_tsvector('simple', 'hello') || strip(to_tsvector('simple', 'world')))"
+        ),
+        "hello|{1}|{D};world|NULL|NULL"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT * FROM unnest(to_tsvector('simple', 'hello') || strip(to_tsvector('simple', 'hello')))"
+        ),
+        "hello|{1}|{D}"
+    );
+
+    // Explicit weights, setweight, concat, and canonical lexeme ordering
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT * FROM unnest('cat:1A,3B dog:2C fox:4'::tsvector)"
+        ),
+        "cat|{1,3}|{A,B};dog|{2}|{C};fox|{4}|{D}"
+    );
+    assert_eq!(
+        q(&mut s, "SELECT * FROM unnest('a:1,2A,3B,4C,5D'::tsvector)"),
+        "a|{1,2,3,4,5}|{D,A,B,C,D}"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT * FROM unnest(setweight(to_tsvector('simple', 'hello world'), 'A'))"
+        ),
+        "hello|{1}|{A};world|{2}|{A}"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT * FROM unnest(to_tsvector('simple', 'a b') || to_tsvector('simple', 'c a'))"
+        ),
+        "a|{1,4}|{D,D};b|{2}|{D};c|{3}|{D}"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT lexeme, positions, weights
+             FROM unnest('''b'':1 ''aa'':2 ''a'':3 ''ab'':4 ''B'':5 ''10'':6 ''2'':7'::tsvector)"
+        ),
+        "10|{6}|{D};2|{7}|{D};B|{5}|{D};a|{3}|{D};aa|{2}|{D};ab|{4}|{D};b|{1}|{D}"
+    );
+}
+
+#[test]
+fn unnest_tsvector_polymorphic_lateral_target_list_views_prepare_plpgsql_and_catalog() {
+    let st = store();
+    let mut s = sess(&st);
+
+    run(
+        &mut s,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad');
+         CREATE TABLE docs (id INT PRIMARY KEY, tsv TSVECTOR);
+         INSERT INTO docs VALUES
+             (1, to_tsvector('simple', 'hi there')),
+             (2, ''::tsvector),
+             (3, NULL);
+         CREATE TABLE empty_docs (id INT PRIMARY KEY, tsv TSVECTOR);",
+    );
+
+    // LATERAL joins (explicit CROSS/LEFT and implicit comma lateral)
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT d.id, u.lexeme, u.positions, u.weights
+             FROM docs d
+             CROSS JOIN LATERAL unnest(d.tsv) AS u
+             ORDER BY d.id, u.lexeme"
+        ),
+        "1|hi|{1}|{D};1|there|{2}|{D}"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT d.id, u.lexeme, u.positions, u.weights
+             FROM docs d, unnest(d.tsv) AS u
+             ORDER BY d.id, u.lexeme"
+        ),
+        "1|hi|{1}|{D};1|there|{2}|{D}"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT d.id, u.*
+             FROM docs d
+             LEFT JOIN LATERAL unnest(d.tsv) AS u ON true
+             ORDER BY d.id, u.lexeme"
+        ),
+        "1|hi|{1}|{D};1|there|{2}|{D};2|NULL|NULL|NULL;3|NULL|NULL|NULL"
+    );
+    // Empty outer table still yields exact column OIDs
+    let empty_lat_sql =
+        "SELECT d.id, u.* FROM empty_docs d LEFT JOIN LATERAL unnest(d.tsv) AS u ON true";
+    assert_eq!(q(&mut s, empty_lat_sql), "");
+    assert_eq!(
+        result_col_oids(&mut s, empty_lat_sql),
+        vec![
+            ("id".to_string(), 23),
+            ("lexeme".to_string(), 25),
+            ("positions".to_string(), 1005),
+            ("weights".to_string(), 1009),
+        ]
+    );
+
+    // Polymorphic coexistence: tsvector[] is unnested as an array (1 tsvector column), NOT 3 columns
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest, pg_typeof(unnest) FROM unnest(ARRAY['a'::tsvector, 'b'::tsvector])"
+        ),
+        "'a'|tsvector;'b'|tsvector"
+    );
+    // Direct FROM to_tsvector(...) (without_unnest: true) is NOT expanded into 3 columns
+    assert_eq!(
+        q(&mut s, "SELECT * FROM to_tsvector('simple', 'hello world')"),
+        "'hello':1 'world':2"
+    );
+    assert_eq!(
+        col_names(&mut s, "SELECT * FROM to_tsvector('simple', 'hello world')"),
+        vec!["to_tsvector"]
+    );
+
+    // Multi-arg polymorphic unnest mixing tsvector and array (and two tsvectors, and enums)
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT * FROM unnest(to_tsvector('simple', 'a'), ARRAY[1, 2])"
+        ),
+        "a|{1}|{D}|1;NULL|NULL|NULL|2"
+    );
+    assert_eq!(
+        col_names(
+            &mut s,
+            "SELECT * FROM unnest(to_tsvector('simple', 'a'), ARRAY[1, 2]) AS t"
+        ),
+        vec!["lexeme", "positions", "weights", "unnest"]
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT * FROM unnest(to_tsvector('simple', 'a'), ARRAY[1, 2]) WITH ORDINALITY AS t(a, b, c, d, o)"
+        ),
+        "a|{1}|{D}|1|1;NULL|NULL|NULL|2|2"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT * FROM unnest(to_tsvector('simple', 'a'), to_tsvector('simple', 'b c'))"
+        ),
+        "a|{1}|{D}|b|{1}|{D};NULL|NULL|NULL|c|{2}|{D}"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT l, m FROM unnest(to_tsvector('simple', 'a'), ARRAY['happy'::mood, 'sad'::mood]) AS u(l, p, w, m) ORDER BY m"
+        ),
+        "a|happy;NULL|sad"
+    );
+
+    // Target-list SELECT unnest(tsvector), field access, (unnest(...)).*, and lockstep SRFs
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(to_tsvector('simple', 'hello world'))"
+        ),
+        "(hello,{1},{D});(world,{2},{D})"
+    );
+    assert_eq!(
+        result_col_oids(
+            &mut s,
+            "SELECT unnest(to_tsvector('simple', 'hello world'))"
+        ),
+        vec![("unnest".to_string(), 2249)]
+    );
+    assert_eq!(
+        describe_col_oids(&s, "SELECT unnest(to_tsvector('simple', 'hello world'))"),
+        vec![("unnest".to_string(), 2249)]
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT pg_typeof(unnest(to_tsvector('simple', 'hello world')))"
+        ),
+        "record;record"
+    );
+    assert_eq!(q(&mut s, "SELECT pg_typeof(unnest(''::tsvector))"), "");
+    assert_eq!(
+        q(&mut s, "SELECT pg_typeof(unnest(ARRAY[NULL::int]))"),
+        "integer"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (unnest(to_tsvector('simple', 'hello world'))).lexeme"
+        ),
+        "hello;world"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (unnest(to_tsvector('simple', 'hello world'))).positions,
+                    (unnest(to_tsvector('simple', 'hello world'))).weights"
+        ),
+        "{1}|{D};{2}|{D}"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (unnest(to_tsvector('simple', 'hello world'))).*"
+        ),
+        "hello|{1}|{D};world|{2}|{D}"
+    );
+    assert_eq!(q(&mut s, "SELECT unnest(''::tsvector)"), "");
+    assert_eq!(q(&mut s, "SELECT unnest(NULL::tsvector)"), "");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT 'a'::tsvector, unnest(to_tsvector('simple', 'hello world')), unnest(ARRAY[1, 2, 3])"
+        ),
+        "'a'|(hello,{1},{D})|1;'a'|(world,{2},{D})|2;'a'|NULL|3"
+    );
+
+    // Views
+    run(
+        &mut s,
+        "CREATE VIEW v_tsv_simple AS SELECT * FROM unnest(to_tsvector('simple', 'hello world'));
+         CREATE VIEW v_tsv_lat AS
+             SELECT d.id, u.lexeme, u.positions, u.weights
+             FROM docs d
+             LEFT JOIN LATERAL unnest(d.tsv) AS u ON true;",
+    );
+    assert_eq!(
+        q(&mut s, "SELECT * FROM v_tsv_simple"),
+        "hello|{1}|{D};world|{2}|{D}"
+    );
+    assert_eq!(
+        result_col_oids(&mut s, "SELECT * FROM v_tsv_simple"),
+        vec![
+            ("lexeme".to_string(), 25),
+            ("positions".to_string(), 1005),
+            ("weights".to_string(), 1009),
+        ]
+    );
+    assert_eq!(
+        q(&mut s, "SELECT * FROM v_tsv_lat ORDER BY id, lexeme"),
+        "1|hi|{1}|{D};1|there|{2}|{D};2|NULL|NULL|NULL;3|NULL|NULL|NULL"
+    );
+
+    // PREPARE / EXECUTE / parameter_types
+    let param_sql = "SELECT * FROM unnest($1::tsvector)";
+    let stmt = kvist_sql::parse_one(param_sql).unwrap();
+    assert_eq!(
+        s.parameter_types(&stmt, &[])
+            .unwrap()
+            .into_iter()
+            .map(|t| t.map(|dt| dt.pg_oid()))
+            .collect::<Vec<_>>(),
+        vec![Some(3614)]
+    );
+    assert_eq!(
+        describe_col_oids(&s, param_sql),
+        vec![
+            ("lexeme".to_string(), 25),
+            ("positions".to_string(), 1005),
+            ("weights".to_string(), 1009),
+        ]
+    );
+    run(
+        &mut s,
+        "PREPARE p_tsv_cast AS SELECT * FROM unnest($1::tsvector);
+         PREPARE p_tsv_typed(tsvector) AS SELECT * FROM unnest($1);",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "EXECUTE p_tsv_cast(to_tsvector('simple', 'alpha beta'))"
+        ),
+        "alpha|{1}|{D};beta|{2}|{D}"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "EXECUTE p_tsv_typed(to_tsvector('simple', 'gamma'))"
+        ),
+        "gamma|{1}|{D}"
+    );
+
+    // PL/pgSQL FOR loop over unnest(tsvector) and variable conflict awareness
+    run(
+        &mut s,
+        r#"CREATE FUNCTION plpgsql_unnest_tsv(v TSVECTOR) RETURNS TEXT LANGUAGE plpgsql AS $$
+           DECLARE
+               rec RECORD;
+               acc TEXT := '';
+           BEGIN
+               FOR rec IN SELECT * FROM unnest(v) LOOP
+                   acc := acc || rec.lexeme || ':' || array_to_string(rec.positions, ',') || ';';
+               END LOOP;
+               RETURN acc;
+           END;
+           $$;
+           CREATE FUNCTION plpgsql_unnest_tsv_conflict() RETURNS TEXT LANGUAGE plpgsql AS $$
+           #variable_conflict use_column
+           DECLARE
+               lexeme TEXT := 'var_value';
+               out_w TEXT;
+           BEGIN
+               SELECT lexeme INTO out_w FROM unnest(to_tsvector('simple', 'colvalue')) LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;"#,
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT plpgsql_unnest_tsv(to_tsvector('simple', 'foo bar foo'))"
+        ),
+        "bar:2;foo:1,3;"
+    );
+    assert_eq!(
+        q(&mut s, "SELECT plpgsql_unnest_tsv_conflict()"),
+        "colvalue"
+    );
+
+    // pg_catalog.pg_proc metadata for unnest(tsvector)
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT proname, proretset, prorettype::regtype, proargtypes,
+                    proallargtypes, proargmodes, proargnames
+             FROM pg_proc
+             WHERE proname = 'unnest'
+             ORDER BY oid"
+        ),
+        "unnest|t|anyelement|{2277}|NULL|NULL|NULL;\
+         unnest|t|record|{3614}|{3614,25,1005,1009}|{i,o,o,o}|{tsvector,lexeme,positions,weights}"
+    );
+
+    // Error cases matching PostgreSQL 18
+    for (sql, want_code) in [
+        ("SELECT * FROM unnest('hello'::text)", "42883"),
+        ("SELECT * FROM unnest(123)", "42883"),
+        ("SELECT * FROM unnest()", "42883"),
+        ("SELECT * FROM unnest('a:1 b:2')", "42725"),
+        ("SELECT * FROM unnest(NULL)", "42725"),
+        ("SELECT unnest('hello'::text)", "42883"),
+        ("SELECT unnest(123)", "42883"),
+        ("SELECT unnest(NULL)", "42725"),
+        ("SELECT unnest(ARRAY[1], ARRAY[2])", "42883"),
+        ("SELECT * FROM unnest(ARRAY[1]) AS u(a, b)", "42P10"),
+    ] {
+        assert_eq!(code(&mut s, sql), want_code, "{sql}");
+    }
+}

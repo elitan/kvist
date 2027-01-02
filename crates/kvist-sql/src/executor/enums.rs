@@ -1833,6 +1833,12 @@ impl Session {
                 exprs => {
                     let out_name = srf::builtin_unnest_out_name(exprs, *without_unnest);
                     for e in exprs {
+                        if !*without_unnest && srf::expr_is_tsvector(e) {
+                            columns.push(("lexeme".into(), None));
+                            columns.push(("positions".into(), None));
+                            columns.push(("weights".into(), None));
+                            continue;
+                        }
                         let ty = walk.type_of(e, scope, ctes).and_then(|t| t.element());
                         match ty {
                             // Such a row becomes several columns.
