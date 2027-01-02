@@ -1563,7 +1563,9 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 "a column definition list is required for functions returning \"record\"",
             ))
         }
-        "jsonb_array_elements"
+        "unnest"
+        | "generate_series"
+        | "jsonb_array_elements"
         | "jsonb_array_elements_text"
         | "json_array_elements"
         | "json_array_elements_text"

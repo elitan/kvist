@@ -238,7 +238,8 @@ fn sets_in_from() {
         "2"
     );
     assert_eq!(code(&mut s, "SELECT nope FROM older(1)"), "42703");
-    assert_eq!(code(&mut s, "SELECT older(1)"), "0A000");
+    assert_eq!(q(&mut s, "SELECT older(1)"), "(1,Ann);(2,Bob)");
+    assert_eq!(code(&mut s, "SELECT 1 WHERE older(1) IS NOT NULL"), "0A000");
     // A view keeps the call.
     run(&mut s, "CREATE VIEW adults AS SELECT * FROM older(18)");
     assert_eq!(q(&mut s, "SELECT who FROM adults"), "Ann");

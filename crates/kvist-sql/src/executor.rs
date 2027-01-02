@@ -298,12 +298,11 @@ use own_names::as_written;
 pub(crate) use select::explain_hints;
 use select::{
     ExpandedGroupingSets, Grouping, JoinLimit, OutputPlan, SortKey, active_columns_for_set,
-    canonical, check_unambiguous, collect_aggregates, collect_groupings, collect_srfs,
-    collect_windows, column_of, contains_srf, expand_grouping_sets, has_aggregates,
-    has_grouping_funcs, is_grouping_call, merge_using_columns, merge_using_columns_for,
-    natural_common_columns, placeholder, resolve_group_by, rewrite_aggregates,
-    rewrite_grouping_exprs, rewrite_groupings, rewrite_srfs, rewrite_windows, rows_limit,
-    scan_limit, star_columns,
+    canonical, check_unambiguous, collect_aggregates, collect_groupings, collect_windows,
+    column_of, contains_srf, expand_grouping_sets, has_aggregates, has_grouping_funcs,
+    is_grouping_call, merge_using_columns, merge_using_columns_for, natural_common_columns,
+    placeholder, resolve_group_by, rewrite_aggregates, rewrite_grouping_exprs, rewrite_groupings,
+    rewrite_srfs_at, rewrite_windows, rows_limit, scan_limit, star_columns,
 };
 pub(crate) use select::{
     contains_aggregate, contains_grouping, contains_window, for_each_child, for_each_child_mut,
@@ -9590,7 +9589,9 @@ impl Session {
         if let Some(pinned) = self.resolve_uniform_as_of(query, ctes, false)? {
             return self.exec_query_body_pinned(pinned, params, ctes, offer);
         }
-        if let Some((query, calls)) = functions::take_late_calls(query) {
+        if let Some((query, calls)) =
+            functions::take_late_calls(query, |name| self.function_may_return_set(name))
+        {
             let result = self.exec_query_body(&query, params, ctes, None)?;
             return self.run_late_calls(&calls, result, params, ctes);
         }
@@ -10012,6 +10013,7 @@ impl Session {
             || sel.from.len() != 1
             || !sel.joins.is_empty()
             || (is_plain_distinct && sel.projection.is_empty())
+            || self.select_may_contain_srf(sel)
         {
             return Ok(None);
         }
@@ -12198,8 +12200,13 @@ impl Session {
             #[cfg(test)]
             let used = used.map(|u| u.without(self.forget_column.as_deref()));
             let used = used.as_ref();
-            let can_use_where_hint = sel.joins.is_empty();
-            let limit_hint = limit_hint.filter(|_| outer_aggs.is_empty());
+            let where_may_srf = sel
+                .where_clause
+                .as_ref()
+                .is_some_and(|w| self.expr_may_contain_srf(w));
+            let can_use_where_hint = sel.joins.is_empty() && !where_may_srf;
+            let limit_hint =
+                limit_hint.filter(|_| outer_aggs.is_empty() && !self.select_may_contain_srf(sel));
             // A live query has to know all rows that may belong to its result at a later time.
             let join_limit = limit_hint.filter(|_| !self.is_tracking_reads());
             let join_limit = JoinLimit::new(sel, order_by, join_limit);
@@ -12247,11 +12254,12 @@ impl Session {
             // RIGHT and FULL joins make up rows for those that are missing on the left.
             let makes_rows = |j: &Join| matches!(j.join_type, JoinType::Right | JoinType::Full);
             let early =
-                (!sel.joins.is_empty() && !sel.joins.iter().any(makes_rows)).then(|| EarlyWhere {
-                    keeps_order,
-                    budget: first.rows.as_ref().and_then(|f| f.budget),
-                    ..self.early_where(sel, &conjuncts, &outer, params, ctes)
-                });
+                (!sel.joins.is_empty() && !where_may_srf && !sel.joins.iter().any(makes_rows))
+                    .then(|| EarlyWhere {
+                        keeps_order,
+                        budget: first.rows.as_ref().and_then(|f| f.budget),
+                        ..self.early_where(sel, &conjuncts, &outer, params, ctes)
+                    });
             let mut read = match &early {
                 Some(early) => self.read_catalog_tables(early, used, ctes)?,
                 None => ReadBefore::default(),
@@ -12501,6 +12509,13 @@ impl Session {
         }
 
         // 2. Apply any remaining (unpushed) WHERE conjuncts (compiled when possible!)
+        if let Some(wc) = &sel.where_clause
+            && self.expr_contains_srf(wc, &col_bindings, &col_types, ctes)
+        {
+            return Err(SqlError::feature_not_supported(
+                "set-returning functions are not allowed in WHERE",
+            ));
+        }
         let mut remaining_preds = Vec::new();
         for (e, used) in conjuncts.iter().zip(&used_conjuncts) {
             // Single-table scans that already resolved and proved WHERE need not resolve it again.
@@ -12517,7 +12532,10 @@ impl Session {
             let from = (col_bindings.as_slice(), col_types.as_slice());
             // As for joins, a live query has to know all rows.
             let enough = rows_limit(sel, limit_hint).filter(|_| {
-                order_by.is_empty() && outer_aggs.is_empty() && !self.is_tracking_reads()
+                order_by.is_empty()
+                    && outer_aggs.is_empty()
+                    && !self.is_tracking_reads()
+                    && !self.select_may_contain_srf(sel)
             });
             rows = self.filter_rows(rows, from, &remaining_preds, enough, params, ctes)?;
         }
@@ -12701,23 +12719,40 @@ impl Session {
         let outer_aggs = (outer_aggs.iter())
             .map(|e| Ok(self.resolve_expr(e, names, types, ctes)?.into_owned()))
             .collect::<SqlResult<Vec<Expr>>>()?;
+        self.check_group_srf_placement(sel, &outer_aggs, names, types, ctes)?;
         let has_outer_grouping = outer_aggs.iter().any(is_grouping_call);
         let (columns, rows) =
             if sel.is_plain_group_by() && !has_grouping_funcs(sel) && !has_outer_grouping {
-                let group_by = resolve_group_by(sel, names)?;
+                let mut group_by = resolve_group_by(sel, names)?;
                 self.check_grouping(sel, &group_by, &group_by, &outer_aggs, names, ctes)?;
-                self.exec_vectorized_aggregation(
-                    sel,
-                    &group_by,
-                    &outer_aggs,
-                    names,
-                    types,
-                    rows,
-                    params,
-                    ctes,
-                )?
+                if group_by
+                    .iter()
+                    .any(|g| self.expr_contains_srf(g, names, types, ctes))
+                {
+                    self.exec_vectorized_aggregation_with_srfs(
+                        sel,
+                        &mut group_by,
+                        &outer_aggs,
+                        names,
+                        types,
+                        rows,
+                        params,
+                        ctes,
+                    )?
+                } else {
+                    self.exec_vectorized_aggregation(
+                        sel,
+                        &group_by,
+                        &outer_aggs,
+                        names,
+                        types,
+                        rows,
+                        params,
+                        ctes,
+                    )?
+                }
             } else {
-                let expanded = expand_grouping_sets(sel, names)?;
+                let mut expanded = expand_grouping_sets(sel, names)?;
                 let common_exprs: Vec<Expr> = (0..expanded.all_exprs.len())
                     .filter(|idx| expanded.sets.iter().all(|s| s.contains(idx)))
                     .map(|idx| expanded.all_exprs[idx].clone())
@@ -12730,18 +12765,101 @@ impl Session {
                     names,
                     ctes,
                 )?;
-                self.exec_grouping_sets_aggregation(
-                    sel,
-                    &expanded,
-                    &outer_aggs,
-                    names,
-                    types,
-                    rows,
-                    params,
-                    ctes,
-                )?
+                if expanded
+                    .all_exprs
+                    .iter()
+                    .any(|g| self.expr_contains_srf(g, names, types, ctes))
+                {
+                    self.exec_grouping_sets_aggregation_with_srfs(
+                        sel,
+                        &mut expanded,
+                        &outer_aggs,
+                        names,
+                        types,
+                        rows,
+                        params,
+                        ctes,
+                    )?
+                } else {
+                    self.exec_grouping_sets_aggregation(
+                        sel,
+                        &expanded,
+                        &outer_aggs,
+                        names,
+                        types,
+                        rows,
+                        params,
+                        ctes,
+                    )?
+                }
             };
         Ok((columns, apply_distinct(sel, rows)?))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn exec_vectorized_aggregation_with_srfs(
+        &self,
+        sel: &SelectStmt,
+        group_by: &mut [Expr],
+        outer_aggs: &[Expr],
+        names: &[(Option<String>, String)],
+        types: &[DataType],
+        rows: &[Vec<Value>],
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+        let (rewritten_sel, ext_names, ext_types, ext_rows) =
+            self.expand_group_by_srfs(sel, group_by, names, types, rows, params, ctes)?;
+        self.exec_vectorized_aggregation(
+            &rewritten_sel,
+            group_by,
+            outer_aggs,
+            &ext_names,
+            &ext_types,
+            &ext_rows,
+            params,
+            ctes,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn exec_grouping_sets_aggregation_with_srfs(
+        &self,
+        sel: &SelectStmt,
+        expanded: &mut ExpandedGroupingSets,
+        outer_aggs: &[Expr],
+        names: &[(Option<String>, String)],
+        types: &[DataType],
+        rows: &[Vec<Value>],
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+        let (rewritten_sel, ext_names, ext_types, ext_rows) = self.expand_group_by_srfs(
+            sel,
+            &mut expanded.all_exprs,
+            names,
+            types,
+            rows,
+            params,
+            ctes,
+        )?;
+        expanded.all_canon = expanded
+            .all_exprs
+            .iter()
+            .map(|e| canonical(e, &ext_names))
+            .collect();
+        self.exec_grouping_sets_aggregation(
+            &rewritten_sel,
+            expanded,
+            outer_aggs,
+            &ext_names,
+            &ext_types,
+            &ext_rows,
+            params,
+            ctes,
+        )
     }
 
     fn apply_join(
@@ -17891,6 +18009,7 @@ impl Session {
             let rows = rows.into();
             return self.project_rows(items, col_bindings, col_types, rows, limit, params, ctes);
         }
+        self.check_window_srf_placement(&win_exprs, col_bindings, col_types, ctes)?;
 
         let win_columns = (win_exprs.iter())
             .map(|w| self.eval_window(w, col_bindings, col_types, &rows, params, ctes))
@@ -17946,7 +18065,7 @@ impl Session {
         let mut calls = Vec::new();
         for item in projection {
             if let SelectItem::Expr { expr, .. } = item {
-                collect_srfs(expr, &mut calls);
+                self.collect_leaf_srfs(expr, col_bindings, col_types, ctes, &mut calls);
             }
         }
         if !calls.is_empty() {
@@ -17992,6 +18111,7 @@ impl Session {
 
     /// `project_rows` for a select list with set-returning functions, the `calls`, such as
     /// `SELECT id, unnest(a), generate_series(1, 3)`.
+    #[inline(never)]
     #[allow(clippy::type_complexity)]
     fn project_sets(
         &self,
@@ -18002,25 +18122,80 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+        let srf_offset = names
+            .iter()
+            .filter(|(t, n)| t.is_none() && n.starts_with("\0srf"))
+            .count();
         let mut ext_names = names.to_vec();
         let mut ext_types = types.to_vec();
+        let mut unknown_slots = Vec::new();
         for (i, call) in calls.iter().enumerate() {
             let known = self.with_types(names, types, ctes, |env| static_type(call, env));
-            ext_names.push((None, placeholder("srf", i)));
+            if known.is_none() {
+                unknown_slots.push(ext_names.len());
+            }
+            ext_names.push((None, placeholder("srf", srf_offset + i)));
             ext_types.push(known.unwrap_or(DataType::Text));
         }
         let items: Vec<SelectItem> = (projection.iter())
             .map(|item| match item {
                 SelectItem::Expr { expr, alias } => SelectItem::Expr {
-                    expr: rewrite_srfs(expr, calls),
+                    expr: rewrite_srfs_at(expr, calls, srf_offset),
                     alias: (alias.clone()).or_else(|| Some(default_expr_name(expr))),
                 },
                 other => other.clone(),
             })
             .collect();
+        let has_more_srfs = items.iter().any(|item| {
+            matches!(item, SelectItem::Expr { expr, .. }
+                if self.expr_contains_srf(expr, &ext_names, &ext_types, ctes))
+        });
+        let outer = self.outer();
+        if has_more_srfs {
+            // Nested SRFs (e.g. `unnest(regexp_matches(...))`): expand this inner pass
+            // completely into intermediate rows, then project the outer SRF pass.
+            let mut ext_rows = Vec::new();
+            let mut proj_mem = MemoryReservation::new();
+            while let Some(r) = rows.next() {
+                self.interrupt.tick()?;
+                let env = RowEnv {
+                    col_names: names,
+                    values: r,
+                    types,
+                    params,
+                    active_branch: &self.branch,
+                    outer: &outer,
+                };
+                let mut lists = (calls.iter())
+                    .map(|call| Ok(self.eval_srf(call, &env, types, None, ctes)?.into_iter()))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                let max_len = lists.iter().map(ExactSizeIterator::len).max().unwrap_or(0);
+                for _ in 0..max_len {
+                    self.interrupt.check()?;
+                    let mut row = Vec::with_capacity(names.len() + calls.len());
+                    row.extend_from_slice(r);
+                    row.extend(lists.iter_mut().map(|l| l.next().unwrap_or(Value::Null)));
+                    proj_mem.try_grow_row(&row)?;
+                    ext_rows.push(row);
+                }
+            }
+            for col_idx in unknown_slots {
+                if let Some(v) = ext_rows.iter().map(|r| &r[col_idx]).find(|v| !v.is_null()) {
+                    ext_types[col_idx] = v.data_type();
+                }
+            }
+            return self.project_rows(
+                &items,
+                &ext_names,
+                &ext_types,
+                InputRows::from(ext_rows),
+                limit,
+                params,
+                ctes,
+            );
+        }
         let star = star_columns(&ext_names);
         let out_cols = self.select_columns(&items, &ext_names, &ext_types, ctes);
-        let outer = self.outer();
         let wanted = limit.unwrap_or(usize::MAX);
         let mut proj_mem = MemoryReservation::new();
         let mut out_rows = Vec::new();
@@ -18124,6 +18299,12 @@ impl Session {
             Expr::Function { name, args, .. } if srf::is_builtin_srf(name) => {
                 self.eval_builtin_srf(name, args, env, ctes)
             }
+            Expr::Function {
+                name,
+                function_id,
+                args,
+                ..
+            } if !is_builtin(name) => self.eval_user_srf(name, *function_id, args, env, ctes),
             _ => Ok(unnest(self.eval_expr_full(call, env, ctes)?)),
         }
     }

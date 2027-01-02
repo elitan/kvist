@@ -14,11 +14,11 @@ use super::dependents::{Dependent, Dependents, TablePart};
 use super::describe::{Relation as Columns, view_too_deep};
 use super::enums::Outputs;
 use super::procedures::{not_a_procedure, wrong_kind};
-use super::select::item_name;
+use super::select::{Bindings, item_name};
 use super::sequences::parse_object_name;
 use super::*;
 use crate::builtins::is_builtin;
-use crate::composite::{CompositeSchema, RowField, RowType, composite_type};
+use crate::composite::{CompositeSchema, Row, RowField, RowType, composite_type};
 use crate::entry_search::{Ids, Names, tables_where};
 use crate::eval::pg_quote_ident;
 use crate::helpers::quote_literal;
@@ -1729,6 +1729,10 @@ impl UserFunctions for Session {
         let function = &found.function.schema;
         let ty = function.returns.ty();
         if ty.is("record") {
+            let mut outputs = function.args.iter().filter(|a| a.is_output());
+            if let Some(only) = outputs.next().filter(|_| outputs.next().is_none()) {
+                return Some(self.type_in_sql(&only.ty));
+            }
             let columns = self.columns_of_function(function, "");
             let row = columns.map_or(RowType::RECORD, |c| RowType::of_columns(&c));
             return Some(DataType::Composite(row));
@@ -1746,7 +1750,15 @@ impl UserFunctions for Session {
         let found = self
             .find_bound_function(name, function_id, &given(args, types.iter().cloned()))
             .ok()?;
-        found.function.schema.returns.ty().name.clone()
+        let function = &found.function.schema;
+        let ty = function.returns.ty();
+        if ty.is("record") {
+            let mut outputs = function.args.iter().filter(|a| a.is_output());
+            if let Some(only) = outputs.next().filter(|_| outputs.next().is_none()) {
+                return only.ty.name.clone();
+            }
+        }
+        ty.name.clone()
     }
 
     fn named_type(&self, name: &str) -> Option<RowType> {
@@ -2297,6 +2309,116 @@ impl Session {
         })
     }
 
+    /// O(1) pre-check: whether any overload of user function `name` returns a set
+    /// (`RETURNS SETOF` or `RETURNS TABLE`).
+    pub(super) fn function_may_return_set(&self, name: &str) -> bool {
+        if is_builtin(name) {
+            return false;
+        }
+        self.functions_named(name)
+            .is_ok_and(|funcs| funcs.iter().any(|f| f.schema.returns_set()))
+    }
+
+    /// Whether a specific user-defined function call returns a set.
+    pub(super) fn is_user_srf_call(
+        &self,
+        name: &str,
+        function_id: Option<u32>,
+        args: &[Expr],
+        names: &Bindings,
+        types: &[DataType],
+        ctes: &CteMap,
+    ) -> bool {
+        if is_builtin(name) {
+            return false;
+        }
+        let Ok(funcs) = self.functions_named(name) else {
+            return false;
+        };
+        if !funcs.iter().any(|f| f.schema.returns_set()) {
+            return false;
+        }
+        if funcs.len() == 1 && function_id.is_none() {
+            return funcs[0].schema.returns_set();
+        }
+        let arg_types = if function_id.is_some() {
+            vec![None; args.len()]
+        } else {
+            self.with_types(names, types, ctes, |tenv| {
+                args.iter().map(|a| static_type(a, tenv)).collect()
+            })
+        };
+        self.find_bound_function(name, function_id, &given(args, arg_types))
+            .is_ok_and(|found| found.function.schema.returns_set())
+    }
+
+    /// Evaluate a user-defined set-returning function (`RETURNS SETOF` / `RETURNS TABLE`) in a
+    /// `SELECT` list or pre-aggregation `ProjectSet`.
+    #[inline(never)]
+    pub(super) fn eval_user_srf(
+        &self,
+        name: &str,
+        function_id: Option<u32>,
+        args: &[Expr],
+        env: &RowEnv<'_>,
+        ctes: &CteMap,
+    ) -> SqlResult<Vec<Value>> {
+        crate::interrupt::before_side_effect("user_set_function")?;
+        let (function, values) = self.bind_call_in(name, function_id, args, env, ctes)?;
+        self.record_udf_call(name);
+        let Some(values) = values else {
+            return Ok(Vec::new());
+        };
+        let outputs: Vec<&FunctionArg> = function
+            .schema
+            .args
+            .iter()
+            .filter(|a| a.is_output())
+            .collect();
+        let is_single_value = if !outputs.is_empty() {
+            outputs.len() == 1
+        } else {
+            !self.is_function_row_type(function.schema.returns.ty())
+        };
+        let row_type = if is_single_value {
+            None
+        } else if function.schema.returns.ty().is("record") && outputs.is_empty() {
+            Some(RowType::RECORD)
+        } else {
+            let cols = self.columns_of_function(&function.schema, base_name(name))?;
+            let named = (!function.schema.returns.ty().is("record"))
+                .then(|| match self.type_in_sql(function.schema.returns.ty()) {
+                    DataType::Composite(rt) => Some(rt),
+                    _ => None,
+                })
+                .flatten();
+            Some(named.unwrap_or_else(|| RowType::of_columns(&cols)))
+        };
+        let rows = match call(Target::Shared(self), &function, values)? {
+            Returned::Rows(rows) => rows,
+            Returned::Record(record) => match record.values {
+                Some(vals) => vec![vals],
+                None => return Ok(vec![Value::Null]),
+            },
+            Returned::Value(Value::Null) => return Ok(vec![Value::Null]),
+            Returned::Value(Value::Row(r)) => return Ok(vec![Value::Row(r)]),
+            other => return Ok(vec![other.into_value()?]),
+        };
+        Ok(rows
+            .into_iter()
+            .map(|mut row| {
+                if is_single_value {
+                    row.pop().unwrap_or(Value::Null)
+                } else {
+                    Value::Row(Box::new(Row::new(
+                        row_type.clone().unwrap_or(RowType::RECORD),
+                        row,
+                    )))
+                }
+            })
+            .collect())
+    }
+
     /// The value of a call in an expression.
     pub(super) fn call_function(
         &self,
@@ -2805,6 +2927,24 @@ fn user_call(expr: &Expr) -> Option<(&str, &[Expr])> {
     }
 }
 
+fn expr_has_user_set_call(expr: &Expr, may_return_set: &dyn Fn(&str) -> bool) -> bool {
+    if let Expr::Function {
+        name, over: None, ..
+    } = expr
+        && !is_builtin(name)
+        && may_return_set(name)
+    {
+        return true;
+    }
+    let mut found = false;
+    for_each_child(expr, &mut |e| {
+        if !found && expr_has_user_set_call(e, may_return_set) {
+            found = true;
+        }
+    });
+    found
+}
+
 // ---- Calls after sorting
 
 /// Calls in a select list that wait until the rows are sorted, limited and locked: a function may
@@ -2819,7 +2959,10 @@ pub(super) struct LateCalls {
 }
 
 /// The query that does the rest, if there are such calls.
-pub(super) fn take_late_calls(query: &Query) -> Option<(Query, LateCalls)> {
+pub(super) fn take_late_calls(
+    query: &Query,
+    may_return_set: impl Fn(&str) -> bool,
+) -> Option<(Query, LateCalls)> {
     let SetExpr::Select(sel) = &query.body else {
         return None;
     };
@@ -2873,6 +3016,7 @@ pub(super) fn take_late_calls(query: &Query) -> Option<(Query, LateCalls)> {
         if !has_user_call(expr)
             || !can_wait(expr, false)
             || contains_srf(expr)
+            || expr_has_user_set_call(expr, &may_return_set)
             || plan.sort.contains(&SortKey::Column(i))
         {
             continue;

@@ -8,7 +8,7 @@
 mod common;
 
 use common::*;
-use kvist_sql::TableSchema;
+use kvist_sql::{DataType, TableSchema, parse_sql};
 
 // ---- 1. regexp_match ----
 
@@ -1495,5 +1495,919 @@ fn srf_review_regressions_aliases_procedures_and_merge() {
              ORDER BY 1 NULLS LAST"
         ),
         "7;NULL"
+    );
+}
+
+#[test]
+fn srf_in_select_with_group_by_issue_515() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE items (id INT, member_ids INT[], tags TEXT[]);
+         INSERT INTO items VALUES
+             (1, ARRAY[10, 20], ARRAY['a', 'b']),
+             (2, ARRAY[20, 30], ARRAY['b']);",
+    );
+
+    // Issue #515 repro 1: GROUP BY output alias
+    let res = s
+        .execute_sql(
+            "SELECT unnest(member_ids) AS member_id, MAX(id)
+             FROM items
+             GROUP BY member_id
+             ORDER BY member_id",
+        )
+        .unwrap();
+    let qr = &res[0];
+    assert_eq!(
+        qr.columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["member_id", "max"]
+    );
+    assert_eq!(qr.columns[0].data_type, DataType::Int4);
+    assert_eq!(qr.columns[1].data_type, DataType::Int4);
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS member_id, MAX(id)
+             FROM items
+             GROUP BY member_id
+             ORDER BY member_id"
+        ),
+        "10|1;20|2;30|2"
+    );
+
+    // Issue #515 repro 2: GROUP BY ordinal
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS member_id, MAX(id)
+             FROM items
+             GROUP BY 1
+             ORDER BY 1"
+        ),
+        "10|1;20|2;30|2"
+    );
+
+    // Issue #515 repro 3: FROM-less SELECT with SRF + GROUP BY
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(ARRAY[1, 2, 1]) AS x, COUNT(*)
+             GROUP BY x
+             ORDER BY x"
+        ),
+        "1|2;2|1"
+    );
+
+    // Issue #515 repro 4: generate_series in SELECT + GROUP BY
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT generate_series(1, 2) AS x, MAX(id)
+             FROM items
+             GROUP BY x
+             ORDER BY x"
+        ),
+        "1|2;2|2"
+    );
+
+    // No explicit alias: default column name preserved, implicit `GROUP BY unnest`,
+    // and direct SRF expression in GROUP BY (including SRF only in GROUP BY).
+    assert_eq!(
+        col_names(
+            &mut s,
+            "SELECT unnest(member_ids), MAX(id) FROM items GROUP BY 1 ORDER BY 1"
+        ),
+        vec!["unnest", "max"]
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids), MAX(id) FROM items GROUP BY unnest ORDER BY 1"
+        ),
+        "10|1;20|2;30|2"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS member_id, MAX(id)
+             FROM items
+             GROUP BY unnest(member_ids)
+             ORDER BY member_id"
+        ),
+        "10|1;20|2;30|2"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT COUNT(*) FROM items GROUP BY unnest(member_ids) ORDER BY unnest(member_ids)"
+        ),
+        "1;2;1"
+    );
+
+    // Empty arrays and NULL arrays emit 0 rows (not a NULL group); NULL element emits a NULL group.
+    run(
+        &mut s,
+        "CREATE TABLE items_null (id INT, member_ids INT[]);
+         INSERT INTO items_null VALUES
+             (1, ARRAY[10, 20]),
+             (2, ARRAY[]::int[]),
+             (3, NULL::int[]),
+             (4, ARRAY[20, NULL]);
+         CREATE TABLE empty_t (id INT, member_ids INT[]);
+         CREATE TABLE only_empty (id INT, member_ids INT[]);
+         INSERT INTO only_empty VALUES (1, ARRAY[]::int[]), (2, NULL);",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS member_id, COUNT(*), MAX(id)
+             FROM items_null
+             GROUP BY member_id
+             ORDER BY member_id NULLS LAST"
+        ),
+        "10|1|1;20|2|4;NULL|1|4"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*) FROM empty_t GROUP BY m"
+        ),
+        ""
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT generate_series(1, 2) AS g, COUNT(*) FROM empty_t GROUP BY g"
+        ),
+        ""
+    );
+    // Without GROUP BY, aggregate emits 1 row on empty table, then post-agg ProjectSet expands it.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT generate_series(1, 2) AS g, COUNT(*) FROM empty_t ORDER BY g"
+        ),
+        "1|0;2|0"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*) FROM only_empty GROUP BY m"
+        ),
+        ""
+    );
+
+    // Expressions wrapping an SRF in SELECT + GROUP BY
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) + 1 AS x, COUNT(*), MAX(id)
+             FROM items
+             GROUP BY x
+             ORDER BY x"
+        ),
+        "11|1|1;21|2|2;31|1|2"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) + 1 AS x, COUNT(*)
+             FROM items
+             GROUP BY 1
+             ORDER BY 1"
+        ),
+        "11|1;21|2;31|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, unnest(member_ids) + 1 AS m2, COUNT(*)
+             FROM items
+             GROUP BY m
+             ORDER BY m"
+        ),
+        "10|11|1;20|21|2;30|31|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) * 10 + 1 AS m, COUNT(*)
+             FROM items
+             GROUP BY unnest(member_ids)
+             ORDER BY m"
+        ),
+        "101|1;201|2;301|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) + unnest(member_ids) AS x, COUNT(*)
+             FROM items
+             GROUP BY x
+             ORDER BY x"
+        ),
+        "20|1;40|2;60|1"
+    );
+
+    // Multiple SRFs in SELECT + GROUP BY: lockstep zipping (PG 10+ ProjectSet)
+    run(
+        &mut s,
+        "CREATE TABLE pairs (id INT, a INT[], b INT[]);
+         INSERT INTO pairs VALUES
+             (1, ARRAY[10, 20], ARRAY[100, 200, 300]),
+             (2, ARRAY[10, 30], ARRAY[100, 400]);",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(a) AS xa, unnest(b) AS xb, COUNT(*), MAX(id)
+             FROM pairs
+             GROUP BY xa, xb
+             ORDER BY xa NULLS LAST, xb NULLS LAST"
+        ),
+        "10|100|2|2;20|200|1|1;30|400|1|2;NULL|300|1|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(ARRAY[1, 2]) + generate_series(1, 3) AS s, COUNT(*)
+             GROUP BY s
+             ORDER BY s NULLS LAST"
+        ),
+        "2|1;4|1;NULL|1"
+    );
+
+    // Pre-agg SRF in GROUP BY combined with post-agg SRF in SELECT (constant & aggregate-dependent)
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, generate_series(1, 2) AS g, COUNT(*)
+             FROM items
+             GROUP BY m
+             ORDER BY m, g"
+        ),
+        "10|1|1;10|2|1;20|1|2;20|2|2;30|1|1;30|2|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, generate_series(1, COUNT(*)::int) AS seq
+             FROM items
+             GROUP BY m
+             ORDER BY m, seq"
+        ),
+        "10|1;20|1;20|2;30|1"
+    );
+    // Grouped SRF + grouped column whose own SRF runs post-aggregation
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, unnest(tags) AS t, COUNT(*)
+             FROM items
+             GROUP BY m, tags
+             ORDER BY m, t"
+        ),
+        "10|a|1;10|b|1;20|a|1;20|b|1;20|b|1;30|b|1"
+    );
+
+    // Table column shadowing output alias: `GROUP BY x` binds to table column `shadow.x` (42803),
+    // while `GROUP BY 1` binds to the SELECT-list SRF.
+    run(
+        &mut s,
+        "CREATE TABLE shadow (x INT, arr INT[]);
+         INSERT INTO shadow VALUES (1, ARRAY[10, 20]), (2, ARRAY[20, 30]);",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(arr) AS x, MAX(shadow.x) FROM shadow GROUP BY x"
+        ),
+        "42803"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(arr) AS x, MAX(shadow.x) FROM shadow GROUP BY 1 ORDER BY 1"
+        ),
+        "10|1;20|2;30|2"
+    );
+    // Conflicting duplicate output aliases in GROUP BY -> 42702
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS x, unnest(member_ids) + 1 AS x, COUNT(*)
+             FROM items GROUP BY x"
+        ),
+        "42702"
+    );
+}
+
+#[test]
+fn srf_in_select_group_by_builtin_and_user_functions() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE docs (id INT, j JSONB, s TEXT, a INT[]);
+         INSERT INTO docs VALUES
+             (1, '{\"a\": 1, \"b\": 2, \"arr\": [\"x\", \"y\"]}'::jsonb, 'foo,bar,foo', ARRAY[10, 20]),
+             (2, '{\"b\": 3, \"c\": 4, \"arr\": [\"y\", \"z\"]}'::jsonb, 'bar,baz', ARRAY[30]);",
+    );
+
+    // jsonb_array_elements_text / jsonb_array_elements / jsonb_object_keys / jsonb_each
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT jsonb_array_elements_text(j->'arr') AS elem, COUNT(*), MAX(id)
+             FROM docs GROUP BY elem ORDER BY elem"
+        ),
+        "x|1|1;y|2|2;z|1|2"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT jsonb_array_elements(j->'arr') AS elem, COUNT(*)
+             FROM docs GROUP BY 1 ORDER BY 1"
+        ),
+        "\"x\"|1;\"y\"|2;\"z\"|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT jsonb_object_keys(j) AS k, COUNT(*)
+             FROM docs GROUP BY k ORDER BY k"
+        ),
+        "a|1;arr|2;b|2;c|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT jsonb_each(j) AS kv, COUNT(*)
+             FROM docs GROUP BY kv ORDER BY kv"
+        ),
+        "(a,1)|1;(arr,\"[\"\"x\"\", \"\"y\"\"]\")|1;(arr,\"[\"\"y\"\", \"\"z\"\"]\")|1;(b,2)|1;(b,3)|1;(c,4)|1"
+    );
+
+    // string_to_table / regexp_matches / regexp_split_to_table / generate_subscripts
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT string_to_table(s, ',') AS part, COUNT(*)
+             FROM docs GROUP BY part ORDER BY part"
+        ),
+        "bar|2;baz|1;foo|2"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT regexp_split_to_table(s, ',') AS part, COUNT(*)
+             FROM docs GROUP BY part ORDER BY part"
+        ),
+        "bar|2;baz|1;foo|2"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT regexp_matches(s, '[a-z]+', 'g') AS m, COUNT(*)
+             FROM docs GROUP BY m ORDER BY m"
+        ),
+        "{bar}|2;{baz}|1;{foo}|2"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT generate_subscripts(a, 1) AS sub, COUNT(*)
+             FROM docs GROUP BY sub ORDER BY sub"
+        ),
+        "1|2;2|1"
+    );
+
+    // Nested SRFs in both plain SELECT and SELECT + GROUP BY
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(regexp_matches('foo,bar,foo', '[a-z]+', 'g'))"
+        ),
+        "foo;bar;foo"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(regexp_matches(s, '[a-z]+', 'g')) AS w, COUNT(*)
+             FROM docs GROUP BY w ORDER BY w"
+        ),
+        "bar|2;baz|1;foo|2"
+    );
+
+    // User-defined RETURNS SETOF / RETURNS TABLE functions in SELECT and SELECT + GROUP BY
+    run(
+        &mut s,
+        "CREATE FUNCTION my_setof(n INT) RETURNS SETOF INT LANGUAGE SQL AS $$
+             SELECT generate_series(1, n)
+         $$;
+         CREATE FUNCTION my_one_col(n INT) RETURNS TABLE(v INT) LANGUAGE SQL AS $$
+             SELECT generate_series(1, n)
+         $$;
+         CREATE FUNCTION my_tbl(n INT) RETURNS TABLE(a INT, b INT) LANGUAGE SQL AS $$
+             SELECT i, i * 10 FROM generate_series(1, n) AS i
+         $$;
+         CREATE FUNCTION my_strict_setof(n INT) RETURNS SETOF INT LANGUAGE SQL STRICT AS $$
+             SELECT generate_series(1, n)
+         $$;",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT my_setof(id) AS x, COUNT(*) FROM docs GROUP BY x ORDER BY x"
+        ),
+        "1|2;2|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT my_one_col(id) AS x, COUNT(*) FROM docs GROUP BY x ORDER BY x"
+        ),
+        "1|2;2|1"
+    );
+    assert_eq!(
+        q(&mut s, "SELECT my_one_col(2), pg_typeof(my_one_col(2))"),
+        "1|integer;2|integer"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT my_tbl(id) AS x, COUNT(*) FROM docs GROUP BY x ORDER BY x"
+        ),
+        "(1,10)|2;(2,20)|1"
+    );
+    assert_eq!(q(&mut s, "SELECT my_strict_setof(NULL)"), "");
+}
+
+#[test]
+fn srf_in_select_group_by_clauses_and_errors() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE items (id INT PRIMARY KEY, member_ids INT[], grp TEXT);
+         INSERT INTO items VALUES
+             (1, ARRAY[10, 20], 'g1'),
+             (2, ARRAY[20, 30], 'g1'),
+             (3, ARRAY[30, 40], 'g2');
+         CREATE TABLE tags (item_id INT, label TEXT);
+         INSERT INTO tags VALUES (1, 't1'), (2, 't2'), (3, 't3');
+         CREATE TABLE only_empty (id INT, member_ids INT[]);
+         INSERT INTO only_empty VALUES (1, ARRAY[]::int[]), (2, NULL);",
+    );
+
+    // WHERE + GROUP BY SRF + HAVING + ORDER BY + LIMIT
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*) AS cnt, MAX(id) AS mx
+             FROM items
+             WHERE id <= 2
+             GROUP BY m
+             HAVING COUNT(*) >= 1 AND MAX(id) = 2
+             ORDER BY cnt DESC, m ASC
+             LIMIT 2"
+        ),
+        "20|2|2;30|1|2"
+    );
+
+    // ORDER BY aggregate / ordinal / SRF expression / hidden aggregate
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, MAX(id)
+             FROM items
+             WHERE id <= 2
+             GROUP BY m
+             ORDER BY MAX(id) DESC, m ASC"
+        ),
+        "20|2;30|2;10|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, MAX(id)
+             FROM items
+             WHERE id <= 2
+             GROUP BY 1
+             ORDER BY 2 DESC, 1 ASC"
+        ),
+        "20|2;30|2;10|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*)
+             FROM items
+             WHERE id <= 2
+             GROUP BY m
+             ORDER BY unnest(member_ids) DESC"
+        ),
+        "30|1;20|2;10|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m
+             FROM items
+             WHERE id <= 2
+             GROUP BY m
+             ORDER BY MAX(id) DESC, m ASC"
+        ),
+        "20;30;10"
+    );
+
+    // DISTINCT & DISTINCT ON with SRF + GROUP BY
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT DISTINCT unnest(member_ids) AS member_id, MAX(id)
+             FROM items
+             WHERE id <= 2
+             GROUP BY member_id
+             ORDER BY member_id"
+        ),
+        "10|1;20|2;30|2"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT DISTINCT ON (MAX(id)) unnest(member_ids) AS member_id, MAX(id)
+             FROM items
+             WHERE id <= 2
+             GROUP BY member_id
+             ORDER BY MAX(id), member_id DESC"
+        ),
+        "10|1;30|2"
+    );
+
+    // GROUPING SETS / ROLLUP / CUBE with SRF alias, ordinal, expression, and empty expansion
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*)
+             FROM items
+             WHERE id <= 2
+             GROUP BY ROLLUP(m)
+             ORDER BY m NULLS LAST"
+        ),
+        "10|1;20|2;30|1;NULL|4"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*)
+             FROM items
+             WHERE id <= 2
+             GROUP BY GROUPING SETS ((m), ())
+             ORDER BY m NULLS LAST"
+        ),
+        "10|1;20|2;30|1;NULL|4"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) + 1 AS m, COUNT(*)
+             FROM items
+             WHERE id <= 2
+             GROUP BY ROLLUP(m)
+             ORDER BY m NULLS LAST"
+        ),
+        "11|1;21|2;31|1;NULL|4"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, grp, GROUPING(grp), COUNT(*)
+             FROM items
+             WHERE id <= 2
+             GROUP BY ROLLUP(m, grp)
+             ORDER BY m NULLS LAST, grp NULLS LAST"
+        ),
+        "10|g1|0|1;10|NULL|1|1;20|g1|0|2;20|NULL|1|2;30|g1|0|1;30|NULL|1|1;NULL|NULL|1|4"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*)
+             FROM only_empty
+             GROUP BY ROLLUP(m)"
+        ),
+        "NULL|0"
+    );
+
+    // Window function over grouped SRF
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*) AS cnt,
+                    SUM(COUNT(*)) OVER (ORDER BY unnest(member_ids)) AS running
+             FROM items
+             WHERE id <= 2
+             GROUP BY m
+             ORDER BY m"
+        ),
+        "10|1|1;20|2|3;30|1|4"
+    );
+
+    // JOIN + SRF in GROUP BY (including SRF only in GROUP BY to test join_groups bailout)
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(items.member_ids) AS m, MAX(tags.label)
+             FROM items JOIN tags ON items.id = tags.item_id
+             WHERE items.id <= 2
+             GROUP BY m
+             ORDER BY m"
+        ),
+        "10|t1;20|t2;30|t2"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT COUNT(*)
+             FROM items JOIN tags ON items.id = tags.item_id
+             WHERE items.id <= 2
+             GROUP BY unnest(items.member_ids)
+             ORDER BY unnest(items.member_ids)"
+        ),
+        "1;2;1"
+    );
+
+    // CTE, View, Subquery, PREPARE/EXECUTE, DESCRIBE, EXPLAIN
+    assert_eq!(
+        q(
+            &mut s,
+            "WITH cte AS (
+                 SELECT unnest(member_ids) AS m, MAX(id) AS mx
+                 FROM items WHERE id <= 2 GROUP BY m
+             )
+             SELECT m, mx FROM cte ORDER BY m"
+        ),
+        "10|1;20|2;30|2"
+    );
+    run(
+        &mut s,
+        "CREATE VIEW v_srf_gb AS
+         SELECT unnest(member_ids) AS m, MAX(id) AS mx
+         FROM items WHERE id <= 2 GROUP BY m;",
+    );
+    assert_eq!(
+        q(&mut s, "SELECT * FROM v_srf_gb ORDER BY m"),
+        "10|1;20|2;30|2"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT sub.m, sub.mx
+             FROM (SELECT unnest(member_ids) AS m, MAX(id) AS mx
+                   FROM items WHERE id <= 2 GROUP BY m) AS sub
+             ORDER BY sub.m"
+        ),
+        "10|1;20|2;30|2"
+    );
+    run(
+        &mut s,
+        "PREPARE p_srf_gb (INT[]) AS SELECT unnest($1) AS x, COUNT(*) GROUP BY x ORDER BY x;",
+    );
+    assert_eq!(q(&mut s, "EXECUTE p_srf_gb(ARRAY[5, 6, 5])"), "5|2;6|1");
+    run(
+        &mut s,
+        "PREPARE p_srf_gs (INT) AS
+         SELECT generate_series(1, $1) AS x, MAX(id) FROM items WHERE id <= 2 GROUP BY x ORDER BY x;",
+    );
+    assert_eq!(q(&mut s, "EXECUTE p_srf_gs(3)"), "1|2;2|2;3|2");
+    let parsed =
+        parse_sql("SELECT unnest(member_ids) AS member_id, MAX(id) FROM items GROUP BY member_id")
+            .unwrap();
+    let described = s.describe(&parsed[0], &[]);
+    assert_eq!(
+        described
+            .iter()
+            .map(|c| (c.name.as_str(), &c.data_type))
+            .collect::<Vec<_>>(),
+        vec![("member_id", &DataType::Int4), ("max", &DataType::Int4)]
+    );
+    assert!(
+        !s.execute_sql(
+            "EXPLAIN SELECT unnest(member_ids) AS member_id, MAX(id) FROM items GROUP BY member_id"
+        )
+        .unwrap()[0]
+            .rows
+            .is_empty()
+    );
+    assert!(
+        !s.execute_sql(
+            "EXPLAIN ANALYZE SELECT unnest(member_ids) AS member_id, MAX(id) FROM items GROUP BY member_id"
+        )
+        .unwrap()[0]
+            .rows
+            .is_empty()
+    );
+
+    // Exact PostgreSQL 18 error SQLSTATEs
+    assert_eq!(
+        code(&mut s, "SELECT * FROM items WHERE unnest(member_ids) = 10"),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, MAX(id) FROM items GROUP BY m HAVING unnest(member_ids) > 10"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, MAX(id) FROM items GROUP BY m HAVING m > 10"
+        ),
+        "42703"
+    );
+    assert_eq!(
+        code(&mut s, "SELECT SUM(unnest(member_ids)) FROM items"),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, SUM(unnest(member_ids)) FROM items GROUP BY m"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, GROUPING(unnest(member_ids)), COUNT(*)
+             FROM items GROUP BY ROLLUP(m)"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT COUNT(*) FILTER (WHERE unnest(member_ids) > 10) FROM items"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, SUM(id) FROM items GROUP BY unnest(member_ids) + 1"
+        ),
+        "42803"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(array_agg(id)) AS u, COUNT(*) FROM items GROUP BY u"
+        ),
+        "42803"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*) FROM items"
+        ),
+        "42803"
+    );
+}
+
+#[test]
+fn srf_review_regressions_single_col_composite_window_and_setof_record() {
+    let st = store();
+    let mut s = sess(&st);
+
+    // 1. Single-column composite RETURNS TABLE(r comp) / OUT r comp RETURNS SETOF comp
+    run(
+        &mut s,
+        "CREATE TYPE pair_t AS (a INT, b TEXT);
+         CREATE FUNCTION f_tbl_comp() RETURNS TABLE(r pair_t) LANGUAGE SQL AS $$
+             SELECT (1, 'a')::pair_t UNION ALL SELECT (2, 'b')::pair_t
+         $$;
+         CREATE FUNCTION f_out_comp(OUT r pair_t) RETURNS SETOF pair_t LANGUAGE SQL AS $$
+             SELECT (1, 'a')::pair_t
+         $$;
+         CREATE FUNCTION f_out_comp_null(OUT r pair_t) RETURNS SETOF pair_t LANGUAGE SQL AS $$
+             SELECT NULL::pair_t
+         $$;",
+    );
+    assert_eq!(q(&mut s, "SELECT f_tbl_comp()"), "(1,a);(2,b)");
+    assert_eq!(
+        q(&mut s, "SELECT pg_typeof(f_tbl_comp()) LIMIT 1"),
+        "pair_t"
+    );
+    assert_eq!(q(&mut s, "SELECT (f_tbl_comp()).a"), "1;2");
+    assert_eq!(q(&mut s, "SELECT (f_tbl_comp()).b"), "a;b");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT f_tbl_comp() AS p, COUNT(*) GROUP BY p ORDER BY p"
+        ),
+        "(1,a)|1;(2,b)|1"
+    );
+    assert_eq!(q(&mut s, "SELECT f_out_comp()"), "(1,a)");
+    assert_eq!(q(&mut s, "SELECT pg_typeof(f_out_comp())"), "pair_t");
+    assert_eq!(q(&mut s, "SELECT (f_out_comp()).a"), "1");
+    assert_eq!(q(&mut s, "SELECT f_out_comp_null()"), "NULL");
+
+    // 2. Window function calls cannot contain SRFs in arguments, FILTER, or frame bounds,
+    //    while PARTITION BY / ORDER BY with grouped SRFs remain allowed (PG 18).
+    run(
+        &mut s,
+        "CREATE TABLE items (id INT, member_ids INT[]);
+         INSERT INTO items VALUES (1, ARRAY[10, 20]), (2, ARRAY[20, 30]);",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*),
+                    SUM(unnest(member_ids)) OVER (ORDER BY unnest(member_ids))
+             FROM items GROUP BY m"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*),
+                    LAG(unnest(member_ids)) OVER (ORDER BY unnest(member_ids))
+             FROM items GROUP BY m"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*),
+                    SUM(COUNT(*)) FILTER (WHERE unnest(member_ids) > 10) OVER ()
+             FROM items GROUP BY m"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*),
+                    ROW_NUMBER() OVER (ORDER BY unnest(member_ids)
+                                       ROWS BETWEEN unnest(ARRAY[1]) PRECEDING AND CURRENT ROW)
+             FROM items GROUP BY m"
+        ),
+        "0A000"
+    );
+    // Non-grouped window call with SRF in args/frame also rejected with 0A000
+    assert_eq!(
+        code(&mut s, "SELECT SUM(unnest(member_ids)) OVER () FROM items"),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT ROW_NUMBER() OVER (ROWS BETWEEN unnest(ARRAY[1]) PRECEDING AND CURRENT ROW)
+             FROM items"
+        ),
+        "0A000"
+    );
+    // PARTITION BY and ORDER BY inside OVER (...) remain allowed
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*) AS cnt,
+                    SUM(COUNT(*)) OVER (PARTITION BY unnest(member_ids) ORDER BY unnest(member_ids))
+             FROM items GROUP BY m ORDER BY m"
+        ),
+        "10|1|1;20|2|2;30|1|1"
+    );
+
+    // 3. RETURNS SETOF RECORD without OUT params works in SELECT and SELECT + GROUP BY
+    run(
+        &mut s,
+        "CREATE FUNCTION f_setof_rec() RETURNS SETOF RECORD LANGUAGE SQL AS $$
+             SELECT 1, 'a'
+         $$;
+         CREATE FUNCTION f_setof_rec_multi() RETURNS SETOF RECORD LANGUAGE SQL AS $$
+             SELECT 1, 'a' UNION ALL SELECT 2, 'b' UNION ALL SELECT 1, 'a'
+         $$;",
+    );
+    assert_eq!(q(&mut s, "SELECT f_setof_rec()"), "(1,a)");
+    assert_eq!(
+        q(&mut s, "SELECT f_setof_rec() AS r, COUNT(*) GROUP BY r"),
+        "(1,a)|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT f_setof_rec_multi() AS r, COUNT(*) GROUP BY r ORDER BY r"
+        ),
+        "(1,a)|2;(2,b)|1"
     );
 }
