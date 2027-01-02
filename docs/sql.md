@@ -78,8 +78,6 @@ SELECT to_tsvector('german', 'Haus');
 SELECT uuid_generate_v1();
 SELECT ST_MakePoint(1, 2, 3);
 SELECT ST_Buffer('POINT(1 2)'::geometry, 1);
-SELECT regexp_replace('aa', '(a)\1', 'b');
-SELECT 'ab' ~ 'a(?=b)';
 ```
 
 Event triggers, two-phase commit (`PREPARE TRANSACTION`), logical replication slots, and functions and extensions in C are missing as well.
