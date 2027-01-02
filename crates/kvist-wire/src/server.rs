@@ -842,6 +842,7 @@ impl PgWireServer {
     pub fn with_session_limits(mut self, limits: SessionLimits) -> Self {
         self.session_limits = limits;
         self.session_limits_rx = None;
+        self.per_branch_standard_limits = None;
         self
     }
 
@@ -854,6 +855,7 @@ impl PgWireServer {
     pub fn with_session_limits_watch(mut self, limits: watch::Receiver<SessionLimits>) -> Self {
         self.session_limits = *limits.borrow();
         self.session_limits_rx = Some(limits);
+        self.per_branch_standard_limits = None;
         self
     }
 

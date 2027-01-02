@@ -433,6 +433,11 @@ async fn serve_ha(
     let epoch_task = tokio::spawn(async move {
         let mut rx = epoch_coord.subscribe_status();
         let init = rx.borrow().clone();
+        if matches!(init.role, HaRole::Primary | HaRole::Standby)
+            && let Some(store) = epoch_coord.store()
+        {
+            classify_branch_write_tiers(&store);
+        }
         let mut last_role = init.role;
         let mut last_primary_id = init.primary_id;
         let mut last_primary_repl = init.primary_repl_addr;

@@ -1116,6 +1116,11 @@ impl AdminServer {
                 let staging = new_staging_branch_name();
                 self.create_branch_from_spec(&staging, &from, at.as_deref(), at_commit, now)?;
                 let mut guard = StagingBranchGuard::new(self.store.clone(), staging.clone());
+                if name != DEFAULT_BRANCH {
+                    let _ = self
+                        .store
+                        .set_branch_write_tier(&staging, WriteTier::Standard);
+                }
 
                 self.apply_masking_hooks(&staging, mask_sql.as_deref())?;
 
@@ -1246,6 +1251,11 @@ impl AdminServer {
                     .create_branch(&staging, &from)
                     .map_err(|e| e.to_string())?;
                 let mut guard = StagingBranchGuard::new(self.store.clone(), staging.clone());
+                if name != DEFAULT_BRANCH {
+                    let _ = self
+                        .store
+                        .set_branch_write_tier(&staging, WriteTier::Standard);
+                }
 
                 self.apply_masking_hooks(&staging, mask_sql.as_deref())?;
 

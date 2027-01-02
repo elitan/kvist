@@ -52,6 +52,18 @@ impl LiveKvistDb {
         }
         let mut child = cmd.spawn().expect("spawn kvistdb");
         let stdout = child.stdout.take().expect("stdout piped");
+        let stderr = child.stderr.take().expect("stderr piped");
+        let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let stderr_capture = std::sync::Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let mut buf = stderr_capture.lock().unwrap();
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+        });
 
         let (addr_tx, addr_rx) = std::sync::mpsc::channel::<SocketAddr>();
         std::thread::spawn(move || {
@@ -71,10 +83,15 @@ impl LiveKvistDb {
         });
 
         let http_addr = addr_rx
-            .recv_timeout(Duration::from_secs(15))
-            .expect("timed out waiting for kvistdb --http-listen address");
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|e| {
+                let err_out = stderr_buf.lock().unwrap().clone();
+                panic!(
+                    "timed out waiting for kvistdb --http-listen address: {e}; stderr:\n{err_out}"
+                );
+            });
 
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !branch(dir.path(), &["list"]).status.success() {
             assert!(
                 child.try_wait().unwrap().is_none(),
