@@ -4056,15 +4056,14 @@ impl Session {
     ) {
         let app = self.cleaned_application_name();
         if let Some(reg) = &self.registration {
-            reg.set_client_info(usename, client_addr, client_port, &app);
+            reg.set_client_info(usename, client_addr, client_port, app);
         }
     }
 
-    fn cleaned_application_name(&self) -> String {
+    fn cleaned_application_name(&self) -> &str {
         self.setting("application_name")
             .unwrap_or_default()
             .trim_matches('\'')
-            .to_string()
     }
 
     fn current_activity_state(&self) -> kvist_store::SessionActivityState {
@@ -4092,6 +4091,16 @@ impl Session {
         }
     }
 
+    /// Zero-allocation variant of [`Self::begin_wire_query`] for pre-truncated `Arc<str>` queries.
+    pub fn begin_wire_query_arc(&mut self, sql: &Arc<str>) {
+        self.activity_managed_externally = true;
+        let in_tx = self.tx.is_some();
+        let xmin = self.current_backend_xmin();
+        if let Some(reg) = &self.registration {
+            reg.begin_query_arc(sql, in_tx, xmin);
+        }
+    }
+
     /// Transition this session out of `active` back to `idle` / `idle in transaction` / aborted.
     pub fn finish_wire_query(&mut self) {
         self.activity_managed_externally = false;
@@ -4104,7 +4113,7 @@ impl Session {
             let xid = self.transaction_id.get().copied();
             let xmin = self.current_backend_xmin();
             let app = self.cleaned_application_name();
-            reg.finish_query(state, xid, xmin, &app);
+            reg.finish_query(state, xid, xmin, app);
         }
     }
 
@@ -4140,11 +4149,11 @@ impl Session {
     /// Run one statement: fresh snapshot, automatic retry after lost races, and transaction abort
     /// on error. `f` must not have side effects before its final `commit_or_stage`.
     fn run_statement<T>(&mut self, mut f: impl FnMut(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
-        if self.tx.is_none() {
-            self.transaction_id.take();
-            if let Some(reg) = &self.registration {
-                reg.set_backend_xid(None);
-            }
+        if self.tx.is_none()
+            && self.transaction_id.take().is_some()
+            && let Some(reg) = &self.registration
+        {
+            reg.set_backend_xid(None);
         }
         let mark_local_active = !self.activity_managed_externally && !self.is_fork;
         if mark_local_active && let Some(reg) = &self.registration {
@@ -4648,6 +4657,7 @@ impl Session {
                 tx.held_locks.clear();
                 self.store.advisory_unlock_xact(self.lock_owner, &[]);
                 tx.has_xact_advisory_locks.set(false);
+                self.transaction_id.take();
                 if let Some(reg) = &self.registration {
                     reg.set_backend_xid(None);
                 }

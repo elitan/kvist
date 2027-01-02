@@ -896,3 +896,130 @@ async fn fast_path_update_and_queued_row_lock_soft_blockers() {
 
     let _ = shutdown.send(true);
 }
+
+/// An error-aborted write transaction (no savepoint) MUST clear `backend_xid` and emit no phantom
+/// granted `transactionid` lock in `pg_locks` while sitting in `'idle in transaction (aborted)'`.
+/// Also verifies repeated `LOCK TABLE` coalescing in `pg_locks` and parse-error query recording.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborted_write_tx_clears_backend_xid_and_coalesces_repeated_table_locks() {
+    let store = open_mem_store();
+    let (port, shutdown) = start_standalone_server(store).await;
+
+    let c1 = connect_pg(port, None, Some("tx-abort")).await;
+    let obs = connect_pg(port, None, Some("observer")).await;
+
+    c1.batch_execute(
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT);
+         INSERT INTO items VALUES (1, 'a');",
+    )
+    .await
+    .unwrap();
+    let pid1: i32 = c1
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+
+    // Acquire a row lock + repeated identical table lock in an open transaction.
+    c1.batch_execute(
+        "BEGIN;
+         SELECT * FROM items WHERE id = 1 FOR UPDATE;
+         LOCK TABLE items IN EXCLUSIVE MODE;
+         LOCK TABLE items IN EXCLUSIVE MODE;",
+    )
+    .await
+    .unwrap();
+
+    // Before error: c1 has non-null backend_xid, 1 granted transactionid lock, and 1 coalesced ExclusiveLock.
+    let before_act = obs
+        .query_one(
+            "SELECT state, backend_xid IS NOT NULL AS has_xid
+             FROM pg_stat_activity WHERE pid = $1",
+            &[&pid1],
+        )
+        .await
+        .unwrap();
+    assert_eq!(before_act.get::<_, String>("state"), "idle in transaction");
+    assert!(before_act.get::<_, bool>("has_xid"));
+
+    let before_xid_locks: i64 = obs
+        .query_one(
+            "SELECT count(*) FROM pg_locks
+             WHERE pid = $1 AND locktype = 'transactionid' AND granted",
+            &[&pid1],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(before_xid_locks, 1);
+
+    let before_excl_locks: i64 = obs
+        .query_one(
+            "SELECT count(*) FROM pg_locks
+             WHERE pid = $1 AND locktype = 'relation' AND mode = 'ExclusiveLock' AND granted",
+            &[&pid1],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        before_excl_locks, 1,
+        "repeated LOCK TABLE in the same mode must coalesce to 1 pg_locks row"
+    );
+
+    // Trigger an error that aborts the transaction (no savepoint).
+    let err = c1
+        .query_one("SELECT 1 / 0", &[])
+        .await
+        .expect_err("division by zero must abort transaction");
+    assert_eq!(err.code().map(|c| c.code()), Some("22012"));
+
+    // While in 'idle in transaction (aborted)': backend_xid MUST be NULL and pg_locks MUST show
+    // no phantom granted transactionid lock or released row/table locks.
+    let after_act = obs
+        .query_one(
+            "SELECT state, backend_xid IS NULL AS xid_is_null
+             FROM pg_stat_activity WHERE pid = $1",
+            &[&pid1],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_act.get::<_, String>("state"),
+        "idle in transaction (aborted)"
+    );
+    assert!(
+        after_act.get::<_, bool>("xid_is_null"),
+        "aborted transaction without savepoints must not retain phantom backend_xid"
+    );
+
+    let after_locks: i64 = obs
+        .query_one("SELECT count(*) FROM pg_locks WHERE pid = $1", &[&pid1])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        after_locks, 0,
+        "aborted transaction without savepoints must not leave phantom pg_locks rows"
+    );
+
+    c1.batch_execute("ROLLBACK;").await.unwrap();
+
+    // Parse-error simple query is still reflected in pg_stat_activity.query.
+    let parse_err = c1
+        .batch_execute("SELEC broken syntax;")
+        .await
+        .expect_err("invalid SQL must return syntax error");
+    assert_eq!(parse_err.code().map(|c| c.code()), Some("42601"));
+    let last_query: String = obs
+        .query_one(
+            "SELECT query FROM pg_stat_activity WHERE pid = $1",
+            &[&pid1],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(last_query, "SELEC broken syntax;");
+
+    let _ = shutdown.send(true);
+}

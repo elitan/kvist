@@ -4677,6 +4677,7 @@ impl Connection {
                 b'C' => self.close(body).map_err(Stop::Sql),
                 b'H' if body.is_empty() => {
                     self.reset_inline_burst();
+                    self.session.finish_wire_query();
                     self.link.flush().await
                 }
                 b'S' if body.is_empty() => self.sync().await,
@@ -4976,20 +4977,21 @@ impl Connection {
     async fn run_simple_query(&mut self, body: Range<usize>) -> Result<(), Stop> {
         self.forget_statement("");
         let sql_fits_inline = body.len() <= INLINE_MAX_SQL_BYTES;
-        let (mut stmts, queries, raw_sql) = if sql_fits_inline {
+        let (mut stmts, queries) = if sql_fits_inline {
             let mut msg = Fields {
                 buf: &self.link.read_buf[body],
             };
             let sql = msg.text()?;
             msg.end()?;
+            let raw_sql = truncate_activity_sql(sql);
+            self.session.begin_wire_query_arc(&raw_sql);
             let stmts = kvist_sql::parse_sql(sql)
                 .inspect_err(|e| self.link.tracker.parse_failed(sql, e))?;
             let queries = match stmts.len() {
                 0 => Vec::new(),
                 n => self.link.tracker.queries(sql, n),
             };
-            let raw_sql = truncate_activity_sql(sql);
-            (stmts, queries, raw_sql)
+            (stmts, queries)
         } else {
             let raw = self.link.read_buf[body.clone()].to_vec();
             let track = self.link.tracker.is_enabled();
@@ -5016,13 +5018,16 @@ impl Connection {
                         buf: &self.link.read_buf[body],
                     };
                     if let Ok(sql) = msg.text() {
+                        let raw_sql = truncate_activity_sql(sql);
+                        self.session.begin_wire_query_arc(&raw_sql);
                         self.link.tracker.parse_failed(sql, &e);
                     }
                     return Err(Stop::Sql(e));
                 }
             };
+            self.session.begin_wire_query_arc(&raw_sql);
             let queries = self.link.tracker.queries_normalized(normalized);
-            (stmts, queries, raw_sql)
+            (stmts, queries)
         };
         if stmts.is_empty() {
             stmts.push(Statement::Empty);
@@ -5042,7 +5047,6 @@ impl Connection {
             self.check_revoked()?;
             let query = queries.get(i);
             let running = self.link.tracker.begin(query, &self.session);
-            self.session.begin_wire_query(&raw_sql);
             let is_copy = is_copy(stmt);
             let is_upload = matches!(stmt, Statement::CopyFromStdin { .. });
             // Statements that came before it without a Sync still wait for theirs.
@@ -6019,6 +6023,7 @@ impl Connection {
             Run::New => {}
             Run::Rows { is_large, rest, .. } => {
                 self.session.check_not_aborted()?;
+                self.session.begin_wire_query_arc(&ps.sql);
                 let running = match rest {
                     Some(_) => Some(self.session.wait_for_client()?),
                     None => None,
@@ -6068,7 +6073,7 @@ impl Connection {
         self.check_revoked()?;
         // Fetching more rows of a portal, as above, is not another call of its query.
         let running = self.link.tracker.begin(ps.tracked.as_ref(), &self.session);
-        self.session.begin_wire_query(&ps.sql);
+        self.session.begin_wire_query_arc(&ps.sql);
         let res = self
             .run_portal(body, &ps, max_rows, shares_transaction)
             .await;

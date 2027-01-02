@@ -348,7 +348,8 @@ impl Session {
             }
         }
 
-        // 2. Granted table (relation) locks.
+        // 2. Granted table (relation) locks (coalesce repeated identical locks per owner/table/mode).
+        let mut seen_table_locks: HashSet<(u64, i64, u32, u8)> = HashSet::new();
         for t in &snap.tables {
             let Some(s) = owner_to_session.get(&t.owner) else {
                 continue;
@@ -357,6 +358,9 @@ impl Session {
                 continue;
             };
             let db_oid = Self::db_oid_from_key(&t.key, &db_oids);
+            if !seen_table_locks.insert((t.owner, db_oid, table_id, t.mode as u8)) {
+                continue;
+            }
             let fastpath = matches!(
                 t.mode,
                 kvist_store::TableLockMode::AccessShare

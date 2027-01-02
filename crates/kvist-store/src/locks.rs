@@ -26,18 +26,14 @@ pub(crate) fn now_unix_us() -> i64 {
 /// Allocate a unique positive `i32` backend PID for a SQL session.
 pub(crate) fn next_backend_pid() -> i32 {
     static NEXT: AtomicI32 = AtomicI32::new(1000);
-    loop {
-        let pid = NEXT.fetch_add(1, Ordering::Relaxed);
-        if pid > 0 {
-            return pid;
-        }
-        let _ = NEXT.compare_exchange(
-            pid.wrapping_add(1),
-            1000,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
-    }
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(if !(1000..i32::MAX).contains(&cur) {
+            1000
+        } else {
+            cur + 1
+        })
+    })
+    .expect("try_update closure always returns Some")
 }
 
 const ROW_LOCK_SHARDS: usize = 64;
@@ -362,12 +358,13 @@ impl LockTable {
                         match shard.get(&key) {
                             Some(le) => {
                                 let mut ahead = Vec::new();
-                                for &(_, w_owner, _) in &le.waiters {
-                                    if w_owner == waiter {
-                                        break;
-                                    }
-                                    if Some(w_owner) != le.owner && !ahead.contains(&w_owner) {
-                                        ahead.push(w_owner);
+                                if let Some(pos) =
+                                    le.waiters.iter().position(|&(_, o, _)| o == waiter)
+                                {
+                                    for &(_, w_owner, _) in le.waiters.iter().take(pos) {
+                                        if Some(w_owner) != le.owner && !ahead.contains(&w_owner) {
+                                            ahead.push(w_owner);
+                                        }
                                     }
                                 }
                                 (le.owner, ahead)
@@ -474,12 +471,11 @@ impl LockTable {
                     {
                         blockers.push(h);
                     }
-                    for &(_, w_owner, _) in &le.waiters {
-                        if w_owner == owner {
-                            break;
-                        }
-                        if w_owner != owner && !blockers.contains(&w_owner) {
-                            blockers.push(w_owner);
+                    if let Some(pos) = le.waiters.iter().position(|&(_, o, _)| o == owner) {
+                        for &(_, w_owner, _) in le.waiters.iter().take(pos) {
+                            if w_owner != owner && !blockers.contains(&w_owner) {
+                                blockers.push(w_owner);
+                            }
                         }
                     }
                 }
@@ -773,15 +769,20 @@ impl Drop for RowLockGuard {
 /// Maximum bytes of SQL query text retained per session for `pg_stat_activity.query`.
 const MAX_ACTIVITY_QUERY_BYTES: usize = 4096;
 
-fn truncate_query(sql: &str) -> String {
+fn truncate_query_slice(sql: &str) -> &str {
     if sql.len() <= MAX_ACTIVITY_QUERY_BYTES {
-        return sql.to_string();
+        return sql;
     }
     let mut end = MAX_ACTIVITY_QUERY_BYTES;
     while end > 0 && !sql.is_char_boundary(end) {
         end -= 1;
     }
-    sql[..end].to_string()
+    &sql[..end]
+}
+
+fn empty_query_arc() -> Arc<str> {
+    static EMPTY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from("")))
 }
 
 /// Activity state of a SQL session, matching PostgreSQL `pg_stat_activity.state`.
@@ -820,7 +821,7 @@ struct SessionLive {
     backend_xid: Option<u32>,
     backend_xmin: Option<u32>,
     vxid_seq: u64,
-    query: String,
+    query: Arc<str>,
 }
 
 struct SessionEntry {
@@ -874,7 +875,7 @@ impl SessionEntry {
             backend_xid: live.backend_xid,
             backend_xmin: live.backend_xmin,
             vxid_seq: live.vxid_seq,
-            query: live.query.clone(),
+            query: live.query.to_string(),
             backend_type: "client backend",
         }
     }
@@ -918,7 +919,7 @@ impl SessionRegistry {
                 backend_xid: None,
                 backend_xmin: None,
                 vxid_seq: 1,
-                query: String::new(),
+                query: empty_query_arc(),
             }),
         });
         self.by_branch
@@ -1015,6 +1016,7 @@ impl SessionRegistration {
 
     pub fn begin_query(&self, query: &str, in_tx: bool, backend_xmin: Option<u32>) {
         let now = now_unix_us();
+        let truncated = truncate_query_slice(query);
         let mut live = self.entry.live.lock();
         live.state = SessionActivityState::Active;
         live.query_start_us = Some(now);
@@ -1025,7 +1027,28 @@ impl SessionRegistration {
         if backend_xmin.is_some() {
             live.backend_xmin = backend_xmin;
         }
-        live.query = truncate_query(query);
+        if &*live.query != truncated {
+            live.query = Arc::from(truncated);
+        }
+    }
+
+    /// Zero-allocation fast path for callers (such as prepared statements in `kvist-wire`) that
+    /// already hold a pre-truncated `Arc<str>`.
+    pub fn begin_query_arc(&self, query: &Arc<str>, in_tx: bool, backend_xmin: Option<u32>) {
+        let now = now_unix_us();
+        let mut live = self.entry.live.lock();
+        live.state = SessionActivityState::Active;
+        live.query_start_us = Some(now);
+        live.state_change_us = now;
+        if in_tx && live.xact_start_us.is_none() {
+            live.xact_start_us = Some(now);
+        }
+        if backend_xmin.is_some() {
+            live.backend_xmin = backend_xmin;
+        }
+        if !Arc::ptr_eq(&live.query, query) {
+            live.query = Arc::clone(query);
+        }
     }
 
     pub fn mark_active(&self, in_tx: bool, backend_xmin: Option<u32>) {

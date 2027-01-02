@@ -1460,6 +1460,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 v => v.data_type().pg_display_name(),
             }))
         }
+        // Session-less fallback only; SQL queries dispatch `pg_backend_pid` via `Session::eval_session_function`.
         "pg_backend_pid" => Ok(Value::Int64(std::process::id() as i64)),
         "pg_table_is_visible" => Ok(Value::Bool(true)),
         "lower" => Ok(map_text(eval_arg(args, 0, env)?, sql_lower)),
@@ -2996,7 +2997,7 @@ fn eval_catalog_and_format_function(
 ) -> SqlResult<Value> {
     match fname {
         "pg_blocking_pids" => {
-            // Backend PIDs are process-wide. The lock manager has no PID wait graph.
+            // Session-less fallback only; live SQL queries dispatch via `Session::eval_session_function`.
             let vals = args
                 .iter()
                 .map(|a| eval_expr(a, env))
