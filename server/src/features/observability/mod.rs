@@ -25,12 +25,6 @@ pub fn rpc() -> Rpc<AppState> {
         )
         .query("observability.logs", procedures::logs)
         .query("observability.listRoles", procedures::list_roles)
-        .mutation("observability.createRole", procedures::create_role)
-        .mutation(
-            "observability.resetRolePassword",
-            procedures::reset_role_password,
-        )
-        .mutation("observability.deleteRole", procedures::delete_role)
         .query("observability.listDatabases", procedures::list_databases)
         .mutation("observability.createDatabase", procedures::create_database)
         .mutation("observability.deleteDatabase", procedures::delete_database)

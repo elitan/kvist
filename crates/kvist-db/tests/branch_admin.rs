@@ -1,6 +1,7 @@
 //! End-to-end tests of the `kvistdb` binary: branch commands and per-branch passwords.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -554,4 +555,53 @@ fn bad_requests_get_an_answer() {
         BufReader::new(stream).read_line(&mut answer).unwrap();
         assert!(answer.contains(problem), "{problem}: {answer:?}");
     }
+}
+
+/// What `kvistdb branch` prints when its standard output is a terminal.
+fn on_terminal(srv: &Server, args: &[&str]) -> String {
+    let (mut ours, mut theirs) = (-1, -1);
+    let none = std::ptr::null_mut();
+    // SAFETY: both descriptors are valid to write to, and the other arguments may be null.
+    let made = unsafe { libc::openpty(&mut ours, &mut theirs, none, none.cast(), none.cast()) };
+    assert_eq!(made, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: `openpty` just opened them, and nothing else has them.
+    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
+    let mut child = Command::new(BIN)
+        .arg("branch")
+        .args(args)
+        .arg("--data-dir")
+        .arg(&srv.dir)
+        .stdout(theirs)
+        .spawn()
+        .unwrap();
+    let mut out = Vec::new();
+    // Linux ends with an error instead of an empty read once the other side is closed.
+    let _ = std::fs::File::from(ours).read_to_end(&mut out);
+    assert!(child.wait().unwrap().success(), "{args:?}");
+    String::from_utf8(out).unwrap().replace("\r\n", "\n")
+}
+
+#[test]
+fn list_is_a_table_only_on_a_terminal() {
+    let srv = Server::start("list-tty", &[]);
+    srv.branch(&["create", "agent_1", "--ttl", "90m"]);
+
+    let table = on_terminal(&srv, &["list"]);
+    let rows: Vec<Vec<&str>> = (table.lines())
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(rows.len(), 3, "{table}");
+    assert_eq!(rows[0], ["NAME", "EXPIRES", "PROTECTED"]);
+    assert_eq!(rows[1][..3], ["agent_1", "in", "1h"], "{table}");
+    assert_eq!(rows[1].last(), Some(&"no"));
+    assert_eq!(rows[2], ["main", "never", "yes"]);
+
+    // Scripts get the bare names, byte for byte, and JSON does not depend on the terminal.
+    let piped = srv.try_branch(&["list"]);
+    assert_eq!(piped.stdout, b"agent_1\nmain\n");
+    let json = srv.try_branch(&["list", "--json"]);
+    assert_eq!(
+        on_terminal(&srv, &["list", "--json"]),
+        String::from_utf8(json.stdout).unwrap()
+    );
 }

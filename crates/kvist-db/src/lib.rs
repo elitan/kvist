@@ -27,10 +27,10 @@ pub use client::{
     ActiveSession, BranchObservability, DASHBOARD_APP, DatabaseInfo, DiskUsage, LogEntry,
     MAX_SQL_BYTES, MAX_SQL_ROWS, OrphanGcReport, QueryStatRow, QueryStatsResult, RoleInfo,
     SchemaColumn, TableInfo, TableRowsPage, WireQueryResult, check_syntax, connect_local,
-    create_database, create_role, delete_database, delete_role, disk_usage_for_path, execute_sql,
-    execute_sql_at_commit, execute_sql_url, get_table_rows, is_mutating_sql, list_databases,
-    list_databases_detailed, list_roles, list_schemas, list_tables, reset_role_password,
-    sha256_path, sha256_path_unless, verify_backup_sha256, verify_backup_sha256_unless,
+    create_database, delete_database, disk_usage_for_path, execute_sql, execute_sql_at_commit,
+    execute_sql_url, get_table_rows, is_mutating_sql, list_databases, list_databases_detailed,
+    list_roles, list_schemas, list_tables, sha256_path, sha256_path_unless, verify_backup_sha256,
+    verify_backup_sha256_unless,
 };
 pub use embed::KvistDb;
 pub use ha_coordinator::{HaCoordinator, HaCoordinatorConfig, HaInitialRole, HaRole, HaStatus};

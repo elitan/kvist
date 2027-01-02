@@ -3,7 +3,7 @@ import type { BranchView } from "northstack";
 import { Button } from "@/components/ui/button";
 import { formatDateTime, formatDuration } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { BranchDeltaBadge, BranchMenu, ProtectedBadge, StandbyBolt } from "./branch-tree";
+import { BranchDeltaBadge, BranchMenu, ProtectedBadge } from "./branch-tree";
 import { CopyButton } from "./copy-button";
 import { useOpenDialog } from "./dialogs";
 import { StatusPill } from "./status";
@@ -20,7 +20,6 @@ export function BranchHeader({ view }: { view: BranchView }) {
             <h1 className="text-xl font-semibold tracking-tight break-all">{branch.name}</h1>
             <StatusPill status={branch.status} />
             {branch.protected ? <ProtectedBadge label="Protected" /> : null}
-            {view.warmStandbyReady ? <StandbyBolt slug={branch.slug} /> : null}
           </div>
           <div className="mt-1 flex min-h-6 flex-wrap items-center gap-x-2 text-sm text-muted-foreground">
             {/* The slug is what you connect to. Repeat it only when it differs. */}

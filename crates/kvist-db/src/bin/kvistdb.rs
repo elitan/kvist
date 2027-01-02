@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::ffi::OsStr;
-use std::io::BufReader;
+use std::io::{BufReader, IsTerminal};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -77,7 +77,10 @@ fn main() -> ExitCode {
             target,
             json,
             action,
-        } => run_branch(&target, json, &action, &mut std::io::stdout()),
+        } => {
+            let mut out = std::io::stdout();
+            run_branch(&target, json, &action, out.is_terminal(), &mut out)
+        }
         Command::Import {
             target,
             json,

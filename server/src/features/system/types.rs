@@ -116,8 +116,6 @@ pub struct SystemOverview {
     pub proxy_bind_port: u16,
     pub freeze_timeout_secs: u64,
     pub idle_timeout_secs: u64,
-    pub warm_pool_enabled: bool,
-    pub warm_standbys_ready: usize,
     pub project_count: i64,
     pub branch_count: i64,
     pub running_branches: i64,

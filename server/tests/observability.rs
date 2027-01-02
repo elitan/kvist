@@ -588,3 +588,28 @@ async fn writes_to_protected_branches_are_audited_without_values() {
         Some("INSERT INTO \"users\" VALUES (?, ?); DELETE FROM \"users\"")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn roles_are_read_only_and_their_old_log_entries_stay() {
+    let srv = start(false).await;
+    let alpha = srv.project("Alpha").await;
+    let roles: Value = srv.call("observability.listRoles", alpha.input()).await;
+    assert_eq!(roles["roles"][0]["name"], "postgres");
+    for name in ["createRole", "resetRolePassword", "deleteRole"] {
+        let input = alpha.with(json!({ "name": "app" }));
+        let e = srv.error(&format!("observability.{name}"), input).await;
+        assert!(e.contains("NotFound"), "{name}: {e}");
+    }
+
+    // Written by versions that had these.
+    let old = ["roles.create", "roles.delete", "roles.reset_password"];
+    for action in old {
+        record_audit(&srv.db.pool(), "admin", action, "app", None).await;
+    }
+    let log: ListAuditLogsOutput = srv.call("system.auditLogs", json!({})).await;
+    let actions: AuditActionsOutput = srv.call("system.auditActions", json!({})).await;
+    for action in old {
+        assert!(log.logs.iter().any(|l| l.action == action), "{action}");
+        assert!(actions.actions.iter().any(|a| a == action), "{action}");
+    }
+}

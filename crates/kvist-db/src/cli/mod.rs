@@ -238,10 +238,12 @@ fn resolve_mask_hook(mask: Option<&MaskHook>) -> Result<Option<String>, String> 
 }
 
 /// Run a branch command. Returns the exit code: that of the child for `exec`, else 0.
+/// `is_terminal` says that a person reads `out`, not a script.
 pub fn run_branch(
     target: &Target,
     json: bool,
     action: &Action,
+    is_terminal: bool,
     out: &mut dyn Write,
 ) -> Result<u8, String> {
     let backend = target.open()?;
@@ -267,9 +269,14 @@ pub fn run_branch(
         }
         Action::List => {
             let branches = backend.list()?;
-            let names: Vec<&str> = branches.iter().map(|b| b.name.as_str()).collect();
-            let names = names.join("\n");
-            (json!({ "branches": branches }), names)
+            let text = if is_terminal {
+                branch_table(&branches, chrono::Utc::now())
+            } else {
+                // Scripts read this: one name on each line and nothing else.
+                let names: Vec<&str> = branches.iter().map(|b| b.name.as_str()).collect();
+                names.join("\n")
+            };
+            (json!({ "branches": branches }), text)
         }
         Action::Info { name } => {
             let branch = backend.info(name)?;
@@ -389,6 +396,68 @@ pub fn run_import(
     import::import(target, options, json, out).map(|()| 0)
 }
 
+/// The branches in aligned columns.
+fn branch_table(branches: &[Branch], now: chrono::DateTime<chrono::Utc>) -> String {
+    if branches.is_empty() {
+        return "No branches".into();
+    }
+    // A local server does not record parents, so there the column would be empty.
+    let has_parents = branches.iter().any(|b| b.parent.is_some());
+    let row = |name: &str, parent: &str, expires: &str, protected: &str| {
+        let mut cells = vec![name.to_string()];
+        if has_parents {
+            cells.push(parent.to_string());
+        }
+        cells.extend([expires.to_string(), protected.to_string()]);
+        cells
+    };
+    let mut rows = vec![row("NAME", "PARENT", "EXPIRES", "PROTECTED")];
+    rows.extend(branches.iter().map(|b| {
+        let expires = match &b.expires_at {
+            Some(at) => time_left(at, now),
+            None => "never".into(),
+        };
+        let parent = b.parent.as_deref().unwrap_or("-");
+        row(
+            &b.name,
+            parent,
+            &expires,
+            if b.protected { "yes" } else { "no" },
+        )
+    }));
+    let widths: Vec<usize> = (0..rows[0].len())
+        .map(|i| {
+            let lengths = rows.iter().map(|cells| cells[i].chars().count());
+            lengths.max().unwrap_or_default()
+        })
+        .collect();
+    let lines = rows.iter().map(|cells| {
+        let padded = cells.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}"));
+        padded.collect::<Vec<_>>().join("  ").trim_end().to_string()
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// How long until an RFC 3339 time, such as `in 1h 30m`. `branch info` has the exact time.
+fn time_left(at: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(at) else {
+        return at.to_string();
+    };
+    let secs = (at.to_utc() - now).num_seconds();
+    let (days, hours, mins) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60);
+    let (large, small) = match secs {
+        ..=0 => return "now".into(),
+        1..60 => return format!("in {secs}s"),
+        60..3600 => return format!("in {mins}m"),
+        3600..86_400 => (format!("{hours}h"), (mins, "m")),
+        _ => (format!("{days}d"), (hours, "h")),
+    };
+    match small {
+        (0, _) => format!("in {large}"),
+        (n, unit) => format!("in {large} {n}{unit}"),
+    }
+}
+
 fn describe(b: &Branch) -> String {
     let mut lines = vec![format!("Name:     {}", b.name)];
     if let Some(parent) = &b.parent {
@@ -481,4 +550,70 @@ fn rfc3339(ms: u64) -> String {
         .and_then(chrono::DateTime::from_timestamp_millis)
         .unwrap_or_default()
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: &str = "2026-12-24T18:00:00Z";
+
+    fn now() -> chrono::DateTime<chrono::Utc> {
+        NOW.parse().unwrap()
+    }
+
+    fn branch(name: &str, parent: Option<&str>, expires_at: Option<&str>) -> Branch {
+        Branch {
+            name: name.into(),
+            id: "1".into(),
+            parent: parent.map(Into::into),
+            created_at: NOW.into(),
+            expires_at: expires_at.map(Into::into),
+            protected: name == "main",
+            url: None,
+        }
+    }
+
+    #[test]
+    fn branches_line_up_in_a_table() {
+        let remote = [
+            branch("main", None, None),
+            branch("feat-checkout", Some("main"), Some("2026-12-24T19:30:00Z")),
+            branch("x", Some("feat-checkout"), None),
+        ];
+        assert_eq!(
+            branch_table(&remote, now()),
+            "\
+NAME           PARENT         EXPIRES    PROTECTED
+main           -              never      yes
+feat-checkout  main           in 1h 30m  no
+x              feat-checkout  never      no"
+        );
+        // A local server does not know the parents.
+        let local = [branch("agent_1", None, None), branch("main", None, None)];
+        assert_eq!(
+            branch_table(&local, now()),
+            "\
+NAME     EXPIRES  PROTECTED
+agent_1  never    no
+main     never    yes"
+        );
+        assert_eq!(branch_table(&[], now()), "No branches");
+    }
+
+    #[test]
+    fn time_left_has_at_most_two_units() {
+        for (at, text) in [
+            ("2026-12-24T18:00:42Z", "in 42s"),
+            ("2026-12-24T18:01:59.500Z", "in 1m"),
+            ("2026-12-24T20:00:00Z", "in 2h"),
+            ("2026-12-24T21:05:09+01:00", "in 2h 5m"),
+            ("2026-12-31T18:00:00Z", "in 7d"),
+            ("2026-12-26T21:10:00Z", "in 2d 3h"),
+            ("2026-12-24T17:00:00Z", "now"),
+            ("soon", "soon"),
+        ] {
+            assert_eq!(time_left(at, now()), text, "{at}");
+        }
+    }
 }
