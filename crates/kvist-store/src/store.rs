@@ -1157,9 +1157,15 @@ const COMBINER_ACTIVE_WAITERS: u8 = 3;
 const COMBINER_BIT_LOCKED: u8 = 1;
 const COMBINER_BIT_WAITERS: u8 = 2;
 
+/// Maximum number of times spinning waiters may bypass a parked front waiter before the front
+/// waiter is strictly served next (guaranteeing bounded progress for parked `Validated` waiters
+/// and non-coalesceable DDL / `DeleteRange` / large batches sitting at `q.queue[0]`).
+const MAX_SPIN_BYPASSES: u8 = 8;
+
 #[derive(Default)]
 struct CombinerQueue {
     queue: VecDeque<QueuedReq>,
+    spin_bypasses: u8,
 }
 
 /// Per-branch flat-combining queue (Level 5 logical ownership; internal `state` mutex is a strict
@@ -1239,8 +1245,25 @@ impl BranchCombiner {
         }
         let wake = {
             let mut q = self.state.lock();
-            if let Some(idx) = q.queue.iter().position(QueuedReq::is_spinning) {
+            let front_parked = q.queue.front().is_some_and(|req| !req.is_spinning());
+            let force_front = front_parked && q.spin_bypasses >= MAX_SPIN_BYPASSES;
+            if force_front {
+                let req = q.queue.pop_front().unwrap();
+                q.spin_bypasses = 0;
+                let next_fast = if q.queue.is_empty() {
+                    COMBINER_ACTIVE
+                } else {
+                    COMBINER_ACTIVE_WAITERS
+                };
+                self.fast.store(next_fast, Ordering::Release);
+                Wake::Direct(req)
+            } else if let Some(idx) = q.queue.iter().position(QueuedReq::is_spinning) {
                 let req = q.queue.remove(idx).unwrap();
+                if idx == 0 {
+                    q.spin_bypasses = 0;
+                } else {
+                    q.spin_bypasses = q.spin_bypasses.saturating_add(1);
+                }
                 let next_fast = if q.queue.is_empty() {
                     COMBINER_ACTIVE
                 } else {
@@ -1250,6 +1273,7 @@ impl BranchCombiner {
                 Wake::Direct(req)
             } else {
                 let front = q.queue.pop_front();
+                q.spin_bypasses = 0;
                 let next_fast = if q.queue.is_empty() {
                     COMBINER_FREE
                 } else {
@@ -1290,12 +1314,18 @@ impl BranchCombiner {
     }
 
     /// Pop the oldest `Validated` waiter that is currently spinning on a CPU core (avoiding
-    /// holding an in-flight `WaveState` hostage behind an OS futex wakeup!).
+    /// holding an in-flight `WaveState` hostage behind an OS futex wakeup!), respecting
+    /// `MAX_SPIN_BYPASSES` so a parked front waiter (e.g. DDL or `> MAX_SPINNING_WAITERS` client)
+    /// is never starved.
     fn try_pop_spinning_validated(&self) -> Option<Arc<WaitSlot>> {
         if !self.has_waiters() {
             return None;
         }
         let mut q = self.state.lock();
+        let front_parked = q.queue.front().is_some_and(|req| !req.is_spinning());
+        if front_parked && q.spin_bypasses >= MAX_SPIN_BYPASSES {
+            return None;
+        }
         let idx = q
             .queue
             .iter()
@@ -1303,6 +1333,11 @@ impl BranchCombiner {
         let Some(QueuedReq::Validated { slot }) = q.queue.remove(idx) else {
             unreachable!();
         };
+        if idx == 0 {
+            q.spin_bypasses = 0;
+        } else {
+            q.spin_bypasses = q.spin_bypasses.saturating_add(1);
+        }
         let next_fast = if q.queue.is_empty() {
             COMBINER_ACTIVE
         } else {
@@ -5862,7 +5897,11 @@ impl KvistStore {
         op_wal_bytes: u64,
     ) -> Result<()> {
         let shared = &*self.shared;
-        let staged = wave.staged.take().expect("wave must hold staged pages");
+        let Some(staged) = wave.staged.take() else {
+            return Err(StoreError::Io(std::io::Error::other(
+                "coalesced commit wave lost staged pages",
+            )));
+        };
         let mut alloc =
             PageAlloc::from_staged(&*shared.data_io, &shared.cache, &shared.page_pool, staged);
         // When `wave.tx_count > 0`, earlier txns in this same `PageAlloc` may have allocated
@@ -5920,15 +5959,39 @@ impl KvistStore {
                         tx_id,
                     );
                     rebuild.skip_hashes = true;
-                    if let Ok(rebuilt_root) = StoreCore::apply_ops_staged(
+                    let mut rebuilt = StoreCore::apply_ops_staged(
                         &mut rebuild,
                         wave.base_root,
                         &wave.combined_ops,
-                    ) {
+                    );
+                    if let Err(StoreError::CorruptPage { .. }) = rebuilt {
+                        rebuild.rollback();
+                        let keys = wave
+                            .combined_ops
+                            .iter()
+                            .flat_map(|op| match op {
+                                KvOp::Put { key, .. } | KvOp::Delete { key } => {
+                                    [Some(key.as_slice()), None]
+                                }
+                                KvOp::DeleteRange { start, end } => {
+                                    [Some(start.as_slice()), Some(end.as_slice())]
+                                }
+                            })
+                            .flatten();
+                        if let Ok(flat) = btree_flatten_if_high(&mut rebuild, wave.base_root, keys)
+                            && flat != wave.base_root
+                        {
+                            rebuilt =
+                                StoreCore::apply_ops_staged(&mut rebuild, flat, &wave.combined_ops);
+                        }
+                    }
+                    if let Ok(rebuilt_root) = rebuilt {
                         wave.cur_root = rebuilt_root;
                         wave.staged = Some(rebuild.into_staged());
                     } else {
                         rebuild.rollback();
+                        // `wave.staged` remains `None`; callers MUST immediately fail/abort the
+                        // wave without draining further waiters or passing the baton.
                     }
                 }
                 Err(err)
@@ -5939,12 +6002,13 @@ impl KvistStore {
     /// Drain consecutive coalesceable `Unvalidated` waiters at the front of `combiner.queue`
     /// directly onto `wave` with zero context switches!
     fn drain_unvalidated_into_wave(&self, wave: &mut WaveState, combiner: &BranchCombiner) {
-        if !combiner.has_waiters() {
+        if wave.staged.is_none() || !combiner.has_waiters() {
             return;
         }
         let mut drained_ops: Vec<KvOp> = Vec::new();
         let mut drained_lens: Vec<usize> = Vec::new();
         let mut drained_slots: Vec<Arc<WaitSlot>> = Vec::new();
+        let mut failed_precheck: Vec<(Arc<WaitSlot>, StoreError)> = Vec::new();
         let mut drained_txs = 0usize;
         let mut drained_wal_bytes = 0u64;
         let mut first_msg: Option<String> = None;
@@ -5997,6 +6061,7 @@ impl KvistStore {
                             });
                             break;
                         }
+                        q.spin_bypasses = 0;
                         if wave.message.is_empty() && first_msg.is_none() && !message.is_empty() {
                             first_msg = Some(message);
                         }
@@ -6007,8 +6072,9 @@ impl KvistStore {
                         drained_wal_bytes = drained_wal_bytes.saturating_add(op_bytes);
                     }
                     Err(e) => {
-                        // Fail only this invalid follower without disturbing the wave.
-                        slot.complete(WaiterOutcome::Done(Err(e)));
+                        q.spin_bypasses = 0;
+                        // Defer waking this invalid follower until after `combiner.state` drops.
+                        failed_precheck.push((slot, e));
                     }
                 }
             }
@@ -6018,6 +6084,10 @@ impl KvistStore {
                 COMBINER_ACTIVE_WAITERS
             };
             combiner.fast.store(next_fast, Ordering::Release);
+        }
+
+        for (slot, err) in failed_precheck {
+            slot.complete(WaiterOutcome::Done(Err(err)));
         }
 
         if drained_txs == 0 {
@@ -6042,6 +6112,11 @@ impl KvistStore {
             Err(err) => {
                 for slot in drained_slots {
                     slot.complete(WaiterOutcome::Done(Err(clone_store_error(&err))));
+                }
+                if wave.staged.is_none() {
+                    // Rebuild of prior ops also failed: fail existing followers with the exact
+                    // underlying error so callers never see a stale or panicked wave.
+                    wave.fail_followers(&err);
                 }
             }
         }
@@ -6112,12 +6187,17 @@ impl KvistStore {
         leader_guard: &mut LeaderGuard<'_>,
     ) -> Option<PostFinalize> {
         let branch_id = wave.branch_id;
-        if wave.tx_count == 0 {
+        if wave.tx_count == 0 || wave.staged.is_none() {
             drop(wave);
             leader_guard.release_now();
             return None;
         }
         self.drain_unvalidated_into_wave(&mut wave, combiner);
+        if wave.staged.is_none() {
+            drop(wave);
+            leader_guard.release_now();
+            return None;
+        }
         if wave.tx_count < MAX_COALESCE_BATCH
             && wave.combined_ops.len() < MAX_COALESCE_OPS
             && let Some(slot) = combiner.try_pop_spinning_validated()
@@ -6200,7 +6280,7 @@ impl KvistStore {
         } = batch;
         let sync = shared.config.sync_wal_on_commit;
 
-        let mut extra_post: Option<PostFinalize> = None;
+        let mut extra_posts: Vec<PostFinalize> = Vec::new();
         let stage_res: std::result::Result<(StagedCommitOut, u64), E> = (|| {
             // Level 4: shared preparation gate (excludes checkpoint finalize, GC snapshots,
             // branch deletes/resets/restores/merges, audit, and role transitions).
@@ -6353,6 +6433,10 @@ impl KvistStore {
                     leader_guard.release_now();
                     return Ok((out, branch_id));
                 }
+                // Match contended path semantics: check `stop_if` upfront before allocating pages.
+                if stop.as_deref().is_some_and(|s| s()) {
+                    return Err(StoreError::Stopped.into());
+                }
                 let tx_id = shared.next_tx_id.fetch_add(1, Ordering::Relaxed);
                 let mut alloc = PageAlloc::new_pooled(
                     &*shared.data_io,
@@ -6425,7 +6509,8 @@ impl KvistStore {
                     staged_step: 1,
                 };
                 self.drain_unvalidated_into_wave(&mut wave, combiner);
-                if wave.tx_count < MAX_COALESCE_BATCH
+                if wave.staged.is_some()
+                    && wave.tx_count < MAX_COALESCE_BATCH
                     && wave.combined_ops.len() < MAX_COALESCE_OPS
                     && let Some(slot) = combiner.try_pop_spinning_validated()
                 {
@@ -6454,7 +6539,7 @@ impl KvistStore {
                     }
                     let vres = if wave.tx_count == 0 {
                         validate(wave.base_pin.as_ref().unwrap(), &mut ops)
-                    } else {
+                    } else if let Some(staged_pages) = wave.staged.as_mut() {
                         let staged_cid = CommitId(STAGED_COMMIT_BASE | wave.staged_step);
                         let base_pin = wave.base_pin.as_ref().unwrap();
                         let staged_snap = ReadSnapshot {
@@ -6464,7 +6549,6 @@ impl KvistStore {
                             pin: Arc::clone(&base_pin.pin),
                             levels_above: OnceLock::new(),
                         };
-                        let staged_pages = wave.staged.as_mut().expect("wave staged pages");
                         let _page_guard = StagedPageOverlayGuard::enter(
                             shared.cache.cache_store_id(),
                             &mut staged_pages.staged,
@@ -6482,13 +6566,20 @@ impl KvistStore {
                             staged_root_page: wave.cur_root,
                         });
                         validate(&staged_snap, &mut ops)
+                    } else {
+                        Err(StoreError::Io(std::io::Error::other(
+                            "coalesced commit wave lost staged pages",
+                        ))
+                        .into())
                     };
                     if let Err(err) = vres {
-                        extra_post = self.continue_or_finalize_wave(
+                        if let Some(post) = self.continue_or_finalize_wave(
                             incoming_wave.take().unwrap(),
                             combiner,
                             &mut leader_guard,
-                        );
+                        ) {
+                            extra_posts.push(post);
+                        }
                         return Err(err);
                     }
                 } else {
@@ -6515,7 +6606,7 @@ impl KvistStore {
                 // so nothing can commit between `wave` (which we just validated against!) and us.
                 if let Some(wave) = incoming_wave.take() {
                     let prev_out = self.finalize_wave(wave)?;
-                    extra_post = Some(PostFinalize {
+                    extra_posts.push(PostFinalize {
                         need: prev_out.need,
                         unsynced_tap: prev_out.unsynced_tap,
                         sync: sync && !prev_out.flushed_early,
@@ -6545,9 +6636,11 @@ impl KvistStore {
             let op_wal_bytes = match precheck_coalesce_ops(&ops, stop.as_deref()) {
                 Ok(b) => b,
                 Err(e) => {
-                    if let Some(wave) = incoming_wave.take() {
-                        extra_post =
-                            self.continue_or_finalize_wave(wave, combiner, &mut leader_guard);
+                    if let Some(wave) = incoming_wave.take()
+                        && let Some(post) =
+                            self.continue_or_finalize_wave(wave, combiner, &mut leader_guard)
+                    {
+                        extra_posts.push(post);
                     }
                     return Err(e.into());
                 }
@@ -6645,7 +6738,7 @@ impl KvistStore {
                 {
                     let prev = incoming_wave.take().unwrap();
                     let prev_out = self.finalize_wave(prev)?;
-                    extra_post = Some(PostFinalize {
+                    extra_posts.push(PostFinalize {
                         need: prev_out.need,
                         unsynced_tap: prev_out.unsynced_tap,
                         sync: sync && !prev_out.flushed_early,
@@ -6698,6 +6791,7 @@ impl KvistStore {
                     let mut tx_lens: Vec<usize> = vec![combined.len()];
                     let mut total_wal_bytes = op_wal_bytes;
                     let mut drained_slots: Vec<Arc<WaitSlot>> = Vec::new();
+                    let mut failed_precheck: Vec<(Arc<WaitSlot>, StoreError)> = Vec::new();
                     let mut drained_txs = 0usize;
                     let mut first_msg = message;
                     {
@@ -6745,6 +6839,7 @@ impl KvistStore {
                                         });
                                         break;
                                     }
+                                    q.spin_bypasses = 0;
                                     if first_msg.is_empty() && !f_msg.is_empty() {
                                         first_msg = f_msg;
                                     }
@@ -6755,7 +6850,8 @@ impl KvistStore {
                                     total_wal_bytes = total_wal_bytes.saturating_add(f_bytes);
                                 }
                                 Err(e) => {
-                                    slot.complete(WaiterOutcome::Done(Err(e)));
+                                    q.spin_bypasses = 0;
+                                    failed_precheck.push((slot, e));
                                 }
                             }
                         }
@@ -6766,14 +6862,23 @@ impl KvistStore {
                         };
                         combiner.fast.store(next_fast, Ordering::Release);
                     }
+                    for (slot, err) in failed_precheck {
+                        slot.complete(WaiterOutcome::Done(Err(err)));
+                    }
                     if let Err(err) =
                         self.apply_ops_into_wave(&mut wave, &combined, &first_msg, total_wal_bytes)
                     {
                         for slot in drained_slots {
                             slot.complete(WaiterOutcome::Done(Err(clone_store_error(&err))));
                         }
-                        extra_post =
-                            self.continue_or_finalize_wave(wave, combiner, &mut leader_guard);
+                        if wave.staged.is_none() {
+                            wave.fail_followers(&err);
+                        }
+                        if let Some(post) =
+                            self.continue_or_finalize_wave(wave, combiner, &mut leader_guard)
+                        {
+                            extra_posts.push(post);
+                        }
                         return Err(err.into());
                     }
                     wave.op_ranges.pop();
@@ -6787,7 +6892,14 @@ impl KvistStore {
                 } else if let Err(err) =
                     self.apply_ops_into_wave(&mut wave, &ops, &message, op_wal_bytes)
                 {
-                    extra_post = self.continue_or_finalize_wave(wave, combiner, &mut leader_guard);
+                    if wave.staged.is_none() {
+                        wave.fail_followers(&err);
+                    }
+                    if let Some(post) =
+                        self.continue_or_finalize_wave(wave, combiner, &mut leader_guard)
+                    {
+                        extra_posts.push(post);
+                    }
                     return Err(err.into());
                 }
                 incoming_wave = Some(wave);
@@ -6796,7 +6908,8 @@ impl KvistStore {
             let mut wave = incoming_wave.take().expect("wave populated above");
             self.drain_unvalidated_into_wave(&mut wave, combiner);
 
-            if wave.tx_count < MAX_COALESCE_BATCH
+            if wave.staged.is_some()
+                && wave.tx_count < MAX_COALESCE_BATCH
                 && wave.combined_ops.len() < MAX_COALESCE_OPS
                 && let Some(slot) = combiner.try_pop_spinning_validated()
             {
@@ -6815,13 +6928,20 @@ impl KvistStore {
             Ok((out, branch_id))
         })();
 
-        // Run any deferred post-finalize side effects (e.g. from an earlier wave flushed before a
-        // solo commit or before a rejected follower) AFTER `prep_gate.read()` has dropped!
-        if let Some(post) = extra_post {
-            let post_res = self.run_post_finalize(post);
-            if stage_res.is_ok() {
-                post_res?;
+        // Run any deferred post-finalize side effects (e.g. from earlier waves flushed before a
+        // rollover, a solo commit, or a rejected follower) AFTER `prep_gate.read()` has dropped!
+        let mut first_post_err: Option<StoreError> = None;
+        for post in extra_posts {
+            if let Err(err) = self.run_post_finalize(post)
+                && first_post_err.is_none()
+            {
+                first_post_err = Some(err);
             }
+        }
+        if stage_res.is_ok()
+            && let Some(err) = first_post_err
+        {
+            return Err(err.into());
         }
 
         let (out, branch_id) = stage_res?;
@@ -8706,7 +8826,11 @@ impl KvistStore {
 
     /// Set the default per-branch CoW delta byte quota for branches without an explicit override.
     /// `None` disables the default quota (unlimited).
+    ///
+    /// Acquires `prep_gate.write()` (Level 4) before updating `quotas` (Level 10) so active
+    /// same-branch coalescing waves drain cleanly before the new quota takes effect.
     pub fn set_default_branch_quota(&self, max_bytes: Option<u64>) {
+        let _prep = self.shared.prep_gate.write();
         let mut q = self.shared.quotas.lock();
         let was_active = q.default_limit.is_some() || !q.overrides.is_empty();
         q.default_limit = max_bytes;
@@ -8723,7 +8847,11 @@ impl KvistStore {
     ///
     /// `Some(bytes)` enforces `bytes` for `branch`; `None` explicitly exempts `branch` from the
     /// default quota (unlimited). Cleaned up automatically when `branch` is deleted.
+    ///
+    /// Acquires `prep_gate.write()` (Level 4) → `dag.read()` (Level 8) → `quotas.lock()` (Level
+    /// 10) to linearize quota activation against all in-flight same-branch coalescing waves.
     pub fn set_branch_quota(&self, branch: &str, max_bytes: Option<u64>) -> Result<()> {
+        let _prep = self.shared.prep_gate.write();
         let dag = self.shared.dag.read();
         let branch_id = dag.branch(branch)?.id;
         let mut q = self.shared.quotas.lock();

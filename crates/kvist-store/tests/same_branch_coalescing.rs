@@ -891,3 +891,250 @@ fn same_branch_coalescing_overwriting_overflow_values_leaks_zero_pages() {
     );
     assert_eq!(reopened.audit().unwrap().leaked, []);
 }
+
+/// Regression test for Blocker #1: parked non-coalesceable DDL / `DeleteRange` commits and parked
+/// `Validated` waiters (`> MAX_SPINNING_WAITERS`) MUST make bounded progress under sustained
+/// spinning `Validated` writers (never starved by `release_or_handoff` / `try_pop_spinning_validated`).
+#[test]
+fn same_branch_parked_ddl_and_validated_waiters_never_starve_under_spinning_writers() {
+    let data = Arc::new(SimIo::new());
+    let wal = Arc::new(SimIo::new());
+    let clock = Arc::new(SimClock::new(2_000_000));
+    let store = open_mem(data, wal, clock, StoreConfig::default());
+    store.put("main", "seed/k", "v").unwrap();
+
+    let stop_spinners = Arc::new(AtomicBool::new(false));
+    let spinner_commits = Arc::new(AtomicUsize::new(0));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+    let st_bg = store.clone();
+    let stop_bg = Arc::clone(&stop_spinners);
+    let cnt_bg = Arc::clone(&spinner_commits);
+    let runner = std::thread::spawn(move || {
+        std::thread::scope(|s| {
+            // 6 sustained spinning `commit_validated` writers (exceeds `MAX_SPINNING_WAITERS = 2`).
+            let mut spinners = Vec::new();
+            for tid in 0..6usize {
+                let st = &st_bg;
+                let stop = &stop_bg;
+                let cnt = &cnt_bg;
+                spinners.push(s.spawn(move || {
+                    let mut i = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let mut wb = WriteBatch::new("main");
+                        wb.put(format!("spin/{tid}/{i}"), format!("v{i}"));
+                        st.commit_validated(
+                            wb,
+                            |head, _| {
+                                let _ = head.get(b"seed/k")?;
+                                Ok::<_, StoreError>(())
+                            },
+                            || {},
+                        )
+                        .unwrap();
+                        cnt.fetch_add(1, Ordering::Relaxed);
+                        i += 1;
+                    }
+                }));
+            }
+
+            // Wait until spinners are actively hammering `"main"`.
+            while cnt_bg.load(Ordering::Relaxed) < 20 {
+                std::thread::yield_now();
+            }
+
+            // Submit non-coalesceable DDL commits, `DeleteRange`, and extra `Validated` commits
+            // concurrently while all 6 spinners remain active: every single one must complete!
+            for round in 0..10u32 {
+                let (_, ver_before) = st_bg.read_branch_versioned("main").unwrap();
+                let mut ddl =
+                    WriteBatch::new("main").with_message(format!("CREATE TABLE t_{round}"));
+                ddl.put(
+                    format!("\x01cat/tbl/t_{round}").into_bytes(),
+                    format!("schema-{round}").into_bytes(),
+                );
+                st_bg.commit(ddl).unwrap();
+                let (_, ver_after) = st_bg.read_branch_versioned("main").unwrap();
+                assert_ne!(ver_after, ver_before, "DDL round {round} must bump catalog");
+
+                let mut del_range = WriteBatch::new("main");
+                del_range.delete_range(
+                    format!("tmp/{round}/a").into_bytes(),
+                    format!("tmp/{round}/z").into_bytes(),
+                );
+                st_bg.commit(del_range).unwrap();
+
+                let mut val_wb = WriteBatch::new("main");
+                val_wb.put(format!("parked_val/{round}"), "ok");
+                st_bg
+                    .commit_validated(
+                        val_wb,
+                        |head, _| {
+                            let _ = head.get(b"seed/k")?;
+                            Ok::<_, StoreError>(())
+                        },
+                        || {},
+                    )
+                    .unwrap();
+            }
+
+            stop_bg.store(true, Ordering::Relaxed);
+            for h in spinners {
+                h.join().unwrap();
+            }
+        });
+        let _ = done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("parked DDL / DeleteRange / Validated waiters starved under spinning writers!");
+    runner.join().unwrap();
+
+    for round in 0..10u32 {
+        assert_eq!(
+            store
+                .get("main", format!("\x01cat/tbl/t_{round}").as_bytes())
+                .unwrap(),
+            Some(format!("schema-{round}").into_bytes())
+        );
+        assert_eq!(
+            store
+                .get("main", format!("parked_val/{round}").as_bytes())
+                .unwrap(),
+            Some(b"ok".to_vec())
+        );
+    }
+    assert_eq!(store.audit().unwrap().leaked, []);
+}
+
+/// Regression test for Blocker #3: `set_branch_quota` acquires `prep_gate.write()`, linearizing
+/// quota activation against all in-flight same-branch coalescing waves so no post-quota write can
+/// drain into a pre-quota wave and bypass `--max-branch-bytes`.
+#[test]
+fn same_branch_concurrent_set_branch_quota_linearizes_against_active_waves() {
+    let data = Arc::new(SimIo::new());
+    let wal = Arc::new(SimIo::new());
+    let clock = Arc::new(SimClock::new(3_000_000));
+    let store = open_mem(data, wal, clock, StoreConfig::default());
+    store.put("main", "base", "seed").unwrap();
+    store.create_branch("limited", "main").unwrap();
+
+    // Pause a pre-quota leader inside `validate` (holding `prep_gate.read()` + Level 5) while
+    // `set_branch_quota("limited", Some(quota))` runs on another thread. `set_branch_quota` must
+    // wait for the active wave to drain before returning `Ok(())`, and EVERY commit started after
+    // `set_branch_quota` returns must strictly enforce the quota (never bypassing into an active wave).
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered_tx = parking_lot::Mutex::new(Some(entered_tx));
+    let release_rx = parking_lot::Mutex::new(Some(release_rx));
+    let quota_set = Arc::new(AtomicBool::new(false));
+
+    const LIMIT: u64 = 16 * 1024; // 4 pages max delta on `"limited"`
+
+    std::thread::scope(|s| {
+        let st = &store;
+        let qset = Arc::clone(&quota_set);
+        let h_leader = s.spawn(move || {
+            let mut wb = WriteBatch::new("limited");
+            wb.put("pre/leader", "ok");
+            st.commit_validated(
+                wb,
+                |_, _| {
+                    if let Some(tx) = entered_tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.lock().take() {
+                        let _ = rx.recv();
+                    }
+                    Ok::<_, StoreError>(())
+                },
+                || {},
+            )
+            .unwrap();
+        });
+
+        entered_rx.recv().unwrap();
+
+        let h_quota = s.spawn(move || {
+            st.set_branch_quota("limited", Some(LIMIT)).unwrap();
+            qset.store(true, Ordering::Release);
+        });
+
+        // Give `set_branch_quota` time to block on `prep_gate.write()`.
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !quota_set.load(Ordering::Acquire),
+            "set_branch_quota must wait for in-flight coalescing waves via prep_gate.write()"
+        );
+
+        release_tx.send(()).unwrap();
+        h_leader.join().unwrap();
+        h_quota.join().unwrap();
+        assert!(quota_set.load(Ordering::Acquire));
+
+        // Now launch 8 concurrent writers pushing oversized blobs (6KB each) on `"limited"`:
+        // once `LIMIT` (16KB) is reached, every excess commit must fail with `QuotaExceeded` and
+        // `branch_delta_bytes("limited")` must never exceed `LIMIT`!
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let st = &store;
+            handles.push(s.spawn(move || {
+                let mut ok = 0usize;
+                let mut exceeded = 0usize;
+                for i in 0..6usize {
+                    let mut wb = WriteBatch::new("limited");
+                    wb.put(format!("post/{tid}/{i}"), vec![0x5Au8; 6_000]);
+                    match st.commit(wb) {
+                        Ok(_) => ok += 1,
+                        Err(StoreError::QuotaExceeded { .. }) => exceeded += 1,
+                        Err(other) => panic!("unexpected error under branch quota: {other}"),
+                    }
+                }
+                (ok, exceeded)
+            }));
+        }
+        let mut total_exceeded = 0usize;
+        for h in handles {
+            let (_, ex) = h.join().unwrap();
+            total_exceeded += ex;
+        }
+        assert!(
+            total_exceeded > 0,
+            "expected post-quota concurrent commits to hit QuotaExceeded"
+        );
+    });
+
+    let delta = store.branch_delta_bytes("limited").unwrap();
+    assert!(
+        delta <= LIMIT,
+        "branch delta {delta} exceeded quota {LIMIT} after set_branch_quota"
+    );
+    assert_eq!(store.audit().unwrap().leaked, []);
+}
+
+/// Regression test for Nit #6: uncontended `< 128` op batches check `stop_if` upfront before
+/// allocating any CoW pages (matching contended wave semantics).
+#[test]
+fn same_branch_uncontended_stop_if_checks_upfront_with_zero_page_alloc() {
+    let data = Arc::new(SimIo::new());
+    let wal = Arc::new(SimIo::new());
+    let clock = Arc::new(SimClock::new(4_000_000));
+    let store = open_mem(data, wal, clock, StoreConfig::default());
+    store.put("main", "seed", "1").unwrap();
+
+    let pages_before = store.stats().next_page_id;
+    let mut wb = WriteBatch::new("main").stop_if(|| true);
+    for i in 0..10u32 {
+        wb.put(format!("stopped/{i}"), format!("val-{i}"));
+    }
+    let err = store.commit(wb).unwrap_err();
+    assert!(matches!(err, StoreError::Stopped));
+    assert_eq!(
+        store.stats().next_page_id,
+        pages_before,
+        "upfront stop_if check must not allocate any CoW pages"
+    );
+    assert_eq!(store.get("main", b"stopped/0").unwrap(), None);
+    assert_eq!(store.audit().unwrap().leaked, []);
+}
