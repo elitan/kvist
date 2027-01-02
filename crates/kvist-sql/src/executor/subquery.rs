@@ -816,6 +816,19 @@ impl Session {
         match e {
             Expr::Binary { left, right, .. } => all(&[left, right]),
             Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => all(&[expr]),
+            Expr::Function { name, args, .. }
+                if matches!(
+                    name.as_str(),
+                    crate::parser::COMPARE_ROWS | crate::parser::ROW | "__kvist_enum_rank"
+                ) =>
+            {
+                for a in args {
+                    if !self.subqueries_can_wait(a, names, ctes)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
             Expr::InSubquery { expr, subquery, .. } => {
                 Ok(all(&[expr])? && self.subquery_can_wait(subquery, ctes)?)
             }

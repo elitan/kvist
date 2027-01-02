@@ -2703,25 +2703,41 @@ fn eval_row(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
     Ok(Row::record(values).into())
 }
 
-/// `ROW(...) op ROW(...)`, which compares field by field. NULL if that depends on a NULL.
-#[inline(never)]
-fn eval_compare_rows(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
-    let args = eval_args(args, env)?;
-    let [Value::Text(op), Value::Row(l), Value::Row(r)] = &args[..] else {
-        return Err(SqlError::invalid_value("expected two rows"));
-    };
-    if l.values().len() != r.values().len() {
+/// Compare two row tuples element-by-element using PostgreSQL row-comparison semantics.
+/// Supports `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS DISTINCT FROM`, `IS NOT DISTINCT FROM`.
+pub(crate) fn compare_row_values(op: &str, left: &[Value], right: &[Value]) -> SqlResult<Value> {
+    if left.len() != right.len() {
         return Err(SqlError::syntax(
             "unequal number of entries in row expressions",
         ));
     }
+    if matches!(op, "IS DISTINCT FROM" | "IS NOT DISTINCT FROM") {
+        let negated = op == "IS NOT DISTINCT FROM";
+        for (a, b) in left.iter().zip(right) {
+            let distinct = match (a, b) {
+                (Value::Null, Value::Null) => false,
+                (Value::Null, _) | (_, Value::Null) => true,
+                _ => {
+                    check_comparable("=", a, b)?;
+                    a.cmp_sql(b) != Some(Ordering::Equal)
+                }
+            };
+            if distinct {
+                return Ok(Value::Bool(!negated));
+            }
+        }
+        return Ok(Value::Bool(negated));
+    }
     let mut has_null = false;
-    for (a, b) in l.values().iter().zip(r.values()) {
+    for (a, b) in left.iter().zip(right) {
         let order = match (a, b) {
             (Value::Null, _) | (_, Value::Null) => None,
-            _ => a.cmp_sql(b),
+            _ => {
+                check_comparable(op, a, b)?;
+                a.cmp_sql(b)
+            }
         };
-        match (order, op.as_str()) {
+        match (order, op) {
             (Some(Ordering::Equal), _) => {}
             // A later field may still differ.
             (None, "=" | "<>") => has_null = true,
@@ -2731,15 +2747,26 @@ fn eval_compare_rows(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
                     "=" => false,
                     "<>" => true,
                     "<" | "<=" => order == Ordering::Less,
-                    _ => order == Ordering::Greater,
+                    ">" | ">=" => order == Ordering::Greater,
+                    _ => return Err(SqlError::feature_not_supported("this operator for rows")),
                 }));
             }
         }
     }
     Ok(match has_null {
         true => Value::Null,
-        false => Value::Bool(matches!(op.as_str(), "=" | "<=" | ">=")),
+        false => Value::Bool(matches!(op, "=" | "<=" | ">=")),
     })
+}
+
+/// `ROW(...) op ROW(...)`, which compares field by field. NULL if that depends on a NULL.
+#[inline(never)]
+fn eval_compare_rows(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let args = eval_args(args, env)?;
+    let [Value::Text(op), Value::Row(l), Value::Row(r)] = &args[..] else {
+        return Err(SqlError::invalid_value("expected two rows"));
+    };
+    compare_row_values(op, l.values(), r.values())
 }
 
 #[inline(never)]
@@ -3422,7 +3449,7 @@ pub(crate) fn has_outer_parens(sql: &str) -> bool {
 }
 
 /// The position of a label, or the other way around. Arrays keep their form.
-fn swap_enum_value(
+pub(crate) fn swap_enum_value(
     value: Value,
     labels: &Value,
     name: &dyn Fn() -> SqlResult<Value>,

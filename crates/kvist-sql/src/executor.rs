@@ -15598,6 +15598,15 @@ impl Session {
                 args,
                 ..
             } if !is_builtin(name) => self.call_function(name, *function_id, args, env, ctes),
+            Expr::Function { name, args, .. } if name == crate::parser::COMPARE_ROWS => {
+                self.eval_compare_rows_full(args, env, ctes)
+            }
+            Expr::Function { name, args, .. }
+                if name == crate::parser::ROW && args.iter().any(contains_subquery) =>
+            {
+                let values = self.eval_row_items(args, env, ctes)?;
+                Ok(crate::composite::Row::record(values).into())
+            }
             Expr::Function { name, args, .. } if name == "__kvist_array_subquery" => {
                 if let Some(Expr::Subquery(sq)) = args.first() {
                     self.exec_array_subquery(sq, env, ctes)
@@ -16016,6 +16025,173 @@ impl Session {
             }
             _ => eval_expr(expr, env),
         }
+    }
+
+    #[inline(never)]
+    fn eval_row_items(
+        &self,
+        args: &[Expr],
+        env: &RowEnv<'_>,
+        ctes: &CteMap,
+    ) -> SqlResult<Vec<Value>> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            match self.eval_expr_full(arg, env, ctes)? {
+                Value::Row(row) if crate::parser::is_row_star(arg) => {
+                    values.extend(row.into_values());
+                }
+                value => values.push(value),
+            }
+        }
+        Ok(values)
+    }
+
+    #[inline(never)]
+    fn eval_compare_rows_full<'a>(
+        &self,
+        args: &'a [Expr],
+        env: &RowEnv<'_>,
+        ctes: &CteMap,
+    ) -> SqlResult<Value> {
+        enum RowSide<'a> {
+            Row(Vec<Value>),
+            Subquery {
+                values: Vec<Value>,
+                too_many_rows: bool,
+                rank: Option<(&'a Value, &'a Expr)>,
+            },
+        }
+        impl<'a> RowSide<'a> {
+            fn len(&self) -> usize {
+                match self {
+                    Self::Row(v) | Self::Subquery { values: v, .. } => v.len(),
+                }
+            }
+            fn too_many_rows(&self) -> bool {
+                matches!(
+                    self,
+                    Self::Subquery {
+                        too_many_rows: true,
+                        ..
+                    }
+                )
+            }
+            fn into_ranked_values(
+                self,
+                session: &Session,
+                env: &RowEnv<'_>,
+                ctes: &CteMap,
+            ) -> SqlResult<Vec<Value>> {
+                match self {
+                    Self::Row(v)
+                    | Self::Subquery {
+                        values: v,
+                        rank: None,
+                        ..
+                    } => Ok(v),
+                    Self::Subquery {
+                        values,
+                        rank: Some((labels, name_expr)),
+                        ..
+                    } => {
+                        let ranked = crate::eval::swap_enum_value(
+                            crate::composite::Row::record(values).into(),
+                            labels,
+                            &|| session.eval_expr_full(name_expr, env, ctes),
+                        )?;
+                        match ranked {
+                            Value::Row(row) => Ok(row.into_values()),
+                            _ => unreachable!("swap_enum_value on Value::Row returns Value::Row"),
+                        }
+                    }
+                }
+            }
+        }
+
+        let [op_expr, left_expr, right_expr] = args else {
+            return Err(SqlError::invalid_value("expected two rows"));
+        };
+        let Value::Text(op) = self.eval_expr_full(op_expr, env, ctes)? else {
+            return Err(SqlError::invalid_value("expected row comparison operator"));
+        };
+        let eval_side = |expr: &'a Expr| -> SqlResult<RowSide<'a>> {
+            let (sq, rank) = match expr {
+                Expr::Subquery(sq) => (Some(sq), None),
+                Expr::Function { name, args, .. } if name == "__kvist_enum_rank" => match &args[..]
+                {
+                    [Expr::Subquery(sq), Expr::Literal(labels), name_expr] => {
+                        (Some(sq), Some((labels, name_expr)))
+                    }
+                    _ => (None, None),
+                },
+                _ => (None, None),
+            };
+            if let Some(sq) = sq {
+                let qr = self.exec_subquery(sq, env, ctes)?;
+                let too_many_rows = qr.rows.len() > 1;
+                let values = qr
+                    .rows
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| vec![Value::Null; qr.columns.len()]);
+                return Ok(RowSide::Subquery {
+                    values,
+                    too_many_rows,
+                    rank,
+                });
+            }
+            match expr {
+                Expr::Function { name, args, .. } if name == crate::parser::ROW => {
+                    Ok(RowSide::Row(self.eval_row_items(args, env, ctes)?))
+                }
+                other => match self.eval_expr_full(other, env, ctes)? {
+                    Value::Row(row) => Ok(RowSide::Row(row.into_values())),
+                    _ => Err(SqlError::invalid_value("expected two rows")),
+                },
+            }
+        };
+        let l_side = eval_side(left_expr)?;
+        let r_side = eval_side(right_expr)?;
+        // Check column arity before cardinality (21000), matching PostgreSQL.
+        match (&l_side, &r_side) {
+            (RowSide::Row(_), RowSide::Subquery { .. }) => match r_side.len().cmp(&l_side.len()) {
+                Ordering::Equal => {}
+                Ordering::Greater => return Err(SqlError::syntax("subquery has too many columns")),
+                Ordering::Less => return Err(SqlError::syntax("subquery has too few columns")),
+            },
+            (RowSide::Subquery { .. }, RowSide::Row(_)) => match l_side.len().cmp(&r_side.len()) {
+                Ordering::Equal => {}
+                Ordering::Greater => return Err(SqlError::syntax("subquery has too many columns")),
+                Ordering::Less => return Err(SqlError::syntax("subquery has too few columns")),
+            },
+            (RowSide::Subquery { .. }, RowSide::Subquery { .. }) => {
+                match r_side.len().cmp(&l_side.len()) {
+                    Ordering::Equal => {}
+                    Ordering::Greater => {
+                        return Err(SqlError::syntax("subquery has too many columns"));
+                    }
+                    Ordering::Less => {
+                        return Err(SqlError::syntax("subquery has too few columns"));
+                    }
+                }
+            }
+            (RowSide::Row(_), RowSide::Row(_)) => {
+                if l_side.len() != r_side.len() {
+                    return Err(SqlError::syntax(
+                        "unequal number of entries in row expressions",
+                    ));
+                }
+            }
+        }
+        if l_side.too_many_rows() || r_side.too_many_rows() {
+            return Err(SqlError::Pg {
+                code: "21000",
+                message: "more than one row returned by a subquery used as an expression".into(),
+            });
+        }
+        let l_vals = l_side.into_ranked_values(self, env, ctes)?;
+        let r_vals = r_side.into_ranked_values(self, env, ctes)?;
+        crate::eval::compare_row_values(&op, &l_vals, &r_vals)
     }
 
     /// True when the running statement cannot change session settings.

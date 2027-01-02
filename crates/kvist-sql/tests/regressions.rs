@@ -1636,6 +1636,7 @@ fn short_statements_do_not_become_huge_expressions() {
         nest(1, "SELECT ", &" BETWEEN SYMMETRIC 1 AND 2".repeat(30)),
         nest(20, "(", " BETWEEN SYMMETRIC true AND false)"),
         nest(25, "((", ", 1) < (1, 1))"),
+        nest(25, "((", ", 1) OPERATOR(pg_catalog.<) (1, 1))"),
         nest(20, "(ROW(", ") IN (ROW(true), ROW(false), ROW(true)))"),
         nest(20, "(ROW(", ") BETWEEN ROW(true) AND ROW(true))"),
         format!("{calls} 1 WINDOW {windows}"),
