@@ -1435,4 +1435,65 @@ fn srf_review_regressions_aliases_procedures_and_merge() {
         q(&mut s, "SELECT id, s FROM merge_t ORDER BY id"),
         "1|existing;2|m1;3|m2"
     );
+
+    // 4. Linear subquery output propagation: USING/NATURAL join merging, VALUES typing,
+    //    LATERAL parent correlation, and UNION/INTERSECT/EXCEPT type unification
+    run(
+        &mut s,
+        "CREATE TABLE join_a (id INT, x INT);
+         CREATE TABLE join_b (id INT, t INT);
+         INSERT INTO join_a VALUES (1, 10);
+         INSERT INTO join_b VALUES (1, 20);
+         CREATE FUNCTION f_ov(x INT) RETURNS TABLE(v INT) LANGUAGE sql AS 'SELECT $1';
+         CREATE FUNCTION f_ov(x TEXT) RETURNS TABLE(p TEXT, q TEXT) LANGUAGE sql AS 'SELECT $1, $1';",
+    );
+    // JOIN ... USING merges duplicate join columns so col_aliases align and `t` is renamed away
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t
+             FROM (SELECT * FROM join_a JOIN join_b USING (id)) AS sub(c1, c2, c3),
+                  jsonb_array_elements('[42]'::jsonb) AS t"
+        ),
+        "42"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT t
+             FROM (SELECT * FROM join_a NATURAL JOIN join_b) AS sub(c1, c2, c3),
+                  jsonb_array_elements('[42]'::jsonb) AS t"
+        ),
+        "42"
+    );
+    // VALUES subquery preserves integer type when feeding an overloaded LATERAL UDF
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT fn FROM (VALUES (7)) AS s(x), LATERAL f_ov(s.x) AS fn"
+        ),
+        "7"
+    );
+    // LATERAL subquery preserves correlated outer column type via `parent`
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT fn
+             FROM (SELECT 7 AS a) AS o,
+                  LATERAL (SELECT o.a) AS s(x),
+                  LATERAL f_ov(s.x) AS fn"
+        ),
+        "7"
+    );
+    // UNION ALL unifies NULL (unknown) on left branch with INT on right branch
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT fn
+             FROM (SELECT NULL AS x UNION ALL SELECT 7) AS s,
+                  LATERAL f_ov(s.x) AS fn
+             ORDER BY 1 NULLS LAST"
+        ),
+        "7;NULL"
+    );
 }

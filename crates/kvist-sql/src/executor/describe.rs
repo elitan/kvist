@@ -460,6 +460,11 @@ impl<'a> Describer<'a> {
         self.select(items, &self.env(from, None, &subquery))
     }
 
+    /// The columns of a select list in an already-constructed `TypeEnv` (preserving `parent`).
+    pub(super) fn outputs_in(&self, items: &[SelectItem], env: &TypeEnv<'_>) -> Columns {
+        self.select(items, env)
+    }
+
     fn report(&self, problem: SqlError) {
         let mut problems = self.problems.borrow_mut();
         if !problems.unsure {

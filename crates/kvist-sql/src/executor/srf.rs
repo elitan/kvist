@@ -19,10 +19,14 @@ use crate::parser::optional_rows::marked;
 use crate::parser::{argument_value, base_name};
 use crate::regex;
 use crate::types::{DataType, Value};
-use crate::typing::{TypeEnv, static_type};
+use crate::typing::{TypeEnv, static_type, unify_or_fail};
 
-use super::describe::{Describer, Relation as DescribeRelation};
-use super::select::{for_each_child, for_each_child_mut, item_name};
+use super::describe::{
+    Columns as DescribeColumns, Describer, Relation as DescribeRelation, values_types,
+};
+use super::select::{
+    for_each_child, for_each_child_mut, item_name, merge_using_columns_for, natural_common_columns,
+};
 use super::{CteMap, RowEnv, Session, default_expr_name};
 
 /// Whether `name` (case-insensitive) is one of the built-in table/SRF functions handled here.
@@ -1799,7 +1803,7 @@ impl ScalarSrfResolver<'_> {
         d: &Describer<'_>,
         q: &mut Query,
         parent: Option<&TypeEnv<'_>>,
-    ) -> Vec<(String, DataType)> {
+    ) -> DescribeColumns {
         let inner = self.with_ctes(d, &mut q.with, q.recursive, parent);
         let cols = match &mut q.body {
             SetExpr::Select(sel) => self.select(&inner, sel, &mut q.order_by, parent),
@@ -1828,15 +1832,20 @@ impl ScalarSrfResolver<'_> {
         d: &Describer<'_>,
         body: &mut SetExpr,
         parent: Option<&TypeEnv<'_>>,
-    ) -> Vec<(String, DataType)> {
+    ) -> DescribeColumns {
         match body {
             SetExpr::Select(sel) => self.select(d, sel, &mut [], parent),
             SetExpr::Query(q) => self.query(d, q, parent),
             SetExpr::Union { left, right, .. }
             | SetExpr::Intersect { left, right, .. }
             | SetExpr::Except { left, right, .. } => {
-                let cols = self.body(d, left, parent);
-                self.body(d, right, parent);
+                let mut cols = self.body(d, left, parent);
+                let right_cols = self.body(d, right, parent);
+                for (l, r) in cols.iter_mut().zip(right_cols) {
+                    if let Ok(t) = unify_or_fail("", [&l.1, &r.1].into_iter()) {
+                        l.1 = t;
+                    }
+                }
                 cols
             }
             SetExpr::Values(rows) => {
@@ -1848,9 +1857,12 @@ impl ScalarSrfResolver<'_> {
                         self.expr(d, e, &env);
                     }
                 }
-                let width = rows.first().map_or(0, Vec::len);
-                (0..width)
-                    .map(|i| (format!("column{}", i + 1), DataType::Text))
+                let unknown = |_| vec![None; rows.first().map_or(0, Vec::len)];
+                values_types(rows, &env)
+                    .unwrap_or_else(unknown)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| (format!("column{}", i + 1), t))
                     .collect()
             }
         }
@@ -2059,7 +2071,7 @@ impl ScalarSrfResolver<'_> {
         sel: &mut SelectStmt,
         order_by: &mut [OrderByExpr],
         parent: Option<&TypeEnv<'_>>,
-    ) -> Vec<(String, DataType)> {
+    ) -> DescribeColumns {
         let mut rel = DescribeRelation::default();
         self.scopes.push(SrfScope::default());
         self.from(d, &mut sel.from, &mut sel.joins, &mut rel, parent);
@@ -2106,11 +2118,7 @@ impl ScalarSrfResolver<'_> {
                 self.expr(d, e, &env);
             }
         }
-        let out_cols = d
-            .outputs(&sel.projection, &rel)
-            .into_iter()
-            .map(|(n, t)| (n, t.unwrap_or(DataType::Text)))
-            .collect();
+        let out_cols = d.outputs_in(&sel.projection, &env);
         self.scopes.pop();
         out_cols
     }
@@ -2127,7 +2135,26 @@ impl ScalarSrfResolver<'_> {
             self.factor(d, tf, rel, parent);
         }
         for join in joins {
+            let left = rel.0.len();
             self.factor(d, &mut join.right, rel, parent);
+            let natural_cols;
+            let using_cols: &[String] = if join.natural {
+                natural_cols =
+                    natural_common_columns(&rel.0[..left], &rel.0[left..]).unwrap_or_default();
+                &natural_cols
+            } else {
+                &join.using
+            };
+            if !using_cols.is_empty() {
+                let (names, types) = std::mem::take(rel);
+                let (names, types, _) = merge_using_columns_for(
+                    (names, types, Vec::new()),
+                    join.join_type,
+                    using_cols,
+                    left,
+                );
+                *rel = (names, types);
+            }
             if let Some(on) = &mut join.on {
                 let subquery = |sq: &Query, env: &TypeEnv<'_>| d.query_types_in(sq, env);
                 let env = d.env(rel, parent, &subquery);
@@ -2147,7 +2174,11 @@ impl ScalarSrfResolver<'_> {
             && let TableFactor::Subquery { query, .. } = tf
             && let SetExpr::Select(sel) = &mut query.body
         {
-            self.from(d, &mut sel.from, &mut sel.joins, rel, parent);
+            // Parenthesized joins isolate their `ON` / `USING` / `NATURAL` scope from preceding tables.
+            let mut sub_rel = DescribeRelation::default();
+            self.from(d, &mut sel.from, &mut sel.joins, &mut sub_rel, parent);
+            rel.0.extend(sub_rel.0);
+            rel.1.extend(sub_rel.1);
             return;
         }
         if let TableFactor::Subquery {
@@ -2177,7 +2208,7 @@ impl ScalarSrfResolver<'_> {
                 .enumerate()
                 .map(|(i, (col, dt))| {
                     let name = col_aliases.get(i).cloned().unwrap_or(col);
-                    ((alias.clone(), name), dt)
+                    ((alias.clone(), name), dt.unwrap_or(DataType::Text))
                 })
                 .unzip();
             if let Some(scope) = self.scopes.last_mut() {
