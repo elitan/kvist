@@ -33,22 +33,52 @@ fn invalid(message: String) -> SqlError {
 
 // Queries about the catalog compare `pg_depend.classid` and the like with these.
 const CATALOG_RELATIONS: &[(&str, i64)] = &[
+    ("pg_default_acl", 826),
+    ("pg_tablespace", 1213),
     ("pg_type", 1247),
     ("pg_attribute", 1249),
     ("pg_proc", 1255),
     ("pg_class", 1259),
+    ("pg_authid", 1260),
+    ("pg_auth_members", 1261),
+    ("pg_database", 1262),
+    ("pg_foreign_server", 1417),
+    ("pg_user_mapping", 1418),
+    ("pg_sequence", 2224),
+    ("pg_foreign_data_wrapper", 2328),
+    ("pg_shdescription", 2396),
+    ("pg_aggregate", 2600),
+    ("pg_am", 2601),
     ("pg_attrdef", 2604),
     ("pg_cast", 2605),
     ("pg_constraint", 2606),
+    ("pg_depend", 2608),
     ("pg_description", 2609),
     ("pg_index", 2610),
+    ("pg_inherits", 2611),
+    ("pg_language", 2612),
     ("pg_namespace", 2615),
+    ("pg_opclass", 2616),
+    ("pg_operator", 2617),
     ("pg_rewrite", 2618),
     ("pg_trigger", 2620),
+    ("pg_opfamily", 2753),
+    ("pg_db_role_setting", 2964),
     ("pg_extension", 3079),
+    ("pg_foreign_table", 3118),
+    ("pg_policy", 3256),
+    ("pg_partitioned_table", 3350),
+    ("pg_statistic_ext", 3381),
+    ("pg_init_privs", 3394),
     ("pg_collation", 3456),
     ("pg_event_trigger", 3466),
+    ("pg_range", 3541),
+    ("pg_shseclabel", 3592),
+    ("pg_seclabel", 3596),
+    ("pg_subscription", 6100),
     ("pg_publication", 6104),
+    ("pg_publication_rel", 6106),
+    ("pg_publication_namespace", 6237),
 ];
 
 impl Session {
@@ -255,6 +285,14 @@ impl Session {
         }
         let schema = schema.map(|s| format!("{s}.")).unwrap_or_default();
         Err(SqlError::undefined_table(&format!("{schema}{name}")))
+    }
+
+    /// Whether `oid` identifies an existing relation in `pg_class` (user or catalog relation).
+    pub(super) fn relation_exists_by_oid(&self, oid: i64) -> SqlResult<bool> {
+        if CATALOG_RELATIONS.iter().any(|(_, id)| *id == oid) {
+            return Ok(true);
+        }
+        self.with_catalog(|c, v| Ok(c.relation(v, oid)?.is_some()))
     }
 
     /// to_regclass displays just the name if the search path resolves it to this OID.

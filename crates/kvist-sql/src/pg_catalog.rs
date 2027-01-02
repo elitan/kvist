@@ -93,6 +93,26 @@ pub fn policy_oid(policy_id: u32) -> i64 {
     250_000_000 + i64::from(policy_id)
 }
 
+/// Deterministic positive `i32`-range OID for a database on `branch_id`.
+///
+/// `main` (`branch_id <= 1`) keeps `1` for `postgres` and `16384 + db_id` for user databases.
+/// Every other branch receives a distinct deterministic positive OID so tools like
+/// `@supabase/pg-delta` (which fingerprint databases via `sha256(system_identifier, d.oid)`)
+/// distinguish branches on the same store.
+#[inline]
+pub(crate) fn database_oid(branch_id: u64, db_id: Option<u32>) -> i64 {
+    match (branch_id, db_id) {
+        (0 | 1, None) => 1,
+        (0 | 1, Some(id)) => 16_384 + i64::from(id),
+        (bid, db_id) => {
+            let slot = (bid - 2) % 2_000_000;
+            let base = 1_000_000 + (slot as i64) * 1024;
+            let offset = db_id.map_or(0, |id| i64::from(id % 1023) + 1);
+            base + offset
+        }
+    }
+}
+
 /// Deterministic OID for a role name (`0` for `PUBLIC`, `10` for `postgres`).
 pub fn role_oid(role: &str) -> i64 {
     if role.eq_ignore_ascii_case("public") {
@@ -2154,37 +2174,44 @@ pub(crate) fn resolve_virtual_table(
                 let cols = vec![
                     col("oid", DataType::Int4),
                     col("amname", DataType::Text),
+                    col("amhandler", DataType::Text),
                     col("amtype", DataType::Text),
                 ];
                 let mut rows = vec![
                     vec![
                         Value::Int64(2),
                         Value::Text("heap".into()),
+                        Value::Text("-".into()),
                         Value::Text("t".into()),
                     ],
                     vec![
                         Value::Int64(403),
                         Value::Text("btree".into()),
+                        Value::Text("-".into()),
                         Value::Text("i".into()),
                     ],
                     vec![
                         Value::Int64(2742),
                         Value::Text("gin".into()),
+                        Value::Text("-".into()),
                         Value::Text("i".into()),
                     ],
                     vec![
                         Value::Int64(405),
                         Value::Text("hash".into()),
+                        Value::Text("-".into()),
                         Value::Text("i".into()),
                     ],
                     vec![
                         Value::Int64(783),
                         Value::Text("gist".into()),
+                        Value::Text("-".into()),
                         Value::Text("i".into()),
                     ],
                     vec![
                         Value::Int64(BRIN_OID),
                         Value::Text("brin".into()),
+                        Value::Text("-".into()),
                         Value::Text("i".into()),
                     ],
                 ];
@@ -2192,6 +2219,7 @@ pub(crate) fn resolve_virtual_table(
                     rows.push(vec![
                         Value::Int64(RUM_OID),
                         Value::Text("rum".into()),
+                        Value::Text("-".into()),
                         Value::Text("i".into()),
                     ]);
                 }
@@ -2726,7 +2754,7 @@ pub(crate) fn resolve_virtual_table(
                     col("dattablespace", DataType::Int4),
                 ];
                 let mut rows = vec![vec![
-                    Value::Int64(1),
+                    Value::Int64(database_oid(reader.branch_id, None)),
                     Value::Text("postgres".into()),
                     Value::Int64(10),
                     Value::Int64(6),
@@ -2745,7 +2773,7 @@ pub(crate) fn resolve_virtual_table(
                 for db in list_databases(reader.root)? {
                     if !db.name.eq_ignore_ascii_case("postgres") {
                         rows.push(vec![
-                            Value::Int64(16384 + db.id as i64),
+                            Value::Int64(database_oid(reader.branch_id, Some(db.id))),
                             Value::Text(db.name),
                             Value::Int64(10),
                             Value::Int64(6),
@@ -2769,7 +2797,8 @@ pub(crate) fn resolve_virtual_table(
                 }));
             }
             "pg_roles" | "pg_authid" => {
-                let cols = vec![
+                let is_roles = lower == "pg_roles";
+                let mut cols = vec![
                     col("oid", DataType::Int4),
                     col("rolname", DataType::Text),
                     col("rolsuper", DataType::Bool),
@@ -2780,8 +2809,10 @@ pub(crate) fn resolve_virtual_table(
                     col("rolreplication", DataType::Bool),
                     col("rolbypassrls", DataType::Bool),
                     col("rolconnlimit", DataType::Int4),
+                    col("rolpassword", DataType::Text),
+                    col("rolvaliduntil", DataType::Timestamptz),
                 ];
-                let rows = vec![vec![
+                let mut row = vec![
                     Value::Int64(10),
                     Value::Text("postgres".into()),
                     Value::Bool(true),
@@ -2792,10 +2823,16 @@ pub(crate) fn resolve_virtual_table(
                     Value::Bool(true),
                     Value::Bool(true),
                     Value::Int64(-1),
-                ]];
+                    Value::Text("********".into()),
+                    Value::Null,
+                ];
+                if is_roles {
+                    cols.push(col("rolconfig", DataType::Array(Box::new(DataType::Text))));
+                    row.push(Value::Null);
+                }
                 return Ok(Some(VirtualTable {
                     columns: cols,
-                    rows,
+                    rows: vec![row],
                 }));
             }
             "pg_user" => {
@@ -2831,11 +2868,15 @@ pub(crate) fn resolve_virtual_table(
                     col("oid", DataType::Int4),
                     col("spcname", DataType::Text),
                     col("spcowner", DataType::Int4),
+                    col("spcacl", DataType::Array(Box::new(DataType::Text))),
+                    col("spcoptions", DataType::Array(Box::new(DataType::Text))),
                 ];
                 let rows = vec![vec![
                     Value::Int64(1663),
                     Value::Text("pg_default".into()),
                     Value::Int64(10),
+                    Value::Null,
+                    Value::Null,
                 ]];
                 return Ok(Some(VirtualTable {
                     columns: cols,
@@ -2853,6 +2894,9 @@ pub(crate) fn resolve_virtual_table(
                     col("collencoding", DataType::Int4),
                     col("collcollate", DataType::Text),
                     col("collctype", DataType::Text),
+                    col("colllocale", DataType::Text),
+                    col("collicurules", DataType::Text),
+                    col("collversion", DataType::Text),
                 ];
                 let rows = [(100, "default", "d", None), (950, "C", "c", Some("C"))]
                     .map(|(oid, name, provider, locale)| {
@@ -2867,6 +2911,9 @@ pub(crate) fn resolve_virtual_table(
                             Value::Int64(-1),
                             locale.clone(),
                             locale,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
                         ]
                     })
                     .into();
@@ -2892,8 +2939,16 @@ pub(crate) fn resolve_virtual_table(
                     col("deadlocks", DataType::Int8),
                     col("temp_bytes", DataType::Int8),
                 ];
+                let active_db_id = if active_database.eq_ignore_ascii_case("postgres") {
+                    None
+                } else {
+                    list_databases(reader.root)?
+                        .into_iter()
+                        .find(|db| db.name.eq_ignore_ascii_case(active_database))
+                        .map(|db| db.id)
+                };
                 let rows = vec![vec![
-                    Value::Int64(1),
+                    Value::Int64(database_oid(reader.branch_id, active_db_id)),
                     Value::Text(active_database.to_string()),
                     Value::Int64(1),
                     Value::Int64(1),
@@ -2957,6 +3012,18 @@ pub(crate) fn resolve_virtual_table(
                     vec![
                         Value::Text("TimeZone".into()),
                         Value::Text(crate::time_zone::session_name()),
+                    ],
+                    vec![
+                        Value::Text("max_connections".into()),
+                        Value::Text("100".into()),
+                    ],
+                    vec![
+                        Value::Text("max_locks_per_transaction".into()),
+                        Value::Text("64".into()),
+                    ],
+                    vec![
+                        Value::Text("max_prepared_transactions".into()),
+                        Value::Text("0".into()),
                     ],
                 ];
                 return Ok(Some(VirtualTable {
@@ -3711,6 +3778,10 @@ pub(crate) fn resolve_virtual_table(
                         col("lanowner", DataType::Int4),
                         col("lanispl", DataType::Bool),
                         col("lanpltrusted", DataType::Bool),
+                        col("lanplcallfoid", DataType::Int4),
+                        col("laninline", DataType::Int4),
+                        col("lanvalidator", DataType::Int4),
+                        col("lanacl", DataType::Array(Box::new(DataType::Text))),
                     ],
                     rows: vec![
                         vec![
@@ -3719,6 +3790,10 @@ pub(crate) fn resolve_virtual_table(
                             Value::Int64(10),
                             Value::Bool(true),
                             Value::Bool(true),
+                            Value::Int64(0),
+                            Value::Int64(0),
+                            Value::Int64(0),
+                            Value::Null,
                         ],
                         vec![
                             Value::Int64(12),
@@ -3726,6 +3801,10 @@ pub(crate) fn resolve_virtual_table(
                             Value::Int64(10),
                             Value::Bool(false),
                             Value::Bool(false),
+                            Value::Int64(0),
+                            Value::Int64(0),
+                            Value::Int64(0),
+                            Value::Null,
                         ],
                         vec![
                             Value::Int64(14),
@@ -3733,6 +3812,10 @@ pub(crate) fn resolve_virtual_table(
                             Value::Int64(10),
                             Value::Bool(false),
                             Value::Bool(true),
+                            Value::Int64(0),
+                            Value::Int64(0),
+                            Value::Int64(0),
+                            Value::Null,
                         ],
                     ],
                 }));
@@ -3812,6 +3895,30 @@ fn empty_catalog(name: &str) -> Option<Vec<ColumnInfo>> {
             col("evtenabled", DataType::Text),
             col("evttags", DataType::Array(Box::new(DataType::Text))),
         ],
+        "pg_foreign_data_wrapper" => vec![
+            col("oid", DataType::Int4),
+            col("fdwname", DataType::Text),
+            col("fdwowner", DataType::Int4),
+            col("fdwhandler", DataType::Int4),
+            col("fdwvalidator", DataType::Int4),
+            col("fdwacl", DataType::Array(Box::new(DataType::Text))),
+            col("fdwoptions", DataType::Array(Box::new(DataType::Text))),
+        ],
+        "pg_foreign_server" => vec![
+            col("oid", DataType::Int4),
+            col("srvname", DataType::Text),
+            col("srvowner", DataType::Int4),
+            col("srvfdw", DataType::Int4),
+            col("srvtype", DataType::Text),
+            col("srvversion", DataType::Text),
+            col("srvacl", DataType::Array(Box::new(DataType::Text))),
+            col("srvoptions", DataType::Array(Box::new(DataType::Text))),
+        ],
+        "pg_foreign_table" => vec![
+            col("ftrelid", DataType::Int4),
+            col("ftserver", DataType::Int4),
+            col("ftoptions", DataType::Array(Box::new(DataType::Text))),
+        ],
         "pg_inherits" => vec![
             col("inhrelid", DataType::Int4),
             col("inhparent", DataType::Int4),
@@ -3839,10 +3946,16 @@ fn empty_catalog(name: &str) -> Option<Vec<ColumnInfo>> {
             col("oprnamespace", DataType::Int4),
             col("oprowner", DataType::Int4),
             col("oprkind", DataType::Text),
+            col("oprcanmerge", DataType::Bool),
+            col("oprcanhash", DataType::Bool),
             col("oprleft", DataType::Int4),
             col("oprright", DataType::Int4),
             col("oprresult", DataType::Int4),
+            col("oprcom", DataType::Int4),
+            col("oprnegate", DataType::Int4),
             col("oprcode", DataType::Int4),
+            col("oprrest", DataType::Int4),
+            col("oprjoin", DataType::Int4),
         ],
         "pg_opfamily" => vec![
             col("oid", DataType::Int4),
@@ -3850,6 +3963,23 @@ fn empty_catalog(name: &str) -> Option<Vec<ColumnInfo>> {
             col("opfname", DataType::Text),
             col("opfnamespace", DataType::Int4),
             col("opfowner", DataType::Int4),
+        ],
+        "pg_partitioned_table" => vec![
+            col("partrelid", DataType::Int4),
+            col("partstrat", DataType::Text),
+            col("partnatts", DataType::Int2),
+            col("partdefid", DataType::Int4),
+            col("partattrs", DataType::Array(Box::new(DataType::Int2))),
+            col("partclass", DataType::Array(Box::new(DataType::Int4))),
+            col("partcollation", DataType::Array(Box::new(DataType::Int4))),
+            col("partexprs", DataType::Text),
+        ],
+        "pg_prepared_xacts" => vec![
+            col("transaction", DataType::Xid),
+            col("gid", DataType::Text),
+            col("prepared", DataType::Timestamptz),
+            col("owner", DataType::Text),
+            col("database", DataType::Text),
         ],
         "pg_publication" => vec![
             col("oid", DataType::Int4),
@@ -3895,6 +4025,8 @@ fn empty_catalog(name: &str) -> Option<Vec<ColumnInfo>> {
             col("ev_type", DataType::Text),
             col("ev_enabled", DataType::Text),
             col("is_instead", DataType::Bool),
+            col("ev_qual", DataType::Text),
+            col("ev_action", DataType::Text),
         ],
         "pg_rules" => vec![
             col("schemaname", DataType::Text),
@@ -3902,18 +4034,74 @@ fn empty_catalog(name: &str) -> Option<Vec<ColumnInfo>> {
             col("rulename", DataType::Text),
             col("definition", DataType::Text),
         ],
+        "pg_seclabel" => vec![
+            col("objoid", DataType::Int4),
+            col("classoid", DataType::Int4),
+            col("objsubid", DataType::Int4),
+            col("provider", DataType::Text),
+            col("label", DataType::Text),
+        ],
         "pg_shdescription" => vec![
             col("objoid", DataType::Int4),
             col("classoid", DataType::Int4),
             col("description", DataType::Text),
+        ],
+        "pg_shseclabel" => vec![
+            col("objoid", DataType::Int4),
+            col("classoid", DataType::Int4),
+            col("provider", DataType::Text),
+            col("label", DataType::Text),
         ],
         "pg_statistic_ext" => vec![
             col("oid", DataType::Int4),
             col("stxrelid", DataType::Int4),
             col("stxname", DataType::Text),
             col("stxnamespace", DataType::Int4),
+            col("stxowner", DataType::Int4),
+            col("stxstattarget", DataType::Int4),
             col("stxkeys", DataType::Array(Box::new(DataType::Int2))),
             col("stxkind", DataType::Array(Box::new(DataType::Text))),
+            col("stxexprs", DataType::Text),
+        ],
+        "pg_subscription" => vec![
+            col("oid", DataType::Int4),
+            col("subdbid", DataType::Int4),
+            col("subskiplsn", DataType::Text),
+            col("subname", DataType::Text),
+            col("subowner", DataType::Int4),
+            col("subenabled", DataType::Bool),
+            col("subbinary", DataType::Bool),
+            col("substream", DataType::Text),
+            col("subtwophasestate", DataType::Text),
+            col("subdisableonerr", DataType::Bool),
+            col("subpasswordrequired", DataType::Bool),
+            col("subrunasowner", DataType::Bool),
+            col("subfailover", DataType::Bool),
+            col("subconninfo", DataType::Text),
+            col("subslotname", DataType::Text),
+            col("subsynccommit", DataType::Text),
+            col("subpublications", DataType::Array(Box::new(DataType::Text))),
+            col("suborigin", DataType::Text),
+        ],
+        "pg_subscription_rel" => vec![
+            col("srsubid", DataType::Int4),
+            col("srrelid", DataType::Int4),
+            col("srsubstate", DataType::Text),
+            col("srsublsn", DataType::Text),
+        ],
+        "pg_user_mapping" => vec![
+            col("oid", DataType::Int4),
+            col("umuser", DataType::Int4),
+            col("umserver", DataType::Int4),
+            col("umoptions", DataType::Array(Box::new(DataType::Text))),
+        ],
+        "pg_user_mappings" => vec![
+            col("umid", DataType::Int4),
+            col("srvid", DataType::Int4),
+            col("srvname", DataType::Text),
+            col("umuser", DataType::Int4),
+            col("usename", DataType::Text),
+            col("umoptions", DataType::Array(Box::new(DataType::Text))),
         ],
         _ => return None,
     })

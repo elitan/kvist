@@ -773,6 +773,29 @@ const BUILTINS: &[Builtin] = {
                 "pg_control_last_modified",
             ],
         ),
+        B::stable(51_401, "pg_partition_root", REGCLASS, &[REGCLASS]),
+        B::stable(51_402, "pg_get_ruledef", TEXT, &[OID, BOOL]),
+        B::stable(51_403, "pg_partition_tree", RECORD, &[REGCLASS])
+            .retset()
+            .with_out_params(
+                &[REGCLASS, REGCLASS, REGCLASS, BOOL, INT4],
+                &["i", "o", "o", "o", "o"],
+                &["rootrelid", "relid", "parentrelid", "isleaf", "level"],
+            ),
+        B::imm(51_404, "aclexplode", RECORD, &[TEXT_ARR])
+            .retset()
+            .with_out_params(
+                &[TEXT_ARR, OID, OID, TEXT, BOOL],
+                &["i", "o", "o", "o", "o"],
+                &[
+                    "acl",
+                    "grantor",
+                    "grantee",
+                    "privilege_type",
+                    "is_grantable",
+                ],
+            ),
+        B::stable(51_405, "acldefault", TEXT_ARR, &[CHAR, OID]),
         // ---- Aggregates (51_200..) ----
         B::agg(51_201, "count", INT8, &[]),
         B::agg(51_202, "count", INT8, &[ANY]),

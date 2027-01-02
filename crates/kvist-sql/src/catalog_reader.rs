@@ -92,6 +92,8 @@ pub(crate) struct CatalogReader<'a> {
     pub view: &'a dyn KvView,
     /// All databases
     pub root: &'a dyn KvView,
+    /// Immutable store branch identifier for deterministic per-branch `pg_database.oid`.
+    pub branch_id: u64,
     pub catalog: &'a CatalogLookup,
     pub view_columns: ViewColumns<'a>,
     /// Whether `pg_stats` may expose column statistics for a table to the current session.

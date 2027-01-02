@@ -197,6 +197,10 @@ impl Session {
         let reader = CatalogReader {
             view,
             root,
+            branch_id: self
+                .branch_id
+                .or_else(|| self.store.branch_id(&self.branch))
+                .unwrap_or(1),
             catalog: &catalog,
             view_columns: &|v| catalog.view_columns(v, || self.view_columns(&v.query)),
             stats_visible: &|t| stats_vis.is_visible(t),
@@ -302,6 +306,10 @@ impl Session {
                     prefix: &self.db_prefix,
                 },
                 root,
+                branch_id: self
+                    .branch_id
+                    .or_else(|| self.store.branch_id(&self.branch))
+                    .unwrap_or(1),
                 catalog: &CatalogLookup::default(),
                 view_columns: &|_| Vec::new(),
                 stats_visible: &|_| Ok(false),
@@ -524,6 +532,10 @@ impl Session {
                     prefix: &self.db_prefix,
                 },
                 root,
+                branch_id: self
+                    .branch_id
+                    .or_else(|| self.store.branch_id(&self.branch))
+                    .unwrap_or(1),
                 catalog: &catalog,
                 view_columns: &|v| catalog.view_columns(v, || self.view_columns(&v.query)),
                 stats_visible: &|t| stats_vis.is_visible(t),

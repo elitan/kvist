@@ -419,12 +419,25 @@ const TO_REGCLASS: RegType = RegType {
     peer_oid: "__kvist_regclass_oid",
 };
 
-const REG_TYPES: [&RegType; 4] = [&REGCLASS, &REGPROC, &REGPROCEDURE, &TO_REGCLASS];
+const PG_PARTITION_ROOT: RegType = RegType {
+    cast: "pg_partition_root",
+    text: "__kvist_pg_partition_root_text",
+    oid: "__kvist_pg_partition_root_oid",
+    peer_oid: "__kvist_regclass_oid",
+};
+
+const REG_TYPES: [&RegType; 5] = [
+    &REGCLASS,
+    &REGPROC,
+    &REGPROCEDURE,
+    &TO_REGCLASS,
+    &PG_PARTITION_ROOT,
+];
 
 /// Show a `regclass` and the like as text.
 fn show_regclass(expr: &mut Expr) {
     if let Expr::Function { name, .. } = expr
-        && let Some(reg) = REG_TYPES.iter().find(|r| r.cast == name)
+        && let Some(reg) = REG_TYPES.iter().find(|r| r.cast.eq_ignore_ascii_case(name))
     {
         *name = reg.text.into();
     }
@@ -466,7 +479,7 @@ fn for_each_output(query: &mut Query, f: fn(&mut Expr)) {
 fn regclass_to_oid(expr: &mut Expr) {
     match expr {
         Expr::Function { name, .. } => {
-            if let Some(reg) = REG_TYPES.iter().find(|r| r.cast == name) {
+            if let Some(reg) = REG_TYPES.iter().find(|r| r.cast.eq_ignore_ascii_case(name)) {
                 *name = reg.oid.into();
             }
         }
@@ -477,9 +490,8 @@ fn regclass_to_oid(expr: &mut Expr) {
 
 fn reg_type(expr: &Expr) -> Option<&'static RegType> {
     match expr {
-        Expr::Function { name, .. } => {
-            (REG_TYPES.into_iter()).find(|r| r.cast == name || r.oid == name)
-        }
+        Expr::Function { name, .. } => (REG_TYPES.into_iter())
+            .find(|r| r.cast.eq_ignore_ascii_case(name) || r.oid.eq_ignore_ascii_case(name)),
         Expr::Subquery(query) => output(&query.body, 0).and_then(reg_type),
         _ => None,
     }
@@ -1122,7 +1134,7 @@ fn imply_lateral(first: &TableFactor, joins: &mut [Join]) {
 
 /// The columns of functions in `FROM` that never return rows: Kvist has no privileges and partitions.
 fn empty_set_columns(function: &str) -> Option<&'static [(&'static str, DataType)]> {
-    match function {
+    match function.to_ascii_lowercase().as_str() {
         "aclexplode" => Some(&[
             ("grantor", DataType::Int4),
             ("grantee", DataType::Int4),
@@ -8187,6 +8199,11 @@ impl Parser {
             }
             self.expect(&Token::RParen)?;
             validate_call_args(&args)?;
+            if name.eq_ignore_ascii_case("pg_partition_root")
+                && let Some(arg) = args.first_mut()
+            {
+                regclass_to_oid(argument_value_mut(arg));
+            }
         }
         let is_ordered_set = is_ordered_set(&name);
         let within_group = self.is_kw("WITHIN")
