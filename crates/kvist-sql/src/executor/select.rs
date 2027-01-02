@@ -234,7 +234,7 @@ pub(super) fn is_srf_call(expr: &Expr) -> bool {
             || super::srf::is_builtin_set_srf(name))
 }
 
-pub(super) fn contains_srf(expr: &Expr) -> bool {
+pub(crate) fn contains_srf(expr: &Expr) -> bool {
     contains(expr, is_srf_call)
 }
 

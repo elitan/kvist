@@ -895,6 +895,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         },
         "unnest" => match first? {
             T::Array(inner) => *inner,
+            T::TsVector => T::Composite(crate::executor::tsvector_unnest_row_type()),
             t => t,
         },
         "array_agg" => match first? {
@@ -2046,6 +2047,7 @@ fn is_core_builtin_resolved(name: &str) -> bool {
             | "hashtext"
             | "hashtextextended"
             | "array_fill"
+            | "unnest"
             | "tsvector_to_array"
             | "jsonb_path_exists"
             | "jsonb_path_match"
@@ -2140,6 +2142,33 @@ fn resolve_core_builtin(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> Sq
             }
             literal_to(&mut args[1], &Some(T::Int4))?;
         }
+        "unnest" => {
+            if k.len() != 1 {
+                return Err(bad());
+            }
+            match &k[0] {
+                Some(t) if matches!(plain(t), T::Array(_) | T::TsVector) => {}
+                Some(_) => return Err(bad()),
+                None if defaults_unknown_to_text(&args[0]) => {
+                    return Err(SqlError::Pg {
+                        code: "42883",
+                        message: "function unnest(text) does not exist".into(),
+                    }
+                    .with_hint(
+                        "No function matches the given name and argument types. You might need to \
+                         add explicit type casts.",
+                    ));
+                }
+                None if matches!(
+                    args[0],
+                    Expr::Literal(Value::Text(_) | Value::Null) | Expr::Param(_)
+                ) =>
+                {
+                    return Err(crate::executor::unnest_ambiguous_unknown());
+                }
+                None => {}
+            }
+        }
         "tsvector_to_array" => {
             if k.len() != 1 || !matches!(k[0], None | Some(T::TsVector)) {
                 return Err(bad());
@@ -2196,7 +2225,7 @@ fn resolve_named_make(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> SqlR
 
 /// Whether `expr` is a unifying expression (`CASE`, `COALESCE`, `GREATEST`, `LEAST`, `NULLIF`)
 /// whose all-unknown branches default to `text` in PostgreSQL rather than staying `unknown`.
-fn defaults_unknown_to_text(expr: &Expr) -> bool {
+pub(crate) fn defaults_unknown_to_text(expr: &Expr) -> bool {
     match expr {
         Expr::Case { .. } => true,
         Expr::Function { name, .. } => matches!(
@@ -2604,7 +2633,9 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
                 if is_jsonpath(&args[0]) || is_jsonpath_array(&args[0]) {
                     return Ok(Some(T::Text));
                 }
-                if let [Some(t)] = kids {
+                if let [Some(t)] = kids
+                    && !crate::executor::contains_srf(&args[0])
+                {
                     *expr = Expr::Literal(Value::Text(t.pg_display_name()));
                     return Ok(Some(T::Text));
                 }

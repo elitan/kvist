@@ -129,6 +129,7 @@ const FLOAT4: i64 = 700;
 const FLOAT8: i64 = 701;
 const INET: i64 = 869;
 const NAME_ARR: i64 = 1003;
+const INT2_ARR: i64 = 1005;
 const INT4_ARR: i64 = 1007;
 const TEXT_ARR: i64 = 1009;
 const FLOAT8_ARR: i64 = 1022;
@@ -643,6 +644,13 @@ const BUILTINS: &[Builtin] = {
         B::imm(51_017, "setweight", TSVECTOR, &[TSVECTOR, CHAR]),
         B::imm(51_018, "strip", TSVECTOR, &[TSVECTOR]),
         B::imm(51_019, "tsvector_to_array", TEXT_ARR, &[TSVECTOR]),
+        B::imm(51_026, "unnest", RECORD, &[TSVECTOR])
+            .retset()
+            .with_out_params(
+                &[TSVECTOR, TEXT, INT2_ARR, TEXT_ARR],
+                &["i", "o", "o", "o"],
+                &["tsvector", "lexeme", "positions", "weights"],
+            ),
         B::imm(51_020, "numnode", INT4, &[TSQUERY]),
         B::imm(51_021, "tsquery_not", TSQUERY, &[TSQUERY]),
         B::imm(51_022, "tsquery_phrase", TSQUERY, &[TSQUERY, TSQUERY]),

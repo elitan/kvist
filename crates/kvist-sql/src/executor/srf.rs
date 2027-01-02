@@ -245,6 +245,211 @@ pub(crate) fn builtin_unnest_out_name(
     }
 }
 
+/// Output fields of `unnest(tsvector)`: `(lexeme text, positions smallint[], weights text[])`.
+pub(crate) fn tsvector_unnest_fields() -> Vec<RowField> {
+    vec![
+        RowField::of_type("lexeme", DataType::Text),
+        RowField::of_type("positions", DataType::Array(Box::new(DataType::Int2))),
+        RowField::of_type("weights", DataType::Array(Box::new(DataType::Text))),
+    ]
+}
+
+/// Anonymous `record` type carrying the field names and types of `unnest(tsvector)`.
+pub(crate) fn tsvector_unnest_row_type() -> RowType {
+    RowType::of_fields(tsvector_unnest_fields())
+}
+
+/// Whether `ty` resolves to `tsvector` (unwrapping `DataType::Shown`).
+pub(crate) fn is_tsvector_type(ty: &Option<DataType>) -> bool {
+    ty.as_ref()
+        .is_some_and(|t| matches!(crate::typing::plain(t), DataType::TsVector))
+}
+
+/// Fast syntactic check for expressions known to yield `tsvector` without a full `TypeEnv`
+/// (used by `enums.rs` and `plpgsql/bind.rs`).
+pub(crate) fn expr_is_tsvector(expr: &Expr) -> bool {
+    match expr {
+        Expr::Cast { data_type, .. } => *data_type == DataType::TsVector,
+        Expr::Function { name, args, .. } => {
+            let lower = base_name(name);
+            if matches!(
+                lower.to_ascii_lowercase().as_str(),
+                "to_tsvector"
+                    | "setweight"
+                    | "strip"
+                    | "array_to_tsvector"
+                    | "json_to_tsvector"
+                    | "jsonb_to_tsvector"
+                    | "tsvector_delete"
+                    | "tsvector_filter"
+            ) {
+                return true;
+            }
+            if lower.eq_ignore_ascii_case("coalesce") || lower.eq_ignore_ascii_case("nullif") {
+                return args.iter().any(expr_is_tsvector);
+            }
+            false
+        }
+        Expr::Binary {
+            op: crate::ast::BinaryOp::Concat,
+            left,
+            right,
+        } => expr_is_tsvector(left) || expr_is_tsvector(right),
+        Expr::Case {
+            when_then,
+            else_expr,
+            ..
+        } => {
+            when_then.iter().any(|(_, r)| expr_is_tsvector(r))
+                || else_expr.as_deref().is_some_and(expr_is_tsvector)
+        }
+        _ => false,
+    }
+}
+
+/// PostgreSQL error for `unnest(unknown)` when overloaded between `anyarray` and `tsvector`.
+pub(crate) fn unnest_ambiguous_unknown() -> SqlError {
+    SqlError::Pg {
+        code: "42725",
+        message: "function unnest(unknown) is not unique".into(),
+    }
+    .with_hint(
+        "Could not choose a best candidate function. You might need to add explicit type casts.",
+    )
+}
+
+/// Expand a `tsvector` into `(lexeme, positions, weights)` rows matching PostgreSQL 18.
+/// Lexemes without position information yield `NULL` for both `positions` and `weights`.
+#[inline(never)]
+pub(crate) fn unnest_tsvector_rows(tv: &crate::tsearch::TsVector) -> SqlResult<Vec<Vec<Value>>> {
+    let mut srf_mem = crate::memory::MemoryReservation::new();
+    let mut out = Vec::with_capacity(tv.len());
+    for lexeme in tv.lexemes() {
+        let (positions, weights) = if lexeme.positions.is_empty() {
+            (Value::Null, Value::Null)
+        } else {
+            let mut pos = Vec::with_capacity(lexeme.positions.len());
+            let mut wts = Vec::with_capacity(lexeme.positions.len());
+            for p in &lexeme.positions {
+                pos.push(Value::Int64(i64::from(p.at())));
+                let label = match p.weight() {
+                    3 => "A",
+                    2 => "B",
+                    1 => "C",
+                    _ => "D",
+                };
+                wts.push(Value::Text(label.into()));
+            }
+            (Value::Array(pos), Value::Array(wts))
+        };
+        let row = vec![Value::Text(lexeme.word.clone()), positions, weights];
+        srf_mem.try_grow_row(&row)?;
+        out.push(row);
+    }
+    Ok(out)
+}
+
+/// Expand a `tsvector` into `record` values for target-list `SELECT unnest(tsvector)`.
+#[inline(never)]
+pub(crate) fn unnest_tsvector_records(tv: &crate::tsearch::TsVector) -> SqlResult<Vec<Value>> {
+    let row_type = tsvector_unnest_row_type();
+    let rows = unnest_tsvector_rows(tv)?;
+    Ok(rows
+        .into_iter()
+        .map(|vals| Row::new(row_type.clone(), vals).into())
+        .collect())
+}
+
+/// Output `(bindings, types)` of `TableFactor::Unnest` given the resolved argument types.
+/// Shared by `Describer::factor` and `Session::scan_unnest`.
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+pub(super) fn unnest_columns(
+    exprs: &[Expr],
+    arg_types: &[Option<DataType>],
+    without_unnest: bool,
+    with_ordinality: bool,
+    alias: &Option<String>,
+    col_aliases: &[String],
+) -> SqlResult<(Vec<(Option<String>, String)>, Vec<DataType>)> {
+    if without_unnest {
+        let out_name = builtin_unnest_out_name(exprs, true);
+        let names = super::describe::unnest_names(
+            exprs.len(),
+            with_ordinality,
+            alias,
+            col_aliases,
+            out_name,
+        );
+        let mut types: Vec<DataType> = arg_types
+            .iter()
+            .map(|ty| match ty {
+                Some(DataType::Array(inner)) => (**inner).clone(),
+                Some(other) => other.clone(),
+                None => DataType::Text,
+            })
+            .collect();
+        if with_ordinality {
+            types.push(DataType::Int8);
+        }
+        return Ok((names, types));
+    }
+
+    let mut base: Vec<(String, DataType)> = Vec::with_capacity(arg_types.len());
+    for ty in arg_types {
+        if is_tsvector_type(ty) {
+            base.push(("lexeme".into(), DataType::Text));
+            base.push((
+                "positions".into(),
+                DataType::Array(Box::new(DataType::Int2)),
+            ));
+            base.push(("weights".into(), DataType::Array(Box::new(DataType::Text))));
+        } else {
+            let col_name = if exprs.len() == 1 {
+                alias.clone().unwrap_or_else(|| "unnest".into())
+            } else {
+                "unnest".into()
+            };
+            let dt = match ty {
+                Some(DataType::Array(inner)) => (**inner).clone(),
+                Some(other) => other.clone(),
+                None => DataType::Text,
+            };
+            base.push((col_name, dt));
+        }
+    }
+
+    let avail = base.len() + usize::from(with_ordinality);
+    if col_aliases.len() > avail {
+        let tbl = alias.as_deref().unwrap_or("unnest");
+        return Err(SqlError::Pg {
+            code: "42P10",
+            message: format!(
+                "table \"{tbl}\" has {avail} columns available but {} columns specified",
+                col_aliases.len()
+            ),
+        });
+    }
+
+    let qualifier = alias.clone().or_else(|| Some("unnest".into()));
+    let mut names = Vec::with_capacity(avail);
+    let mut types = Vec::with_capacity(avail);
+    for (i, (default_name, dt)) in base.into_iter().enumerate() {
+        let name = col_aliases.get(i).cloned().unwrap_or(default_name);
+        names.push((qualifier.clone(), name));
+        types.push(dt);
+    }
+    if with_ordinality {
+        let ord_name = col_aliases
+            .get(names.len())
+            .cloned()
+            .unwrap_or_else(|| "ordinality".into());
+        names.push((qualifier, ord_name));
+        types.push(DataType::Int8);
+    }
+    Ok((names, types))
+}
+
 /// Output `(bindings, types)` of a fixed-schema built-in SRF in `FROM`, applying table/column
 /// aliases and optional `WITH ORDINALITY`.
 pub(crate) fn builtin_srf_columns(
@@ -1073,42 +1278,154 @@ impl Session {
             active_branch: &self.branch,
             outer: &outer,
         };
-        let mut arrays: Vec<Vec<Value>> = Vec::with_capacity(exprs.len());
-        let mut col_types: Vec<DataType> = Vec::with_capacity(exprs.len());
-        for e in exprs {
-            let known = self.with_types(&[], &[], ctes, |env| static_type(e, env));
-            let v = self.eval_expr_full(&*self.resolve_expr(e, &[], &[], ctes)?, &env, ctes)?;
-            let items = super::unnest(v);
-            let sample = || items.iter().find(|v| !v.is_null()).map(Value::data_type);
-            let known = known.map(|t| match t {
-                DataType::Array(inner) => *inner,
-                t => t,
-            });
-            col_types.push(known.or_else(sample).unwrap_or(DataType::Text));
-            arrays.push(items);
+        if without_unnest {
+            let mut arrays: Vec<Vec<Value>> = Vec::with_capacity(exprs.len());
+            let mut col_types: Vec<DataType> = Vec::with_capacity(exprs.len());
+            for e in exprs {
+                let known = self.with_types(&[], &[], ctes, |env| static_type(e, env));
+                let v = self.eval_expr_full(&*self.resolve_expr(e, &[], &[], ctes)?, &env, ctes)?;
+                let items = super::unnest(v);
+                let sample = || items.iter().find(|v| !v.is_null()).map(Value::data_type);
+                let known = known.map(|t| match t {
+                    DataType::Array(inner) => *inner,
+                    t => t,
+                });
+                col_types.push(known.or_else(sample).unwrap_or(DataType::Text));
+                arrays.push(items);
+            }
+            let max_len = arrays.iter().map(|a| a.len()).max().unwrap_or(0);
+            let out_name = builtin_unnest_out_name(exprs, true);
+            let names = super::describe::unnest_names(
+                exprs.len(),
+                with_ordinality,
+                alias,
+                col_aliases,
+                out_name,
+            );
+            if with_ordinality {
+                col_types.push(DataType::Int8);
+            }
+            let mut rows = Vec::with_capacity(max_len);
+            for r_i in 0..max_len {
+                self.interrupt.tick()?;
+                let mut r = Vec::with_capacity(names.len());
+                for arr in &arrays {
+                    r.push(arr.get(r_i).cloned().unwrap_or(Value::Null));
+                }
+                if with_ordinality {
+                    r.push(Value::Int64((r_i + 1) as i64));
+                }
+                rows.push(r);
+            }
+            return Ok((names, col_types, rows));
         }
-        let max_len = arrays.iter().map(|a| a.len()).max().unwrap_or(0);
-        let out_name = builtin_unnest_out_name(exprs, without_unnest);
-        let names = super::describe::unnest_names(
-            exprs.len(),
+
+        if exprs.is_empty() {
+            return Err(extensions::undefined_function("unnest", &[]));
+        }
+
+        enum UnnestGroup {
+            Array(Vec<Value>),
+            TsVector(Vec<Vec<Value>>),
+        }
+        impl UnnestGroup {
+            fn len(&self) -> usize {
+                match self {
+                    Self::Array(v) => v.len(),
+                    Self::TsVector(rows) => rows.len(),
+                }
+            }
+        }
+
+        let mut groups: Vec<UnnestGroup> = Vec::with_capacity(exprs.len());
+        let mut effective_types: Vec<Option<DataType>> = Vec::with_capacity(exprs.len());
+        for e in exprs {
+            let known = self.with_types(&[], &[], ctes, |tenv| static_type(e, tenv));
+            if known.is_none() {
+                if crate::typing::defaults_unknown_to_text(e) {
+                    return Err(extensions::undefined_function(
+                        "unnest",
+                        &[Value::Text(String::new())],
+                    ));
+                }
+                if matches!(e, Expr::Literal(Value::Text(_) | Value::Null)) {
+                    return Err(unnest_ambiguous_unknown());
+                }
+            }
+            let v = self.eval_expr_full(&*self.resolve_expr(e, &[], &[], ctes)?, &env, ctes)?;
+            let static_is_tsvector = is_tsvector_type(&known);
+            match v {
+                Value::TsVector(tv) => {
+                    groups.push(UnnestGroup::TsVector(unnest_tsvector_rows(&tv)?));
+                    effective_types.push(Some(DataType::TsVector));
+                }
+                Value::Null if static_is_tsvector => {
+                    groups.push(UnnestGroup::TsVector(Vec::new()));
+                    effective_types.push(Some(DataType::TsVector));
+                }
+                Value::Array(_) => {
+                    let items = super::unnest(v);
+                    let sample = || items.iter().find(|v| !v.is_null()).map(Value::data_type);
+                    let elem = known
+                        .map(|t| match crate::typing::plain(&t) {
+                            DataType::Array(inner) => *inner,
+                            other => other,
+                        })
+                        .or_else(sample)
+                        .unwrap_or(DataType::Text);
+                    groups.push(UnnestGroup::Array(items));
+                    effective_types.push(Some(DataType::Array(Box::new(elem))));
+                }
+                Value::Null => {
+                    let elem = known
+                        .map(|t| match crate::typing::plain(&t) {
+                            DataType::Array(inner) => *inner,
+                            other => other,
+                        })
+                        .unwrap_or(DataType::Text);
+                    groups.push(UnnestGroup::Array(Vec::new()));
+                    effective_types.push(Some(DataType::Array(Box::new(elem))));
+                }
+                other => {
+                    return Err(extensions::undefined_function("unnest", &[other]));
+                }
+            }
+        }
+
+        let (names, col_types) = unnest_columns(
+            exprs,
+            &effective_types,
+            false,
             with_ordinality,
             alias,
             col_aliases,
-            out_name,
-        );
-        if with_ordinality {
-            col_types.push(DataType::Int8);
-        }
+        )?;
+        let max_len = groups.iter().map(UnnestGroup::len).max().unwrap_or(0);
+        let mut srf_mem = crate::memory::MemoryReservation::new();
         let mut rows = Vec::with_capacity(max_len);
         for r_i in 0..max_len {
             self.interrupt.tick()?;
             let mut r = Vec::with_capacity(names.len());
-            for arr in &arrays {
-                r.push(arr.get(r_i).cloned().unwrap_or(Value::Null));
+            for g in &groups {
+                match g {
+                    UnnestGroup::Array(items) => {
+                        r.push(items.get(r_i).cloned().unwrap_or(Value::Null));
+                    }
+                    UnnestGroup::TsVector(tv_rows) => {
+                        if let Some(tv_row) = tv_rows.get(r_i) {
+                            r.extend(tv_row.iter().cloned());
+                        } else {
+                            r.push(Value::Null);
+                            r.push(Value::Null);
+                            r.push(Value::Null);
+                        }
+                    }
+                }
             }
             if with_ordinality {
                 r.push(Value::Int64((r_i + 1) as i64));
             }
+            srf_mem.try_grow_row(&r)?;
             rows.push(r);
         }
         Ok((names, col_types, rows))

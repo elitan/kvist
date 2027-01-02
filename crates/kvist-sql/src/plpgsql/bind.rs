@@ -86,6 +86,9 @@ pub(super) struct LateBinding {
     argv: Option<usize>,
     /// A name that is also a column is not a variable.
     pub prefers_columns: bool,
+    /// Declared `tsvector` variable names/paths (`[name]` or `[label, name]`) so `Mode::Again`
+    /// classifies `unnest(v)` identically to `Mode::First`.
+    tsvector_vars: HashSet<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +108,61 @@ pub(super) enum Reference {
     IsNull(usize, bool),
 }
 
+/// Candidate `(schema, table, column)` whose runtime type may be `tsvector`.
+pub(super) type TableColRef = (Option<String>, String, String);
+
+/// Runtime check for whether a multi-arg `unnest(...)` item in `FROM` produces an unaliased
+/// column of a given name after applying `col_aliases` and optional `WITH ORDINALITY`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct UnnestCheck {
+    /// One entry per `unnest(...)` argument:
+    /// - `Ok(true)` = statically known `tsvector` (3 columns: `lexeme`, `positions`, `weights`)
+    /// - `Ok(false)` = statically known non-`tsvector` (1 column: `default_col`)
+    /// - `Err(cands)` = table column(s) whose runtime type determines 3 vs 1 columns
+    pub args: Vec<Result<bool, Vec<TableColRef>>>,
+    pub default_col: String,
+    pub with_ordinality: bool,
+    pub col_aliases_len: usize,
+}
+
+impl UnnestCheck {
+    /// Conservative bind-time check: whether `col` could possibly be emitted as an unaliased
+    /// column of this `unnest(...)` item at runtime.
+    fn may_produce(&self, col: &str) -> bool {
+        let mut max_pos = 0usize;
+        for arg in &self.args {
+            match arg {
+                Ok(true) => {
+                    for (off, name) in ["lexeme", "positions", "weights"].into_iter().enumerate() {
+                        if max_pos + off >= self.col_aliases_len && name == col {
+                            return true;
+                        }
+                    }
+                    max_pos += 3;
+                }
+                Ok(false) => {
+                    if max_pos >= self.col_aliases_len && self.default_col == col {
+                        return true;
+                    }
+                    max_pos += 1;
+                }
+                Err(_) => {
+                    if max_pos >= self.col_aliases_len && self.default_col == col {
+                        return true;
+                    }
+                    for (off, name) in ["lexeme", "positions", "weights"].into_iter().enumerate() {
+                        if max_pos + off >= self.col_aliases_len && name == col {
+                            return true;
+                        }
+                    }
+                    max_pos += 3;
+                }
+            }
+        }
+        self.with_ordinality && max_pos >= self.col_aliases_len && col == "ordinality"
+    }
+}
+
 /// A variable that could also be a column.
 #[derive(Debug, Clone)]
 pub(super) struct Conflict {
@@ -116,8 +174,12 @@ pub(super) struct Conflict {
     /// It is for sure, no matter what the tables look like.
     pub certain: bool,
     pub tables: Vec<(Option<String>, String)>,
+    /// Speculative `unnest(...)` items in `FROM` that may produce [`Self::column`] at runtime.
+    pub unnest_checks: Vec<UnnestCheck>,
     /// Tables whose columns are all in the result. In `ORDER BY`, such a column hides the variable.
     pub outputs: Vec<(Option<String>, String)>,
+    /// Speculative `unnest(...)` items in the result list (`ORDER BY`).
+    pub unnest_output_checks: Vec<UnnestCheck>,
 }
 
 /// `#variable_conflict`
@@ -150,9 +212,44 @@ pub(super) struct Named {
     pub variable: usize,
     /// Whether it can have fields.
     pub maybe_record: bool,
+    /// Whether it is statically declared as `tsvector`.
+    pub is_tsvector: bool,
 }
 
 impl Scopes {
+    /// Whether `parts` resolves to a variable statically declared as `tsvector`.
+    pub fn is_tsvector(&self, parts: &[String]) -> bool {
+        let get = |scope: &Scope, name: &String| scope.names.get(name).copied();
+        let of_scope = |scope: &Scope| match (parts, scope.label.as_ref()) {
+            ([name], _) => get(scope, name).map(|n| n.is_tsvector),
+            ([l, name], Some(label)) if l == label => get(scope, name).map(|n| n.is_tsvector),
+            _ => None,
+        };
+        self.levels.iter().rev().find_map(of_scope).unwrap_or(false)
+    }
+
+    /// Collect all variable paths (`[name]` and `[label, name]`) that resolve to a `tsvector`
+    /// variable in this scope stack (honoring inner-scope shadowing).
+    fn tsvector_vars(&self) -> HashSet<Vec<String>> {
+        let mut out = HashSet::new();
+        let mut seen_unqualified = HashSet::new();
+        let mut seen_labeled = HashSet::new();
+        for scope in self.levels.iter().rev() {
+            for (name, named) in &scope.names {
+                if seen_unqualified.insert(name.as_str()) && named.is_tsvector {
+                    out.insert(vec![name.clone()]);
+                }
+                if let Some(label) = &scope.label
+                    && seen_labeled.insert((label.as_str(), name.as_str()))
+                    && named.is_tsvector
+                {
+                    out.insert(vec![label.clone(), name.clone()]);
+                }
+            }
+        }
+        out
+    }
+
     /// `x`, `rec.field`, `label.x` or `label.rec.field`.
     pub fn resolve(&self, parts: &[String]) -> Option<Reference> {
         let get = |scope: &Scope, name: &String| scope.names.get(name).copied();
@@ -189,7 +286,11 @@ impl Sql {
         let bound = binder.bind(&source, kind, defer_unsupported)?;
         let on_conflict = scopes.on_conflict;
         // With `use_column` or in `ORDER BY`, a conflict changes what a name means.
-        let changes = |c: &Conflict| on_conflict == OnConflict::UseColumn || !c.outputs.is_empty();
+        let changes = |c: &Conflict| {
+            on_conflict == OnConflict::UseColumn
+                || !c.outputs.is_empty()
+                || !c.unnest_output_checks.is_empty()
+        };
         let is_late = !binder.records.is_empty() || binder.conflicts.iter().any(changes);
         let late = is_late.then(|| {
             Box::new(LateBinding {
@@ -199,6 +300,7 @@ impl Sql {
                 records: binder.records,
                 argv: scopes.argv,
                 prefers_columns: on_conflict == OnConflict::UseColumn,
+                tsvector_vars: scopes.tsvector_vars(),
             })
         });
         Ok(Self {
@@ -233,6 +335,7 @@ impl LateBinding {
             references: &self.references,
             columns,
             not_variables,
+            tsvector_vars: &self.tsvector_vars,
         };
         Binder::new(mode, self.argv).bind(&self.source, self.kind, false)
     }
@@ -289,6 +392,7 @@ pub(super) fn sql_text(src: &str, tokens: &[Token], is_variable: impl Fn(&str) -
     out
 }
 
+#[derive(Clone, Copy)]
 enum Mode<'a> {
     First(&'a Scopes),
     /// See [`LateBinding::bind`].
@@ -296,7 +400,17 @@ enum Mode<'a> {
         references: &'a [Option<Reference>],
         columns: &'a HashMap<usize, Arc<[ColumnInfo]>>,
         not_variables: &'a BTreeSet<usize>,
+        tsvector_vars: &'a HashSet<Vec<String>>,
     },
+}
+
+impl Mode<'_> {
+    fn is_tsvector(&self, parts: &[String]) -> bool {
+        match self {
+            Self::First(scopes) => scopes.is_tsvector(parts),
+            Self::Again { tsvector_vars, .. } => tsvector_vars.contains(parts),
+        }
+    }
 }
 
 /// A table in `FROM`, or the one that a command changes.
@@ -310,9 +424,33 @@ struct Source {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Column {
     Named(String),
+    /// Named column statically known to yield `tsvector` (e.g. `to_tsvector(...)`).
+    TsVector(String),
+    /// Named column projected from one of the candidate table columns `(schema, table, col)`.
+    NamedFrom(String, Vec<TableColRef>),
     AllOf(Option<String>, String),
+    /// Speculative `unnest(...)` item whose unaliased columns depend on runtime table column types.
+    DynamicUnnest(UnnestCheck),
     /// Some more that are called like others in the list.
     Repeated,
+}
+
+impl Column {
+    fn known_name(&self) -> Option<&str> {
+        match self {
+            Self::Named(n) | Self::TsVector(n) | Self::NamedFrom(n, _) => Some(n),
+            Self::AllOf(..) | Self::DynamicUnnest(..) | Self::Repeated => None,
+        }
+    }
+
+    fn with_name(self, new: String) -> Self {
+        match self {
+            Self::Named(_) => Self::Named(new),
+            Self::TsVector(_) => Self::TsVector(new),
+            Self::NamedFrom(_, cols) => Self::NamedFrom(new, cols),
+            other => other,
+        }
+    }
 }
 
 struct Binder<'a> {
@@ -399,7 +537,7 @@ impl<'a> Binder<'a> {
 
     /// Which variable a name stands for, if any.
     fn lookup(&mut self, parts: &[String]) -> Option<Reference> {
-        self.lookup_unless_output(parts, Vec::new())
+        self.lookup_unless_output(parts, Vec::new(), Vec::new())
     }
 
     /// The same, but a column of the tables in `outputs` comes first.
@@ -407,6 +545,7 @@ impl<'a> Binder<'a> {
         &mut self,
         parts: &[String],
         outputs: Vec<(Option<String>, String)>,
+        unnest_output_checks: Vec<UnnestCheck>,
     ) -> Option<Reference> {
         let at = self.seen;
         self.seen += 1;
@@ -427,13 +566,17 @@ impl<'a> Binder<'a> {
             if scopes.on_conflict == OnConflict::UseVariable {
                 conflict.certain = false;
                 conflict.tables.clear();
+                conflict.unnest_checks.clear();
             }
             conflict.outputs = outputs;
+            conflict.unnest_output_checks = unnest_output_checks;
             if conflict.certain && scopes.on_conflict == OnConflict::UseColumn {
                 found = None;
             } else if conflict.certain
                 || !conflict.tables.is_empty()
+                || !conflict.unnest_checks.is_empty()
                 || !conflict.outputs.is_empty()
+                || !conflict.unnest_output_checks.is_empty()
             {
                 self.conflicts.push(conflict);
             }
@@ -447,6 +590,7 @@ impl<'a> Binder<'a> {
         let column = parts.last().cloned().unwrap_or_default();
         let mut certain = false;
         let mut tables = Vec::new();
+        let mut unnest_checks = Vec::new();
         for source in self.sources.iter().flatten() {
             match parts {
                 // The name of a table stands for its whole row.
@@ -457,9 +601,14 @@ impl<'a> Binder<'a> {
             }
             for c in &source.columns {
                 match c {
-                    Column::Named(name) => certain |= *name == column,
+                    Column::Named(name) | Column::TsVector(name) | Column::NamedFrom(name, _) => {
+                        certain |= *name == column
+                    }
                     Column::AllOf(schema, table) => tables.push((schema.clone(), table.clone())),
-                    Column::Repeated => {}
+                    Column::DynamicUnnest(check) if check.may_produce(&column) => {
+                        unnest_checks.push(check.clone());
+                    }
+                    Column::DynamicUnnest(..) | Column::Repeated => {}
                 }
             }
         }
@@ -469,7 +618,9 @@ impl<'a> Binder<'a> {
             column,
             certain,
             tables,
+            unnest_checks,
             outputs: Vec::new(),
+            unnest_output_checks: Vec::new(),
         }
     }
 
@@ -841,8 +992,17 @@ impl<'a> Binder<'a> {
             Column::AllOf(schema, table) => Some((schema.clone(), table.clone())),
             _ => None,
         };
+        let tsv_out: Vec<_> = outputs
+            .iter()
+            .filter_map(|c| match c {
+                Column::DynamicUnnest(check) if check.may_produce(name) => Some(check.clone()),
+                _ => None,
+            })
+            .collect();
         let outputs = outputs.iter().filter_map(all_of).collect();
-        if let Some(reference) = self.lookup_unless_output(std::slice::from_ref(name), outputs) {
+        if let Some(reference) =
+            self.lookup_unless_output(std::slice::from_ref(name), outputs, tsv_out)
+        {
             *e = self.param(reference);
         }
         Ok(())
@@ -1031,11 +1191,146 @@ impl<'a> Binder<'a> {
                 self.collect(from, joins, out);
                 continue;
             }
-            out.push(self.source(factor));
+            out.push(self.source(factor, out));
         }
     }
 
-    fn source(&self, factor: &TableFactor) -> Source {
+    /// Classify whether an expression is statically known to be `tsvector`, or collects candidate
+    /// table columns `(schema, table, column)` whose runtime type could be `tsvector`.
+    fn classify_tsvector_expr(
+        &self,
+        expr: &Expr,
+        preceding: &[Source],
+    ) -> (bool, Vec<TableColRef>) {
+        if crate::executor::expr_is_tsvector(expr) {
+            return (true, Vec::new());
+        }
+        match expr {
+            Expr::Identifier(name) => {
+                let (definite, is_tsv, candidates) =
+                    self.source_col_tsvector(None, name, preceding);
+                if is_tsv {
+                    return (true, Vec::new());
+                }
+                if definite {
+                    return (false, candidates);
+                }
+                if self.mode.is_tsvector(std::slice::from_ref(name)) {
+                    return (true, Vec::new());
+                }
+                (false, candidates)
+            }
+            Expr::CompoundIdent(parts) => {
+                let (definite, is_tsv, candidates) = match parts.as_slice() {
+                    [qual, col] => self.source_col_tsvector(Some(qual), col, preceding),
+                    _ => (false, false, Vec::new()),
+                };
+                if is_tsv {
+                    return (true, Vec::new());
+                }
+                if definite {
+                    return (false, candidates);
+                }
+                if self.mode.is_tsvector(parts) {
+                    return (true, Vec::new());
+                }
+                (false, candidates)
+            }
+            Expr::Function { name, args, .. }
+                if base_name(name).eq_ignore_ascii_case("coalesce")
+                    || base_name(name).eq_ignore_ascii_case("nullif") =>
+            {
+                let mut candidates = Vec::new();
+                for arg in args {
+                    let (known, cands) = self.classify_tsvector_expr(arg, preceding);
+                    if known {
+                        return (true, Vec::new());
+                    }
+                    candidates.extend(cands);
+                }
+                (false, candidates)
+            }
+            Expr::Binary {
+                op: BinaryOp::Concat,
+                left,
+                right,
+            } => {
+                let (lk, mut lc) = self.classify_tsvector_expr(left, preceding);
+                if lk {
+                    return (true, Vec::new());
+                }
+                let (rk, rc) = self.classify_tsvector_expr(right, preceding);
+                if rk {
+                    return (true, Vec::new());
+                }
+                lc.extend(rc);
+                (false, lc)
+            }
+            Expr::Case {
+                when_then,
+                else_expr,
+                ..
+            } => {
+                let mut candidates = Vec::new();
+                for (_, then_e) in when_then {
+                    let (known, cands) = self.classify_tsvector_expr(then_e, preceding);
+                    if known {
+                        return (true, Vec::new());
+                    }
+                    candidates.extend(cands);
+                }
+                if let Some(el) = else_expr {
+                    let (known, cands) = self.classify_tsvector_expr(el, preceding);
+                    if known {
+                        return (true, Vec::new());
+                    }
+                    candidates.extend(cands);
+                }
+                (false, candidates)
+            }
+            _ => (false, Vec::new()),
+        }
+    }
+
+    /// Inspect preceding `FROM` sources for `qual.col` (or unqualified `col`).
+    /// Returns `(definite_named_match, definitely_tsvector, speculative_table_col_candidates)`.
+    /// Speculative `Column::AllOf` candidates do NOT set `definite_named_match` so a preceding
+    /// table cannot shadow a declared `tsvector` PL/pgSQL variable in `unnest(v)`.
+    fn source_col_tsvector(
+        &self,
+        qual: Option<&str>,
+        col: &str,
+        preceding: &[Source],
+    ) -> (bool, bool, Vec<TableColRef>) {
+        let mut definite = false;
+        let mut candidates = Vec::new();
+        for source in preceding.iter().chain(self.sources.iter().flatten()) {
+            if let Some(q) = qual
+                && source.alias.as_deref() != Some(q)
+            {
+                continue;
+            }
+            for c in &source.columns {
+                match c {
+                    Column::TsVector(n) if n == col => return (true, true, Vec::new()),
+                    Column::NamedFrom(n, cols) if n == col => {
+                        definite = true;
+                        candidates.extend(cols.iter().cloned());
+                    }
+                    Column::Named(n) if n == col => {
+                        definite = true;
+                    }
+                    Column::AllOf(schema, table) => {
+                        candidates.push((schema.clone(), table.clone(), col.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (definite, false, candidates)
+    }
+
+    fn source(&self, factor: &TableFactor, preceding: &[Source]) -> Source {
         match factor {
             TableFactor::Table {
                 schema,
@@ -1196,14 +1491,68 @@ impl<'a> Binder<'a> {
                     let default_col =
                         crate::executor::builtin_unnest_out_name(exprs, *without_unnest)
                             .map(str::to_string)
-                            .unwrap_or_else(|| alias.clone());
-                    let mut columns = vec![Column::Named(default_col)];
-                    if *with_ordinality {
-                        columns.push(Column::Named("ordinality".into()));
+                            .unwrap_or_else(|| {
+                                if exprs.len() == 1 {
+                                    alias.clone()
+                                } else {
+                                    "unnest".into()
+                                }
+                            });
+                    if *without_unnest {
+                        let mut columns = vec![Column::Named(default_col)];
+                        if *with_ordinality {
+                            columns.push(Column::Named("ordinality".into()));
+                        }
+                        return Source {
+                            alias: Some(alias),
+                            columns: renamed(columns, col_aliases),
+                        };
                     }
+                    let mut arg_specs: Vec<Result<bool, Vec<TableColRef>>> =
+                        Vec::with_capacity(exprs.len());
+                    let mut has_dynamic = false;
+                    for e in exprs {
+                        let (is_tsv, cands) = self.classify_tsvector_expr(e, preceding);
+                        if is_tsv {
+                            arg_specs.push(Ok(true));
+                        } else if !cands.is_empty() {
+                            has_dynamic = true;
+                            arg_specs.push(Err(cands));
+                        } else {
+                            arg_specs.push(Ok(false));
+                        }
+                    }
+                    let columns = if !has_dynamic {
+                        let mut cols = Vec::new();
+                        for spec in &arg_specs {
+                            if matches!(spec, Ok(true)) {
+                                cols.push(Column::Named("lexeme".into()));
+                                cols.push(Column::Named("positions".into()));
+                                cols.push(Column::Named("weights".into()));
+                            } else {
+                                cols.push(Column::Named(default_col.clone()));
+                            }
+                        }
+                        if *with_ordinality {
+                            cols.push(Column::Named("ordinality".into()));
+                        }
+                        renamed(cols, col_aliases)
+                    } else {
+                        let mut cols: Vec<Column> = col_aliases
+                            .iter()
+                            .map(|n| Column::Named(n.clone()))
+                            .collect();
+                        cols.push(Column::DynamicUnnest(UnnestCheck {
+                            args: arg_specs,
+                            default_col,
+                            with_ordinality: *with_ordinality,
+                            col_aliases_len: col_aliases.len(),
+                        }));
+                        cols
+                    };
                     Source {
                         alias: Some(alias),
-                        columns: renamed(columns, col_aliases),
+                        columns,
                     }
                 }
             }
@@ -1212,7 +1561,7 @@ impl<'a> Binder<'a> {
 
     fn query_outputs(&self, q: &Query) -> Vec<Column> {
         // Its own CTEs are not known here, so what they return is looked up right now.
-        let mut inner = Binder::new(Mode::First(&NO_SCOPES), None);
+        let mut inner = Binder::new(self.mode, None);
         inner.ctes = self.ctes.clone();
         for cte in &q.with {
             let columns = match &cte.body {
@@ -1257,8 +1606,17 @@ impl<'a> Binder<'a> {
                     out.extend(named.flat_map(|s| s.columns.iter().cloned()));
                 }
                 SelectItem::Expr { expr, alias } => {
-                    let name = alias.as_deref().or_else(|| column_name(expr));
-                    out.extend(name.map(|n| Column::Named(n.to_string())));
+                    if let Some(n) = alias.as_deref().or_else(|| column_name(expr)) {
+                        let (is_tsv, cands) = self.classify_tsvector_expr(expr, sources);
+                        let col = if is_tsv {
+                            Column::TsVector(n.to_string())
+                        } else if !cands.is_empty() {
+                            Column::NamedFrom(n.to_string(), cands)
+                        } else {
+                            Column::Named(n.to_string())
+                        };
+                        out.push(col);
+                    }
                 }
             }
         }
@@ -1272,12 +1630,6 @@ impl<'a> Binder<'a> {
         out
     }
 }
-
-static NO_SCOPES: Scopes = Scopes {
-    levels: Vec::new(),
-    on_conflict: OnConflict::Error,
-    argv: None,
-};
 
 fn is_name(e: &Expr) -> bool {
     matches!(e, Expr::Identifier(_) | Expr::CompoundIdent(_))
@@ -1299,7 +1651,7 @@ fn is_output(e: &Expr, outputs: &[Column]) -> bool {
     let Expr::Identifier(name) = e else {
         return false;
     };
-    (outputs.iter()).any(|c| matches!(c, Column::Named(n) if n == name))
+    (outputs.iter()).any(|c| c.known_name() == Some(name.as_str()))
 }
 
 /// `names` replace those of the first columns.
@@ -1307,14 +1659,22 @@ fn renamed(columns: Vec<Column>, names: &[String]) -> Vec<Column> {
     if names.is_empty() {
         return columns;
     }
-    let only_named = columns.iter().all(|c| matches!(c, Column::Named(_)));
-    let rest: Vec<_> = match only_named {
-        true => columns.into_iter().skip(names.len()).collect(),
-        // Which columns of a table are left is not known.
-        false => columns,
-    };
+    let only_named = columns.iter().all(|c| c.known_name().is_some());
+    if only_named {
+        let mut out = Vec::with_capacity(columns.len().max(names.len()));
+        let mut cols = columns.into_iter();
+        for name in names {
+            match cols.next() {
+                Some(c) => out.push(c.with_name(name.clone())),
+                None => out.push(Column::Named(name.clone())),
+            }
+        }
+        out.extend(cols);
+        return out;
+    }
+    // Which columns of a table are left is not known.
     let names = names.iter().map(|n| Column::Named(n.clone()));
-    names.chain(rest).collect()
+    names.chain(columns).collect()
 }
 
 /// The expression, if the statement is only `SELECT expression`.
