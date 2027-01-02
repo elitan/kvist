@@ -3,6 +3,8 @@
 //! `jsonb_populate_recordset`, `regexp_matches`, `regexp_split_to_table`, `string_to_table`,
 //! and their `json_*` counterparts).
 
+use std::collections::HashSet;
+
 use crate::ast::{
     CopySource, Cte, CteBody, DeleteStmt, Expr, InsertSource, InsertStmt, Join, MergeAction,
     MergeMatchKind, MergeStmt, OnConflictAction, OrderByExpr, Query, SelectItem, SelectStmt,
@@ -13,14 +15,14 @@ use crate::error::{SqlError, SqlResult};
 use crate::eval::jsonb_as_text;
 use crate::extensions;
 use crate::json_number;
-use crate::parser::argument_value;
 use crate::parser::optional_rows::marked;
+use crate::parser::{argument_value, base_name};
 use crate::regex;
 use crate::types::{DataType, Value};
 use crate::typing::{TypeEnv, static_type};
 
 use super::describe::{Describer, Relation as DescribeRelation};
-use super::select::{for_each_child_mut, item_name};
+use super::select::{for_each_child, for_each_child_mut, item_name};
 use super::{CteMap, RowEnv, Session, default_expr_name};
 
 /// Whether `name` (case-insensitive) is one of the built-in table/SRF functions handled here.
@@ -1358,11 +1360,45 @@ impl Session {
         }
     }
 
+    /// Fast O(AST) check: whether `stmt` contains at least one single-column scalar SRF whose
+    /// qualifier is referenced as a bare identifier or `qualifier.*` expression. Avoids cloning
+    /// `stmt` or running `Describer` (which would re-enter `columns_of_relation` on deep view
+    /// chains like `w20 -> f19() -> w19 -> ...`) when no rewrite is possible.
+    #[inline(never)]
+    pub(super) fn stmt_may_need_scalar_srf_rewrite(&self, stmt: &Statement) -> bool {
+        let mut scan = ScalarSrfScan {
+            session: self,
+            qualifiers: HashSet::new(),
+            all_scalar_qualifiers: HashSet::new(),
+            refs: HashSet::new(),
+            star_refs: HashSet::new(),
+        };
+        scan.statement(stmt);
+        scan.has_match()
+    }
+
+    /// Same as [`Self::stmt_may_need_scalar_srf_rewrite`] for a standalone expression.
+    #[inline(never)]
+    pub(super) fn expr_may_need_scalar_srf_rewrite(&self, expr: &Expr) -> bool {
+        let mut scan = ScalarSrfScan {
+            session: self,
+            qualifiers: HashSet::new(),
+            all_scalar_qualifiers: HashSet::new(),
+            refs: HashSet::new(),
+            star_refs: HashSet::new(),
+        };
+        scan.expr(expr);
+        scan.has_match()
+    }
+
     /// Rewrite bare table-alias references (and `alias.*` expression references) to single-column
     /// scalar functions in `FROM` into `alias.col`, matching PostgreSQL's `RTE_FUNCTION` rule.
     /// Returns `true` if any expression was rewritten.
     #[inline(never)]
     pub(super) fn resolve_scalar_srf_aliases(&self, stmt: &mut Statement) -> bool {
+        if !self.stmt_may_need_scalar_srf_rewrite(stmt) {
+            return false;
+        }
         let mut d = Describer::new(self, None);
         d.add_transitions();
         let mut resolver = ScalarSrfResolver {
@@ -1378,6 +1414,9 @@ impl Session {
     /// inside a PL/pgSQL expression).
     #[inline(never)]
     pub(super) fn resolve_scalar_srf_aliases_in_expr(&self, expr: &mut Expr) -> bool {
+        if !self.expr_may_need_scalar_srf_rewrite(expr) {
+            return false;
+        }
         let mut d = Describer::new(self, None);
         d.add_transitions();
         let mut resolver = ScalarSrfResolver {
@@ -1390,6 +1429,289 @@ impl Session {
         let env = d.env(&empty, None, &subquery);
         resolver.expr(&d, expr, &env);
         resolver.rewrites > 0
+    }
+}
+
+/// Fast, non-recursive AST pre-scan that collects candidate single-column scalar SRF qualifiers
+/// and bare/`alias.*` expression references without invoking `Describer` or expanding views.
+struct ScalarSrfScan<'a> {
+    session: &'a Session,
+    qualifiers: HashSet<String>,
+    all_scalar_qualifiers: HashSet<String>,
+    refs: HashSet<String>,
+    star_refs: HashSet<String>,
+}
+
+impl ScalarSrfScan<'_> {
+    fn has_match(&self) -> bool {
+        (!self.qualifiers.is_empty() && self.qualifiers.iter().any(|q| self.refs.contains(q)))
+            || (!self.all_scalar_qualifiers.is_empty()
+                && self
+                    .all_scalar_qualifiers
+                    .iter()
+                    .any(|q| self.star_refs.contains(q)))
+    }
+
+    fn statement(&mut self, stmt: &Statement) {
+        match stmt {
+            Statement::Query(q) => self.query(q),
+            Statement::CreateView { query: q, .. }
+            | Statement::CopyToStdout {
+                source: CopySource::Query(q),
+                ..
+            } => self.query(q),
+            Statement::CreateTableAs(ctas) => self.query(&ctas.query),
+            Statement::CreateMaterializedView(mv) => self.query(&mv.query),
+            Statement::Explain { inner, .. } => self.statement(inner),
+            Statement::Insert(ins) => self.insert(ins),
+            Statement::Update(upd) => self.update(upd),
+            Statement::Delete(del) => self.delete(del),
+            Statement::Merge(merge) => self.merge(merge),
+            Statement::Call(call) => call.args.iter().for_each(|e| self.expr(e)),
+            _ => {}
+        }
+    }
+
+    fn with_ctes(&mut self, ctes: &[Cte]) {
+        for cte in ctes {
+            match &cte.body {
+                CteBody::Query(q) => self.query(q),
+                CteBody::Insert(ins) => self.insert(ins),
+                CteBody::Update(upd) => self.update(upd),
+                CteBody::Delete(del) => self.delete(del),
+            }
+        }
+    }
+
+    fn query(&mut self, q: &Query) {
+        self.with_ctes(&q.with);
+        self.body(&q.body);
+        q.order_by.iter().for_each(|o| self.expr(&o.expr));
+        q.limit
+            .iter()
+            .chain(&q.offset)
+            .for_each(|e| self.expr(e));
+    }
+
+    fn body(&mut self, body: &SetExpr) {
+        match body {
+            SetExpr::Select(sel) => self.select(sel),
+            SetExpr::Query(q) => self.query(q),
+            SetExpr::Union { left, right, .. }
+            | SetExpr::Intersect { left, right, .. }
+            | SetExpr::Except { left, right, .. } => {
+                self.body(left);
+                self.body(right);
+            }
+            SetExpr::Values(rows) => rows.iter().flatten().for_each(|e| self.expr(e)),
+        }
+    }
+
+    fn select(&mut self, sel: &SelectStmt) {
+        self.from(&sel.from, &sel.joins);
+        for item in &sel.projection {
+            if let SelectItem::Expr { expr, .. } = item {
+                self.expr(expr);
+            }
+        }
+        sel.where_clause
+            .iter()
+            .chain(&sel.having)
+            .chain(&sel.distinct_on)
+            .for_each(|e| self.expr(e));
+        sel.for_each_group_expr(&mut |e| self.expr(e));
+    }
+
+    fn insert(&mut self, ins: &InsertStmt) {
+        self.with_ctes(&ins.with);
+        match &ins.source {
+            InsertSource::Query(q) => self.query(q),
+            InsertSource::Values(rows) => rows.iter().flatten().for_each(|e| self.expr(e)),
+            InsertSource::DefaultValues => {}
+        }
+        if let Some(oc) = &ins.on_conflict {
+            oc.target_where.iter().for_each(|e| self.expr(e));
+            if let OnConflictAction::DoUpdate {
+                assignments,
+                where_clause,
+            } = &oc.action
+            {
+                assignments.iter().for_each(|(_, e)| self.expr(e));
+                where_clause.iter().for_each(|e| self.expr(e));
+            }
+        }
+        for item in &ins.returning {
+            if let SelectItem::Expr { expr, .. } = item {
+                self.expr(expr);
+            }
+        }
+    }
+
+    fn update(&mut self, upd: &UpdateStmt) {
+        self.with_ctes(&upd.with);
+        self.from(&upd.from, &upd.from_joins);
+        upd.assignments.iter().for_each(|(_, e)| self.expr(e));
+        upd.where_clause.iter().for_each(|e| self.expr(e));
+        for item in &upd.returning {
+            if let SelectItem::Expr { expr, .. } = item {
+                self.expr(expr);
+            }
+        }
+    }
+
+    fn delete(&mut self, del: &DeleteStmt) {
+        self.with_ctes(&del.with);
+        self.from(&del.using, &del.using_joins);
+        del.where_clause.iter().for_each(|e| self.expr(e));
+        for item in &del.returning {
+            if let SelectItem::Expr { expr, .. } = item {
+                self.expr(expr);
+            }
+        }
+    }
+
+    fn merge(&mut self, merge: &MergeStmt) {
+        self.with_ctes(&merge.with);
+        self.factor(&merge.source);
+        self.expr(&merge.on);
+        for clause in &merge.clauses {
+            clause.condition.iter().for_each(|e| self.expr(e));
+            match &clause.action {
+                MergeAction::Update { assignments } => {
+                    assignments.iter().for_each(|(_, e)| self.expr(e));
+                }
+                MergeAction::Insert {
+                    values: Some(vals), ..
+                } => vals.iter().for_each(|e| self.expr(e)),
+                MergeAction::Insert { values: None, .. }
+                | MergeAction::Delete
+                | MergeAction::DoNothing => {}
+            }
+        }
+        for item in &merge.returning {
+            if let SelectItem::Expr { expr, .. } = item {
+                self.expr(expr);
+            }
+        }
+    }
+
+    fn from(&mut self, from: &[TableFactor], joins: &[Join]) {
+        from.iter().for_each(|tf| self.factor(tf));
+        for j in joins {
+            self.factor(&j.right);
+            j.on.iter().for_each(|e| self.expr(e));
+        }
+    }
+
+    fn factor(&mut self, tf: &TableFactor) {
+        if let Some((from, joins)) = tf.as_joins() {
+            self.from(from, joins);
+            return;
+        }
+        match tf {
+            TableFactor::Table { .. } => {}
+            TableFactor::Subquery { query, .. } => self.query(query),
+            TableFactor::GenerateSeries {
+                start,
+                stop,
+                step,
+                alias,
+                column,
+                ..
+            } => {
+                self.expr(start);
+                self.expr(stop);
+                step.iter().for_each(|e| self.expr(e));
+                let qual = alias
+                    .as_deref()
+                    .unwrap_or("generate_series")
+                    .to_ascii_lowercase();
+                if column.is_some() {
+                    self.qualifiers.insert(qual.clone());
+                }
+                self.all_scalar_qualifiers.insert(qual);
+            }
+            TableFactor::Unnest {
+                exprs,
+                is_call,
+                without_unnest,
+                with_ordinality,
+                alias,
+                col_aliases,
+                col_defs,
+                ..
+            } => {
+                exprs.iter().for_each(|e| self.expr(e));
+                if *with_ordinality || !col_defs.is_empty() || exprs.len() != 1 {
+                    return;
+                }
+                let (is_scalar, default_qual, may_differ) = if *is_call {
+                    match &exprs[0] {
+                        Expr::Function { name, .. } => (
+                            self.session.function_may_be_scalar_srf(name),
+                            base_name(name),
+                            true,
+                        ),
+                        _ => (false, "", false),
+                    }
+                } else if *without_unnest {
+                    match &exprs[0] {
+                        Expr::Function { name, .. } => {
+                            if is_to_record_srf(name) || is_populate_record_srf(name) {
+                                (false, "", false)
+                            } else if let Some(schema) = builtin_srf_schema(name) {
+                                let is_one = schema.len() == 1;
+                                let has_out = schema.first().is_some_and(|(o, _)| o.is_some());
+                                (is_one, base_name(name), has_out || !col_aliases.is_empty())
+                            } else {
+                                let has_out = builtin_unnest_out_name(exprs, true).is_some();
+                                (true, base_name(name), has_out || !col_aliases.is_empty())
+                            }
+                        }
+                        _ => (false, "", false),
+                    }
+                } else {
+                    (true, "unnest", !col_aliases.is_empty())
+                };
+                if is_scalar {
+                    let qual = alias.as_deref().unwrap_or(default_qual).to_ascii_lowercase();
+                    if may_differ {
+                        self.qualifiers.insert(qual.clone());
+                    }
+                    self.all_scalar_qualifiers.insert(qual);
+                }
+            }
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Identifier(name) => {
+                self.refs.insert(name.to_ascii_lowercase());
+                return;
+            }
+            Expr::CompoundIdent(parts) => {
+                if let [table, star] = &parts[..]
+                    && star == "*"
+                {
+                    let lower = table.to_ascii_lowercase();
+                    self.refs.insert(lower.clone());
+                    self.star_refs.insert(lower);
+                }
+                return;
+            }
+            Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
+                self.query(q);
+                return;
+            }
+            Expr::InSubquery { expr, subquery, .. } => {
+                self.expr(expr);
+                self.query(subquery);
+                return;
+            }
+            _ => {}
+        }
+        for_each_child(expr, &mut |child| self.expr(child));
     }
 }
 
@@ -1412,14 +1734,24 @@ struct ScalarSrfResolver<'a> {
 impl ScalarSrfResolver<'_> {
     fn statement(&mut self, d: &Describer<'_>, stmt: &mut Statement) {
         match stmt {
-            Statement::Query(q) => self.query(d, q, None),
-            Statement::CreateView { query, .. } => self.query(d, query, None),
-            Statement::CreateTableAs(ctas) => self.query(d, &mut ctas.query, None),
-            Statement::CreateMaterializedView(mv) => self.query(d, &mut mv.query, None),
+            Statement::Query(q) => {
+                self.query(d, q, None);
+            }
+            Statement::CreateView { query, .. } => {
+                self.query(d, query, None);
+            }
+            Statement::CreateTableAs(ctas) => {
+                self.query(d, &mut ctas.query, None);
+            }
+            Statement::CreateMaterializedView(mv) => {
+                self.query(d, &mut mv.query, None);
+            }
             Statement::CopyToStdout {
                 source: CopySource::Query(query),
                 ..
-            } => self.query(d, query, None),
+            } => {
+                self.query(d, query, None);
+            }
             Statement::Explain { inner, .. } => self.statement(d, inner),
             Statement::Insert(ins) => self.insert(d, ins),
             Statement::Update(upd) => self.update(d, upd),
@@ -1450,7 +1782,9 @@ impl ScalarSrfResolver<'_> {
                 inner.add_cte(cte, true, parent);
             }
             match &mut cte.body {
-                CteBody::Query(q) => self.query(&inner, q, parent),
+                CteBody::Query(q) => {
+                    self.query(&inner, q, parent);
+                }
                 CteBody::Insert(ins) => self.insert(&inner, ins),
                 CteBody::Update(upd) => self.update(&inner, upd),
                 CteBody::Delete(del) => self.delete(&inner, del),
@@ -1460,47 +1794,64 @@ impl ScalarSrfResolver<'_> {
         inner
     }
 
-    fn query(&mut self, d: &Describer<'_>, q: &mut Query, parent: Option<&TypeEnv<'_>>) {
+    fn query(
+        &mut self,
+        d: &Describer<'_>,
+        q: &mut Query,
+        parent: Option<&TypeEnv<'_>>,
+    ) -> Vec<(String, DataType)> {
         let inner = self.with_ctes(d, &mut q.with, q.recursive, parent);
-        match &mut q.body {
+        let cols = match &mut q.body {
             SetExpr::Select(sel) => self.select(&inner, sel, &mut q.order_by, parent),
             body => {
-                self.body(&inner, body, parent);
+                let cols = self.body(&inner, body, parent);
                 let empty = DescribeRelation::default();
                 let subquery = |sq: &Query, env: &TypeEnv<'_>| inner.query_types_in(sq, env);
                 let env = inner.env(&empty, parent, &subquery);
                 for ob in &mut q.order_by {
                     self.expr(&inner, &mut ob.expr, &env);
                 }
+                cols
             }
-        }
+        };
         let empty = DescribeRelation::default();
         let subquery = |sq: &Query, env: &TypeEnv<'_>| inner.query_types_in(sq, env);
         let env = inner.env(&empty, parent, &subquery);
         for e in q.limit.iter_mut().chain(&mut q.offset) {
             self.expr(&inner, e, &env);
         }
+        cols
     }
 
-    fn body(&mut self, d: &Describer<'_>, body: &mut SetExpr, parent: Option<&TypeEnv<'_>>) {
+    fn body(
+        &mut self,
+        d: &Describer<'_>,
+        body: &mut SetExpr,
+        parent: Option<&TypeEnv<'_>>,
+    ) -> Vec<(String, DataType)> {
         match body {
             SetExpr::Select(sel) => self.select(d, sel, &mut [], parent),
             SetExpr::Query(q) => self.query(d, q, parent),
             SetExpr::Union { left, right, .. }
             | SetExpr::Intersect { left, right, .. }
             | SetExpr::Except { left, right, .. } => {
-                self.body(d, left, parent);
+                let cols = self.body(d, left, parent);
                 self.body(d, right, parent);
+                cols
             }
             SetExpr::Values(rows) => {
                 let empty = DescribeRelation::default();
                 let subquery = |sq: &Query, env: &TypeEnv<'_>| d.query_types_in(sq, env);
                 let env = d.env(&empty, parent, &subquery);
-                for row in rows {
+                for row in &mut *rows {
                     for e in row {
                         self.expr(d, e, &env);
                     }
                 }
+                let width = rows.first().map_or(0, Vec::len);
+                (0..width)
+                    .map(|i| (format!("column{}", i + 1), DataType::Text))
+                    .collect()
             }
         }
     }
@@ -1524,7 +1875,9 @@ impl ScalarSrfResolver<'_> {
     fn insert(&mut self, d: &Describer<'_>, ins: &mut InsertStmt) {
         let inner = self.with_ctes(d, &mut ins.with, ins.recursive, None);
         match &mut ins.source {
-            InsertSource::Query(q) => self.query(&inner, q, None),
+            InsertSource::Query(q) => {
+                self.query(&inner, q, None);
+            }
             InsertSource::Values(rows) => {
                 let empty = DescribeRelation::default();
                 let subquery = |sq: &Query, env: &TypeEnv<'_>| inner.query_types_in(sq, env);
@@ -1706,7 +2059,7 @@ impl ScalarSrfResolver<'_> {
         sel: &mut SelectStmt,
         order_by: &mut [OrderByExpr],
         parent: Option<&TypeEnv<'_>>,
-    ) {
+    ) -> Vec<(String, DataType)> {
         let mut rel = DescribeRelation::default();
         self.scopes.push(SrfScope::default());
         self.from(d, &mut sel.from, &mut sel.joins, &mut rel, parent);
@@ -1753,7 +2106,13 @@ impl ScalarSrfResolver<'_> {
                 self.expr(d, e, &env);
             }
         }
+        let out_cols = d
+            .outputs(&sel.projection, &rel)
+            .into_iter()
+            .map(|(n, t)| (n, t.unwrap_or(DataType::Text)))
+            .collect();
         self.scopes.pop();
+        out_cols
     }
 
     fn from(
@@ -1791,21 +2150,48 @@ impl ScalarSrfResolver<'_> {
             self.from(d, &mut sel.from, &mut sel.joins, rel, parent);
             return;
         }
-        match tf {
-            TableFactor::Subquery { query, lateral, .. } => {
-                if *lateral {
-                    let subquery = |sq: &Query, env: &TypeEnv<'_>| d.query_types_in(sq, env);
-                    let env = d.env(rel, parent, &subquery);
-                    self.query(d, query, Some(&env));
-                } else {
-                    // Non-LATERAL subquery cannot see sibling FROM items in the current scope.
-                    let cur = self.scopes.pop();
-                    self.query(d, query, parent);
-                    if let Some(cur) = cur {
-                        self.scopes.push(cur);
-                    }
+        if let TableFactor::Subquery {
+            query,
+            alias,
+            col_aliases,
+            lateral,
+        } = tf
+        {
+            // Walk the subquery once and reuse its output columns directly instead of calling
+            // `d.factor` (which would re-walk nested subqueries quadratically).
+            let cols = if *lateral {
+                let subquery = |sq: &Query, env: &TypeEnv<'_>| d.query_types_in(sq, env);
+                let env = d.env(rel, parent, &subquery);
+                self.query(d, query, Some(&env))
+            } else {
+                // Non-LATERAL subquery cannot see sibling FROM items in the current scope.
+                let cur = self.scopes.pop();
+                let cols = self.query(d, query, parent);
+                if let Some(cur) = cur {
+                    self.scopes.push(cur);
+                }
+                cols
+            };
+            let added: DescribeRelation = cols
+                .into_iter()
+                .enumerate()
+                .map(|(i, (col, dt))| {
+                    let name = col_aliases.get(i).cloned().unwrap_or(col);
+                    ((alias.clone(), name), dt)
+                })
+                .unzip();
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.columns.extend(added.0.iter().map(|(_, c)| c.clone()));
+                if let Some(q) = alias {
+                    scope.items.push((q.clone(), None));
                 }
             }
+            rel.0.extend(added.0);
+            rel.1.extend(added.1);
+            return;
+        }
+        match tf {
+            TableFactor::Subquery { .. } => unreachable!(),
             TableFactor::GenerateSeries {
                 start, stop, step, ..
             } => {

@@ -2045,6 +2045,49 @@ impl Session {
         self.columns_of_function_with_defs(function, table, &[])
     }
 
+    fn is_function_row_type(&self, ty: &FunctionType) -> bool {
+        if ty.is("record") || matches!(ty.data_type, DataType::Composite(_)) {
+            return true;
+        }
+        if let Some(tname) = &ty.name
+            && ty.data_type == DataType::Jsonb
+        {
+            let (schema, base) = split_name(tname);
+            if self
+                .resolve_table_cached(schema, base)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return true;
+            }
+            let path = self.search_path();
+            return self
+                .with_view(|v| find_view_in(v, schema, base, &path))
+                .ok()
+                .flatten()
+                .is_some();
+        }
+        false
+    }
+
+    fn schema_is_scalar_srf(&self, f: &FunctionSchema) -> bool {
+        let outputs: Vec<&FunctionArg> = f.args.iter().filter(|a| a.is_output()).collect();
+        if !outputs.is_empty() {
+            return outputs.len() == 1 && !self.is_function_row_type(&outputs[0].ty);
+        }
+        !self.is_function_row_type(f.returns.ty())
+    }
+
+    /// O(1) pre-check: whether any overload of user function `name` returns a single scalar column
+    /// (never expands view bodies or runs `Describer`).
+    pub(super) fn function_may_be_scalar_srf(&self, name: &str) -> bool {
+        let Ok(funcs) = self.functions_named(name) else {
+            return false;
+        };
+        funcs.iter().any(|f| self.schema_is_scalar_srf(&f.schema))
+    }
+
     /// Whether a user-defined function called in `FROM` returns a single non-composite, non-record
     /// scalar column (so bare table-alias references resolve to that scalar column rather than a
     /// composite `record`, matching PostgreSQL's `RTE_FUNCTION` rule).
@@ -2057,28 +2100,7 @@ impl Session {
         let Ok(found) = self.find_function(name, &given(args, types)) else {
             return false;
         };
-        let f = &found.function.schema;
-        let is_row_type = |ty: &FunctionType| -> bool {
-            if ty.is("record") || matches!(ty.data_type, DataType::Composite(_)) {
-                return true;
-            }
-            if let Some(tname) = &ty.name
-                && ty.data_type == DataType::Jsonb
-            {
-                let (schema, base) = split_name(tname);
-                return self
-                    .columns_of_relation(schema, base)
-                    .ok()
-                    .flatten()
-                    .is_some();
-            }
-            false
-        };
-        let outputs: Vec<&FunctionArg> = f.args.iter().filter(|a| a.is_output()).collect();
-        if !outputs.is_empty() {
-            return outputs.len() == 1 && !is_row_type(&outputs[0].ty);
-        }
-        !is_row_type(f.returns.ty())
+        self.schema_is_scalar_srf(&found.function.schema)
     }
 
     fn columns_of_function_with_defs(

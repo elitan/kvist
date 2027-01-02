@@ -56,7 +56,8 @@ impl Session {
     pub(super) fn settled<'s>(&self, stmt: &'s Statement) -> SqlResult<Cow<'s, Statement>> {
         let is_about_own = is_about_own(stmt);
         let use_info = statement_uses_ctid(stmt);
-        if !is_about_own && !use_info.has_open_names && !use_info.has_from_func {
+        let need_srf = use_info.has_from_func && self.stmt_may_need_scalar_srf_rewrite(stmt);
+        if !is_about_own && !use_info.has_open_names && !need_srf {
             return Ok(Cow::Borrowed(stmt));
         }
         let mut settled = stmt.clone();
@@ -80,7 +81,7 @@ impl Session {
                 }
             }
         }
-        if use_info.has_from_func && self.resolve_scalar_srf_aliases(&mut settled) {
+        if need_srf && self.resolve_scalar_srf_aliases(&mut settled) {
             modified = true;
         }
         match modified {
@@ -92,7 +93,8 @@ impl Session {
     /// The same for an expression outside of a statement.
     pub(super) fn settled_expr<'e>(&self, expr: &'e Expr) -> SqlResult<Cow<'e, Expr>> {
         let use_info = expr_uses_ctid(expr);
-        if !use_info.has_open_names && !use_info.has_from_func {
+        let need_srf = use_info.has_from_func && self.expr_may_need_scalar_srf_rewrite(expr);
+        if !use_info.has_open_names && !need_srf {
             return Ok(Cow::Borrowed(expr));
         }
         let mut expr_copy = expr.clone();
@@ -101,7 +103,7 @@ impl Session {
             settle_expr(&mut expr_copy, self)?;
             modified = true;
         }
-        if use_info.has_from_func && self.resolve_scalar_srf_aliases_in_expr(&mut expr_copy) {
+        if need_srf && self.resolve_scalar_srf_aliases_in_expr(&mut expr_copy) {
             modified = true;
         }
         match modified {
