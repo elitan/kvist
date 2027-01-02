@@ -13126,6 +13126,44 @@ impl Session {
         Ok((comb_names, comb_types, out_rows))
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn scan_generate_series(
+        &self,
+        start: &Expr,
+        stop: &Expr,
+        step: &Option<Expr>,
+        alias: &Option<String>,
+        column: &Option<String>,
+        where_clause: Option<&Expr>,
+        order_by: &[OrderByExpr],
+        limit_hint: Option<usize>,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<(
+        Vec<(Option<String>, String)>,
+        Vec<DataType>,
+        Vec<Vec<Value>>,
+    )> {
+        let outer = self.outer();
+        let env = RowEnv {
+            col_names: &[],
+            values: &[],
+            types: &[],
+            params,
+            active_branch: &self.branch,
+            outer: &outer,
+        };
+        let args: Vec<&Expr> = [Some(start), Some(stop), step.as_ref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let limit = limit_hint.filter(|_| where_clause.is_none() && order_by.is_empty());
+        let (data_type, values) = self.generate_series(&args, &env, &[], limit, ctes)?;
+        let rows = values.into_iter().map(|v| vec![v]).collect();
+        Ok((vec![series_name(alias, column)], vec![data_type], rows))
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn scan_table_factor(
         &self,
@@ -13157,25 +13195,18 @@ impl Session {
                 alias,
                 column,
                 ..
-            } => {
-                let outer = self.outer();
-                let env = RowEnv {
-                    col_names: &[],
-                    values: &[],
-                    types: &[],
-                    params,
-                    active_branch: &self.branch,
-                    outer: &outer,
-                };
-                let args: Vec<&Expr> = [Some(start), Some(stop), step.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                let limit = limit_hint.filter(|_| where_clause.is_none() && order_by.is_empty());
-                let (data_type, values) = self.generate_series(&args, &env, &[], limit, ctes)?;
-                let rows = values.into_iter().map(|v| vec![v]).collect();
-                Ok((vec![series_name(alias, column)], vec![data_type], rows))
-            }
+            } => self.scan_generate_series(
+                start,
+                stop,
+                step,
+                alias,
+                column,
+                where_clause,
+                order_by,
+                limit_hint,
+                params,
+                ctes,
+            ),
             TableFactor::Unnest {
                 exprs,
                 is_call: true,

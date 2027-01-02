@@ -1487,10 +1487,7 @@ impl ScalarSrfScan<'_> {
         self.with_ctes(&q.with);
         self.body(&q.body);
         q.order_by.iter().for_each(|o| self.expr(&o.expr));
-        q.limit
-            .iter()
-            .chain(&q.offset)
-            .for_each(|e| self.expr(e));
+        q.limit.iter().chain(&q.offset).for_each(|e| self.expr(e));
     }
 
     fn body(&mut self, body: &SetExpr) {
@@ -1674,7 +1671,10 @@ impl ScalarSrfScan<'_> {
                     (true, "unnest", !col_aliases.is_empty())
                 };
                 if is_scalar {
-                    let qual = alias.as_deref().unwrap_or(default_qual).to_ascii_lowercase();
+                    let qual = alias
+                        .as_deref()
+                        .unwrap_or(default_qual)
+                        .to_ascii_lowercase();
                     if may_differ {
                         self.qualifiers.insert(qual.clone());
                     }

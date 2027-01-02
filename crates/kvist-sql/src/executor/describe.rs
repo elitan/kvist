@@ -1321,7 +1321,14 @@ impl Describer<'_> {
             }
         }
         infer_params(expr, env);
-        if let Expr::Function {
+        if matches!(expr, Expr::Function { .. }) {
+            self.visit_function_checks(expr, env);
+        }
+    }
+
+    #[inline(never)]
+    fn visit_function_checks(&self, expr: &Expr, env: &TypeEnv<'_>) {
+        let Expr::Function {
             name,
             args,
             distinct,
@@ -1330,8 +1337,10 @@ impl Describer<'_> {
             order_by,
             ..
         } = expr
-            && name.eq_ignore_ascii_case("merge_action")
-        {
+        else {
+            return;
+        };
+        if name.eq_ignore_ascii_case("merge_action") {
             if !self.in_merge_returning {
                 self.problems.borrow_mut().first.get_or_insert_with(|| {
                     SqlError::Pg {
@@ -1351,16 +1360,10 @@ impl Describer<'_> {
                     .get_or_insert_with(|| SqlError::syntax("MERGE_ACTION() takes no arguments"));
             }
         }
-        if let Expr::Function { name, .. } = expr
-            && !self.flags.get().has_stable_session
-            && is_stable_session_function(name)
-        {
+        if !self.flags.get().has_stable_session && is_stable_session_function(name) {
             self.mark_stable_session();
         }
-        if let Expr::Function { name, args, .. } = expr
-            && self.check_types
-            && !is_builtin(name)
-        {
+        if self.check_types && !is_builtin(name) {
             self.mark_user_function();
             let types = args.iter().map(|e| static_type(e, env)).collect();
             (self.session.check_function(name, args, types)).unwrap_or_else(|e| self.report(e));
