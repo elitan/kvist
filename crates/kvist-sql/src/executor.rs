@@ -18009,6 +18009,7 @@ impl Session {
             let rows = rows.into();
             return self.project_rows(items, col_bindings, col_types, rows, limit, params, ctes);
         }
+        self.check_window_srf_placement(&win_exprs, col_bindings, col_types, ctes)?;
 
         let win_columns = (win_exprs.iter())
             .map(|w| self.eval_window(w, col_bindings, col_types, &rows, params, ctes))

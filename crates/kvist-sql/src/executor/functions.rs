@@ -1729,10 +1729,9 @@ impl UserFunctions for Session {
         let function = &found.function.schema;
         let ty = function.returns.ty();
         if ty.is("record") {
-            if self.schema_is_scalar_srf(function)
-                && let Some(out) = function.args.iter().find(|a| a.is_output())
-            {
-                return Some(self.type_in_sql(&out.ty));
+            let mut outputs = function.args.iter().filter(|a| a.is_output());
+            if let Some(only) = outputs.next().filter(|_| outputs.next().is_none()) {
+                return Some(self.type_in_sql(&only.ty));
             }
             let columns = self.columns_of_function(function, "");
             let row = columns.map_or(RowType::RECORD, |c| RowType::of_columns(&c));
@@ -1751,7 +1750,15 @@ impl UserFunctions for Session {
         let found = self
             .find_bound_function(name, function_id, &given(args, types.iter().cloned()))
             .ok()?;
-        found.function.schema.returns.ty().name.clone()
+        let function = &found.function.schema;
+        let ty = function.returns.ty();
+        if ty.is("record") {
+            let mut outputs = function.args.iter().filter(|a| a.is_output());
+            if let Some(only) = outputs.next().filter(|_| outputs.next().is_none()) {
+                return only.ty.name.clone();
+            }
+        }
+        ty.name.clone()
     }
 
     fn named_type(&self, name: &str) -> Option<RowType> {
@@ -2362,9 +2369,21 @@ impl Session {
         let Some(values) = values else {
             return Ok(Vec::new());
         };
-        let is_scalar = self.schema_is_scalar_srf(&function.schema);
-        let row_type = if is_scalar {
+        let outputs: Vec<&FunctionArg> = function
+            .schema
+            .args
+            .iter()
+            .filter(|a| a.is_output())
+            .collect();
+        let is_single_value = if !outputs.is_empty() {
+            outputs.len() == 1
+        } else {
+            !self.is_function_row_type(function.schema.returns.ty())
+        };
+        let row_type = if is_single_value {
             None
+        } else if function.schema.returns.ty().is("record") && outputs.is_empty() {
+            Some(RowType::RECORD)
         } else {
             let cols = self.columns_of_function(&function.schema, base_name(name))?;
             let named = (!function.schema.returns.ty().is("record"))
@@ -2377,10 +2396,10 @@ impl Session {
         };
         let rows = match call(Target::Shared(self), &function, values)? {
             Returned::Rows(rows) => rows,
-            Returned::Record(record) => {
-                let width = row_type.as_ref().map_or(1, |rt| rt.fields().len());
-                vec![record.values.unwrap_or_else(|| vec![Value::Null; width])]
-            }
+            Returned::Record(record) => match record.values {
+                Some(vals) => vec![vals],
+                None => return Ok(vec![Value::Null]),
+            },
             Returned::Value(Value::Null) => return Ok(vec![Value::Null]),
             Returned::Value(Value::Row(r)) => return Ok(vec![Value::Row(r)]),
             other => return Ok(vec![other.into_value()?]),
@@ -2388,7 +2407,7 @@ impl Session {
         Ok(rows
             .into_iter()
             .map(|mut row| {
-                if is_scalar {
+                if is_single_value {
                     row.pop().unwrap_or(Value::Null)
                 } else {
                     Value::Row(Box::new(Row::new(

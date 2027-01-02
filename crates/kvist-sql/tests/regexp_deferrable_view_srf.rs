@@ -2281,3 +2281,133 @@ fn srf_in_select_group_by_clauses_and_errors() {
         "42803"
     );
 }
+
+#[test]
+fn srf_review_regressions_single_col_composite_window_and_setof_record() {
+    let st = store();
+    let mut s = sess(&st);
+
+    // 1. Single-column composite RETURNS TABLE(r comp) / OUT r comp RETURNS SETOF comp
+    run(
+        &mut s,
+        "CREATE TYPE pair_t AS (a INT, b TEXT);
+         CREATE FUNCTION f_tbl_comp() RETURNS TABLE(r pair_t) LANGUAGE SQL AS $$
+             SELECT (1, 'a')::pair_t UNION ALL SELECT (2, 'b')::pair_t
+         $$;
+         CREATE FUNCTION f_out_comp(OUT r pair_t) RETURNS SETOF pair_t LANGUAGE SQL AS $$
+             SELECT (1, 'a')::pair_t
+         $$;
+         CREATE FUNCTION f_out_comp_null(OUT r pair_t) RETURNS SETOF pair_t LANGUAGE SQL AS $$
+             SELECT NULL::pair_t
+         $$;",
+    );
+    assert_eq!(q(&mut s, "SELECT f_tbl_comp()"), "(1,a);(2,b)");
+    assert_eq!(
+        q(&mut s, "SELECT pg_typeof(f_tbl_comp()) LIMIT 1"),
+        "pair_t"
+    );
+    assert_eq!(q(&mut s, "SELECT (f_tbl_comp()).a"), "1;2");
+    assert_eq!(q(&mut s, "SELECT (f_tbl_comp()).b"), "a;b");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT f_tbl_comp() AS p, COUNT(*) GROUP BY p ORDER BY p"
+        ),
+        "(1,a)|1;(2,b)|1"
+    );
+    assert_eq!(q(&mut s, "SELECT f_out_comp()"), "(1,a)");
+    assert_eq!(q(&mut s, "SELECT pg_typeof(f_out_comp())"), "pair_t");
+    assert_eq!(q(&mut s, "SELECT (f_out_comp()).a"), "1");
+    assert_eq!(q(&mut s, "SELECT f_out_comp_null()"), "NULL");
+
+    // 2. Window function calls cannot contain SRFs in arguments, FILTER, or frame bounds,
+    //    while PARTITION BY / ORDER BY with grouped SRFs remain allowed (PG 18).
+    run(
+        &mut s,
+        "CREATE TABLE items (id INT, member_ids INT[]);
+         INSERT INTO items VALUES (1, ARRAY[10, 20]), (2, ARRAY[20, 30]);",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*),
+                    SUM(unnest(member_ids)) OVER (ORDER BY unnest(member_ids))
+             FROM items GROUP BY m"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*),
+                    LAG(unnest(member_ids)) OVER (ORDER BY unnest(member_ids))
+             FROM items GROUP BY m"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*),
+                    SUM(COUNT(*)) FILTER (WHERE unnest(member_ids) > 10) OVER ()
+             FROM items GROUP BY m"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*),
+                    ROW_NUMBER() OVER (ORDER BY unnest(member_ids)
+                                       ROWS BETWEEN unnest(ARRAY[1]) PRECEDING AND CURRENT ROW)
+             FROM items GROUP BY m"
+        ),
+        "0A000"
+    );
+    // Non-grouped window call with SRF in args/frame also rejected with 0A000
+    assert_eq!(
+        code(&mut s, "SELECT SUM(unnest(member_ids)) OVER () FROM items"),
+        "0A000"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT ROW_NUMBER() OVER (ROWS BETWEEN unnest(ARRAY[1]) PRECEDING AND CURRENT ROW)
+             FROM items"
+        ),
+        "0A000"
+    );
+    // PARTITION BY and ORDER BY inside OVER (...) remain allowed
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(member_ids) AS m, COUNT(*) AS cnt,
+                    SUM(COUNT(*)) OVER (PARTITION BY unnest(member_ids) ORDER BY unnest(member_ids))
+             FROM items GROUP BY m ORDER BY m"
+        ),
+        "10|1|1;20|2|2;30|1|1"
+    );
+
+    // 3. RETURNS SETOF RECORD without OUT params works in SELECT and SELECT + GROUP BY
+    run(
+        &mut s,
+        "CREATE FUNCTION f_setof_rec() RETURNS SETOF RECORD LANGUAGE SQL AS $$
+             SELECT 1, 'a'
+         $$;
+         CREATE FUNCTION f_setof_rec_multi() RETURNS SETOF RECORD LANGUAGE SQL AS $$
+             SELECT 1, 'a' UNION ALL SELECT 2, 'b' UNION ALL SELECT 1, 'a'
+         $$;",
+    );
+    assert_eq!(q(&mut s, "SELECT f_setof_rec()"), "(1,a)");
+    assert_eq!(
+        q(&mut s, "SELECT f_setof_rec() AS r, COUNT(*) GROUP BY r"),
+        "(1,a)|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT f_setof_rec_multi() AS r, COUNT(*) GROUP BY r ORDER BY r"
+        ),
+        "(1,a)|2;(2,b)|1"
+    );
+}

@@ -26,8 +26,9 @@ use super::describe::{
 };
 use super::select::{
     Bindings, canonical, collect_aggregates, collect_groupings, collect_leaf_srfs_matching,
-    contains_srf_matching, for_each_child, for_each_child_mut, is_srf_call, item_name,
-    merge_using_columns_for, natural_common_columns, placeholder, rewrite_canonical_srfs,
+    collect_windows, contains_srf_matching, for_each_child, for_each_child_mut, is_srf_call,
+    item_name, merge_using_columns_for, natural_common_columns, placeholder,
+    rewrite_canonical_srfs,
 };
 use super::{CteMap, RowEnv, Session, default_expr_name};
 use crate::builtins::is_builtin;
@@ -2474,10 +2475,12 @@ impl Session {
         }
         let mut aggs = Vec::new();
         let mut groupings = Vec::new();
+        let mut windows = Vec::new();
         for item in &sel.projection {
             if let SelectItem::Expr { expr, .. } = item {
                 collect_aggregates(expr, &mut aggs);
                 collect_groupings(expr, &mut groupings);
+                collect_windows(expr, &mut windows);
             }
         }
         for oa in outer_aggs {
@@ -2499,6 +2502,63 @@ impl Session {
                 return Err(SqlError::feature_not_supported(
                     "aggregate function calls cannot contain set-returning function calls",
                 ));
+            }
+        }
+        if !windows.is_empty() {
+            self.check_window_srf_placement(&windows, names, types, ctes)?;
+        }
+        Ok(())
+    }
+
+    /// Reject PostgreSQL-disallowed SRF placements inside window function calls:
+    /// - window function arguments (`0A000: window function calls cannot contain set-returning function calls`)
+    /// - window `FILTER` clause (`0A000: set-returning functions are not allowed in FILTER`)
+    /// - window frame bounds (`0A000: set-returning functions are not allowed in window definitions`)
+    ///
+    /// `PARTITION BY` and `ORDER BY` inside `OVER (...)` remain allowed (matching PostgreSQL 18).
+    #[inline(never)]
+    pub(super) fn check_window_srf_placement(
+        &self,
+        win_exprs: &[Expr],
+        names: &Bindings,
+        types: &[DataType],
+        ctes: &CteMap,
+    ) -> SqlResult<()> {
+        for win in win_exprs {
+            let Expr::Function {
+                args,
+                filter,
+                over: Some(spec),
+                ..
+            } = win
+            else {
+                continue;
+            };
+            for arg in args {
+                if self.expr_contains_srf(arg, names, types, ctes) {
+                    return Err(SqlError::feature_not_supported(
+                        "window function calls cannot contain set-returning function calls",
+                    ));
+                }
+            }
+            if let Some(f) = filter
+                && self.expr_contains_srf(f, names, types, ctes)
+            {
+                return Err(SqlError::feature_not_supported(
+                    "set-returning functions are not allowed in FILTER",
+                ));
+            }
+            if let Some(frame) = &spec.frame {
+                for bound in [&frame.start, &frame.end] {
+                    if let crate::ast::FrameBound::Preceding(e)
+                    | crate::ast::FrameBound::Following(e) = bound
+                        && self.expr_contains_srf(e, names, types, ctes)
+                    {
+                        return Err(SqlError::feature_not_supported(
+                            "set-returning functions are not allowed in window definitions",
+                        ));
+                    }
+                }
             }
         }
         Ok(())
