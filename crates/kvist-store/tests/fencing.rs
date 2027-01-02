@@ -600,38 +600,54 @@ fn read_wal_frames_since_never_returns_none_during_concurrent_elr_writes() {
         })
         .collect();
 
+    fn record_frames(
+        frames: &[WalFrame],
+        cursor: &mut u64,
+        total_ops_seen: &mut usize,
+        seen_keys: &mut std::collections::HashSet<Vec<u8>>,
+    ) {
+        for f in frames {
+            assert_eq!(f.lsn, *cursor + 1);
+            *cursor = f.lsn;
+            let (rec, _) = decode_wal_frame(&f.bytes).expect("WAL frame must decode cleanly");
+            if let WalOp::CommitBatch { ops, .. } = rec.op {
+                for kv in ops {
+                    if let KvOp::Put { key, .. } = kv {
+                        assert!(
+                            seen_keys.insert(key),
+                            "duplicate key observed across WAL frames"
+                        );
+                        *total_ops_seen += 1;
+                    }
+                }
+            }
+        }
+    }
     let mut cursor = start_lsn;
-    let mut total_seen = 0usize;
+    let mut total_ops_seen = 0usize;
+    let mut seen_keys = std::collections::HashSet::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while total_seen < TOTAL {
+    while total_ops_seen < TOTAL {
         assert!(
             std::time::Instant::now() < deadline,
-            "timed out reading WAL frames: saw {total_seen}/{TOTAL}"
+            "timed out reading WAL frames: saw {total_ops_seen}/{TOTAL} ops"
         );
         let frames = store
             .read_wal_frames_since(cursor)
             .expect("read_wal_frames_since must not error")
             .expect("read_wal_frames_since must never return None without a checkpoint");
-        for f in &frames {
-            assert_eq!(f.lsn, cursor + 1);
-            cursor = f.lsn;
-            total_seen += 1;
-        }
+        record_frames(&frames, &mut cursor, &mut total_ops_seen, &mut seen_keys);
         if frames.is_empty() {
-            if writers.iter().all(|w| w.is_finished()) && total_seen < TOTAL {
+            if writers.iter().all(|w| w.is_finished()) && total_ops_seen < TOTAL {
                 // One final read after all writers finished must observe all remaining frames.
                 let tail = store
                     .read_wal_frames_since(cursor)
                     .expect("final read_wal_frames_since must not error")
                     .expect("final read_wal_frames_since must not return None");
-                for f in &tail {
-                    assert_eq!(f.lsn, cursor + 1);
-                    cursor = f.lsn;
-                    total_seen += 1;
-                }
+                record_frames(&tail, &mut cursor, &mut total_ops_seen, &mut seen_keys);
                 assert_eq!(
-                    total_seen, TOTAL,
-                    "writers exited before producing all {TOTAL} frames"
+                    total_ops_seen, TOTAL,
+                    "writers exited before producing all {TOTAL} put ops in WAL frames"
                 );
                 break;
             }
@@ -641,7 +657,8 @@ fn read_wal_frames_since_never_returns_none_during_concurrent_elr_writes() {
     for w in writers {
         w.join().unwrap();
     }
-    assert_eq!(cursor, start_lsn + TOTAL as u64);
+    assert_eq!(total_ops_seen, TOTAL);
+    assert_eq!(cursor, store.current_lsn());
 
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
