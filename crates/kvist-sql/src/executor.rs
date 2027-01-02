@@ -18118,29 +18118,36 @@ impl Session {
                 let args: Vec<&Expr> = args.iter().collect();
                 Ok(self.generate_series(&args, env, types, limit, ctes)?.1)
             }
-            Expr::Function { name, args, .. } if name.eq_ignore_ascii_case("unnest") => match &args
-                [..]
-            {
-                [arg] => {
-                    let known = self.with_types(env.col_names, env.types, ctes, |tenv| {
-                        static_type(arg, tenv)
-                    });
-                    if known.is_none() && matches!(arg, Expr::Literal(Value::Text(_) | Value::Null))
-                    {
-                        return Err(srf::unnest_ambiguous_unknown());
+            Expr::Function { name, args, .. } if name.eq_ignore_ascii_case("unnest") => {
+                match &args[..] {
+                    [arg] => {
+                        let known = self.with_types(env.col_names, env.types, ctes, |tenv| {
+                            static_type(arg, tenv)
+                        });
+                        if known.is_none() {
+                            if crate::typing::defaults_unknown_to_text(arg) {
+                                return Err(crate::extensions::undefined_function(
+                                    "unnest",
+                                    &[Value::Text(String::new())],
+                                ));
+                            }
+                            if matches!(arg, Expr::Literal(Value::Text(_) | Value::Null)) {
+                                return Err(srf::unnest_ambiguous_unknown());
+                            }
+                        }
+                        match self.eval_expr_full(arg, env, ctes)? {
+                            Value::TsVector(tv) => srf::unnest_tsvector_records(&tv),
+                            Value::Null => Ok(Vec::new()),
+                            v @ Value::Array(_) => Ok(unnest(v)),
+                            other => Err(crate::extensions::undefined_function("unnest", &[other])),
+                        }
                     }
-                    match self.eval_expr_full(arg, env, ctes)? {
-                        Value::TsVector(tv) => srf::unnest_tsvector_records(&tv),
-                        Value::Null => Ok(Vec::new()),
-                        v @ Value::Array(_) => Ok(unnest(v)),
-                        other => Err(crate::extensions::undefined_function("unnest", &[other])),
-                    }
+                    _ => Err(SqlError::Pg {
+                        code: "42883",
+                        message: "unnest() takes one argument here".into(),
+                    }),
                 }
-                _ => Err(SqlError::Pg {
-                    code: "42883",
-                    message: "unnest() takes one argument here".into(),
-                }),
-            },
+            }
             Expr::Function { name, args, .. } if srf::is_builtin_srf(name) => {
                 self.eval_builtin_srf(name, args, env, ctes)
             }

@@ -1336,8 +1336,16 @@ impl Session {
         let mut effective_types: Vec<Option<DataType>> = Vec::with_capacity(exprs.len());
         for e in exprs {
             let known = self.with_types(&[], &[], ctes, |tenv| static_type(e, tenv));
-            if known.is_none() && matches!(e, Expr::Literal(Value::Text(_) | Value::Null)) {
-                return Err(unnest_ambiguous_unknown());
+            if known.is_none() {
+                if crate::typing::defaults_unknown_to_text(e) {
+                    return Err(extensions::undefined_function(
+                        "unnest",
+                        &[Value::Text(String::new())],
+                    ));
+                }
+                if matches!(e, Expr::Literal(Value::Text(_) | Value::Null)) {
+                    return Err(unnest_ambiguous_unknown());
+                }
             }
             let v = self.eval_expr_full(&*self.resolve_expr(e, &[], &[], ctes)?, &env, ctes)?;
             let static_is_tsvector = is_tsvector_type(&known);

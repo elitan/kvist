@@ -2149,7 +2149,21 @@ fn resolve_core_builtin(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> Sq
             match &k[0] {
                 Some(t) if matches!(plain(t), T::Array(_) | T::TsVector) => {}
                 Some(_) => return Err(bad()),
-                None if matches!(args[0], Expr::Literal(Value::Text(_) | Value::Null)) => {
+                None if defaults_unknown_to_text(&args[0]) => {
+                    return Err(SqlError::Pg {
+                        code: "42883",
+                        message: "function unnest(text) does not exist".into(),
+                    }
+                    .with_hint(
+                        "No function matches the given name and argument types. You might need to \
+                         add explicit type casts.",
+                    ));
+                }
+                None if matches!(
+                    args[0],
+                    Expr::Literal(Value::Text(_) | Value::Null) | Expr::Param(_)
+                ) =>
+                {
                     return Err(crate::executor::unnest_ambiguous_unknown());
                 }
                 None => {}
@@ -2211,7 +2225,7 @@ fn resolve_named_make(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> SqlR
 
 /// Whether `expr` is a unifying expression (`CASE`, `COALESCE`, `GREATEST`, `LEAST`, `NULLIF`)
 /// whose all-unknown branches default to `text` in PostgreSQL rather than staying `unknown`.
-fn defaults_unknown_to_text(expr: &Expr) -> bool {
+pub(crate) fn defaults_unknown_to_text(expr: &Expr) -> bool {
     match expr {
         Expr::Case { .. } => true,
         Expr::Function { name, .. } => matches!(

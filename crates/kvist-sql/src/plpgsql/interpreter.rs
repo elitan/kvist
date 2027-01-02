@@ -786,11 +786,16 @@ impl<'a, 'h> Frame<'a, 'h> {
         if !sql.conflicts.is_empty() && !self.checked.contains_key(&sql.id) {
             let mut are_columns = BTreeSet::new();
             for conflict in &sql.conflicts {
-                if self.has_column(&conflict.outputs, &conflict.column)? {
+                if self.has_column(&conflict.outputs, &conflict.column)?
+                    || self.has_tsvector_column(&conflict.unnest_output_tsvector_cols)?
+                {
                     are_columns.insert(conflict.reference);
                     continue;
                 }
-                if !conflict.certain && !self.has_column(&conflict.tables, &conflict.column)? {
+                if !conflict.certain
+                    && !self.has_column(&conflict.tables, &conflict.column)?
+                    && !self.has_tsvector_column(&conflict.unnest_tsvector_cols)?
+                {
                     continue;
                 }
                 // Only `#variable_conflict use_column` decides this later.
@@ -824,6 +829,23 @@ impl<'a, 'h> Frame<'a, 'h> {
         for (schema, table) in tables {
             let columns = self.host.table_columns(schema.as_deref(), table)?;
             if columns.is_some_and(|c| c.iter().any(|c| c.name == column)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether any candidate `(schema, table, column)` has type `tsvector`.
+    fn has_tsvector_column(
+        &mut self,
+        cols: &[(Option<String>, String, String)],
+    ) -> SqlResult<bool> {
+        for (schema, table, col) in cols {
+            let columns = self.host.table_columns(schema.as_deref(), table)?;
+            if columns.is_some_and(|cs| {
+                cs.iter()
+                    .any(|c| c.name == *col && c.data_type == DataType::TsVector)
+            }) {
                 return Ok(true);
             }
         }
@@ -3123,6 +3145,10 @@ fn bind_records(text: &str, args: &[Slot]) -> SqlResult<Bound> {
         let named = Named {
             variable,
             maybe_record: matches!(args[variable].ty, Type::Record | Type::Row(..)),
+            is_tsvector: matches!(
+                &args[variable].ty,
+                Type::Scalar(ty) if ty.data_type == DataType::TsVector
+            ),
         };
         (format!("${}", variable + 1), named)
     });

@@ -1763,7 +1763,23 @@ impl Describer<'_> {
                             ),
                         );
                     }
-                    None if matches!(e, Expr::Literal(Value::Text(_) | Value::Null)) => {
+                    None if crate::typing::defaults_unknown_to_text(e) => {
+                        self.report(
+                            SqlError::Pg {
+                                code: "42883",
+                                message: "function unnest(text) does not exist".into(),
+                            }
+                            .with_hint(
+                                "No function matches the given name and argument types. You might \
+                                 need to add explicit type casts.",
+                            ),
+                        );
+                    }
+                    None if matches!(
+                        e,
+                        Expr::Literal(Value::Text(_) | Value::Null) | Expr::Param(_)
+                    ) =>
+                    {
                         self.report(srf::unnest_ambiguous_unknown());
                     }
                     _ => {}

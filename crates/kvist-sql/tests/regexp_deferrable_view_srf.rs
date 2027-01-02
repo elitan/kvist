@@ -2038,12 +2038,197 @@ fn unnest_tsvector_polymorphic_lateral_target_list_views_prepare_plpgsql_and_cat
         ("SELECT * FROM unnest()", "42883"),
         ("SELECT * FROM unnest('a:1 b:2')", "42725"),
         ("SELECT * FROM unnest(NULL)", "42725"),
+        ("SELECT * FROM unnest(COALESCE(NULL, NULL))", "42883"),
+        (
+            "SELECT * FROM unnest(CASE WHEN true THEN NULL ELSE NULL END)",
+            "42883",
+        ),
+        ("SELECT * FROM unnest(NULLIF(NULL, NULL))", "42883"),
         ("SELECT unnest('hello'::text)", "42883"),
         ("SELECT unnest(123)", "42883"),
         ("SELECT unnest(NULL)", "42725"),
+        ("SELECT unnest(COALESCE(NULL, NULL))", "42883"),
+        (
+            "SELECT unnest(CASE WHEN true THEN NULL ELSE NULL END)",
+            "42883",
+        ),
         ("SELECT unnest(ARRAY[1], ARRAY[2])", "42883"),
         ("SELECT * FROM unnest(ARRAY[1]) AS u(a, b)", "42P10"),
+        // Untyped parameter in PREPARE must be rejected with 42725 (PG 18 parity)
+        (
+            "PREPARE p_untyped_from AS SELECT * FROM unnest($1)",
+            "42725",
+        ),
+        ("PREPARE p_untyped_sel AS SELECT unnest($1)", "42725"),
     ] {
         assert_eq!(code(&mut s, sql), want_code, "{sql}");
     }
+
+    // Typed PREPARE variants continue to work cleanly
+    run(
+        &mut s,
+        "PREPARE p_typed_arr(int[]) AS SELECT * FROM unnest($1);
+         PREPARE p_typed_sel_tsv(tsvector) AS SELECT unnest($1);
+         PREPARE p_inferred_tsv AS SELECT * FROM unnest($1) WHERE $1 = to_tsvector('simple', 'hi');",
+    );
+    assert_eq!(q(&mut s, "EXECUTE p_typed_arr(ARRAY[10, 20])"), "10;20");
+    assert_eq!(
+        q(
+            &mut s,
+            "EXECUTE p_typed_sel_tsv(to_tsvector('simple', 'hi'))"
+        ),
+        "(hi,{1},{D})"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "EXECUTE p_inferred_tsv(to_tsvector('simple', 'hi'))"
+        ),
+        "hi|{1}|{D}"
+    );
+}
+
+#[test]
+fn unnest_tsvector_review_regressions_plpgsql_conflicts_and_enum_alignment() {
+    let st = store();
+    let mut s = sess(&st);
+
+    // 1. PL/pgSQL variable/column conflict binding for unnest(v) and unnest(d.tsv)
+    run(
+        &mut s,
+        r#"CREATE TABLE docs_pl (id INT PRIMARY KEY, tsv TSVECTOR, tags TEXT[]);
+           INSERT INTO docs_pl VALUES
+               (1, to_tsvector('simple', 'colvalue'), ARRAY['tag1']);
+
+           CREATE FUNCTION f_conflict_var_use_col(v TSVECTOR) RETURNS TEXT LANGUAGE plpgsql AS $$
+           #variable_conflict use_column
+           DECLARE
+               lexeme TEXT := 'var_value';
+               out_w TEXT;
+           BEGIN
+               SELECT lexeme INTO out_w FROM unnest(v) LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;
+
+           CREATE FUNCTION f_conflict_var_err(v TSVECTOR) RETURNS TEXT LANGUAGE plpgsql AS $$
+           DECLARE
+               lexeme TEXT := 'var_value';
+               out_w TEXT;
+           BEGIN
+               SELECT lexeme INTO out_w FROM unnest(v) LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;
+
+           CREATE FUNCTION f_conflict_col_use_col() RETURNS TEXT LANGUAGE plpgsql AS $$
+           #variable_conflict use_column
+           DECLARE
+               lexeme TEXT := 'var_value';
+               out_w TEXT;
+           BEGIN
+               SELECT lexeme INTO out_w FROM docs_pl d, unnest(d.tsv) LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;
+
+           CREATE FUNCTION f_conflict_col_err() RETURNS TEXT LANGUAGE plpgsql AS $$
+           DECLARE
+               lexeme TEXT := 'var_value';
+               out_w TEXT;
+           BEGIN
+               SELECT lexeme INTO out_w FROM docs_pl d, unnest(d.tsv) LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;
+
+           CREATE FUNCTION f_conflict_cte_use_col() RETURNS TEXT LANGUAGE plpgsql AS $$
+           #variable_conflict use_column
+           DECLARE
+               lexeme TEXT := 'var_value';
+               out_w TEXT;
+           BEGIN
+               WITH c(v) AS (SELECT tsv FROM docs_pl)
+               SELECT lexeme INTO out_w FROM c, unnest(c.v) LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;
+
+           CREATE FUNCTION f_no_false_conflict_array() RETURNS TEXT LANGUAGE plpgsql AS $$
+           DECLARE
+               lexeme TEXT := 'var_value';
+               out_w TEXT;
+           BEGIN
+               SELECT lexeme INTO out_w FROM docs_pl d, unnest(d.tags) AS t LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;"#,
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT f_conflict_var_use_col(to_tsvector('simple', 'colvalue'))"
+        ),
+        "colvalue"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT f_conflict_var_err(to_tsvector('simple', 'colvalue'))"
+        ),
+        "42702"
+    );
+    assert_eq!(q(&mut s, "SELECT f_conflict_col_use_col()"), "colvalue");
+    assert_eq!(code(&mut s, "SELECT f_conflict_col_err()"), "42702");
+    assert_eq!(q(&mut s, "SELECT f_conflict_cte_use_col()"), "colvalue");
+    assert_eq!(q(&mut s, "SELECT f_no_false_conflict_array()"), "var_value");
+
+    // 2. Enum column alignment in multi-arg unnest(d.tsv, d.arr) across table, CTE, subquery, view
+    run(
+        &mut s,
+        "CREATE TYPE mood2 AS ENUM ('sad', 'happy');
+         CREATE TABLE docs_enum2 (id INT PRIMARY KEY, tsv TSVECTOR, arr mood2[]);
+         INSERT INTO docs_enum2 VALUES
+             (1, to_tsvector('simple', 'a'), ARRAY['happy'::mood2, 'sad'::mood2]);
+         CREATE VIEW v_docs_enum2 AS SELECT id, tsv, arr FROM docs_enum2;",
+    );
+    // Enum order is 'sad' < 'happy' (NOT alphabetical!)
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT l, mv
+             FROM docs_enum2 d, LATERAL unnest(d.tsv, d.arr) AS u(l, p, w, mv)
+             ORDER BY mv"
+        ),
+        "NULL|sad;a|happy"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "WITH c AS (SELECT tsv, arr FROM docs_enum2)
+             SELECT l, mv
+             FROM c, LATERAL unnest(c.tsv, c.arr) AS u(l, p, w, mv)
+             ORDER BY mv"
+        ),
+        "NULL|sad;a|happy"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT l, mv
+             FROM (SELECT tsv, arr FROM docs_enum2) s,
+                  LATERAL unnest(s.tsv, s.arr) AS u(l, p, w, mv)
+             ORDER BY mv"
+        ),
+        "NULL|sad;a|happy"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT l, mv
+             FROM v_docs_enum2 v, LATERAL unnest(v.tsv, v.arr) AS u(l, p, w, mv)
+             ORDER BY mv"
+        ),
+        "NULL|sad;a|happy"
+    );
 }

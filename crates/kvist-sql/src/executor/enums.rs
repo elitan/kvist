@@ -39,13 +39,41 @@ struct SourceColumn {
     table: Option<String>,
     name: String,
     ty: Option<EnumType>,
+    is_tsvector: bool,
 }
 
 /// Names and types of the columns of a query, or nothing if it is not known which ones it has.
 pub(super) type Outputs = Vec<(String, Option<EnumType>)>;
 
+/// Query outputs plus per-column `tsvector` flags (kept empty when no output is `tsvector`).
+#[derive(Clone, Default)]
+pub(super) struct QueryOutputs {
+    columns: Outputs,
+    tsvectors: Vec<bool>,
+}
+
+impl QueryOutputs {
+    fn from_columns(columns: Outputs) -> Self {
+        Self {
+            columns,
+            tsvectors: Vec::new(),
+        }
+    }
+
+    fn is_tsvector(&self, i: usize) -> bool {
+        self.tsvectors.get(i).copied().unwrap_or(false)
+    }
+
+    fn set_tsvector(&mut self, i: usize) {
+        if self.tsvectors.len() <= i {
+            self.tsvectors.resize(i + 1, false);
+        }
+        self.tsvectors[i] = true;
+    }
+}
+
 /// The columns of views, by schema, name and how many views they are inside of.
-pub(super) type EnumsOfViews = HashMap<(Option<String>, String, usize), Outputs>;
+pub(super) type EnumsOfViews = HashMap<(Option<String>, String, usize), QueryOutputs>;
 
 /// The columns that a query can refer to: its own, and those of the queries around it.
 struct EnumScope<'a> {
@@ -59,7 +87,7 @@ struct Ctes<'a> {
     /// Those that ran already.
     done: &'a CteMap,
     /// Those between them and the query.
-    nested: &'a [(String, Outputs)],
+    nested: &'a [(String, QueryOutputs)],
 }
 
 impl<'a> From<&'a CteMap> for Ctes<'a> {
@@ -408,6 +436,85 @@ fn select_names_type(sel: &SelectStmt) -> bool {
 }
 
 impl Walk<'_> {
+    /// Whether `expr` evaluates to `tsvector`, using table/CTE/subquery/view column metadata in
+    /// `scope` without invoking `Describer`.
+    fn is_tsvector_expr(&self, expr: &Expr, scope: &EnumScope<'_>, ctes: Ctes<'_>) -> bool {
+        match expr {
+            Expr::Identifier(name) => scope.column(None, name).is_some_and(|c| c.is_tsvector),
+            Expr::CompoundIdent(parts) => match parts.as_slice() {
+                [table, name] => scope
+                    .column(Some(table), name)
+                    .is_some_and(|c| c.is_tsvector),
+                _ => false,
+            },
+            Expr::Param(n) => {
+                if let Task::Order { params, .. } = self.task
+                    && matches!(params.get(n.saturating_sub(1)), Some(Value::TsVector(_)))
+                {
+                    return true;
+                }
+                self.session
+                    .param_types
+                    .borrow()
+                    .get(n.saturating_sub(1))
+                    .and_then(|t| t.as_ref())
+                    .is_some_and(|t| matches!(crate::typing::plain(t), DataType::TsVector))
+            }
+            Expr::Cast { data_type, .. } => *data_type == DataType::TsVector,
+            Expr::Field { expr: inner, name } => self
+                .type_of(inner, scope, ctes)
+                .and_then(|t| t.row_type().cloned())
+                .and_then(|rt| rt.field(name).ok().cloned())
+                .is_some_and(|f| f.data_type == DataType::TsVector),
+            Expr::Subquery(query) => self
+                .session
+                .query_enums(query, Some(scope), ctes)
+                .ok()
+                .is_some_and(|q| q.is_tsvector(0)),
+            Expr::Binary {
+                op: BinaryOp::Concat,
+                left,
+                right,
+            } => {
+                self.is_tsvector_expr(left, scope, ctes)
+                    || self.is_tsvector_expr(right, scope, ctes)
+            }
+            Expr::Case {
+                when_then,
+                else_expr,
+                ..
+            } => {
+                when_then
+                    .iter()
+                    .any(|(_, r)| self.is_tsvector_expr(r, scope, ctes))
+                    || else_expr
+                        .as_deref()
+                        .is_some_and(|e| self.is_tsvector_expr(e, scope, ctes))
+            }
+            Expr::Function { name, args, .. } => {
+                let lower = base_name(name);
+                if matches!(
+                    lower.to_ascii_lowercase().as_str(),
+                    "to_tsvector"
+                        | "setweight"
+                        | "strip"
+                        | "array_to_tsvector"
+                        | "json_to_tsvector"
+                        | "jsonb_to_tsvector"
+                        | "tsvector_delete"
+                        | "tsvector_filter"
+                ) {
+                    return true;
+                }
+                if lower.eq_ignore_ascii_case("coalesce") || lower.eq_ignore_ascii_case("nullif") {
+                    return args.iter().any(|a| self.is_tsvector_expr(a, scope, ctes));
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// The type of `expr`, if it has labels in it.
     fn enum_of(&self, expr: &Expr, scope: &EnumScope<'_>, ctes: Ctes<'_>) -> Option<EnumType> {
         self.type_of(expr, scope, ctes).filter(EnumType::has_labels)
@@ -442,7 +549,7 @@ impl Walk<'_> {
             Expr::ArrayLiteral(items) => array_of(&items.iter().find_map(of)?),
             Expr::Subquery(query) => {
                 let outputs = self.session.query_enums(query, Some(scope), ctes).ok()?;
-                outputs.into_iter().next()?.1
+                outputs.columns.into_iter().next()?.1
             }
             Expr::Binary {
                 left,
@@ -738,7 +845,7 @@ impl Walk<'_> {
                     Expr::Function { name, args, .. } if name == ROW => &mut args[..],
                     value => std::slice::from_mut(value),
                 };
-                for (value, (_, ty)) in values.iter_mut().zip(outputs) {
+                for (value, (_, ty)) in values.iter_mut().zip(outputs.columns) {
                     if let Some(ty) = ty {
                         self.constants(value, &ty)?;
                     }
@@ -1003,7 +1110,8 @@ impl Walk<'_> {
                     sel.projection[..],
                     [SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)]
                 );
-                if is_wildcard && let [(name, _)] = &self.session.select_enums(sel, None, ctes)?[..]
+                if is_wildcard
+                    && let [(name, _)] = &self.session.select_enums(sel, None, ctes)?.columns[..]
                 {
                     sel.projection = vec![SelectItem::Expr {
                         expr: Expr::Identifier(name.clone()),
@@ -1055,7 +1163,9 @@ impl Walk<'_> {
         if matches!(left, Expr::Subquery(_)) || matches!(right, Expr::Subquery(_)) {
             let side_outputs = |e: &Expr| -> SqlResult<Option<Outputs>> {
                 Ok(match e {
-                    Expr::Subquery(q) => Some(self.session.query_enums(q, Some(scope), ctes)?),
+                    Expr::Subquery(q) => {
+                        Some(self.session.query_enums(q, Some(scope), ctes)?.columns)
+                    }
                     // Use `type_of` (not `of`/`enum_of`) so a `ROW(...)` containing only untyped
                     // literals still yields its field slots and gets validated/ranked against the
                     // subquery's enum columns.
@@ -1190,7 +1300,7 @@ impl Walk<'_> {
     ) -> SqlResult<()> {
         if !matches!(self.task, Task::Order { .. }) && !matches!(body, SetExpr::Select(_)) {
             let outputs = self.session.body_enums(body, outer, ctes)?;
-            self.output_constants(body, &outputs)?;
+            self.output_constants(body, &outputs.columns)?;
         }
         self.branches(body, outer, ctes)
     }
@@ -1542,6 +1652,7 @@ impl Session {
                 table: Some(table.into()),
                 name: col.name.clone(),
                 ty: self.enum_type(col.type_display.as_ref(), &col.data_type)?,
+                is_tsvector: col.data_type == DataType::TsVector,
             });
         }
         Ok(out)
@@ -1673,20 +1784,22 @@ impl Session {
                 self.query_enums(query, outer, ctes)
             }
             TableFactor::Unnest { .. } => self.unnested_enums(factor, &scope, ctes),
-            _ => Ok(Outputs::new()),
+            _ => Ok(QueryOutputs::default()),
         };
         *out = scope.columns;
         let found = found?;
-        let mut add = |mut columns: Outputs, table: Option<&String>, names: &[String]| {
-            let names = if columns.is_empty() { &[] } else { names };
-            if columns.is_empty() {
-                columns.push((UNKNOWN.into(), None));
+        let mut add = |mut qo: QueryOutputs, table: Option<&String>, names: &[String]| {
+            let names = if qo.columns.is_empty() { &[] } else { names };
+            if qo.columns.is_empty() {
+                qo.columns.push((UNKNOWN.into(), None));
             }
+            let tsvectors = qo.tsvectors;
             out.extend(
-                (columns.into_iter().enumerate()).map(|(i, (name, ty))| SourceColumn {
+                (qo.columns.into_iter().enumerate()).map(|(i, (name, ty))| SourceColumn {
                     table: table.cloned(),
                     name: names.get(i).cloned().unwrap_or(name),
                     ty,
+                    is_tsvector: tsvectors.get(i).copied().unwrap_or(false),
                 }),
             );
         };
@@ -1709,10 +1822,15 @@ impl Session {
                         return Ok(());
                     }
                     if let Some(cte) = ctes.done.get(&name.to_ascii_lowercase()) {
-                        let columns = cte.columns.iter().enumerate();
-                        let columns = columns
-                            .map(|(i, c)| (c.name.clone(), cte.enums.get(i).cloned().flatten()));
-                        add(columns.collect(), Some(qualifier), &[]);
+                        let mut qo = QueryOutputs::default();
+                        for (i, c) in cte.columns.iter().enumerate() {
+                            qo.columns
+                                .push((c.name.clone(), cte.enums.get(i).cloned().flatten()));
+                            if c.data_type == DataType::TsVector {
+                                qo.set_tsvector(i);
+                            }
+                        }
+                        add(qo, Some(qualifier), &[]);
                         return Ok(());
                     }
                 }
@@ -1747,7 +1865,11 @@ impl Session {
             }
             TableFactor::GenerateSeries { alias, column, .. } => {
                 let (table, name) = series_name(alias, column);
-                add(vec![(name, None)], table.as_ref(), &[]);
+                add(
+                    QueryOutputs::from_columns(vec![(name, None)]),
+                    table.as_ref(),
+                    &[],
+                );
             }
         }
         Ok(())
@@ -1759,7 +1881,7 @@ impl Session {
         factor: &TableFactor,
         scope: &EnumScope<'_>,
         ctes: Ctes<'_>,
-    ) -> SqlResult<Outputs> {
+    ) -> SqlResult<QueryOutputs> {
         let TableFactor::Unnest {
             exprs,
             is_call,
@@ -1771,7 +1893,7 @@ impl Session {
             ..
         } = factor
         else {
-            return Ok(Outputs::new());
+            return Ok(QueryOutputs::default());
         };
         let table = alias.as_deref().unwrap_or_else(|| unnested_name(factor));
         let walk = Walk {
@@ -1779,13 +1901,20 @@ impl Session {
             task: ORDER,
         };
         let mut columns = Vec::new();
+        let mut tsvectors = Vec::new();
         if !col_defs.is_empty() {
-            for field in col_defs {
+            for (i, field) in col_defs.iter().enumerate() {
                 let ty = match &field.type_name {
                     Some(tn) => self.type_of_cast(tn, &field.data_type)?,
                     None => self.enum_type(None, &field.data_type)?,
                 };
                 columns.push((field.name.clone(), ty));
+                if field.data_type == DataType::TsVector {
+                    if tsvectors.len() <= i {
+                        tsvectors.resize(i + 1, false);
+                    }
+                    tsvectors[i] = true;
+                }
             }
         } else {
             match &exprs[..] {
@@ -1800,7 +1929,7 @@ impl Session {
                     let of = |e: &Expr| walk.type_of(e, scope, ctes);
                     columns = self.outputs_of_call(name, *function_id, args, &of, table)?;
                     if columns.is_empty() {
-                        return Ok(columns);
+                        return Ok(QueryOutputs::default());
                     }
                 }
                 [Expr::Function { name, args, .. }]
@@ -1833,7 +1962,7 @@ impl Session {
                 exprs => {
                     let out_name = srf::builtin_unnest_out_name(exprs, *without_unnest);
                     for e in exprs {
-                        if !*without_unnest && srf::expr_is_tsvector(e) {
+                        if !*without_unnest && walk.is_tsvector_expr(e, scope, ctes) {
                             columns.push(("lexeme".into(), None));
                             columns.push(("positions".into(), None));
                             columns.push(("weights".into(), None));
@@ -1847,7 +1976,14 @@ impl Session {
                             }) => columns.extend(row.fields.iter().cloned()),
                             ty => {
                                 let col_name = out_name.unwrap_or(table).to_string();
+                                let idx = columns.len();
                                 columns.push((col_name, ty));
+                                if *without_unnest && walk.is_tsvector_expr(e, scope, ctes) {
+                                    if tsvectors.len() <= idx {
+                                        tsvectors.resize(idx + 1, false);
+                                    }
+                                    tsvectors[idx] = true;
+                                }
                             }
                         }
                     }
@@ -1857,7 +1993,7 @@ impl Session {
         if *with_ordinality {
             columns.push(("ordinality".into(), None));
         }
-        Ok(columns)
+        Ok(QueryOutputs { columns, tsvectors })
     }
 
     /// The columns of a table or view, by their names.
@@ -1867,15 +2003,15 @@ impl Session {
                 let columns = self.table_columns(&table, name)?.into_iter();
                 Ok(columns.map(|c| (c.name, c.ty)).collect())
             }
-            None => self.view_enums(Some(schema), name),
+            None => Ok(self.view_enums(Some(schema), name)?.columns),
         }
     }
 
     /// `query_enums` for a view, or nothing if there is no such view.
-    fn view_enums(&self, schema: Option<&str>, name: &str) -> SqlResult<Outputs> {
+    fn view_enums(&self, schema: Option<&str>, name: &str) -> SqlResult<QueryOutputs> {
         let depth = self.view_depth.get();
         if depth >= MAX_VIEW_DEPTH {
-            return Ok(Vec::new());
+            return Ok(QueryOutputs::default());
         }
         let key = (
             schema.map(str::to_ascii_lowercase),
@@ -1899,7 +2035,7 @@ impl Session {
             Ok(None)
         })?;
         let Some(view) = view else {
-            return Ok(Vec::new());
+            return Ok(QueryOutputs::default());
         };
         let _depth = CellGuard::set(&self.view_depth, depth + 1);
         let res = self.query_enums(&view.query, None, (&CteMap::new()).into());
@@ -1916,7 +2052,7 @@ impl Session {
         query: &Query,
         outer: Option<&EnumScope<'_>>,
         ctes: Ctes<'_>,
-    ) -> SqlResult<Outputs> {
+    ) -> SqlResult<QueryOutputs> {
         if query.with.is_empty() {
             return self.body_enums(&query.body, outer, ctes);
         }
@@ -1934,7 +2070,7 @@ impl Session {
         query: &Query,
         outer: Option<&EnumScope<'_>>,
         ctes: Ctes<'_>,
-    ) -> SqlResult<Vec<(String, Outputs)>> {
+    ) -> SqlResult<Vec<(String, QueryOutputs)>> {
         let mut nested = ctes.nested.to_vec();
         for cte in &query.with {
             let ctes = Ctes {
@@ -1953,9 +2089,9 @@ impl Session {
         recursive: bool,
         outer: Option<&EnumScope<'_>>,
         ctes: Ctes<'_>,
-    ) -> SqlResult<Outputs> {
+    ) -> SqlResult<QueryOutputs> {
         let CteBody::Query(query) = &cte.body else {
-            return Ok(Vec::new());
+            return Ok(QueryOutputs::default());
         };
         let mut outputs = match &query.body {
             // The first part alone tells the types.
@@ -1971,7 +2107,7 @@ impl Session {
             }
             _ => self.query_enums(query, outer, ctes)?,
         };
-        for ((column, _), name) in outputs.iter_mut().zip(&cte.columns) {
+        for ((column, _), name) in outputs.columns.iter_mut().zip(&cte.columns) {
             column.clone_from(name);
         }
         Ok(outputs)
@@ -1985,7 +2121,7 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Vec<Option<EnumType>>> {
         let outputs = self.cte_enums(cte, recursive, None, ctes.into())?;
-        Ok(outputs.into_iter().map(|(_, ty)| ty).collect())
+        Ok(outputs.columns.into_iter().map(|(_, ty)| ty).collect())
     }
 
     fn body_enums(
@@ -1993,7 +2129,7 @@ impl Session {
         body: &SetExpr,
         outer: Option<&EnumScope<'_>>,
         ctes: Ctes<'_>,
-    ) -> SqlResult<Outputs> {
+    ) -> SqlResult<QueryOutputs> {
         match body {
             SetExpr::Select(sel) => self.select_enums(sel, outer, ctes),
             SetExpr::Query(q) => self.query_enums(q, outer, ctes),
@@ -2002,7 +2138,13 @@ impl Session {
             | SetExpr::Except { left, right, .. } => {
                 let mut l = self.body_enums(left, outer, ctes)?;
                 let r = self.body_enums(right, outer, ctes)?;
-                for (i, ((_, ty), (_, other))) in l.iter_mut().zip(r).enumerate() {
+                for (i, ((_, ty), (_, other))) in l.columns.iter_mut().zip(r.columns).enumerate() {
+                    if r.tsvectors.get(i).copied().unwrap_or(false) {
+                        if l.tsvectors.len() <= i {
+                            l.tsvectors.resize(i + 1, false);
+                        }
+                        l.tsvectors[i] = true;
+                    }
                     if ty.is_some() && is_constant(right, i) {
                         continue;
                     }
@@ -2023,12 +2165,23 @@ impl Session {
                     session: self,
                     task: ORDER,
                 };
-                let column = |i: usize| {
-                    let mut values = rows.iter().filter_map(|row| row.get(i));
-                    let ty = values.find_map(|e| walk.type_of(e, &scope, ctes));
-                    (format!("column{}", i + 1), ty)
-                };
-                Ok((0..rows.first().map_or(0, Vec::len)).map(column).collect())
+                let width = rows.first().map_or(0, Vec::len);
+                let mut qo = QueryOutputs::default();
+                for i in 0..width {
+                    let ty = rows
+                        .iter()
+                        .filter_map(|row| row.get(i))
+                        .find_map(|e| walk.type_of(e, &scope, ctes));
+                    if rows
+                        .iter()
+                        .filter_map(|row| row.get(i))
+                        .any(|e| walk.is_tsvector_expr(e, &scope, ctes))
+                    {
+                        qo.set_tsvector(i);
+                    }
+                    qo.columns.push((format!("column{}", i + 1), ty));
+                }
+                Ok(qo)
             }
         }
     }
@@ -2038,7 +2191,7 @@ impl Session {
         sel: &SelectStmt,
         outer: Option<&EnumScope<'_>>,
         ctes: Ctes<'_>,
-    ) -> SqlResult<Outputs> {
+    ) -> SqlResult<QueryOutputs> {
         let scope = EnumScope {
             columns: self.source_columns(&sel.from, &sel.joins, outer, ctes)?,
             outer,
@@ -2047,24 +2200,57 @@ impl Session {
             session: self,
             task: ORDER,
         };
-        let mut out = Outputs::new();
+        let mut qo = QueryOutputs::default();
         for item in &sel.projection {
             let row = match item {
                 // These columns come out in a different order (including parenthesized joins).
                 SelectItem::Wildcard if has_any_using(&sel.from, &sel.joins) => None,
                 SelectItem::Wildcard => {
-                    let columns = scope.columns.iter();
-                    out.extend(columns.map(|c| (c.name.clone(), c.ty.clone())));
+                    for c in &scope.columns {
+                        let idx = qo.columns.len();
+                        qo.columns.push((c.name.clone(), c.ty.clone()));
+                        if c.is_tsvector {
+                            qo.set_tsvector(idx);
+                        }
+                    }
                     continue;
                 }
-                SelectItem::QualifiedWildcard(table) => scope.row(table),
+                SelectItem::QualifiedWildcard(table) => {
+                    let matched: Vec<_> = scope
+                        .columns
+                        .iter()
+                        .filter(|c| {
+                            c.table
+                                .as_ref()
+                                .is_some_and(|q| q.eq_ignore_ascii_case(table))
+                        })
+                        .collect();
+                    if !matched.is_empty() {
+                        if matched.iter().any(|c| c.name == UNKNOWN) {
+                            return Ok(QueryOutputs::default());
+                        }
+                        for c in matched {
+                            let idx = qo.columns.len();
+                            qo.columns.push((c.name.clone(), c.ty.clone()));
+                            if c.is_tsvector {
+                                qo.set_tsvector(idx);
+                            }
+                        }
+                        continue;
+                    }
+                    scope.row(table)
+                }
                 SelectItem::Expr {
                     expr: Expr::Field { expr, name },
                     ..
                 } if name == "*" => walk.type_of(expr, &scope, ctes),
                 SelectItem::Expr { expr, alias } => {
                     let name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
-                    out.push((name, walk.type_of(expr, &scope, ctes)));
+                    let idx = qo.columns.len();
+                    qo.columns.push((name, walk.type_of(expr, &scope, ctes)));
+                    if walk.is_tsvector_expr(expr, &scope, ctes) {
+                        qo.set_tsvector(idx);
+                    }
                     continue;
                 }
             };
@@ -2072,13 +2258,13 @@ impl Session {
                 Some(EnumType {
                     of: Of::Row(row),
                     is_array: false,
-                }) => out.extend(row.fields.iter().cloned()),
-                _ => return Ok(Outputs::new()),
+                }) => qo.columns.extend(row.fields.iter().cloned()),
+                _ => return Ok(QueryOutputs::default()),
             }
         }
-        Ok(match out.iter().any(|(name, _)| name == UNKNOWN) {
-            true => Outputs::new(),
-            false => out,
+        Ok(match qo.columns.iter().any(|(name, _)| name == UNKNOWN) {
+            true => QueryOutputs::default(),
+            false => qo,
         })
     }
 
@@ -2116,7 +2302,7 @@ impl Session {
             columns,
             outer: None,
         };
-        let outputs = self.body_enums(&query.body, None, ctes)?;
+        let outputs = self.body_enums(&query.body, None, ctes)?.columns;
         let walk = Walk {
             session: self,
             task: ORDER,

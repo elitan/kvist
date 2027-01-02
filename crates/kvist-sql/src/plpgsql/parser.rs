@@ -335,6 +335,10 @@ impl Parser<'_> {
                 TypeSpec::Scalar(ty) => ty.name.is_some(),
                 TypeSpec::ColumnOf { .. } | TypeSpec::RefCursor => false,
             },
+            is_tsvector: matches!(
+                &self.variables[variable].ty,
+                TypeSpec::Scalar(ty) if ty.data_type == DataType::TsVector
+            ),
         };
         let level = self.scopes.levels.last_mut().expect("in a block");
         match level.names.insert(name.to_string(), named) {
