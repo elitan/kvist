@@ -86,6 +86,10 @@ The full server has no such option. It uses the point-in-time window of each pro
 
 To cap how many Copy-on-Write delta bytes any single branch can grow before writes fail with PostgreSQL SQLSTATE `53100` (`disk_full`), pass `--max-branch-bytes <BYTES>` to `kvistdb` or set `KVIST_MAX_BRANCH_BYTES` on either server (`0` or unset leaves branches unlimited).
 
+### Multi-tenant branch isolation
+
+In `kvistdb`, `main` runs in the protected tier (lock-free priority admission, unrestricted timeouts, full dirty-page writeback headroom, and full query memory headroom), while every other branch runs in the standard tier (async priority admission with lock-holder bypass, 50% dirty-page writeback watermark under protected writes, and 70% global query memory shedding watermark). By default `kvistdb` caps global query memory to a quarter of machine or container memory between 256 and 1024 MiB (`--max-query-memory-mb` / `KVIST_MAX_QUERY_MEMORY_MB`; set `0` for unlimited) and limits each non-`main` branch to 4 concurrent queries before queuing (`--standard-branch-max-concurrent-queries` / `KVIST_STANDARD_BRANCH_MAX_CONCURRENT_QUERIES`). Optionally set non-overridable ceilings for non-`main` branches with `--standard-branch-work-mem-mb`, `--standard-branch-statement-timeout-ms`, `--standard-branch-idle-in-tx-timeout-ms`, and `--standard-branch-transaction-timeout-ms` (or the matching environment variables in [Configuration](#configuration)).
+
 ### High availability (PacificA failover)
 
 Run two `kvistdb` nodes backed by a shared S3-compatible bucket (or `file://` directory for local testing) for automatic zero-RPO failover with no external consensus service:
@@ -355,14 +359,14 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `KVIST_CACHE_MB` | a quarter of the memory, 256 to 1024 | Memory for data pages, shared by all projects. Also works for `kvistdb`, where the default is 256 (see [Memory](#memory)) |
 | `KVIST_MAX_COPY_BYTES` | `268435456` | Largest `COPY FROM STDIN` (256 MiB). Also works for `kvistdb` |
 | `KVIST_MAX_BRANCH_BYTES` | unset | Maximum CoW delta bytes per branch (`0` or unset: unlimited). Also works for `kvistdb` |
-| `KVIST_STANDARD_BRANCH_STATEMENT_TIMEOUT_MS` | unset | Non-overridable `statement_timeout` ceiling in ms for non-protected branches (`0` or unset: unlimited) |
-| `KVIST_STANDARD_BRANCH_IDLE_IN_TX_TIMEOUT_MS` | unset | Non-overridable `idle_in_transaction_session_timeout` ceiling in ms for non-protected branches (`0` or unset: unlimited) |
-| `KVIST_STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS` | unset | Non-overridable `transaction_timeout` ceiling in ms for non-protected branches (`0` or unset: unlimited) |
-| `KVIST_STANDARD_BRANCH_MAX_CONCURRENT_QUERIES` | `4` | Maximum concurrent queries per non-protected branch before async priority queuing |
+| `KVIST_STANDARD_BRANCH_STATEMENT_TIMEOUT_MS` | unset | Non-overridable `statement_timeout` ceiling in ms for non-protected branches (`0` or unset: unlimited). Also works for `kvistdb` (`--standard-branch-statement-timeout-ms`) |
+| `KVIST_STANDARD_BRANCH_IDLE_IN_TX_TIMEOUT_MS` | unset | Non-overridable `idle_in_transaction_session_timeout` ceiling in ms for non-protected branches (`0` or unset: unlimited). Also works for `kvistdb` (`--standard-branch-idle-in-tx-timeout-ms`) |
+| `KVIST_STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS` | unset | Non-overridable `transaction_timeout` ceiling in ms for non-protected branches (`0` or unset: unlimited). Also works for `kvistdb` (`--standard-branch-transaction-timeout-ms`) |
+| `KVIST_STANDARD_BRANCH_MAX_CONCURRENT_QUERIES` | `4` | Maximum concurrent queries per non-protected branch before async priority queuing. Also works for `kvistdb` (`--standard-branch-max-concurrent-queries`) |
 | `KVIST_INLINE_EXEC` | `true` | Run short cache-hot queries inline on Tokio workers (`0` or `false` offloads every general statement). Also works for `kvistdb` |
 | `KVIST_AUTO_ANALYZE` | `true` | Run background lazy auto-`ANALYZE` to populate CBO statistics (`0` or `false` disables it). Also works for `kvistdb` |
-| `KVIST_MAX_QUERY_MEMORY_MB` | unset | Global query memory cap across all branches in MiB (`0` or unset: unlimited); non-protected branches shed at 70% so protected branches keep headroom |
-| `KVIST_STANDARD_BRANCH_WORK_MEM_MB` | unset | Non-overridable `work_mem` ceiling in MiB for non-protected branches (`0` or unset: unlimited). Unlike PostgreSQL, Kvist aborts queries with SQLSTATE `53200` at the limit rather than spilling to disk |
+| `KVIST_MAX_QUERY_MEMORY_MB` | `kvist`: unset; `kvistdb`: a quarter of memory, 256 to 1024 | Global query memory cap across all branches in MiB (`0`: unlimited); non-protected branches shed at 70% so protected branches keep headroom. Also works for `kvistdb` (`--max-query-memory-mb`) |
+| `KVIST_STANDARD_BRANCH_WORK_MEM_MB` | unset | Non-overridable `work_mem` ceiling in MiB for non-protected branches (`0` or unset: unlimited). Unlike PostgreSQL, Kvist aborts queries with SQLSTATE `53200` at the limit rather than spilling to disk. Also works for `kvistdb` (`--standard-branch-work-mem-mb`) |
 | `BACKUP_SCHEDULE` / `BACKUP_KEEP` | daily / `14` | When to back up the control-plane database (`off` disables it), and how many to keep |
 | `BACKUP_DIR` | `data/backups` | Where those backups are stored |
 | `BACKUP_S3_BUCKET` and other `BACKUP_S3_*` | `S3_*` | Store them in S3 as well |

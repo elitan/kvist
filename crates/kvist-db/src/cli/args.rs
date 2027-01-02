@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,10 +12,13 @@ use super::env_file::is_variable_name;
 use super::exec::{ChildCommand, ExecOptions};
 use super::import::{ImportOptions, ImportTarget};
 use super::sync::SyncOptions;
-use crate::MAX_SAMPLES;
 use crate::ha_coordinator::HaInitialRole;
 use crate::ha_lease::{ConfigStore, HaSyncMode, S3CasConfigStore};
 use crate::tiering::{LocalObjectStore, ObjectStore, S3Config, S3HttpObjectStore};
+use crate::{
+    AdmissionConfig, BranchTier, DEFAULT_MAX_ACTIVE_QUERIES_PER_STANDARD_BRANCH,
+    GlobalMemoryBudget, MAX_SAMPLES, QueryAdmission, SessionLimits,
+};
 
 pub const USAGE: &str = "\
 Kvist: a Postgres-compatible database that branches instantly
@@ -24,6 +27,11 @@ Start the server:
   kvistdb [--data-dir <DIR>] [--listen <HOST:PORT>] [--no-password]
           [--tls-cert <PEM> --tls-key <PEM>] [--retention-hours <N|forever>]
           [--drain-timeout-secs <N>] [--max-branch-bytes <BYTES>]
+          [--max-query-memory-mb <MB>] [--standard-branch-work-mem-mb <MB>]
+          [--standard-branch-statement-timeout-ms <MS>]
+          [--standard-branch-idle-in-tx-timeout-ms <MS>]
+          [--standard-branch-transaction-timeout-ms <MS>]
+          [--standard-branch-max-concurrent-queries <N>]
           [--post-clone-sql-file <PATH>]
           [--http-listen <HOST:PORT>]
           [--ha-node-id <ID> --ha-cluster-id <ID> --ha-config-store <URI>]
@@ -89,6 +97,29 @@ Options:
   --max-branch-bytes <BYTES>
                      Maximum CoW delta bytes per branch, or set KVIST_MAX_BRANCH_BYTES
                      (0 or unset: unlimited)
+  --max-query-memory-mb <MB>
+                     Global query memory cap across all branches in MiB, or set
+                     KVIST_MAX_QUERY_MEMORY_MB (0: unlimited; default: quarter of
+                     memory, 256 to 1024 MiB)
+  --standard-branch-work-mem-mb <MB>
+                     Non-overridable work_mem ceiling in MiB for non-main branches,
+                     or set KVIST_STANDARD_BRANCH_WORK_MEM_MB (0 or unset: unlimited)
+  --standard-branch-statement-timeout-ms <MS>
+                     Non-overridable statement_timeout ceiling in ms for non-main
+                     branches, or set KVIST_STANDARD_BRANCH_STATEMENT_TIMEOUT_MS
+                     (0 or unset: unlimited)
+  --standard-branch-idle-in-tx-timeout-ms <MS>
+                     Non-overridable idle_in_transaction_session_timeout ceiling in ms
+                     for non-main branches, or set
+                     KVIST_STANDARD_BRANCH_IDLE_IN_TX_TIMEOUT_MS (0 or unset: unlimited)
+  --standard-branch-transaction-timeout-ms <MS>
+                     Non-overridable transaction_timeout ceiling in ms for non-main
+                     branches, or set KVIST_STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS
+                     (0 or unset: unlimited)
+  --standard-branch-max-concurrent-queries <N>
+                     Maximum concurrent queries per non-main branch before async
+                     priority queuing, or set
+                     KVIST_STANDARD_BRANCH_MAX_CONCURRENT_QUERIES (default: 4)
   --post-clone-sql-file <PATH>
                      Mandatory SQL masking file run on every branch create and reset
                      before the branch is published, or set KVIST_POST_CLONE_SQL_FILE
@@ -155,6 +186,24 @@ pub const DRAIN_TIMEOUT_VAR: &str = "KVIST_DRAIN_TIMEOUT_SECS";
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default per-branch CoW delta byte cap (`0` or unset means unlimited).
 pub const MAX_BRANCH_BYTES_VAR: &str = "KVIST_MAX_BRANCH_BYTES";
+/// Global query memory cap across all branches in MiB (`0` = unlimited; unset = container-aware
+/// default: quarter of memory clamped to 256..=1024 MiB).
+pub const MAX_QUERY_MEMORY_MB_VAR: &str = "KVIST_MAX_QUERY_MEMORY_MB";
+/// Non-overridable `work_mem` ceiling in MiB for non-`main` branches (`0` or unset = unlimited).
+pub const STANDARD_BRANCH_WORK_MEM_MB_VAR: &str = "KVIST_STANDARD_BRANCH_WORK_MEM_MB";
+/// Non-overridable `statement_timeout` ceiling in ms for non-`main` branches (`0` or unset = unlimited).
+pub const STANDARD_BRANCH_STATEMENT_TIMEOUT_MS_VAR: &str =
+    "KVIST_STANDARD_BRANCH_STATEMENT_TIMEOUT_MS";
+/// Non-overridable `idle_in_transaction_session_timeout` ceiling in ms for non-`main` branches
+/// (`0` or unset = unlimited).
+pub const STANDARD_BRANCH_IDLE_IN_TX_TIMEOUT_MS_VAR: &str =
+    "KVIST_STANDARD_BRANCH_IDLE_IN_TX_TIMEOUT_MS";
+/// Non-overridable `transaction_timeout` ceiling in ms for non-`main` branches (`0` or unset = unlimited).
+pub const STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS_VAR: &str =
+    "KVIST_STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS";
+/// Maximum concurrent queries per non-`main` branch before async priority queuing (default: `4`).
+pub const STANDARD_BRANCH_MAX_CONCURRENT_QUERIES_VAR: &str =
+    "KVIST_STANDARD_BRANCH_MAX_CONCURRENT_QUERIES";
 /// Mandatory server-wide post-clone data masking SQL file path.
 pub const POST_CLONE_SQL_FILE_VAR: &str = "KVIST_POST_CLONE_SQL_FILE";
 /// Optional HTTP health & HA admin listener address.
@@ -380,6 +429,18 @@ pub struct ServeOptions {
     pub drain_timeout: Duration,
     /// `None` allows unlimited CoW delta bytes per branch.
     pub max_branch_bytes: Option<u64>,
+    /// Global query memory cap across all branches in MiB (`None` = unlimited via explicit `0`).
+    pub max_query_memory_mb: Option<u64>,
+    /// Non-overridable `work_mem` ceiling in MiB for `BranchTier::Standard` branches.
+    pub standard_branch_work_mem_mb: Option<u64>,
+    /// Non-overridable `statement_timeout` ceiling in ms for `BranchTier::Standard` branches.
+    pub standard_branch_statement_timeout_ms: Option<u64>,
+    /// Non-overridable `idle_in_transaction_session_timeout` ceiling in ms for `BranchTier::Standard` branches.
+    pub standard_branch_idle_in_tx_timeout_ms: Option<u64>,
+    /// Non-overridable `transaction_timeout` ceiling in ms for `BranchTier::Standard` branches.
+    pub standard_branch_transaction_timeout_ms: Option<u64>,
+    /// Maximum concurrent queries per `BranchTier::Standard` branch before async priority queuing.
+    pub standard_branch_max_concurrent_queries: usize,
     /// Optional mandatory server-wide post-clone SQL masking script path.
     pub post_clone_sql_file: Option<PathBuf>,
     /// Optional HTTP health & HA admin listener.
@@ -388,6 +449,51 @@ pub struct ServeOptions {
     pub admin_token: Option<String>,
     /// Opt-in PacificA HA configuration (`None` = standalone mode).
     pub ha: Option<Box<HaServeOptions>>,
+}
+
+impl ServeOptions {
+    /// Server-enforced ceilings applied to `BranchTier::Standard` (non-`main`) branches.
+    pub fn standard_branch_limits(&self) -> SessionLimits {
+        SessionLimits {
+            tier: BranchTier::Standard,
+            max_statement_timeout: self
+                .standard_branch_statement_timeout_ms
+                .filter(|&ms| ms > 0)
+                .map(Duration::from_millis),
+            max_idle_in_transaction_timeout: self
+                .standard_branch_idle_in_tx_timeout_ms
+                .filter(|&ms| ms > 0)
+                .map(Duration::from_millis),
+            max_transaction_timeout: self
+                .standard_branch_transaction_timeout_ms
+                .filter(|&ms| ms > 0)
+                .map(Duration::from_millis),
+            max_work_mem_bytes: self
+                .standard_branch_work_mem_mb
+                .filter(|&mb| mb > 0)
+                .map(|mb| mb.saturating_mul(1024 * 1024)),
+            ..SessionLimits::for_tier(BranchTier::Standard)
+        }
+    }
+
+    /// Process-wide query memory budget shared across all branches.
+    pub fn global_memory_budget(&self) -> Arc<GlobalMemoryBudget> {
+        let limit_bytes = self
+            .max_query_memory_mb
+            .filter(|&mb| mb > 0)
+            .map_or(0, |mb| mb.saturating_mul(1024 * 1024));
+        Arc::new(GlobalMemoryBudget::new(limit_bytes))
+    }
+
+    /// Async priority query admission configuration shared across all branches.
+    pub fn query_admission_config(&self) -> AdmissionConfig {
+        AdmissionConfig::with_max_per_standard_branch(self.standard_branch_max_concurrent_queries)
+    }
+
+    /// Shared async priority [`QueryAdmission`] scheduler for this server.
+    pub fn query_admission(&self) -> Arc<QueryAdmission> {
+        Arc::new(QueryAdmission::new(self.query_admission_config()))
+    }
 }
 
 impl std::fmt::Debug for ServeOptions {
@@ -400,6 +506,27 @@ impl std::fmt::Debug for ServeOptions {
             .field("retention", &self.retention)
             .field("drain_timeout", &self.drain_timeout)
             .field("max_branch_bytes", &self.max_branch_bytes)
+            .field("max_query_memory_mb", &self.max_query_memory_mb)
+            .field(
+                "standard_branch_work_mem_mb",
+                &self.standard_branch_work_mem_mb,
+            )
+            .field(
+                "standard_branch_statement_timeout_ms",
+                &self.standard_branch_statement_timeout_ms,
+            )
+            .field(
+                "standard_branch_idle_in_tx_timeout_ms",
+                &self.standard_branch_idle_in_tx_timeout_ms,
+            )
+            .field(
+                "standard_branch_transaction_timeout_ms",
+                &self.standard_branch_transaction_timeout_ms,
+            )
+            .field(
+                "standard_branch_max_concurrent_queries",
+                &self.standard_branch_max_concurrent_queries,
+            )
             .field("post_clone_sql_file", &self.post_clone_sql_file)
             .field("http_listen", &self.http_listen)
             .field("has_admin_token", &self.admin_token.is_some())
@@ -581,6 +708,85 @@ pub fn parse_max_branch_bytes(value: &str) -> Option<Option<u64>> {
     Some((bytes > 0).then_some(bytes))
 }
 
+/// Whole MiB; `0` means unlimited (`None`).
+fn parse_optional_mb(value: &str) -> Option<Option<u64>> {
+    let mb: u64 = value.trim().parse().ok()?;
+    Some((mb > 0).then_some(mb))
+}
+
+/// Whole milliseconds; `0` means unlimited (`None`), capped at `i32::MAX` (matching PostgreSQL).
+fn parse_optional_ms(value: &str) -> Option<Option<u64>> {
+    let ms: u64 = value.trim().parse().ok()?;
+    Some((ms > 0).then(|| ms.min(i32::MAX as u64)))
+}
+
+/// Positive whole number (`>= 1`).
+fn parse_positive_usize(value: &str) -> Option<usize> {
+    value.trim().parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+/// Default global query memory cap in MiB when `KVIST_MAX_QUERY_MEMORY_MB` and
+/// `--max-query-memory-mb` are unset: a quarter of machine or container memory, clamped to
+/// `256..=1024` MiB (`512` MiB if total memory cannot be determined).
+pub fn default_max_query_memory_mb() -> u64 {
+    default_max_query_memory_mb_for(total_memory_bytes())
+}
+
+fn default_max_query_memory_mb_for(total_bytes: Option<u64>) -> u64 {
+    const MIN_MB: u64 = 256;
+    const MAX_MB: u64 = 1024;
+    const FALLBACK_MB: u64 = 512;
+    match total_bytes {
+        Some(bytes) if bytes > 0 => ((bytes / 4) / (1024 * 1024)).clamp(MIN_MB, MAX_MB),
+        _ => FALLBACK_MB,
+    }
+}
+
+/// Bytes of physical memory available to this process (respecting Linux cgroup v1/v2 limits).
+fn total_memory_bytes() -> Option<u64> {
+    // SAFETY: both calls only read static system constants.
+    let (pages, page_size) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    let machine = u64::try_from(pages)
+        .ok()
+        .zip(u64::try_from(page_size).ok())
+        .map(|(pages, size)| pages.saturating_mul(size))
+        .filter(|bytes| *bytes > 0);
+    let own_groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let group = cgroup_memory_limit(&own_groups, Path::new("/sys/fs/cgroup"));
+    machine.into_iter().chain(group).min()
+}
+
+fn cgroup_memory_limit(own_groups: &str, root: &Path) -> Option<u64> {
+    let mut lowest = None;
+    for line in own_groups.lines() {
+        let mut fields = line.splitn(3, ':').skip(1);
+        let (Some(controllers), Some(path)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (root, files): (PathBuf, &[&str]) = if controllers.is_empty() {
+            (root.into(), &["memory.max", "memory.high"])
+        } else if controllers.split(',').any(|c| c == "memory") {
+            (root.join("memory"), &["memory.limit_in_bytes"])
+        } else {
+            continue;
+        };
+        for dir in Path::new(path.trim_start_matches('/')).ancestors() {
+            for file in files {
+                let limit = std::fs::read_to_string(root.join(dir).join(file))
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u64>().ok());
+                lowest = lowest.into_iter().chain(limit).min();
+            }
+        }
+    }
+    lowest
+}
+
 fn parse_ha_role(value: &str) -> Result<HaInitialRole, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(HaInitialRole::Auto),
@@ -635,6 +841,12 @@ pub fn parse_args(
     let mut retention = None;
     let mut drain_timeout = None;
     let mut max_branch_bytes = None;
+    let mut max_query_memory_mb = None;
+    let mut standard_branch_work_mem_mb = None;
+    let mut standard_branch_statement_timeout_ms = None;
+    let mut standard_branch_idle_in_tx_timeout_ms = None;
+    let mut standard_branch_transaction_timeout_ms = None;
+    let mut standard_branch_max_concurrent_queries = None;
     let mut post_clone_sql_file = None;
     let mut http_listen = None;
     let mut ha_node_id = None;
@@ -715,6 +927,39 @@ pub fn parse_args(
                 let limit = parse_max_branch_bytes(&value_str()?);
                 max_branch_bytes =
                     Some(limit.ok_or_else(|| format!("{arg} needs a whole number of bytes"))?);
+            }
+            "--max-query-memory-mb" => {
+                let limit = parse_optional_mb(&value_str()?);
+                max_query_memory_mb =
+                    Some(limit.ok_or_else(|| format!("{arg} needs a whole number of MiB"))?);
+            }
+            "--standard-branch-work-mem-mb" => {
+                let limit = parse_optional_mb(&value_str()?);
+                standard_branch_work_mem_mb =
+                    Some(limit.ok_or_else(|| format!("{arg} needs a whole number of MiB"))?);
+            }
+            "--standard-branch-statement-timeout-ms" => {
+                let limit = parse_optional_ms(&value_str()?);
+                standard_branch_statement_timeout_ms = Some(
+                    limit.ok_or_else(|| format!("{arg} needs a whole number of milliseconds"))?,
+                );
+            }
+            "--standard-branch-idle-in-tx-timeout-ms" => {
+                let limit = parse_optional_ms(&value_str()?);
+                standard_branch_idle_in_tx_timeout_ms = Some(
+                    limit.ok_or_else(|| format!("{arg} needs a whole number of milliseconds"))?,
+                );
+            }
+            "--standard-branch-transaction-timeout-ms" => {
+                let limit = parse_optional_ms(&value_str()?);
+                standard_branch_transaction_timeout_ms = Some(
+                    limit.ok_or_else(|| format!("{arg} needs a whole number of milliseconds"))?,
+                );
+            }
+            "--standard-branch-max-concurrent-queries" => {
+                let limit = parse_positive_usize(&value_str()?);
+                standard_branch_max_concurrent_queries =
+                    Some(limit.ok_or_else(|| format!("{arg} needs a positive whole number"))?);
             }
             "--post-clone-sql-file" => {
                 let v = value_os()?;
@@ -858,6 +1103,12 @@ pub fn parse_args(
             "--retention-hours",
             "--drain-timeout-secs",
             "--max-branch-bytes",
+            "--max-query-memory-mb",
+            "--standard-branch-work-mem-mb",
+            "--standard-branch-statement-timeout-ms",
+            "--standard-branch-idle-in-tx-timeout-ms",
+            "--standard-branch-transaction-timeout-ms",
+            "--standard-branch-max-concurrent-queries",
             "--post-clone-sql-file",
             "--http-listen",
             "--ha-node-id",
@@ -1049,6 +1300,68 @@ pub fn parse_args(
                 None => None,
             },
         };
+        let max_query_memory_mb = match max_query_memory_mb {
+            Some(limit) => limit,
+            None => match env_text(MAX_QUERY_MEMORY_MB_VAR)? {
+                Some(mb) => parse_optional_mb(&mb).ok_or_else(|| {
+                    format!("{MAX_QUERY_MEMORY_MB_VAR} needs a whole number of MiB")
+                })?,
+                None => Some(default_max_query_memory_mb()),
+            },
+        };
+        let standard_branch_work_mem_mb = match standard_branch_work_mem_mb {
+            Some(limit) => limit,
+            None => match env_text(STANDARD_BRANCH_WORK_MEM_MB_VAR)? {
+                Some(mb) => parse_optional_mb(&mb).ok_or_else(|| {
+                    format!("{STANDARD_BRANCH_WORK_MEM_MB_VAR} needs a whole number of MiB")
+                })?,
+                None => None,
+            },
+        };
+        let standard_branch_statement_timeout_ms = match standard_branch_statement_timeout_ms {
+            Some(limit) => limit,
+            None => match env_text(STANDARD_BRANCH_STATEMENT_TIMEOUT_MS_VAR)? {
+                Some(ms) => parse_optional_ms(&ms).ok_or_else(|| {
+                    format!(
+                        "{STANDARD_BRANCH_STATEMENT_TIMEOUT_MS_VAR} needs a whole number of milliseconds"
+                    )
+                })?,
+                None => None,
+            },
+        };
+        let standard_branch_idle_in_tx_timeout_ms = match standard_branch_idle_in_tx_timeout_ms {
+            Some(limit) => limit,
+            None => match env_text(STANDARD_BRANCH_IDLE_IN_TX_TIMEOUT_MS_VAR)? {
+                Some(ms) => parse_optional_ms(&ms).ok_or_else(|| {
+                    format!(
+                        "{STANDARD_BRANCH_IDLE_IN_TX_TIMEOUT_MS_VAR} needs a whole number of milliseconds"
+                    )
+                })?,
+                None => None,
+            },
+        };
+        let standard_branch_transaction_timeout_ms = match standard_branch_transaction_timeout_ms {
+            Some(limit) => limit,
+            None => match env_text(STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS_VAR)? {
+                Some(ms) => parse_optional_ms(&ms).ok_or_else(|| {
+                    format!(
+                        "{STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS_VAR} needs a whole number of milliseconds"
+                    )
+                })?,
+                None => None,
+            },
+        };
+        let standard_branch_max_concurrent_queries = match standard_branch_max_concurrent_queries {
+            Some(limit) => limit,
+            None => match env_text(STANDARD_BRANCH_MAX_CONCURRENT_QUERIES_VAR)? {
+                Some(n) => parse_positive_usize(&n).ok_or_else(|| {
+                    format!(
+                        "{STANDARD_BRANCH_MAX_CONCURRENT_QUERIES_VAR} needs a positive whole number"
+                    )
+                })?,
+                None => DEFAULT_MAX_ACTIVE_QUERIES_PER_STANDARD_BRANCH,
+            },
+        };
         let post_clone_sql_file = match post_clone_sql_file {
             Some(path) => Some(path),
             None => env(POST_CLONE_SQL_FILE_VAR)
@@ -1220,6 +1533,12 @@ pub fn parse_args(
             retention: retention.unwrap_or(Some(Duration::from_secs(168 * 3600))),
             drain_timeout,
             max_branch_bytes,
+            max_query_memory_mb,
+            standard_branch_work_mem_mb,
+            standard_branch_statement_timeout_ms,
+            standard_branch_idle_in_tx_timeout_ms,
+            standard_branch_transaction_timeout_ms,
+            standard_branch_max_concurrent_queries,
             post_clone_sql_file,
             http_listen,
             admin_token,
@@ -2000,5 +2319,144 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_qos_isolation_options_and_defaults() {
+        // Default values when nothing is set: container-aware non-zero query memory cap,
+        // unlimited standard ceilings, and default concurrency of 4.
+        let Ok(Command::Serve(defaults)) = parse("") else {
+            panic!("expected default Serve");
+        };
+        assert_eq!(
+            defaults.max_query_memory_mb,
+            Some(default_max_query_memory_mb())
+        );
+        assert!(
+            (256..=1024).contains(&defaults.max_query_memory_mb.unwrap()),
+            "default query memory cap should be within 256..=1024 MiB, got {:?}",
+            defaults.max_query_memory_mb
+        );
+        assert_eq!(defaults.standard_branch_work_mem_mb, None);
+        assert_eq!(defaults.standard_branch_statement_timeout_ms, None);
+        assert_eq!(defaults.standard_branch_idle_in_tx_timeout_ms, None);
+        assert_eq!(defaults.standard_branch_transaction_timeout_ms, None);
+        assert_eq!(
+            defaults.standard_branch_max_concurrent_queries,
+            DEFAULT_MAX_ACTIVE_QUERIES_PER_STANDARD_BRANCH
+        );
+
+        // Container-aware default heuristic clamps properly and falls back to 512 MiB.
+        assert_eq!(default_max_query_memory_mb_for(None), 512);
+        assert_eq!(default_max_query_memory_mb_for(Some(0)), 512);
+        assert_eq!(
+            default_max_query_memory_mb_for(Some(512 * 1024 * 1024)),
+            256
+        );
+        assert_eq!(
+            default_max_query_memory_mb_for(Some(2 * 1024 * 1024 * 1024)),
+            512
+        );
+        assert_eq!(
+            default_max_query_memory_mb_for(Some(16 * 1024 * 1024 * 1024)),
+            1024
+        );
+
+        // Env vars populate all 6 isolation fields.
+        let vars = [
+            (MAX_QUERY_MEMORY_MB_VAR, "128"),
+            (STANDARD_BRANCH_WORK_MEM_MB_VAR, "16"),
+            (STANDARD_BRANCH_STATEMENT_TIMEOUT_MS_VAR, "5000"),
+            (STANDARD_BRANCH_IDLE_IN_TX_TIMEOUT_MS_VAR, "15000"),
+            (STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS_VAR, "30000"),
+            (STANDARD_BRANCH_MAX_CONCURRENT_QUERIES_VAR, "2"),
+        ];
+        let Ok(Command::Serve(from_env)) = parse_with("", &vars) else {
+            panic!("expected Serve from env");
+        };
+        assert_eq!(from_env.max_query_memory_mb, Some(128));
+        assert_eq!(from_env.standard_branch_work_mem_mb, Some(16));
+        assert_eq!(from_env.standard_branch_statement_timeout_ms, Some(5_000));
+        assert_eq!(from_env.standard_branch_idle_in_tx_timeout_ms, Some(15_000));
+        assert_eq!(
+            from_env.standard_branch_transaction_timeout_ms,
+            Some(30_000)
+        );
+        assert_eq!(from_env.standard_branch_max_concurrent_queries, 2);
+
+        let limits = from_env.standard_branch_limits();
+        assert_eq!(limits.tier, BranchTier::Standard);
+        assert_eq!(limits.max_work_mem_bytes, Some(16 * 1024 * 1024));
+        assert_eq!(limits.max_statement_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(
+            limits.max_idle_in_transaction_timeout,
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            limits.max_transaction_timeout,
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            from_env.global_memory_budget().limit_bytes(),
+            128 * 1024 * 1024
+        );
+        assert_eq!(
+            from_env
+                .query_admission_config()
+                .max_active_queries_per_standard_branch,
+            2
+        );
+
+        // CLI flags override env vars, including `0` explicitly disabling caps.
+        let Ok(Command::Serve(cli_override)) = parse_with(
+            "--max-query-memory-mb 0 --standard-branch-work-mem-mb 0 \
+             --standard-branch-statement-timeout-ms 250 \
+             --standard-branch-idle-in-tx-timeout-ms 0 \
+             --standard-branch-transaction-timeout-ms 1000 \
+             --standard-branch-max-concurrent-queries 1",
+            &vars,
+        ) else {
+            panic!("expected Serve with CLI overrides");
+        };
+        assert_eq!(cli_override.max_query_memory_mb, None);
+        assert_eq!(cli_override.global_memory_budget().limit_bytes(), 0);
+        assert_eq!(cli_override.standard_branch_work_mem_mb, None);
+        assert_eq!(cli_override.standard_branch_statement_timeout_ms, Some(250));
+        assert_eq!(cli_override.standard_branch_idle_in_tx_timeout_ms, None);
+        assert_eq!(
+            cli_override.standard_branch_transaction_timeout_ms,
+            Some(1_000)
+        );
+        assert_eq!(cli_override.standard_branch_max_concurrent_queries, 1);
+
+        // Env `0` explicitly sets unlimited query memory.
+        let Ok(Command::Serve(env_zero)) = parse_with("", &[(MAX_QUERY_MEMORY_MB_VAR, "0")]) else {
+            panic!("expected Serve with env 0");
+        };
+        assert_eq!(env_zero.max_query_memory_mb, None);
+        assert_eq!(env_zero.global_memory_budget().limit_bytes(), 0);
+
+        // Invalid values and wrong subcommands fail cleanly.
+        for bad in [
+            "--max-query-memory-mb -1",
+            "--max-query-memory-mb abc",
+            "--standard-branch-work-mem-mb -5",
+            "--standard-branch-statement-timeout-ms nope",
+            "--standard-branch-idle-in-tx-timeout-ms -1",
+            "--standard-branch-transaction-timeout-ms nope",
+            "--standard-branch-max-concurrent-queries 0",
+            "--standard-branch-max-concurrent-queries -2",
+            "--standard-branch-max-concurrent-queries abc",
+            "branch list --max-query-memory-mb 64",
+            "branch list --standard-branch-work-mem-mb 8",
+            "branch list --standard-branch-statement-timeout-ms 100",
+            "branch list --standard-branch-idle-in-tx-timeout-ms 100",
+            "branch list --standard-branch-transaction-timeout-ms 100",
+            "branch list --standard-branch-max-concurrent-queries 2",
+        ] {
+            assert!(parse(bad).is_err(), "{bad} should be rejected");
+        }
+        assert!(parse_with("", &[(MAX_QUERY_MEMORY_MB_VAR, "bad")]).is_err());
+        assert!(parse_with("", &[(STANDARD_BRANCH_MAX_CONCURRENT_QUERIES_VAR, "0")]).is_err());
     }
 }

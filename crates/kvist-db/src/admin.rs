@@ -23,7 +23,7 @@ use kvist_core::naming::normalize_slug;
 use kvist_sql::ast::Statement;
 use kvist_sql::types::parse_as_of_timestamp_ms;
 use kvist_sql::{DiffBaseMode, DiffOptions, Session, branch_diff, branch_diff_sql, parse_sql};
-use kvist_store::{BranchInfo, CommitId, KvistStore, StoreError};
+use kvist_store::{BranchInfo, CommitId, KvistStore, StoreError, WriteTier};
 pub use kvist_wire::{MASK_STAGE_BRANCH_PREFIX, is_internal_mask_branch};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -491,6 +491,23 @@ pub fn validate_client_mask_sql(sql: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Classify dirty-page writeback priority tiers for all branches currently in `store`:
+/// `main` runs as [`WriteTier::Protected`] (100% dirty-page headroom) while every other user
+/// branch runs as [`WriteTier::Standard`] (50% watermark under protected contention).
+pub fn classify_branch_write_tiers(store: &KvistStore) {
+    for branch in store.list_branches() {
+        if is_internal_mask_branch(&branch.name) {
+            continue;
+        }
+        let tier = if branch.name == DEFAULT_BRANCH {
+            WriteTier::Protected
+        } else {
+            WriteTier::Standard
+        };
+        let _ = store.set_branch_write_tier(&branch.name, tier);
+    }
+}
+
 /// Delete any orphaned internal post-clone masking staging branches left behind by a crash.
 pub fn sweep_orphaned_mask_branches(store: &KvistStore) {
     if store.is_in_recovery() {
@@ -816,6 +833,8 @@ impl AdminServer {
         };
         // Sweep any orphaned internal masking staging branches left behind by a crash.
         sweep_orphaned_mask_branches(&this.store);
+        // Classify existing branches so non-`main` branches use `WriteTier::Standard`.
+        classify_branch_write_tiers(&this.store);
         // Branches that expired while the server was down must not open again.
         this.reap_expired();
         Ok(this)
@@ -1074,6 +1093,9 @@ impl AdminServer {
                     // name, before its time limit is set.
                     let mut by_id = ttl_secs.map(|_| self.expiries.lock());
                     self.create_branch_from_spec(&name, &from, at.as_deref(), at_commit, now)?;
+                    if name != DEFAULT_BRANCH {
+                        let _ = self.store.set_branch_write_tier(&name, WriteTier::Standard);
+                    }
                     if let Some(by_id) = &mut by_id
                         && let Err(e) = self.set_ttl(by_id, &name, ttl_secs)
                     {
@@ -1094,6 +1116,11 @@ impl AdminServer {
                 let staging = new_staging_branch_name();
                 self.create_branch_from_spec(&staging, &from, at.as_deref(), at_commit, now)?;
                 let mut guard = StagingBranchGuard::new(self.store.clone(), staging.clone());
+                if name != DEFAULT_BRANCH {
+                    let _ = self
+                        .store
+                        .set_branch_write_tier(&staging, WriteTier::Standard);
+                }
 
                 self.apply_masking_hooks(&staging, mask_sql.as_deref())?;
 
@@ -1110,6 +1137,9 @@ impl AdminServer {
                         format!("create masked branch {name} from {from}"),
                     )
                     .map_err(|e| e.to_string())?;
+                if name != DEFAULT_BRANCH {
+                    let _ = self.store.set_branch_write_tier(&name, WriteTier::Standard);
+                }
                 if let Some(by_id) = &mut by_id
                     && let Err(e) = self.set_ttl(by_id, &name, ttl_secs)
                 {
@@ -1199,6 +1229,12 @@ impl AdminServer {
                     self.store
                         .reset_branch_to_branch(&name, &from)
                         .map_err(|e| e.to_string())?;
+                    let tier = if name == DEFAULT_BRANCH {
+                        WriteTier::Protected
+                    } else {
+                        WriteTier::Standard
+                    };
+                    let _ = self.store.set_branch_write_tier(&name, tier);
                     return Ok(format!("Reset {name} to {from}").into());
                 }
 
@@ -1215,6 +1251,11 @@ impl AdminServer {
                     .create_branch(&staging, &from)
                     .map_err(|e| e.to_string())?;
                 let mut guard = StagingBranchGuard::new(self.store.clone(), staging.clone());
+                if name != DEFAULT_BRANCH {
+                    let _ = self
+                        .store
+                        .set_branch_write_tier(&staging, WriteTier::Standard);
+                }
 
                 self.apply_masking_hooks(&staging, mask_sql.as_deref())?;
 
@@ -1231,6 +1272,12 @@ impl AdminServer {
                         format!("reset branch {name} to {from} (masked)"),
                     )
                     .map_err(|e| e.to_string())?;
+                let tier = if name == DEFAULT_BRANCH {
+                    WriteTier::Protected
+                } else {
+                    WriteTier::Standard
+                };
+                let _ = self.store.set_branch_write_tier(&name, tier);
                 guard.cleanup();
                 Ok(format!("Reset {name} to {from}").into())
             }

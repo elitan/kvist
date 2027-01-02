@@ -262,6 +262,14 @@ pub trait StoreResolver: Send + Sync + 'static {
         user: &str,
         route_token: Option<&str>,
     ) -> Result<(KvistStore, String), String>;
+
+    /// Optional per-branch [`SessionLimits`] override for the resolved `(store, branch)`.
+    ///
+    /// Returning `None` (the default) falls back to the server-level limits configured on
+    /// [`PgWireServer`].
+    fn session_limits_for(&self, _store: &KvistStore, _branch: &str) -> Option<SessionLimits> {
+        None
+    }
 }
 
 /// Default single-store resolver: routes `@branch` / `options=endpoint=<branch>` directly to that branch.
@@ -682,6 +690,7 @@ pub struct PgWireServer {
     session_epoch: Option<watch::Receiver<u64>>,
     session_limits: SessionLimits,
     session_limits_rx: Option<watch::Receiver<SessionLimits>>,
+    per_branch_standard_limits: Option<SessionLimits>,
     memory_budget: Option<Arc<GlobalMemoryBudget>>,
     admission: Option<Arc<QueryAdmission>>,
     admission_branch_id: Option<Arc<str>>,
@@ -734,6 +743,7 @@ impl PgWireServer {
             session_epoch: None,
             session_limits: SessionLimits::unlimited(),
             session_limits_rx: None,
+            per_branch_standard_limits: None,
             memory_budget: None,
             admission: None,
             admission_branch_id: None,
@@ -757,6 +767,7 @@ impl PgWireServer {
             session_epoch: None,
             session_limits: SessionLimits::unlimited(),
             session_limits_rx: None,
+            per_branch_standard_limits: None,
             memory_budget: None,
             admission: None,
             admission_branch_id: None,
@@ -831,6 +842,7 @@ impl PgWireServer {
     pub fn with_session_limits(mut self, limits: SessionLimits) -> Self {
         self.session_limits = limits;
         self.session_limits_rx = None;
+        self.per_branch_standard_limits = None;
         self
     }
 
@@ -843,6 +855,21 @@ impl PgWireServer {
     pub fn with_session_limits_watch(mut self, limits: watch::Receiver<SessionLimits>) -> Self {
         self.session_limits = *limits.borrow();
         self.session_limits_rx = Some(limits);
+        self.per_branch_standard_limits = None;
+        self
+    }
+
+    /// Classify each resolved branch per connection on a multi-branch listener: `main` runs as
+    /// [`BranchTier::Protected`] (`SessionLimits::unlimited()`) and every other branch runs as
+    /// [`BranchTier::Standard`] with `standard_limits`.
+    ///
+    /// A custom [`StoreResolver::session_limits_for`] implementation takes precedence when it
+    /// returns `Some(...)`.
+    pub fn with_per_branch_limits(mut self, standard_limits: SessionLimits) -> Self {
+        self.per_branch_standard_limits = Some(SessionLimits {
+            tier: BranchTier::Standard,
+            ..standard_limits
+        });
         self
     }
 
@@ -986,6 +1013,7 @@ impl PgWireServer {
             .session_limits_rx
             .as_ref()
             .map_or(self.session_limits, |rx| *rx.borrow());
+        let per_branch_standard_limits = self.per_branch_standard_limits;
         let memory_budget = self.memory_budget.clone();
         let admission = self.admission.clone();
         let admission_branch_id = self.admission_branch_id.clone();
@@ -1007,6 +1035,7 @@ impl PgWireServer {
                 tls,
                 epoch_rx.clone(),
                 limits,
+                per_branch_standard_limits,
                 memory_budget,
             );
             let login = tokio::select! {
@@ -3357,6 +3386,7 @@ async fn log_in(
     tls: Option<TlsAcceptor>,
     mut epoch_rx: Option<watch::Receiver<u64>>,
     limits: SessionLimits,
+    per_branch_standard_limits: Option<SessionLimits>,
     memory_budget: Option<Arc<GlobalMemoryBudget>>,
 ) -> std::io::Result<Option<Client>> {
     // Only the proxy on this machine may speak for someone else.
@@ -3486,7 +3516,19 @@ async fn log_in(
         }
     };
 
-    let mut session = Session::new_for_database(store, branch, active_db).with_limits(limits);
+    let effective_limits = resolver
+        .session_limits_for(&store, &branch)
+        .or_else(|| {
+            per_branch_standard_limits.map(|std_limits| {
+                SessionLimits::resolve_for_tier(
+                    BranchTier::from_protected(branch == "main"),
+                    std_limits,
+                )
+            })
+        })
+        .unwrap_or(limits);
+    let mut session =
+        Session::new_for_database(store, branch, active_db).with_limits(effective_limits);
     session.set_memory_budget(memory_budget);
     if branch_id.is_none() || session.branch_id() != branch_id {
         write_fatal_error_response(&mut out, "57P01", BRANCH_DELETED);
@@ -7643,5 +7685,229 @@ mod tests {
             offloaded,
             "preview COMMIT above Standard dirty limit must go to OffloadPool"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn per_branch_limits_classify_main_protected_and_other_branches_standard() {
+        use kvist_store::{SimClock, SimIo, StoreConfig};
+
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SimClock::new(1_700_000_000_000)),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        store.create_branch("agent-1", "main").unwrap();
+
+        let standard_limits = SessionLimits {
+            tier: BranchTier::Standard,
+            max_statement_timeout: Some(Duration::from_millis(500)),
+            max_transaction_timeout: Some(Duration::from_millis(1_500)),
+            max_work_mem_bytes: Some(2 * 1024 * 1024),
+            ..SessionLimits::for_tier(BranchTier::Standard)
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = watch::channel(false);
+        let srv = PgWireServer::new(store).with_per_branch_limits(standard_limits);
+        let handle = tokio::spawn(async move {
+            srv.serve_listener(listener, &mut rx).await.unwrap();
+        });
+
+        let (main_c, main_conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres dbname=postgres",
+                addr.port()
+            ),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = main_conn.await;
+        });
+
+        let (agent_c, agent_conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres@agent-1 dbname=postgres",
+                addr.port()
+            ),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = agent_conn.await;
+        });
+
+        // `main` keeps unrestricted Protected limits.
+        let main_stmt_to: String = main_c
+            .query_one("SHOW statement_timeout", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let main_tx_to: String = main_c
+            .query_one("SHOW transaction_timeout", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(main_stmt_to, "0");
+        assert_eq!(main_tx_to, "0");
+
+        // `agent-1` gets Standard ceilings and cannot disable or exceed them via SET.
+        let agent_stmt_to: String = agent_c
+            .query_one("SHOW statement_timeout", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let agent_tx_to: String = agent_c
+            .query_one("SHOW transaction_timeout", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let agent_work_mem: String = agent_c
+            .query_one("SHOW work_mem", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(agent_stmt_to, "500ms");
+        assert_eq!(agent_tx_to, "1500ms");
+        assert_eq!(agent_work_mem, "2MB");
+
+        agent_c
+            .batch_execute(
+                "SET statement_timeout = 0; SET transaction_timeout = '10s'; SET work_mem = '512MB';",
+            )
+            .await
+            .unwrap();
+        let clamped_stmt: String = agent_c
+            .query_one("SHOW statement_timeout", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let clamped_tx: String = agent_c
+            .query_one("SHOW transaction_timeout", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let clamped_wm: String = agent_c
+            .query_one("SHOW work_mem", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(clamped_stmt, "500ms");
+        assert_eq!(clamped_tx, "1500ms");
+        assert_eq!(clamped_wm, "2MB");
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_resolver_session_limits_override_takes_precedence() {
+        use kvist_store::{SimClock, SimIo, StoreConfig};
+
+        struct CustomProtectedResolver {
+            store: KvistStore,
+            standard_limits: SessionLimits,
+        }
+
+        impl StoreResolver for CustomProtectedResolver {
+            fn resolve(
+                &self,
+                _database: &str,
+                _user: &str,
+                route_token: Option<&str>,
+            ) -> Result<(KvistStore, String), String> {
+                let branch = route_token.filter(|s| !s.is_empty()).unwrap_or("main");
+                self.store
+                    .branch_head(branch)
+                    .map_err(|e| format!("branch \"{branch}\" not found: {e}"))?;
+                Ok((self.store.clone(), branch.to_string()))
+            }
+
+            fn session_limits_for(
+                &self,
+                _store: &KvistStore,
+                branch: &str,
+            ) -> Option<SessionLimits> {
+                let protected = matches!(branch, "main" | "release");
+                Some(SessionLimits::resolve_for_tier(
+                    BranchTier::from_protected(protected),
+                    self.standard_limits,
+                ))
+            }
+        }
+
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SimClock::new(1_700_000_000_000)),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        store.create_branch("release", "main").unwrap();
+        store.create_branch("dev", "main").unwrap();
+
+        let standard_limits = SessionLimits {
+            tier: BranchTier::Standard,
+            max_statement_timeout: Some(Duration::from_millis(750)),
+            ..SessionLimits::for_tier(BranchTier::Standard)
+        };
+        let resolver = Arc::new(CustomProtectedResolver {
+            store,
+            standard_limits,
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = watch::channel(false);
+        let srv = PgWireServer::with_resolver(resolver).with_per_branch_limits(standard_limits);
+        let handle = tokio::spawn(async move {
+            srv.serve_listener(listener, &mut rx).await.unwrap();
+        });
+
+        let (rel_c, rel_conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres@release dbname=postgres",
+                addr.port()
+            ),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = rel_conn.await;
+        });
+        let (dev_c, dev_conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres@dev dbname=postgres",
+                addr.port()
+            ),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = dev_conn.await;
+        });
+
+        let rel_to: String = rel_c
+            .query_one("SHOW statement_timeout", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let dev_to: String = dev_c
+            .query_one("SHOW statement_timeout", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(rel_to, "0");
+        assert_eq!(dev_to, "750ms");
+
+        let _ = tx.send(true);
+        let _ = handle.await;
     }
 }
