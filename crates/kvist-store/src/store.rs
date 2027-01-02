@@ -4,30 +4,34 @@ use std::future::Future;
 use std::ops::Deref;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Mutex, MutexGuard, ReentrantMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::{
+    Condvar, Mutex, MutexGuard, ReentrantMutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, Difference, Gap, MergeConflict, PageAlloc,
-    SampleRangeStats, ScanWork, SharedPagePool, Shorten, TreeCheck, btree_bulk_put_sorted,
-    btree_collect_range_subtrees, btree_contains_key, btree_count_exclusive_pages,
-    btree_count_range, btree_delete, btree_diff, btree_estimate_range, btree_flatten_if_high,
-    btree_for_each_difference, btree_for_each_key_in_range, btree_for_each_range,
-    btree_for_each_range_rev, btree_get, btree_get_ascending, btree_get_with, btree_levels_above,
-    btree_put, btree_range_limit, btree_range_rev_limit, btree_read_ahead, btree_rough_range_size,
-    btree_sample_range, btree_scan_work, btree_split_keys, btree_three_way_merge,
-    collect_reachable_pages, read_meta_blob,
+    SampleRangeStats, ScanWork, SharedPagePool, Shorten, StagedPages, TreeCheck,
+    btree_bulk_put_sorted, btree_collect_range_subtrees, btree_contains_key,
+    btree_count_exclusive_pages, btree_count_range, btree_delete, btree_diff, btree_estimate_range,
+    btree_flatten_if_high, btree_for_each_difference, btree_for_each_key_in_range,
+    btree_for_each_range, btree_for_each_range_rev, btree_get, btree_get_ascending, btree_get_with,
+    btree_levels_above, btree_put, btree_range_limit, btree_range_rev_limit, btree_read_ahead,
+    btree_rough_range_size, btree_sample_range, btree_scan_work, btree_split_keys,
+    btree_three_way_merge, collect_reachable_pages, read_meta_blob,
 };
 use crate::busy_cores::{BusyCore, in_parts, most_threads};
-use crate::cache::{CacheBudget, FxHashMap, FxHashSet, PageCache};
+use crate::cache::{
+    CacheBudget, FxHashMap, FxHashSet, PageCache, StagedPageOverlayGuard, has_staged_overlay,
+};
 use crate::checkpoint::{ChainStart, Checkpointer, MetaWriter};
 use crate::dag::{
     BranchInfo, CatalogVersion, CommitId, CommitNode, CompactCommit, DagState, HistoryPolicy,
-    MergeStrategy, PrunePlan, SnapshotInfo, plan_prune,
+    MergeStrategy, PrunePlan, SnapshotInfo, is_ddl_message, plan_prune,
 };
 use crate::error::{Result, StoreError};
 use crate::flush::{FlushError, Flusher, WalFrame, WalTap};
@@ -37,7 +41,7 @@ use crate::gc::{
 };
 use crate::io::{Clock, DirLock, OsFileIo, StorageIo, SystemClock, sync_dir};
 use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard};
-use crate::page::{PAGE_SIZE, Page, PageId, PageKind};
+use crate::page::{MAX_KEY_LEN, PAGE_SIZE, Page, PageId, PageKind};
 use crate::reactive::{CommitEvent, KeyRange, ReactiveRegistry};
 use crate::read_ahead::PagesAhead;
 use crate::superblock::{FIRST_DATA_PAGE, StoreRole, Superblock, SuperblockRole};
@@ -843,11 +847,629 @@ struct PageGcSnapshot {
     next_commit: u64,
 }
 
+/// Maximum number of concurrent same-branch transactions coalesced into a single CoW B+Tree
+/// generation and WAL record.
+const MAX_COALESCE_BATCH: usize = 64;
+
+/// Maximum combined `KvOp` count in a single coalesced CoW wave.
+const MAX_COALESCE_OPS: usize = 512;
+
+/// Synthetic `CommitId` namespace (`>= 1 << 62`, disjoint from all real DAG commits `< 1 << 62`)
+/// used transiently while a follower in a coalescing wave runs its `validate` closure against
+/// earlier accepted uncommitted writes in the same wave.
+const STAGED_COMMIT_BASE: u64 = 1u64 << 62;
+
+struct StagedCommitCtx {
+    store_id: u64,
+    branch_name: std::borrow::Cow<'static, str>,
+    base_head: CommitId,
+    staged_commit_id: CommitId,
+    staged_root_page: PageId,
+}
+
+thread_local! {
+    static STAGED_COMMIT_CTX: RefCell<Option<StagedCommitCtx>> = const { RefCell::new(None) };
+}
+
+struct StagedCommitCtxGuard {
+    prev: Option<StagedCommitCtx>,
+}
+
+impl StagedCommitCtxGuard {
+    fn enter(ctx: StagedCommitCtx) -> Self {
+        let prev = STAGED_COMMIT_CTX.with(|cell| cell.borrow_mut().replace(ctx));
+        Self { prev }
+    }
+}
+
+impl Drop for StagedCommitCtxGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        STAGED_COMMIT_CTX.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+fn clone_store_error(err: &StoreError) -> StoreError {
+    match err {
+        StoreError::Io(e) => StoreError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        StoreError::CorruptPage { page_id, reason } => StoreError::CorruptPage {
+            page_id: *page_id,
+            reason: reason.clone(),
+        },
+        StoreError::CorruptSuperblock(s) => StoreError::CorruptSuperblock(s.clone()),
+        StoreError::CorruptWal { offset, reason } => StoreError::CorruptWal {
+            offset: *offset,
+            reason: reason.clone(),
+        },
+        StoreError::BranchNotFound(s) => StoreError::BranchNotFound(s.clone()),
+        StoreError::BranchAlreadyExists(s) => StoreError::BranchAlreadyExists(s.clone()),
+        StoreError::CannotDeleteDefaultBranch(s) => {
+            StoreError::CannotDeleteDefaultBranch(s.clone())
+        }
+        StoreError::SnapshotNotFound(s) => StoreError::SnapshotNotFound(s.clone()),
+        StoreError::SnapshotAlreadyExists(s) => StoreError::SnapshotAlreadyExists(s.clone()),
+        StoreError::BeforeHistory { branch, oldest_ms } => StoreError::BeforeHistory {
+            branch: branch.clone(),
+            oldest_ms: *oldest_ms,
+        },
+        StoreError::CommitNotFound(id) => StoreError::CommitNotFound(*id),
+        StoreError::HistoryPruned {
+            floor_ms,
+            target_ms,
+        } => StoreError::HistoryPruned {
+            floor_ms: *floor_ms,
+            target_ms: *target_ms,
+        },
+        StoreError::NoCommonAncestor(a, b) => StoreError::NoCommonAncestor(*a, *b),
+        StoreError::MergeConflict { count } => StoreError::MergeConflict { count: *count },
+        StoreError::KeyTooLarge { len, max } => StoreError::KeyTooLarge {
+            len: *len,
+            max: *max,
+        },
+        StoreError::Serialization(s) => StoreError::Serialization(s.clone()),
+        StoreError::Poisoned(s) => StoreError::Poisoned(s.clone()),
+        StoreError::Locked(s) => StoreError::Locked(s.clone()),
+        StoreError::Deadlock => StoreError::Deadlock,
+        StoreError::Stopped => StoreError::Stopped,
+        StoreError::NeedsOffload => StoreError::NeedsOffload,
+        StoreError::QuotaExceeded {
+            branch,
+            used_bytes,
+            limit_bytes,
+        } => StoreError::QuotaExceeded {
+            branch: branch.clone(),
+            used_bytes: *used_bytes,
+            limit_bytes: *limit_bytes,
+        },
+        StoreError::ReadOnly => StoreError::ReadOnly,
+        StoreError::Fenced {
+            current_term,
+            fenced_term,
+        } => StoreError::Fenced {
+            current_term: *current_term,
+            fenced_term: *fenced_term,
+        },
+    }
+}
+
+struct StagedCommitOut {
+    commit: CommitId,
+    catalog_version: u64,
+    lsn: u64,
+    term: u64,
+    need: Need,
+    unsynced_tap: Option<WalFrame>,
+    is_finalizer: bool,
+    flushed_early: bool,
+}
+
+struct PostFinalize {
+    need: Need,
+    unsynced_tap: Option<WalFrame>,
+    sync: bool,
+    branch_id: u64,
+}
+
+enum WaiterOutcome {
+    Pending,
+    Done(Result<StagedCommitOut>),
+    Baton(Option<Box<WaveState>>),
+    BatonUnvalidated {
+        ops: Vec<KvOp>,
+        message: String,
+        stop: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    },
+    /// Woken from a parked state without exclusive ownership (barging-friendly: avoids holding
+    /// Level-5 leadership hostage behind an OS futex wakeup!).
+    Retry,
+    RetryUnvalidated {
+        ops: Vec<KvOp>,
+        message: String,
+        stop: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    },
+}
+
+const SLOT_SPINNING: u8 = 0;
+const SLOT_PARKED: u8 = 1;
+const SLOT_DONE: u8 = 2;
+
+/// Maximum concurrent spinning `Validated` waiters per branch combiner (keeps baton handoff
+/// syscall-free without burning CPU across all cores or starving the active leader / WAL flusher).
+const MAX_SPINNING_WAITERS: usize = 2;
+
+/// Adaptive spin iterations for spinning `Validated` waiters (~4-6 us on Apple Silicon / x86,
+/// covering one peer's `validate + apply` without causing spin storms under contention).
+const WAIT_SPIN_ITERS: usize = 256;
+
+struct SpinPermit<'a>(&'a AtomicUsize);
+
+impl Drop for SpinPermit<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct WaitSlot {
+    /// Atomic fast-path state (`SLOT_SPINNING` / `SLOT_PARKED` / `SLOT_DONE`) enabling
+    /// syscall-free adaptive spinning and spinning-only baton handoff.
+    state: AtomicU8,
+    mu: Mutex<WaiterOutcome>,
+    cv: Condvar,
+}
+
+impl WaitSlot {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(SLOT_SPINNING),
+            mu: Mutex::new(WaiterOutcome::Pending),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn reset_for_wait(&self, spinning: bool) {
+        self.state.store(
+            if spinning { SLOT_SPINNING } else { SLOT_PARKED },
+            Ordering::Release,
+        );
+    }
+
+    #[inline]
+    fn is_spinning(&self) -> bool {
+        self.state.load(Ordering::Acquire) == SLOT_SPINNING
+    }
+
+    fn complete(&self, outcome: WaiterOutcome) {
+        let was_parked = {
+            let mut g = self.mu.lock();
+            *g = outcome;
+            self.state.swap(SLOT_DONE, Ordering::AcqRel) == SLOT_PARKED
+        };
+        if was_parked {
+            self.cv.notify_one();
+        }
+    }
+
+    fn wait(&self, permit: Option<SpinPermit<'_>>) -> WaiterOutcome {
+        if let Some(permit) = permit {
+            for _ in 0..WAIT_SPIN_ITERS {
+                if self.state.load(Ordering::Acquire) == SLOT_DONE {
+                    let mut g = self.mu.lock();
+                    if !matches!(*g, WaiterOutcome::Pending) {
+                        return std::mem::replace(&mut *g, WaiterOutcome::Pending);
+                    }
+                }
+                std::hint::spin_loop();
+            }
+            // Release spin permit BEFORE blocking on Condvar so another active waiter can spin.
+            drop(permit);
+        }
+        let mut g = self.mu.lock();
+        loop {
+            if !matches!(*g, WaiterOutcome::Pending) {
+                return std::mem::replace(&mut *g, WaiterOutcome::Pending);
+            }
+            self.state.store(SLOT_PARKED, Ordering::Release);
+            crate::worker_guard::assert_blocking_allowed("wal_stage_commit");
+            self.cv.wait(&mut g);
+        }
+    }
+}
+
+thread_local! {
+    static TLS_WAIT_SLOT: RefCell<Option<Arc<WaitSlot>>> = const { RefCell::new(None) };
+}
+
+/// Thread-local reusable `Arc<WaitSlot>` guard (zero heap allocations in steady state).
+struct ReusableWaitSlot(Option<Arc<WaitSlot>>);
+
+impl ReusableWaitSlot {
+    #[inline]
+    fn take(spinning: bool) -> Self {
+        let slot = TLS_WAIT_SLOT
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut opt| opt.take())
+                    .filter(|s| Arc::strong_count(s) == 1)
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Arc::new(WaitSlot::new()));
+        slot.reset_for_wait(spinning);
+        Self(Some(slot))
+    }
+
+    #[inline]
+    fn arc(&self) -> &Arc<WaitSlot> {
+        self.0.as_ref().expect("slot present")
+    }
+}
+
+impl Drop for ReusableWaitSlot {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(slot) = self.0.take()
+            && Arc::strong_count(&slot) == 1
+        {
+            let _ = TLS_WAIT_SLOT.try_with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut()
+                    && opt.is_none()
+                {
+                    *opt = Some(slot);
+                }
+            });
+        }
+    }
+}
+
+enum QueuedReq {
+    Unvalidated {
+        ops: Vec<KvOp>,
+        message: String,
+        stop: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+        slot: Arc<WaitSlot>,
+    },
+    Validated {
+        slot: Arc<WaitSlot>,
+    },
+}
+
+impl QueuedReq {
+    #[inline]
+    fn is_spinning(&self) -> bool {
+        match self {
+            QueuedReq::Unvalidated { slot, .. } | QueuedReq::Validated { slot } => {
+                slot.is_spinning()
+            }
+        }
+    }
+}
+
+// 2-bit non-convoy state machine: bit 0 = LOCKED, bit 1 = WAITERS.
+const COMBINER_FREE: u8 = 0;
+const COMBINER_ACTIVE: u8 = 1;
+const COMBINER_FREE_WAITERS: u8 = 2;
+const COMBINER_ACTIVE_WAITERS: u8 = 3;
+const COMBINER_BIT_LOCKED: u8 = 1;
+const COMBINER_BIT_WAITERS: u8 = 2;
+
+#[derive(Default)]
+struct CombinerQueue {
+    queue: VecDeque<QueuedReq>,
+}
+
+/// Per-branch flat-combining queue (Level 5 logical ownership; internal `state` mutex is a strict
+/// Level 10 leaf lock never held across I/O, B+Tree mutation, `validate`, or `write_state`).
+///
+/// Uncontended fast path uses a single lock-free `AtomicU8` CAS (`0 -> 1` on acquire, `1 -> 0` on
+/// release) with zero mutex acquisitions and zero heap allocations. Contended release hands
+/// leadership directly to a spinning waiter (100 ns cache-to-cache, zero futex) or unlocks with
+/// barging (`FREE_WAITERS`) while waking one parked waiter to avoid FIFO OS futex convoys.
+#[derive(Default)]
+struct BranchCombiner {
+    fast: AtomicU8,
+    spinning: AtomicUsize,
+    state: Mutex<CombinerQueue>,
+}
+
+impl BranchCombiner {
+    #[inline]
+    fn try_claim_spin(&self) -> Option<SpinPermit<'_>> {
+        let mut cur = self.spinning.load(Ordering::Relaxed);
+        while cur < MAX_SPINNING_WAITERS {
+            match self.spinning.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(SpinPermit(&self.spinning)),
+                Err(next) => cur = next,
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn try_acquire_fast(&self) -> bool {
+        let cur = self.fast.load(Ordering::Relaxed);
+        if cur & COMBINER_BIT_LOCKED != 0 {
+            return false;
+        }
+        self.fast
+            .compare_exchange(
+                cur,
+                cur | COMBINER_BIT_LOCKED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    #[inline]
+    fn has_waiters(&self) -> bool {
+        self.fast.load(Ordering::Acquire) & COMBINER_BIT_WAITERS != 0
+    }
+
+    /// Release Level-5 leadership: hand directly to a spinning waiter (zero futex!) or release
+    /// lock (`FREE` / `FREE_WAITERS`) and wake one parked waiter for barging-friendly re-acquire.
+    fn release_or_handoff(&self) {
+        // Lock-free uncontended release fast path: succeeds iff no waiter ever set
+        // `COMBINER_BIT_WAITERS`.
+        if self
+            .fast
+            .compare_exchange(
+                COMBINER_ACTIVE,
+                COMBINER_FREE,
+                Ordering::Release,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return;
+        }
+        enum Wake {
+            None,
+            Direct(QueuedReq),
+            Retry(QueuedReq),
+        }
+        let wake = {
+            let mut q = self.state.lock();
+            if let Some(idx) = q.queue.iter().position(QueuedReq::is_spinning) {
+                let req = q.queue.remove(idx).unwrap();
+                let next_fast = if q.queue.is_empty() {
+                    COMBINER_ACTIVE
+                } else {
+                    COMBINER_ACTIVE_WAITERS
+                };
+                self.fast.store(next_fast, Ordering::Release);
+                Wake::Direct(req)
+            } else {
+                let front = q.queue.pop_front();
+                let next_fast = if q.queue.is_empty() {
+                    COMBINER_FREE
+                } else {
+                    COMBINER_FREE_WAITERS
+                };
+                self.fast.store(next_fast, Ordering::Release);
+                match front {
+                    Some(req) => Wake::Retry(req),
+                    None => Wake::None,
+                }
+            }
+        };
+        match wake {
+            Wake::None => {}
+            Wake::Direct(QueuedReq::Validated { slot }) => {
+                slot.complete(WaiterOutcome::Baton(None));
+            }
+            Wake::Direct(QueuedReq::Unvalidated {
+                ops,
+                message,
+                stop,
+                slot,
+            }) => {
+                slot.complete(WaiterOutcome::BatonUnvalidated { ops, message, stop });
+            }
+            Wake::Retry(QueuedReq::Validated { slot }) => {
+                slot.complete(WaiterOutcome::Retry);
+            }
+            Wake::Retry(QueuedReq::Unvalidated {
+                ops,
+                message,
+                stop,
+                slot,
+            }) => {
+                slot.complete(WaiterOutcome::RetryUnvalidated { ops, message, stop });
+            }
+        }
+    }
+
+    /// Pop the oldest `Validated` waiter that is currently spinning on a CPU core (avoiding
+    /// holding an in-flight `WaveState` hostage behind an OS futex wakeup!).
+    fn try_pop_spinning_validated(&self) -> Option<Arc<WaitSlot>> {
+        if !self.has_waiters() {
+            return None;
+        }
+        let mut q = self.state.lock();
+        let idx = q
+            .queue
+            .iter()
+            .position(|req| matches!(req, QueuedReq::Validated { slot } if slot.is_spinning()))?;
+        let Some(QueuedReq::Validated { slot }) = q.queue.remove(idx) else {
+            unreachable!();
+        };
+        let next_fast = if q.queue.is_empty() {
+            COMBINER_ACTIVE
+        } else {
+            COMBINER_ACTIVE_WAITERS
+        };
+        self.fast.store(next_fast, Ordering::Release);
+        Some(slot)
+    }
+}
+
+/// RAII guard guaranteeing Level-5 leadership is always released or handed off, even on panic.
+struct LeaderGuard<'a> {
+    combiner: &'a BranchCombiner,
+    armed: bool,
+}
+
+impl<'a> LeaderGuard<'a> {
+    #[inline]
+    fn new(combiner: &'a BranchCombiner) -> Self {
+        Self {
+            combiner,
+            armed: true,
+        }
+    }
+
+    /// Atomically transfer leadership to another thread (e.g. baton pass).
+    #[inline]
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    #[inline]
+    fn release_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.combiner.release_or_handoff();
+        }
+    }
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.combiner.release_or_handoff();
+        }
+    }
+}
+
+/// In-flight coalescing CoW wave owned exclusively by the current Level-5 leader/baton-holder.
+struct WaveState {
+    core: Arc<StoreCore>,
+    branch: String,
+    branch_id: u64,
+    base_head: CommitId,
+    base_parent_ts: u64,
+    base_root: PageId,
+    cur_root: PageId,
+    base_pin: Option<ReadSnapshot>,
+    staged: Option<StagedPages>,
+    /// Combined ops of all accepted transactions in this wave, in exact validation order.
+    combined_ops: Vec<KvOp>,
+    /// Per-transaction `(start, end)` slices into `combined_ops` so commit listeners receive one
+    /// exact `CommitEvent` per coalesced transaction (in exact validation order) with zero
+    /// overhead when no listeners are registered.
+    op_ranges: Vec<(usize, usize)>,
+    message: String,
+    tx_count: usize,
+    approx_wal_bytes: u64,
+    followers: Vec<Arc<WaitSlot>>,
+    staged_step: u64,
+}
+
+impl WaveState {
+    fn fail_followers(&mut self, err: &StoreError) {
+        for slot in self.followers.drain(..) {
+            slot.complete(WaiterOutcome::Done(Err(clone_store_error(err))));
+        }
+    }
+
+    fn complete_followers(&mut self, out: &StagedCommitOut) {
+        for slot in self.followers.drain(..) {
+            slot.complete(WaiterOutcome::Done(Ok(StagedCommitOut {
+                commit: out.commit,
+                catalog_version: out.catalog_version,
+                lsn: out.lsn,
+                term: out.term,
+                need: Need::No,
+                unsynced_tap: None,
+                is_finalizer: false,
+                flushed_early: true,
+            })));
+        }
+    }
+}
+
+impl Drop for WaveState {
+    fn drop(&mut self) {
+        if let Some(mut staged) = self.staged.take() {
+            staged.rollback_with(&self.core.cache, &self.core.page_pool);
+        }
+        if !self.followers.is_empty() {
+            let err = StoreError::Io(std::io::Error::other("coalesced commit wave aborted"));
+            self.fail_followers(&err);
+        }
+    }
+}
+
+#[inline]
+fn is_coalesceable_batch(ops: &[KvOp], message: &str) -> bool {
+    ops.len() < 128
+        && !StoreCore::touches_schema(ops)
+        && !is_ddl_message(message)
+        && !ops.iter().any(|op| matches!(op, KvOp::DeleteRange { .. }))
+}
+
+/// Pre-validate `stop`, key lengths, and WAL payload byte delta before touching a shared `PageAlloc`.
+fn precheck_coalesce_ops(
+    ops: &[KvOp],
+    stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
+) -> Result<u64> {
+    if stop.is_some_and(|s| s()) {
+        return Err(StoreError::Stopped);
+    }
+    let mut bytes = 0u64;
+    for op in ops {
+        match op {
+            KvOp::Put { key, value } => {
+                if key.len() > MAX_KEY_LEN {
+                    return Err(StoreError::KeyTooLarge {
+                        len: key.len(),
+                        max: MAX_KEY_LEN,
+                    });
+                }
+                if u32::try_from(value.len()).is_err() {
+                    return Err(StoreError::Serialization(
+                        "WAL field exceeds 4 GiB limit".into(),
+                    ));
+                }
+                bytes = bytes.saturating_add(1 + 4 + key.len() as u64 + 4 + value.len() as u64);
+            }
+            KvOp::Delete { key } => {
+                if u32::try_from(key.len()).is_err() {
+                    return Err(StoreError::Serialization(
+                        "WAL field exceeds 4 GiB limit".into(),
+                    ));
+                }
+                bytes = bytes.saturating_add(1 + 4 + key.len() as u64);
+            }
+            KvOp::DeleteRange { start, end } => {
+                if u32::try_from(start.len()).is_err() || u32::try_from(end.len()).is_err() {
+                    return Err(StoreError::Serialization(
+                        "WAL field exceeds 4 GiB limit".into(),
+                    ));
+                }
+                bytes = bytes.saturating_add(1 + 4 + start.len() as u64 + 4 + end.len() as u64);
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 /// Callback invoked whenever the store's PacificA [`StoreRole`] transitions.
 pub type RoleListener = Arc<dyn Fn(StoreRole) + Send + Sync>;
 
 /// Shared immutable/concurrent resources enabling lock-free parallel MVCC reads and parallel
-/// cross-branch CoW writes.
+/// cross-branch CoW writes with same-branch leader/follower flat-combined CoW batch coalescing.
 ///
 /// Strict global lock hierarchy (never acquire an earlier lock while holding a later one):
 /// 1. `role_transition_lock`
@@ -855,7 +1477,8 @@ pub type RoleListener = Arc<dyn Fn(StoreRole) + Send + Sync>;
 /// 3. `checkpoint_lock`
 /// 4. `prep_gate` (`.read()` for parallel `CommitBatch` prep; `.write()` for checkpoint inner,
 ///    GC snapshots, metadata ops, `CommitMergeBatch`, audit, role transitions, standby apply)
-/// 5. per-branch `branch_lock` (`default_branch_lock` or `branch_locks[branch_id]`, at most one)
+/// 5. per-branch combiner leadership (`default_branch_combiner` or `branch_combiners[branch_id]`,
+///    at most one active leader/baton-holder per branch at a time)
 /// 6. `write_state`
 /// 7. `writeback.next` -> `writeback.file` (held across `write_meta` / `flusher.reset` in
 ///    `checkpoint_inner`; `Writeback` never takes `dag`, `page_pool`, or `flusher`)
@@ -863,7 +1486,7 @@ pub type RoleListener = Arc<dyn Fn(StoreRole) + Send + Sync>;
 /// 9. `page_pool` (leaf lock — never acquires any lock above or `cache`)
 /// 10. leaf locks (`cache` shards, `flusher.file` -> `flusher.state`, `writeback.state`,
 ///     `pinned_readers`, `quotas`, `standard_branches`, `sequences`, `pending_notifies`,
-///     `branch_locks` map)
+///     `branch_combiners` map, `BranchCombiner::state`, `WaitSlot::mu`)
 struct StoreCore {
     /// Dropped first: these finish writing before `_dir_lock` lets another process in.
     flusher: Flusher,
@@ -898,11 +1521,11 @@ struct StoreCore {
     /// Immutable default branch name and ID for zero-HashMap fast-path locking on `"main"`.
     default_branch_name: String,
     default_branch_id: u64,
-    /// Per-branch serialization lock for the default branch (Level 5), cache-line padded.
-    default_branch_lock: CacheLine<Mutex<()>>,
-    /// Per-branch serialization locks keyed by immutable `BranchInfo::id` (Level 5).
-    /// The map mutex is a leaf lock held only to clone the `Arc<Mutex<()>>` (or remove on delete).
-    branch_locks: Mutex<FxHashMap<u64, Arc<Mutex<()>>>>,
+    /// Per-branch flat-combining coordinator for the default branch (Level 5), cache-line padded.
+    default_branch_combiner: CacheLine<BranchCombiner>,
+    /// Per-branch flat-combining coordinators keyed by immutable `BranchInfo::id` (Level 5).
+    /// The map mutex is a leaf lock held only to clone the `Arc<BranchCombiner>` (or remove on delete).
+    branch_combiners: Mutex<FxHashMap<u64, Arc<BranchCombiner>>>,
     /// Thread-safe leaf page allocator shared by parallel CoW writers and online checkpoints
     /// (Level 8), cache-line padded.
     page_pool: CacheLine<SharedPagePool>,
@@ -934,8 +1557,9 @@ struct StoreCore {
     commit_event_listeners: RwLock<Vec<CommitEventListener>>,
     /// Store-aware post-fsync commit event listeners (no `Arc<StoreShared>` capture cycle).
     commit_store_event_listeners: RwLock<Vec<CommitStoreEventListener>>,
-    /// Pending durable notifications queued by WAL LSN so group-commit callbacks fire in strict order.
-    pending_notifies: Mutex<BTreeMap<u64, PendingNotify>>,
+    /// Pending durable notifications queued by WAL LSN so group-commit callbacks fire in strict
+    /// order (a coalesced wave emits one notification per accepted transaction at the shared LSN).
+    pending_notifies: Mutex<BTreeMap<u64, Vec<PendingNotify>>>,
     /// Calls listeners for one commit after the other. Listeners may commit themselves.
     dispatch: ReentrantMutex<Dispatch>,
     /// Lock-free fast-path flags avoiding RwLock contention on hot write paths when no listeners exist.
@@ -1310,6 +1934,14 @@ impl StoreCore {
     }
 
     #[inline]
+    fn branch_has_quota(&self, branch_id: u64) -> bool {
+        if !self.has_branch_quotas.load(Ordering::Acquire) {
+            return false;
+        }
+        self.quotas.lock().effective_limit(branch_id).is_some()
+    }
+
+    #[inline]
     fn write_tier_for_branch_id(&self, branch_id: u64) -> WriteTier {
         if self.standard_branch_count.load(Ordering::Acquire) == 0 {
             return WriteTier::Protected;
@@ -1531,6 +2163,26 @@ impl StoreCore {
         Ok(cid)
     }
 
+    /// Apply point `Put`/`Delete` ops incrementally via per-key `btree_put`/`btree_delete` so
+    /// overwriting a key whose prior overflow value was allocated earlier in the SAME `PageAlloc`
+    /// wave always releases the superseded overflow chain via `PageAlloc::release_overflow`.
+    fn apply_point_ops_incremental(
+        alloc: &mut PageAlloc<'_>,
+        mut root: PageId,
+        ops: &[KvOp],
+    ) -> Result<PageId> {
+        for kv in ops {
+            root = match kv {
+                KvOp::Put { key, value } => btree_put(alloc, root, key, value)?,
+                KvOp::Delete { key } => btree_delete(alloc, root, key)?.0,
+                KvOp::DeleteRange { start, end } => {
+                    crate::btree::btree_delete_range(alloc, root, start, end)?
+                }
+            };
+        }
+        Ok(root)
+    }
+
     /// Apply `ops` into `alloc.staged` and return the candidate new root without flushing staged
     /// pages into the shared cache yet.
     fn apply_ops_staged(
@@ -1671,7 +2323,7 @@ impl StoreCore {
                         Ordering::Release,
                     );
                 }
-                self.branch_locks.lock().remove(&removed.id);
+                self.branch_combiners.lock().remove(&removed.id);
                 if self.standard_branch_count.load(Ordering::Acquire) > 0 {
                     let mut tiers = self.standard_branches.lock();
                     if tiers.remove(&removed.id) {
@@ -3653,7 +4305,7 @@ impl ReadSnapshot {
             }
             Ok(acc)
         };
-        if work.rows < ROWS_PER_THREAD {
+        if work.rows < ROWS_PER_THREAD || has_staged_overlay() {
             return Ok(vec![scan(&[root_page], &mut |_| ())?]);
         }
 
@@ -3837,7 +4489,7 @@ impl ReadSnapshot {
             }
             Ok(())
         };
-        if work.rows < ROWS_PER_THREAD {
+        if work.rows < ROWS_PER_THREAD || has_staged_overlay() {
             let mut acc = init();
             scan_into(&mut acc, &[root_page], &mut |_| ())?;
             return Ok(Some(acc));
@@ -4530,8 +5182,8 @@ impl KvistStore {
             prep_gate: CacheLine(RwLock::new(())),
             default_branch_name,
             default_branch_id,
-            default_branch_lock: CacheLine(Mutex::new(())),
-            branch_locks: Mutex::default(),
+            default_branch_combiner: CacheLine(BranchCombiner::default()),
+            branch_combiners: Mutex::default(),
             page_pool: CacheLine(page_pool),
             next_tx_id: CacheLine(AtomicU64::new(1)),
             write_state: CacheLine(Mutex::new(ws)),
@@ -4785,7 +5437,7 @@ impl KvistStore {
             // Under `write_state`, so that notifications are queued in the order of the commits.
             if let (Some(mut pending), Some(commit)) = (notify_meta, commit) {
                 pending.commit_id = commit;
-                shared.pending_notifies.lock().insert(lsn, pending);
+                shared.pending_notifies.lock().insert(lsn, vec![pending]);
             }
             (
                 commit,
@@ -4822,18 +5474,704 @@ impl KvistStore {
         })
     }
 
-    /// Parallel cross-branch CoW commit path for linear `WriteBatch` commits
-    /// (`second_parent.is_none()`).
+    /// Execute and stamp a single solo linear `WriteBatch` while the caller already holds
+    /// `prep_gate.read()` (Level 4) and per-branch combiner leadership (Level 5).
     ///
-    /// Holds `prep_gate.read()` (Level 4) + per-branch `branch_lock` (Level 5) while executing
-    /// validation, WAL payload pre-encoding, CoW B+Tree construction (`apply_ops_staged`), quota
-    /// checks, `PageCache` dirty insertion, and notification prep **off** the global `write_state`
-    /// mutex. Writers on different branches prepare CoW pages in parallel across cores; writers on
-    /// the same branch serialize cleanly on `branch_lock` with zero speculative CAS livelock.
+    /// Used both for the zero-overhead 1-client fast path (when uncontended) and for commits
+    /// that must not coalesce with neighbors (DDL / schema-touching, branch quotas, bulk writes
+    /// `>= 128` ops, or `DeleteRange`).
+    #[allow(clippy::too_many_arguments)]
+    fn commit_solo_prepared(
+        &self,
+        branch: &str,
+        branch_id: u64,
+        head: CommitId,
+        parent_ts: u64,
+        mut root: PageId,
+        ops: &[KvOp],
+        message: String,
+        stop_ref: Option<&dyn Fn() -> bool>,
+    ) -> Result<StagedCommitOut> {
+        let shared = &*self.shared;
+        let sync = shared.config.sync_wal_on_commit;
+
+        // Off-lock WAL size validation & payload pre-encoding into reusable TLS buffer.
+        let mut payload = PreencodeBuf::take();
+        let ts_offset = preencode_commit_batch_into(branch, &message, ops, &mut payload.0)?;
+
+        // Off-lock notification metadata & schema-touch scan.
+        let notify_has_events = shared.has_commit_event_listeners.load(Ordering::Acquire);
+        let mut notify_meta =
+            if notify_has_events || shared.has_commit_listeners.load(Ordering::Acquire) {
+                Some(shared.build_notify_meta_batch(branch, ops, notify_has_events))
+            } else {
+                None
+            };
+        let touches_schema = StoreCore::touches_schema(ops);
+
+        // Off-lock CoW B+Tree construction using thread-safe `SharedPagePool`.
+        let tx_id = shared.next_tx_id.fetch_add(1, Ordering::Relaxed);
+        let mut alloc =
+            PageAlloc::new_pooled(&*shared.data_io, &shared.cache, &shared.page_pool, tx_id);
+        alloc.skip_hashes = true;
+        alloc.stop = stop_ref;
+        let mut applied = StoreCore::apply_ops_staged(&mut alloc, root, ops);
+        if let Err(StoreError::CorruptPage { .. }) = applied {
+            alloc.rollback();
+            let keys = ops
+                .iter()
+                .flat_map(|op| match op {
+                    KvOp::Put { key, .. } | KvOp::Delete { key } => [Some(key.as_slice()), None],
+                    KvOp::DeleteRange { start, end } => {
+                        [Some(start.as_slice()), Some(end.as_slice())]
+                    }
+                })
+                .flatten();
+            if let Ok(flat) = btree_flatten_if_high(&mut alloc, root, keys)
+                && flat != root
+            {
+                applied = StoreCore::apply_ops_staged(&mut alloc, flat, ops);
+            }
+        }
+        if applied.is_err() {
+            alloc.rollback();
+        }
+        root = applied?;
+
+        // Off-lock per-branch CoW delta quota check (skipped in 1 atomic load when no branch
+        // quotas are configured).
+        let new_estimate = if shared.has_branch_quotas.load(Ordering::Acquire) {
+            let commit_bytes = (alloc.owned_in_tx.len() as u64).saturating_mul(PAGE_SIZE as u64);
+            let checked = shared.check_branch_quota(
+                branch,
+                branch_id,
+                root,
+                Some(&alloc.staged),
+                commit_bytes,
+                true,
+                || {
+                    let dag = shared.dag.read();
+                    let b = dag.branch(branch)?;
+                    Ok(dag
+                        .find_fork_base(b, None)
+                        .and_then(|cid| dag.commit(cid).ok())
+                        .map_or(0, |c| c.root_page))
+                },
+            );
+            match checked {
+                Ok(est) => est,
+                Err(e) => {
+                    alloc.rollback();
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+
+        // Publish staged dirty pages into the 64-shard `PageCache` off `write_state`, BEFORE
+        // making `root` visible in `dag`.
+        if let Err(e) = alloc.finish_batch(root) {
+            alloc.rollback();
+            return Err(e);
+        }
+
+        let is_main = branch == "main";
+
+        // Level 6: Brief global commit stamp (`check_writable` -> timestamp -> DAG head
+        // update -> pre-encoded WAL append -> notify queue).
+        let mut ws = shared.write_state.lock();
+        if let Err(e) = shared.check_writable() {
+            drop(ws);
+            alloc.rollback();
+            return Err(e);
+        }
+
+        let timestamp_ms = shared.clock.now_ms().max(parent_ts);
+        payload.0[ts_offset..ts_offset + 8].copy_from_slice(&timestamp_ms.to_le_bytes());
+
+        let (cid, catalog_version) = {
+            let mut dag = shared.dag.write();
+            let cid = dag.add_commit(Some(head), None, root, timestamp_ms, message);
+            let mut catalog_version = 0u64;
+            if let Some(b) = dag.branches.get_mut(branch) {
+                b.head = cid;
+                if touches_schema {
+                    // Before anyone can see the new head: they must never use it with the old
+                    // version.
+                    b.catalog.bump();
+                }
+                catalog_version = b.catalog.get();
+            }
+            if is_main {
+                shared.main_root_page.store(root, Ordering::Release);
+            }
+            // Root is now live in `dag`; disarm `PageAlloc` unwind rollback.
+            alloc.commit();
+            (cid, catalog_version)
+        };
+
+        ws.superblock.commit_seq = cid.0;
+        ws.min_commit_ts_since_prune = ws
+            .min_commit_ts_since_prune
+            .min(timestamp_ms)
+            .min(parent_ts);
+        ws.max_commit_ts_since_prune = ws.max_commit_ts_since_prune.max(timestamp_ms);
+
+        if shared.has_branch_quotas.load(Ordering::Acquire) {
+            let mut quotas = shared.quotas.lock();
+            match new_estimate {
+                Some(est) => {
+                    quotas.estimated_delta.insert(branch_id, est);
+                }
+                None => {
+                    quotas.estimated_delta.remove(&branch_id);
+                }
+            }
+        }
+
+        let term = ws.wal.current_term();
+        let (lsn, unsynced_tap) = if sync {
+            let appended = shared
+                .flusher
+                .append_preencoded(&mut ws.wal, &mut payload.0, cid.0);
+            (shared.poison_on_err(appended)?, None)
+        } else {
+            shared.poison_on_err(shared.check_writable())?;
+            let sealed = ws.wal.seal_preencoded_frame(&mut payload.0);
+            let (lsn, start_off, frame) = shared.poison_on_err(sealed)?;
+            shared.poison_on_err(shared.wal_io.write_at(start_off, frame))?;
+            shared.flusher.mark_synced(lsn);
+            let tap = if shared.flusher.has_tap() {
+                Some(WalFrame {
+                    term,
+                    lsn,
+                    commit_id: cid.0,
+                    bytes: frame.to_vec(),
+                })
+            } else {
+                None
+            };
+            (lsn, tap)
+        };
+
+        // Re-check listener registration flags under `write_state` so a subscriber registered
+        // during off-lock preparation (having observed `head`) never misses this commit or
+        // receives an empty `CommitEvent` without `written_keys` / `deleted_ranges`.
+        let now_has_events = shared.has_commit_event_listeners.load(Ordering::Acquire);
+        let now_has_any = now_has_events || shared.has_commit_listeners.load(Ordering::Acquire);
+        if now_has_any && (notify_meta.is_none() || (now_has_events && !notify_has_events)) {
+            notify_meta = Some(shared.build_notify_meta_batch(branch, ops, now_has_events));
+        }
+        if let Some(mut pending) = notify_meta {
+            pending.commit_id = cid;
+            pending.timestamp_ms = timestamp_ms;
+            shared.pending_notifies.lock().insert(lsn, vec![pending]);
+        }
+
+        let need = ws.checkpoint_need(&shared.config, shared.page_pool.pages_in_use_approx());
+        Ok(StagedCommitOut {
+            commit: cid,
+            catalog_version,
+            lsn,
+            term,
+            need,
+            unsynced_tap,
+            is_finalizer: true,
+            flushed_early: false,
+        })
+    }
+
+    /// Finalize an already-applied `PageAlloc` (1-client fast path or coalesced `WaveState`) by
+    /// pre-encoding its WAL payload, flushing dirty CoW pages into `PageCache`, and stamping once
+    /// under `write_state` + `dag.write()` + `Flusher`.
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_prepared_alloc(
+        &self,
+        branch: &str,
+        head: CommitId,
+        parent_ts: u64,
+        root: PageId,
+        ops: &[KvOp],
+        op_ranges: &[(usize, usize)],
+        message: String,
+        mut alloc: PageAlloc<'_>,
+    ) -> Result<StagedCommitOut> {
+        let shared = &*self.shared;
+        let sync = shared.config.sync_wal_on_commit;
+
+        let mut payload = PreencodeBuf::take();
+        let ts_offset = preencode_commit_batch_into(branch, &message, ops, &mut payload.0)?;
+
+        let notify_has_events = shared.has_commit_event_listeners.load(Ordering::Acquire);
+        let mut notify_list =
+            if notify_has_events || shared.has_commit_listeners.load(Ordering::Acquire) {
+                Some(
+                    op_ranges
+                        .iter()
+                        .map(|&(s, e)| {
+                            shared.build_notify_meta_batch(branch, &ops[s..e], notify_has_events)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+
+        if let Err(e) = alloc.finish_batch(root) {
+            alloc.rollback();
+            return Err(e);
+        }
+
+        let is_main = branch == "main";
+
+        let mut ws = shared.write_state.lock();
+        if let Err(e) = shared.check_writable() {
+            drop(ws);
+            alloc.rollback();
+            return Err(e);
+        }
+
+        let timestamp_ms = shared.clock.now_ms().max(parent_ts);
+        payload.0[ts_offset..ts_offset + 8].copy_from_slice(&timestamp_ms.to_le_bytes());
+
+        let (cid, catalog_version) = {
+            let mut dag = shared.dag.write();
+            let cid = dag.add_commit(Some(head), None, root, timestamp_ms, message);
+            let mut catalog_version = 0u64;
+            if let Some(b) = dag.branches.get_mut(branch) {
+                b.head = cid;
+                catalog_version = b.catalog.get();
+            }
+            if is_main {
+                shared.main_root_page.store(root, Ordering::Release);
+            }
+            alloc.commit();
+            (cid, catalog_version)
+        };
+
+        ws.superblock.commit_seq = cid.0;
+        ws.min_commit_ts_since_prune = ws
+            .min_commit_ts_since_prune
+            .min(timestamp_ms)
+            .min(parent_ts);
+        ws.max_commit_ts_since_prune = ws.max_commit_ts_since_prune.max(timestamp_ms);
+
+        let term = ws.wal.current_term();
+        let (lsn, unsynced_tap) = if sync {
+            let appended = shared
+                .flusher
+                .append_preencoded(&mut ws.wal, &mut payload.0, cid.0);
+            (shared.poison_on_err(appended)?, None)
+        } else {
+            shared.poison_on_err(shared.check_writable())?;
+            let sealed = ws.wal.seal_preencoded_frame(&mut payload.0);
+            let (lsn, start_off, frame) = shared.poison_on_err(sealed)?;
+            shared.poison_on_err(shared.wal_io.write_at(start_off, frame))?;
+            shared.flusher.mark_synced(lsn);
+            let tap = if shared.flusher.has_tap() {
+                Some(WalFrame {
+                    term,
+                    lsn,
+                    commit_id: cid.0,
+                    bytes: frame.to_vec(),
+                })
+            } else {
+                None
+            };
+            (lsn, tap)
+        };
+
+        let now_has_events = shared.has_commit_event_listeners.load(Ordering::Acquire);
+        let now_has_any = now_has_events || shared.has_commit_listeners.load(Ordering::Acquire);
+        if now_has_any && (notify_list.is_none() || (now_has_events && !notify_has_events)) {
+            notify_list = Some(
+                op_ranges
+                    .iter()
+                    .map(|&(s, e)| {
+                        shared.build_notify_meta_batch(branch, &ops[s..e], now_has_events)
+                    })
+                    .collect(),
+            );
+        }
+        if let Some(mut list) = notify_list {
+            for pending in &mut list {
+                pending.commit_id = cid;
+                pending.timestamp_ms = timestamp_ms;
+            }
+            shared.pending_notifies.lock().insert(lsn, list);
+        }
+
+        let need = ws.checkpoint_need(&shared.config, shared.page_pool.pages_in_use_approx());
+        Ok(StagedCommitOut {
+            commit: cid,
+            catalog_version,
+            lsn,
+            term,
+            need,
+            unsynced_tap,
+            is_finalizer: true,
+            flushed_early: false,
+        })
+    }
+
+    fn new_wave(&self, branch: String, branch_id: u64, pin_base: bool) -> Result<WaveState> {
+        let shared = &*self.shared;
+        let (base_head, base_parent_ts, base_root, base_pin) = {
+            let dag = shared.dag.read();
+            let b = dag.branch(&branch)?;
+            let head = b.head;
+            let head_node = dag.commit(head)?;
+            let pin = if pin_base {
+                Some(self.shared.pin(&dag, head)?)
+            } else {
+                None
+            };
+            (head, head_node.timestamp_ms, head_node.root_page, pin)
+        };
+        let tx_id = shared.next_tx_id.fetch_add(1, Ordering::Relaxed);
+        let mut alloc =
+            PageAlloc::new_pooled(&*shared.data_io, &shared.cache, &shared.page_pool, tx_id);
+        alloc.skip_hashes = true;
+        Ok(WaveState {
+            core: Arc::clone(&self.shared.core),
+            branch,
+            branch_id,
+            base_head,
+            base_parent_ts,
+            base_root,
+            cur_root: base_root,
+            base_pin,
+            staged: Some(alloc.into_staged()),
+            combined_ops: Vec::new(),
+            op_ranges: Vec::new(),
+            message: String::new(),
+            tx_count: 0,
+            approx_wal_bytes: 64,
+            followers: Vec::new(),
+            staged_step: 0,
+        })
+    }
+
+    /// Apply `ops` into an active `WaveState`'s shared `PageAlloc`.
+    fn apply_ops_into_wave(
+        &self,
+        wave: &mut WaveState,
+        ops: &[KvOp],
+        message: &str,
+        op_wal_bytes: u64,
+    ) -> Result<()> {
+        let shared = &*self.shared;
+        let staged = wave.staged.take().expect("wave must hold staged pages");
+        let mut alloc =
+            PageAlloc::from_staged(&*shared.data_io, &shared.cache, &shared.page_pool, staged);
+        // When `wave.tx_count > 0`, earlier txns in this same `PageAlloc` may have allocated
+        // overflow chains; use incremental per-key apply so `release_overflow` frees any
+        // overwritten overflow pages from this wave (avoiding `put_run`'s single-pass assumption).
+        let mut applied = if wave.tx_count == 0 {
+            StoreCore::apply_ops_staged(&mut alloc, wave.cur_root, ops)
+        } else {
+            StoreCore::apply_point_ops_incremental(&mut alloc, wave.cur_root, ops)
+        };
+        if let Err(StoreError::CorruptPage { .. }) = applied
+            && wave.tx_count == 0
+        {
+            alloc.rollback();
+            let keys = ops
+                .iter()
+                .flat_map(|op| match op {
+                    KvOp::Put { key, .. } | KvOp::Delete { key } => [Some(key.as_slice()), None],
+                    KvOp::DeleteRange { start, end } => {
+                        [Some(start.as_slice()), Some(end.as_slice())]
+                    }
+                })
+                .flatten();
+            if let Ok(flat) = btree_flatten_if_high(&mut alloc, wave.base_root, keys)
+                && flat != wave.base_root
+            {
+                applied = StoreCore::apply_ops_staged(&mut alloc, flat, ops);
+            }
+        }
+        match applied {
+            Ok(new_root) => {
+                let start = wave.combined_ops.len();
+                wave.cur_root = new_root;
+                wave.staged = Some(alloc.into_staged());
+                wave.combined_ops.extend_from_slice(ops);
+                wave.op_ranges.push((start, wave.combined_ops.len()));
+                if wave.message.is_empty() && !message.is_empty() {
+                    wave.message = message.to_string();
+                }
+                wave.tx_count += 1;
+                wave.staged_step += 1;
+                wave.approx_wal_bytes = wave.approx_wal_bytes.saturating_add(op_wal_bytes);
+                Ok(())
+            }
+            Err(err) => {
+                alloc.rollback();
+                if wave.tx_count > 0 {
+                    // Preserve earlier valid transactions in this wave by rebuilding their CoW
+                    // pages cleanly from `wave.base_root` before propagating `err` to the failing tx.
+                    let tx_id = shared.next_tx_id.fetch_add(1, Ordering::Relaxed);
+                    let mut rebuild = PageAlloc::new_pooled(
+                        &*shared.data_io,
+                        &shared.cache,
+                        &shared.page_pool,
+                        tx_id,
+                    );
+                    rebuild.skip_hashes = true;
+                    if let Ok(rebuilt_root) = StoreCore::apply_ops_staged(
+                        &mut rebuild,
+                        wave.base_root,
+                        &wave.combined_ops,
+                    ) {
+                        wave.cur_root = rebuilt_root;
+                        wave.staged = Some(rebuild.into_staged());
+                    } else {
+                        rebuild.rollback();
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Drain consecutive coalesceable `Unvalidated` waiters at the front of `combiner.queue`
+    /// directly onto `wave` with zero context switches!
+    fn drain_unvalidated_into_wave(&self, wave: &mut WaveState, combiner: &BranchCombiner) {
+        if !combiner.has_waiters() {
+            return;
+        }
+        let mut drained_ops: Vec<KvOp> = Vec::new();
+        let mut drained_lens: Vec<usize> = Vec::new();
+        let mut drained_slots: Vec<Arc<WaitSlot>> = Vec::new();
+        let mut drained_txs = 0usize;
+        let mut drained_wal_bytes = 0u64;
+        let mut first_msg: Option<String> = None;
+
+        {
+            let mut q = combiner.state.lock();
+            while wave.tx_count + drained_txs < MAX_COALESCE_BATCH {
+                let Some(front) = q.queue.front() else {
+                    break;
+                };
+                if !matches!(front, QueuedReq::Unvalidated { .. }) {
+                    break;
+                }
+                let Some(QueuedReq::Unvalidated {
+                    ops,
+                    message,
+                    stop,
+                    slot,
+                }) = q.queue.pop_front()
+                else {
+                    unreachable!();
+                };
+
+                if !is_coalesceable_batch(&ops, &message)
+                    || (wave.combined_ops.len() + drained_ops.len() + ops.len() > MAX_COALESCE_OPS
+                        && wave.tx_count + drained_txs > 0)
+                {
+                    q.queue.push_front(QueuedReq::Unvalidated {
+                        ops,
+                        message,
+                        stop,
+                        slot,
+                    });
+                    break;
+                }
+
+                match precheck_coalesce_ops(&ops, stop.as_deref()) {
+                    Ok(op_bytes) => {
+                        if wave
+                            .approx_wal_bytes
+                            .saturating_add(drained_wal_bytes)
+                            .saturating_add(op_bytes)
+                            > u32::MAX as u64 - 1024
+                        {
+                            q.queue.push_front(QueuedReq::Unvalidated {
+                                ops,
+                                message,
+                                stop,
+                                slot,
+                            });
+                            break;
+                        }
+                        if wave.message.is_empty() && first_msg.is_none() && !message.is_empty() {
+                            first_msg = Some(message);
+                        }
+                        drained_lens.push(ops.len());
+                        drained_ops.extend(ops);
+                        drained_slots.push(slot);
+                        drained_txs += 1;
+                        drained_wal_bytes = drained_wal_bytes.saturating_add(op_bytes);
+                    }
+                    Err(e) => {
+                        // Fail only this invalid follower without disturbing the wave.
+                        slot.complete(WaiterOutcome::Done(Err(e)));
+                    }
+                }
+            }
+            let next_fast = if q.queue.is_empty() {
+                COMBINER_ACTIVE
+            } else {
+                COMBINER_ACTIVE_WAITERS
+            };
+            combiner.fast.store(next_fast, Ordering::Release);
+        }
+
+        if drained_txs == 0 {
+            return;
+        }
+
+        let base_off = wave.combined_ops.len();
+        let msg_ref = first_msg.as_deref().unwrap_or("");
+        match self.apply_ops_into_wave(wave, &drained_ops, msg_ref, drained_wal_bytes) {
+            Ok(()) => {
+                // Replace the single coarse slice pushed by `apply_ops_into_wave` with exact
+                // per-transaction slices so commit listeners see every coalesced transaction.
+                wave.op_ranges.pop();
+                let mut cur = base_off;
+                for len in drained_lens {
+                    wave.op_ranges.push((cur, cur + len));
+                    cur += len;
+                }
+                wave.tx_count += drained_txs - 1;
+                wave.followers.extend(drained_slots);
+            }
+            Err(err) => {
+                for slot in drained_slots {
+                    slot.complete(WaiterOutcome::Done(Err(clone_store_error(&err))));
+                }
+            }
+        }
+    }
+
+    /// Finalize `wave` under `write_state` + `dag.write()` + `Flusher`, waking all `wave.followers`
+    /// with the exact outcome. Does NOT release `LeaderGuard` — caller decides whether to keep
+    /// Level 5 (for a following solo commit) or release/handoff immediately!
+    fn finalize_wave(&self, mut wave: WaveState) -> Result<StagedCommitOut> {
+        let shared = &*self.shared;
+        let staged = match wave.staged.take() {
+            Some(s) => s,
+            None => {
+                let err = StoreError::Io(std::io::Error::other(
+                    "coalesced commit wave lost staged pages",
+                ));
+                wave.fail_followers(&err);
+                return Err(err);
+            }
+        };
+        let alloc =
+            PageAlloc::from_staged(&*shared.data_io, &shared.cache, &shared.page_pool, staged);
+        let branch = std::mem::take(&mut wave.branch);
+        let message = std::mem::take(&mut wave.message);
+        let combined_ops = std::mem::take(&mut wave.combined_ops);
+        let op_ranges = std::mem::take(&mut wave.op_ranges);
+        let res = self.stamp_prepared_alloc(
+            &branch,
+            wave.base_head,
+            wave.base_parent_ts,
+            wave.cur_root,
+            &combined_ops,
+            &op_ranges,
+            message,
+            alloc,
+        );
+        // Drop `base_pin` before waking followers.
+        wave.base_pin = None;
+        match res {
+            Ok(mut out) => {
+                // Deliver unsynced WAL tap frames and kick the background WAL flusher BEFORE
+                // waking followers so no follower observes an un-tapped commit in nosync mode
+                // or polls `WalSyncFuture` before the flusher has been notified in sync mode.
+                if let Some(frame) = out.unsynced_tap.take() {
+                    shared.flusher.emit_tapped_frames(&[frame]);
+                }
+                if shared.config.sync_wal_on_commit {
+                    shared.flusher.flush();
+                    out.flushed_early = true;
+                }
+                wave.complete_followers(&out);
+                Ok(out)
+            }
+            Err(err) => {
+                wave.fail_followers(&err);
+                Err(err)
+            }
+        }
+    }
+
+    /// When a `Validated` baton-holder rejects itself (e.g. `SerializationFailure` / `Stopped`),
+    /// preserve any earlier accepted transactions in `wave` by either passing the baton to the
+    /// next queued `Validated` thread or finalizing `wave` cleanly.
+    fn continue_or_finalize_wave(
+        &self,
+        mut wave: WaveState,
+        combiner: &BranchCombiner,
+        leader_guard: &mut LeaderGuard<'_>,
+    ) -> Option<PostFinalize> {
+        let branch_id = wave.branch_id;
+        if wave.tx_count == 0 {
+            drop(wave);
+            leader_guard.release_now();
+            return None;
+        }
+        self.drain_unvalidated_into_wave(&mut wave, combiner);
+        if wave.tx_count < MAX_COALESCE_BATCH
+            && wave.combined_ops.len() < MAX_COALESCE_OPS
+            && let Some(slot) = combiner.try_pop_spinning_validated()
+        {
+            leader_guard.disarm();
+            slot.complete(WaiterOutcome::Baton(Some(Box::new(wave))));
+            return None;
+        }
+        let res = self.finalize_wave(wave);
+        leader_guard.release_now();
+        match res {
+            Ok(out) => Some(PostFinalize {
+                need: out.need,
+                unsynced_tap: out.unsynced_tap,
+                sync: self.shared.config.sync_wal_on_commit && !out.flushed_early,
+                branch_id,
+            }),
+            Err(_) => None,
+        }
+    }
+
+    fn run_post_finalize(&self, post: PostFinalize) -> Result<()> {
+        let shared = &*self.shared;
+        if let Some(frame) = post.unsynced_tap {
+            shared.flusher.emit_tapped_frames(&[frame]);
+        }
+        if post.sync {
+            shared.flusher.flush();
+        }
+        shared.maybe_auto_checkpoint(post.need)?;
+        let data_write_tier = shared.write_tier_for_branch_id(post.branch_id);
+        if data_write_tier == WriteTier::Protected {
+            shared.writeback.note_protected_write();
+        }
+        shared.writeback.throttle(data_write_tier);
+        Ok(())
+    }
+
+    /// Parallel cross-branch CoW commit path with same-branch leader/follower flat-combined CoW
+    /// batch coalescing for linear `WriteBatch` commits (`second_parent.is_none()`).
     ///
-    /// Global `write_state` (Level 6) is held ONLY for the brief atomic stamp:
-    /// `check_writable` -> monotonic `timestamp_ms` -> `dag.write()` head update -> pre-encoded
-    /// WAL append -> `pending_notifies` insert.
+    /// Holds `prep_gate.read()` (Level 4) + per-branch `BranchCombiner` leadership (Level 5) while
+    /// executing validation, CoW B+Tree construction (`apply_ops_staged`), WAL pre-encoding,
+    /// `PageCache` dirty insertion, and notification prep **off** the global `write_state` mutex.
+    ///
+    /// - Single-client uncontended path: zero queue allocation, zero `Condvar`, zero `WaveState`.
+    /// - Multi-client same-branch contention:
+    ///   - Unvalidated followers (`commit` / `commit_with_elr`) are drained directly by the active
+    ///     leader into ONE shared `PageAlloc` CoW B+Tree generation (zero intermediate wakeups!).
+    ///   - Validated followers (`stage_commit` / `commit_validated`) receive the in-flight
+    ///     `WaveState` via baton-passing so each `!Send` `validate` closure executes on its own
+    ///     thread against an exact staged-page overlay of all prior accepted txns in the wave,
+    ///     preserving 100% Hermitage `SERIALIZABLE` / `REPEATABLE READ` / `READ COMMITTED`!
+    /// - Leadership is ALWAYS released / handed off BEFORE waiting on `WalSyncFuture`.
     fn stage_batch_parallel<E, V, const HAS_VALIDATE: bool>(
         &self,
         batch: WriteBatch,
@@ -4848,7 +6186,7 @@ impl KvistStore {
         crate::worker_guard::disarm_offload_demote();
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let shared = &*self.shared;
-        // Fail closed immediately in memory before waiting on `prep_gate` / `branch_lock`.
+        // Fail closed immediately in memory before waiting on `prep_gate` / `BranchCombiner`.
         shared.check_writable()?;
 
         let WriteBatch {
@@ -4857,275 +6195,656 @@ impl KvistStore {
             second_parent: _,
             mut ops,
             lookup_index: _,
-            message,
-            stop,
+            mut message,
+            mut stop,
         } = batch;
-        let stop_ref = stop.as_ref().map(|s| &**s as &dyn Fn() -> bool);
         let sync = shared.config.sync_wal_on_commit;
 
-        let (commit, catalog_version, lsn, term, need, unsynced_tap, branch_id) = {
+        let mut extra_post: Option<PostFinalize> = None;
+        let stage_res: std::result::Result<(StagedCommitOut, u64), E> = (|| {
             // Level 4: shared preparation gate (excludes checkpoint finalize, GC snapshots,
             // branch deletes/resets/restores/merges, audit, and role transitions).
             let _prep = shared.prep_gate.read();
             shared.check_writable()?;
 
-            // Level 5: per-branch serialization lock (zero HashMap / Arc overhead on default
-            // branch; `other_lock` drops AFTER `_branch_guard`).
-            let other_lock: Option<Arc<Mutex<()>>>;
+            // Resolve per-branch `BranchCombiner` (zero HashMap / Arc overhead on default branch;
+            // `other_combiner` drops AFTER `_leader_guard`).
+            let other_combiner: Option<Arc<BranchCombiner>>;
             let branch_id: u64;
-            let _branch_guard: MutexGuard<'_, ()> = if branch == shared.default_branch_name {
+            let combiner: &BranchCombiner = if branch == shared.default_branch_name {
                 branch_id = shared.default_branch_id;
                 if expected_branch_id.is_some_and(|exp| exp != branch_id) {
                     return Err(StoreError::BranchNotFound(branch).into());
                 }
-                shared.default_branch_lock.lock()
+                &shared.default_branch_combiner
             } else {
                 branch_id = shared.dag.read().branch(&branch)?.id;
                 if expected_branch_id.is_some_and(|exp| exp != branch_id) {
                     return Err(StoreError::BranchNotFound(branch).into());
                 }
-                let lock = {
-                    let mut map = shared.branch_locks.lock();
+                let comb = {
+                    let mut map = shared.branch_combiners.lock();
                     Arc::clone(
                         map.entry(branch_id)
-                            .or_insert_with(|| Arc::new(Mutex::new(()))),
+                            .or_insert_with(|| Arc::new(BranchCombiner::default())),
                     )
                 };
-                other_lock = Some(lock);
-                other_lock.as_ref().unwrap().lock()
+                other_combiner = Some(comb);
+                other_combiner.as_ref().unwrap()
             };
 
-            // Read branch head once under `prep_gate.read()` + `branch_lock` (immutable until
-            // `_branch_guard` drops). Skip `pinned_readers` entirely when no `validate` runs.
-            let (head, parent_ts, mut root, snap) = {
-                let dag = shared.dag.read();
-                let b = dag.branch(&branch)?;
-                let head = b.head;
-                let head_node = dag.commit(head)?;
-                let snap = if HAS_VALIDATE {
-                    Some(self.shared.pin(&dag, head)?)
+            // Try to claim Level-5 leadership lock-free (1 atomic CAS on 1-client fast path!),
+            // or enqueue behind the active leader.
+            let mut incoming_wave: Option<WaveState> = None;
+            let mut reusable_slot: Option<ReusableWaitSlot> = None;
+            while !combiner.try_acquire_fast() {
+                // Only `Validated` waiters need to spin (for syscall-free baton handoff).
+                // `Unvalidated` waiters are drained directly by the active leader regardless of
+                // whether they are parked, so parking avoids burning cores and lets the leader
+                // coalesce full waves in L1 cache!
+                let permit = if HAS_VALIDATE {
+                    combiner.try_claim_spin()
                 } else {
                     None
                 };
-                (head, head_node.timestamp_ms, head_node.root_page, snap)
-            };
-
-            if HAS_VALIDATE {
-                let snap = snap.expect("pinned when HAS_VALIDATE");
-                validate(&snap, &mut ops)?;
-                drop(snap);
-            }
-
-            // Off-lock WAL size validation & payload pre-encoding into reusable TLS buffer.
-            let mut payload = PreencodeBuf::take();
-            let ts_offset = preencode_commit_batch_into(&branch, &message, &ops, &mut payload.0)?;
-
-            // Off-lock notification metadata & schema-touch scan.
-            let notify_has_events = shared.has_commit_event_listeners.load(Ordering::Acquire);
-            let mut notify_meta =
-                if notify_has_events || shared.has_commit_listeners.load(Ordering::Acquire) {
-                    Some(shared.build_notify_meta_batch(&branch, &ops, notify_has_events))
-                } else {
-                    None
-                };
-            let touches_schema = StoreCore::touches_schema(&ops);
-
-            // Off-lock CoW B+Tree construction using thread-safe `SharedPagePool`.
-            let tx_id = shared.next_tx_id.fetch_add(1, Ordering::Relaxed);
-            let mut alloc =
-                PageAlloc::new_pooled(&*shared.data_io, &shared.cache, &shared.page_pool, tx_id);
-            alloc.skip_hashes = true;
-            alloc.stop = stop_ref;
-            let mut applied = StoreCore::apply_ops_staged(&mut alloc, root, &ops);
-            if let Err(StoreError::CorruptPage { .. }) = applied {
-                alloc.rollback();
-                let keys = ops
-                    .iter()
-                    .flat_map(|op| match op {
-                        KvOp::Put { key, .. } | KvOp::Delete { key } => {
-                            [Some(key.as_slice()), None]
-                        }
-                        KvOp::DeleteRange { start, end } => {
-                            [Some(start.as_slice()), Some(end.as_slice())]
-                        }
-                    })
-                    .flatten();
-                if let Ok(flat) = btree_flatten_if_high(&mut alloc, root, keys)
-                    && flat != root
-                {
-                    applied = StoreCore::apply_ops_staged(&mut alloc, flat, &ops);
-                }
-            }
-            if applied.is_err() {
-                alloc.rollback();
-            }
-            root = applied?;
-
-            // Off-lock per-branch CoW delta quota check (skipped in 1 atomic load when no branch
-            // quotas are configured).
-            let new_estimate = if shared.has_branch_quotas.load(Ordering::Acquire) {
-                let commit_bytes =
-                    (alloc.owned_in_tx.len() as u64).saturating_mul(PAGE_SIZE as u64);
-                let checked = shared.check_branch_quota(
-                    &branch,
-                    branch_id,
-                    root,
-                    Some(&alloc.staged),
-                    commit_bytes,
-                    true,
-                    || {
-                        let dag = shared.dag.read();
-                        let b = dag.branch(&branch)?;
-                        Ok(dag
-                            .find_fork_base(b, None)
-                            .and_then(|cid| dag.commit(cid).ok())
-                            .map_or(0, |c| c.root_page))
-                    },
-                );
-                match checked {
-                    Ok(est) => est,
-                    Err(e) => {
-                        alloc.rollback();
-                        return Err(e.into());
-                    }
-                }
-            } else {
-                None
-            };
-
-            // Publish staged dirty pages into the 64-shard `PageCache` off `write_state`, BEFORE
-            // making `root` visible in `dag`.
-            if let Err(e) = alloc.finish_batch(root) {
-                alloc.rollback();
-                return Err(e.into());
-            }
-
-            let is_main = branch == "main";
-
-            // Level 6: Brief global commit stamp (`check_writable` -> timestamp -> DAG head
-            // update -> pre-encoded WAL append -> notify queue).
-            let mut ws = shared.write_state.lock();
-            if let Err(e) = shared.check_writable() {
-                drop(ws);
-                alloc.rollback();
-                return Err(e.into());
-            }
-
-            let timestamp_ms = shared.clock.now_ms().max(parent_ts);
-            payload.0[ts_offset..ts_offset + 8].copy_from_slice(&timestamp_ms.to_le_bytes());
-
-            let (cid, catalog_version) = {
-                let mut dag = shared.dag.write();
-                let cid = dag.add_commit(Some(head), None, root, timestamp_ms, message);
-                let mut catalog_version = 0u64;
-                if let Some(b) = dag.branches.get_mut(&branch) {
-                    b.head = cid;
-                    if touches_schema {
-                        // Before anyone can see the new head: they must never use it with the old
-                        // version.
-                        b.catalog.bump();
-                    }
-                    catalog_version = b.catalog.get();
-                }
-                if is_main {
-                    shared.main_root_page.store(root, Ordering::Release);
-                }
-                // Root is now live in `dag`; disarm `PageAlloc` unwind rollback.
-                alloc.commit();
-                (cid, catalog_version)
-            };
-
-            ws.superblock.commit_seq = cid.0;
-            ws.min_commit_ts_since_prune = ws
-                .min_commit_ts_since_prune
-                .min(timestamp_ms)
-                .min(parent_ts);
-            ws.max_commit_ts_since_prune = ws.max_commit_ts_since_prune.max(timestamp_ms);
-
-            if shared.has_branch_quotas.load(Ordering::Acquire) {
-                let mut quotas = shared.quotas.lock();
-                match new_estimate {
-                    Some(est) => {
-                        quotas.estimated_delta.insert(branch_id, est);
+                let spinning = permit.is_some();
+                let slot_guard = match reusable_slot.as_ref() {
+                    Some(g) => {
+                        g.arc().reset_for_wait(spinning);
+                        g
                     }
                     None => {
-                        quotas.estimated_delta.remove(&branch_id);
+                        reusable_slot = Some(ReusableWaitSlot::take(spinning));
+                        reusable_slot.as_ref().unwrap()
                     }
+                };
+                let enqueued = {
+                    let mut q = combiner.state.lock();
+                    loop {
+                        if combiner.try_acquire_fast() {
+                            break false;
+                        }
+                        match combiner.fast.compare_exchange(
+                            COMBINER_ACTIVE,
+                            COMBINER_ACTIVE_WAITERS,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) | Err(COMBINER_ACTIVE_WAITERS) => {
+                                if HAS_VALIDATE {
+                                    q.queue.push_back(QueuedReq::Validated {
+                                        slot: Arc::clone(slot_guard.arc()),
+                                    });
+                                } else {
+                                    q.queue.push_back(QueuedReq::Unvalidated {
+                                        ops: std::mem::take(&mut ops),
+                                        message: std::mem::take(&mut message),
+                                        stop: stop.take(),
+                                        slot: Arc::clone(slot_guard.arc()),
+                                    });
+                                }
+                                break true;
+                            }
+                            Err(COMBINER_FREE) | Err(COMBINER_FREE_WAITERS) => continue,
+                            Err(_) => unreachable!(),
+                        }
+                    }
+                };
+                if !enqueued {
+                    drop(permit);
+                    break;
+                }
+                match slot_guard.arc().wait(permit) {
+                    WaiterOutcome::Done(res) => {
+                        let out = res?;
+                        return Ok((out, branch_id));
+                    }
+                    WaiterOutcome::Baton(maybe_wave) => {
+                        incoming_wave = maybe_wave.map(|w| *w);
+                        break;
+                    }
+                    WaiterOutcome::BatonUnvalidated {
+                        ops: my_ops,
+                        message: my_msg,
+                        stop: my_stop,
+                    } => {
+                        ops = my_ops;
+                        message = my_msg;
+                        stop = my_stop;
+                        break;
+                    }
+                    WaiterOutcome::Retry => continue,
+                    WaiterOutcome::RetryUnvalidated {
+                        ops: my_ops,
+                        message: my_msg,
+                        stop: my_stop,
+                    } => {
+                        ops = my_ops;
+                        message = my_msg;
+                        stop = my_stop;
+                        continue;
+                    }
+                    WaiterOutcome::Pending => unreachable!("WaitSlot::wait returned Pending"),
+                }
+            }
+            drop(reusable_slot);
+
+            // We now own Level-5 leadership (`fast != COMBINER_FREE`)! `LeaderGuard` guarantees
+            // release or handoff on every exit path, including panic unwinds.
+            let mut leader_guard = LeaderGuard::new(combiner);
+
+            // Fast path when uncontended and unvalidated (`store.commit` / `store.put` with 1
+            // client): ZERO `WaveState` / `Arc` / `Condvar` / mutex overhead!
+            if !HAS_VALIDATE && incoming_wave.is_none() && !combiner.has_waiters() {
+                let (head, parent_ts, base_root) = {
+                    let dag = shared.dag.read();
+                    let b = dag.branch(&branch)?;
+                    let head = b.head;
+                    let head_node = dag.commit(head)?;
+                    (head, head_node.timestamp_ms, head_node.root_page)
+                };
+                let can_coalesce =
+                    !shared.branch_has_quota(branch_id) && is_coalesceable_batch(&ops, &message);
+                if !can_coalesce {
+                    let stop_ref = stop.as_ref().map(|s| &**s as &dyn Fn() -> bool);
+                    let out = self.commit_solo_prepared(
+                        &branch, branch_id, head, parent_ts, base_root, &ops, message, stop_ref,
+                    )?;
+                    leader_guard.release_now();
+                    return Ok((out, branch_id));
+                }
+                let tx_id = shared.next_tx_id.fetch_add(1, Ordering::Relaxed);
+                let mut alloc = PageAlloc::new_pooled(
+                    &*shared.data_io,
+                    &shared.cache,
+                    &shared.page_pool,
+                    tx_id,
+                );
+                alloc.skip_hashes = true;
+                alloc.stop = stop.as_ref().map(|s| &**s as &dyn Fn() -> bool);
+                let mut applied = StoreCore::apply_ops_staged(&mut alloc, base_root, &ops);
+                if let Err(StoreError::CorruptPage { .. }) = applied {
+                    alloc.rollback();
+                    let keys = ops
+                        .iter()
+                        .flat_map(|op| match op {
+                            KvOp::Put { key, .. } | KvOp::Delete { key } => {
+                                [Some(key.as_slice()), None]
+                            }
+                            KvOp::DeleteRange { start, end } => {
+                                [Some(start.as_slice()), Some(end.as_slice())]
+                            }
+                        })
+                        .flatten();
+                    if let Ok(flat) = btree_flatten_if_high(&mut alloc, base_root, keys)
+                        && flat != base_root
+                    {
+                        applied = StoreCore::apply_ops_staged(&mut alloc, flat, &ops);
+                    }
+                }
+                if applied.is_err() {
+                    alloc.rollback();
+                }
+                let new_root = applied?;
+
+                // Still zero waiters after `apply_ops_staged`? Stamp straight away!
+                if !combiner.has_waiters() {
+                    let out = self.stamp_prepared_alloc(
+                        &branch,
+                        head,
+                        parent_ts,
+                        new_root,
+                        &ops,
+                        &[(0, ops.len())],
+                        message,
+                        alloc,
+                    )?;
+                    leader_guard.release_now();
+                    return Ok((out, branch_id));
+                }
+
+                let op_wal_bytes = precheck_coalesce_ops(&ops, None)?;
+                let ops_len = ops.len();
+                // Waiters arrived while we applied our ops — promote directly into a `WaveState`!
+                let mut wave = WaveState {
+                    core: Arc::clone(&self.shared.core),
+                    branch,
+                    branch_id,
+                    base_head: head,
+                    base_parent_ts: parent_ts,
+                    base_root,
+                    cur_root: new_root,
+                    base_pin: None,
+                    staged: Some(alloc.into_staged()),
+                    combined_ops: ops,
+                    op_ranges: vec![(0, ops_len)],
+                    message,
+                    tx_count: 1,
+                    approx_wal_bytes: 64u64.saturating_add(op_wal_bytes),
+                    followers: Vec::new(),
+                    staged_step: 1,
+                };
+                self.drain_unvalidated_into_wave(&mut wave, combiner);
+                if wave.tx_count < MAX_COALESCE_BATCH
+                    && wave.combined_ops.len() < MAX_COALESCE_OPS
+                    && let Some(slot) = combiner.try_pop_spinning_validated()
+                {
+                    let my_slot_guard = ReusableWaitSlot::take(false);
+                    wave.followers.push(Arc::clone(my_slot_guard.arc()));
+                    leader_guard.disarm();
+                    slot.complete(WaiterOutcome::Baton(Some(Box::new(wave))));
+                    match my_slot_guard.arc().wait(None) {
+                        WaiterOutcome::Done(res) => return Ok((res?, branch_id)),
+                        _ => unreachable!("follower slot only completes with Done"),
+                    }
+                }
+                let out = self.finalize_wave(wave)?;
+                leader_guard.release_now();
+                return Ok((out, branch_id));
+            }
+
+            // General / validated / contended path!
+            let mut single_head_info: Option<(CommitId, u64, PageId)> = None;
+            let mut single_pin: Option<ReadSnapshot> = None;
+            if HAS_VALIDATE {
+                if let Some(wave) = incoming_wave.as_mut() {
+                    if wave.base_pin.is_none() {
+                        let dag = shared.dag.read();
+                        wave.base_pin = Some(self.shared.pin(&dag, wave.base_head)?);
+                    }
+                    let vres = if wave.tx_count == 0 {
+                        validate(wave.base_pin.as_ref().unwrap(), &mut ops)
+                    } else {
+                        let staged_cid = CommitId(STAGED_COMMIT_BASE | wave.staged_step);
+                        let base_pin = wave.base_pin.as_ref().unwrap();
+                        let staged_snap = ReadSnapshot {
+                            shared: Arc::clone(&self.shared),
+                            commit_id: staged_cid,
+                            root_page: wave.cur_root,
+                            pin: Arc::clone(&base_pin.pin),
+                            levels_above: OnceLock::new(),
+                        };
+                        let staged_pages = wave.staged.as_mut().expect("wave staged pages");
+                        let _page_guard = StagedPageOverlayGuard::enter(
+                            shared.cache.cache_store_id(),
+                            &mut staged_pages.staged,
+                        );
+                        let branch_cow = if branch == "main" {
+                            std::borrow::Cow::Borrowed("main")
+                        } else {
+                            std::borrow::Cow::Owned(branch.clone())
+                        };
+                        let _ctx_guard = StagedCommitCtxGuard::enter(StagedCommitCtx {
+                            store_id: self.shared.store_id,
+                            branch_name: branch_cow,
+                            base_head: wave.base_head,
+                            staged_commit_id: staged_cid,
+                            staged_root_page: wave.cur_root,
+                        });
+                        validate(&staged_snap, &mut ops)
+                    };
+                    if let Err(err) = vres {
+                        extra_post = self.continue_or_finalize_wave(
+                            incoming_wave.take().unwrap(),
+                            combiner,
+                            &mut leader_guard,
+                        );
+                        return Err(err);
+                    }
+                } else {
+                    let (head, parent_ts, root, snap) = {
+                        let dag = shared.dag.read();
+                        let b = dag.branch(&branch)?;
+                        let head = b.head;
+                        let head_node = dag.commit(head)?;
+                        let snap = self.shared.pin(&dag, head)?;
+                        (head, head_node.timestamp_ms, head_node.root_page, snap)
+                    };
+                    validate(&snap, &mut ops)?;
+                    single_pin = Some(snap);
+                    single_head_info = Some((head, parent_ts, root));
                 }
             }
 
-            let term = ws.wal.current_term();
-            let (lsn, unsynced_tap) = if sync {
-                let appended = shared
-                    .flusher
-                    .append_preencoded(&mut ws.wal, &mut payload.0, cid.0);
-                (shared.poison_on_err(appended)?, None)
-            } else {
-                shared.poison_on_err(shared.check_writable())?;
-                let sealed = ws.wal.seal_preencoded_frame(&mut payload.0);
-                let (lsn, start_off, frame) = shared.poison_on_err(sealed)?;
-                shared.poison_on_err(shared.wal_io.write_at(start_off, frame))?;
-                shared.flusher.mark_synced(lsn);
-                let tap = if shared.flusher.has_tap() {
-                    Some(WalFrame {
-                        term,
-                        lsn,
-                        commit_id: cid.0,
-                        bytes: frame.to_vec(),
-                    })
-                } else {
-                    None
+            let has_quota = shared.branch_has_quota(branch_id);
+            let can_coalesce = !has_quota && is_coalesceable_batch(&ops, &message);
+
+            if !can_coalesce {
+                drop(single_pin);
+                // If an earlier wave was in progress, finalize it first while STILL holding Level 5
+                // so nothing can commit between `wave` (which we just validated against!) and us.
+                if let Some(wave) = incoming_wave.take() {
+                    let prev_out = self.finalize_wave(wave)?;
+                    extra_post = Some(PostFinalize {
+                        need: prev_out.need,
+                        unsynced_tap: prev_out.unsynced_tap,
+                        sync: sync && !prev_out.flushed_early,
+                        branch_id,
+                    });
+                    single_head_info = None;
+                }
+                let (head, parent_ts, root) = match single_head_info {
+                    Some(info) => info,
+                    None => {
+                        let dag = shared.dag.read();
+                        let b = dag.branch(&branch)?;
+                        let head = b.head;
+                        let head_node = dag.commit(head)?;
+                        (head, head_node.timestamp_ms, head_node.root_page)
+                    }
                 };
-                (lsn, tap)
+                let stop_ref = stop.as_ref().map(|s| &**s as &dyn Fn() -> bool);
+                let out = self.commit_solo_prepared(
+                    &branch, branch_id, head, parent_ts, root, &ops, message, stop_ref,
+                )?;
+                leader_guard.release_now();
+                return Ok((out, branch_id));
+            }
+
+            // Pre-check `stop` and `MAX_KEY_LEN` BEFORE mutating the shared `WaveState`.
+            let op_wal_bytes = match precheck_coalesce_ops(&ops, stop.as_deref()) {
+                Ok(b) => b,
+                Err(e) => {
+                    if let Some(wave) = incoming_wave.take() {
+                        extra_post =
+                            self.continue_or_finalize_wave(wave, combiner, &mut leader_guard);
+                    }
+                    return Err(e.into());
+                }
             };
 
-            // Re-check listener registration flags under `write_state` so a subscriber registered
-            // during off-lock preparation (having observed `head`) never misses this commit or
-            // receives an empty `CommitEvent` without `written_keys` / `deleted_ranges`.
-            let now_has_events = shared.has_commit_event_listeners.load(Ordering::Acquire);
-            let now_has_any = now_has_events || shared.has_commit_listeners.load(Ordering::Acquire);
-            if now_has_any && (notify_meta.is_none() || (now_has_events && !notify_has_events)) {
-                notify_meta = Some(shared.build_notify_meta_batch(&branch, &ops, now_has_events));
-            }
-            if let Some(mut pending) = notify_meta {
-                pending.commit_id = cid;
-                pending.timestamp_ms = timestamp_ms;
-                shared.pending_notifies.lock().insert(lsn, pending);
+            // If we have no incoming wave AND no waiters right now, take the fast zero-WaveState
+            // path (and promote only if waiters arrive mid-apply)!
+            if incoming_wave.is_none() && !combiner.has_waiters() {
+                let (head, parent_ts, base_root) = match single_head_info {
+                    Some(info) => info,
+                    None => {
+                        let dag = shared.dag.read();
+                        let b = dag.branch(&branch)?;
+                        let head = b.head;
+                        let head_node = dag.commit(head)?;
+                        (head, head_node.timestamp_ms, head_node.root_page)
+                    }
+                };
+                let tx_id = shared.next_tx_id.fetch_add(1, Ordering::Relaxed);
+                let mut alloc = PageAlloc::new_pooled(
+                    &*shared.data_io,
+                    &shared.cache,
+                    &shared.page_pool,
+                    tx_id,
+                );
+                alloc.skip_hashes = true;
+                let mut applied = StoreCore::apply_ops_staged(&mut alloc, base_root, &ops);
+                if let Err(StoreError::CorruptPage { .. }) = applied {
+                    alloc.rollback();
+                    let keys = ops
+                        .iter()
+                        .flat_map(|op| match op {
+                            KvOp::Put { key, .. } | KvOp::Delete { key } => {
+                                [Some(key.as_slice()), None]
+                            }
+                            KvOp::DeleteRange { start, end } => {
+                                [Some(start.as_slice()), Some(end.as_slice())]
+                            }
+                        })
+                        .flatten();
+                    if let Ok(flat) = btree_flatten_if_high(&mut alloc, base_root, keys)
+                        && flat != base_root
+                    {
+                        applied = StoreCore::apply_ops_staged(&mut alloc, flat, &ops);
+                    }
+                }
+                if applied.is_err() {
+                    alloc.rollback();
+                }
+                let new_root = applied?;
+
+                if !combiner.has_waiters() {
+                    drop(single_pin);
+                    let out = self.stamp_prepared_alloc(
+                        &branch,
+                        head,
+                        parent_ts,
+                        new_root,
+                        &ops,
+                        &[(0, ops.len())],
+                        message,
+                        alloc,
+                    )?;
+                    leader_guard.release_now();
+                    return Ok((out, branch_id));
+                }
+
+                let ops_len = ops.len();
+                incoming_wave = Some(WaveState {
+                    core: Arc::clone(&self.shared.core),
+                    branch: branch.clone(),
+                    branch_id,
+                    base_head: head,
+                    base_parent_ts: parent_ts,
+                    base_root,
+                    cur_root: new_root,
+                    base_pin: single_pin.take(),
+                    staged: Some(alloc.into_staged()),
+                    combined_ops: ops,
+                    op_ranges: vec![(0, ops_len)],
+                    message,
+                    tx_count: 1,
+                    approx_wal_bytes: 64u64.saturating_add(op_wal_bytes),
+                    followers: Vec::new(),
+                    staged_step: 1,
+                });
+            } else {
+                // Flush incoming wave first if adding this tx would exceed batch/op/WAL caps.
+                if let Some(wave) = incoming_wave.as_ref()
+                    && (wave.tx_count >= MAX_COALESCE_BATCH
+                        || (wave.combined_ops.len() + ops.len() > MAX_COALESCE_OPS
+                            && wave.tx_count > 0)
+                        || wave.approx_wal_bytes.saturating_add(op_wal_bytes)
+                            > u32::MAX as u64 - 1024)
+                {
+                    let prev = incoming_wave.take().unwrap();
+                    let prev_out = self.finalize_wave(prev)?;
+                    extra_post = Some(PostFinalize {
+                        need: prev_out.need,
+                        unsynced_tap: prev_out.unsynced_tap,
+                        sync: sync && !prev_out.flushed_early,
+                        branch_id,
+                    });
+                    single_head_info = None;
+                    single_pin = None;
+                }
+                let mut wave = match incoming_wave.take() {
+                    Some(w) => w,
+                    None => {
+                        if let Some((head, parent_ts, base_root)) = single_head_info {
+                            let tx_id = shared.next_tx_id.fetch_add(1, Ordering::Relaxed);
+                            let mut alloc = PageAlloc::new_pooled(
+                                &*shared.data_io,
+                                &shared.cache,
+                                &shared.page_pool,
+                                tx_id,
+                            );
+                            alloc.skip_hashes = true;
+                            WaveState {
+                                core: Arc::clone(&self.shared.core),
+                                branch: branch.clone(),
+                                branch_id,
+                                base_head: head,
+                                base_parent_ts: parent_ts,
+                                base_root,
+                                cur_root: base_root,
+                                base_pin: single_pin.take(),
+                                staged: Some(alloc.into_staged()),
+                                combined_ops: Vec::new(),
+                                op_ranges: Vec::new(),
+                                message: String::new(),
+                                tx_count: 0,
+                                approx_wal_bytes: 64,
+                                followers: Vec::new(),
+                                staged_step: 0,
+                            }
+                        } else {
+                            self.new_wave(branch.clone(), branch_id, false)?
+                        }
+                    }
+                };
+                if !HAS_VALIDATE && wave.tx_count == 0 && combiner.has_waiters() {
+                    // Drain waiting unvalidated peers BEFORE applying so `wave`'s first (and
+                    // often only) `apply_ops_staged` pass receives ALL coalesced ops at once on a
+                    // fresh `PageAlloc` (enabling sorted bulk `put_run` when >= 128 puts accumulate
+                    // with zero repeated overflow-page risk!).
+                    let mut combined = std::mem::take(&mut ops);
+                    let mut tx_lens: Vec<usize> = vec![combined.len()];
+                    let mut total_wal_bytes = op_wal_bytes;
+                    let mut drained_slots: Vec<Arc<WaitSlot>> = Vec::new();
+                    let mut drained_txs = 0usize;
+                    let mut first_msg = message;
+                    {
+                        let mut q = combiner.state.lock();
+                        while 1 + drained_txs < MAX_COALESCE_BATCH {
+                            let Some(front) = q.queue.front() else {
+                                break;
+                            };
+                            if !matches!(front, QueuedReq::Unvalidated { .. }) {
+                                break;
+                            }
+                            let Some(QueuedReq::Unvalidated {
+                                ops: f_ops,
+                                message: f_msg,
+                                stop: f_stop,
+                                slot,
+                            }) = q.queue.pop_front()
+                            else {
+                                unreachable!();
+                            };
+                            if !is_coalesceable_batch(&f_ops, &f_msg)
+                                || combined.len() + f_ops.len() > MAX_COALESCE_OPS
+                            {
+                                q.queue.push_front(QueuedReq::Unvalidated {
+                                    ops: f_ops,
+                                    message: f_msg,
+                                    stop: f_stop,
+                                    slot,
+                                });
+                                break;
+                            }
+                            match precheck_coalesce_ops(&f_ops, f_stop.as_deref()) {
+                                Ok(f_bytes) => {
+                                    if wave
+                                        .approx_wal_bytes
+                                        .saturating_add(total_wal_bytes)
+                                        .saturating_add(f_bytes)
+                                        > u32::MAX as u64 - 1024
+                                    {
+                                        q.queue.push_front(QueuedReq::Unvalidated {
+                                            ops: f_ops,
+                                            message: f_msg,
+                                            stop: f_stop,
+                                            slot,
+                                        });
+                                        break;
+                                    }
+                                    if first_msg.is_empty() && !f_msg.is_empty() {
+                                        first_msg = f_msg;
+                                    }
+                                    tx_lens.push(f_ops.len());
+                                    combined.extend(f_ops);
+                                    drained_slots.push(slot);
+                                    drained_txs += 1;
+                                    total_wal_bytes = total_wal_bytes.saturating_add(f_bytes);
+                                }
+                                Err(e) => {
+                                    slot.complete(WaiterOutcome::Done(Err(e)));
+                                }
+                            }
+                        }
+                        let next_fast = if q.queue.is_empty() {
+                            COMBINER_ACTIVE
+                        } else {
+                            COMBINER_ACTIVE_WAITERS
+                        };
+                        combiner.fast.store(next_fast, Ordering::Release);
+                    }
+                    if let Err(err) =
+                        self.apply_ops_into_wave(&mut wave, &combined, &first_msg, total_wal_bytes)
+                    {
+                        for slot in drained_slots {
+                            slot.complete(WaiterOutcome::Done(Err(clone_store_error(&err))));
+                        }
+                        extra_post =
+                            self.continue_or_finalize_wave(wave, combiner, &mut leader_guard);
+                        return Err(err.into());
+                    }
+                    wave.op_ranges.pop();
+                    let mut cur = 0usize;
+                    for len in tx_lens {
+                        wave.op_ranges.push((cur, cur + len));
+                        cur += len;
+                    }
+                    wave.tx_count += drained_txs;
+                    wave.followers.extend(drained_slots);
+                } else if let Err(err) =
+                    self.apply_ops_into_wave(&mut wave, &ops, &message, op_wal_bytes)
+                {
+                    extra_post = self.continue_or_finalize_wave(wave, combiner, &mut leader_guard);
+                    return Err(err.into());
+                }
+                incoming_wave = Some(wave);
             }
 
-            let need = ws.checkpoint_need(&shared.config, shared.page_pool.pages_in_use_approx());
-            (
-                cid,
-                catalog_version,
-                lsn,
-                term,
-                need,
-                unsynced_tap,
-                branch_id,
-            )
-        };
+            let mut wave = incoming_wave.take().expect("wave populated above");
+            self.drain_unvalidated_into_wave(&mut wave, combiner);
 
+            if wave.tx_count < MAX_COALESCE_BATCH
+                && wave.combined_ops.len() < MAX_COALESCE_OPS
+                && let Some(slot) = combiner.try_pop_spinning_validated()
+            {
+                let my_slot_guard = ReusableWaitSlot::take(false);
+                wave.followers.push(Arc::clone(my_slot_guard.arc()));
+                leader_guard.disarm();
+                slot.complete(WaiterOutcome::Baton(Some(Box::new(wave))));
+                match my_slot_guard.arc().wait(None) {
+                    WaiterOutcome::Done(res) => return Ok((res?, branch_id)),
+                    _ => unreachable!("follower slot only completes with Done"),
+                }
+            }
+
+            let out = self.finalize_wave(wave)?;
+            leader_guard.release_now();
+            Ok((out, branch_id))
+        })();
+
+        // Run any deferred post-finalize side effects (e.g. from an earlier wave flushed before a
+        // solo commit or before a rejected follower) AFTER `prep_gate.read()` has dropped!
+        if let Some(post) = extra_post {
+            let post_res = self.run_post_finalize(post);
+            if stage_res.is_ok() {
+                post_res?;
+            }
+        }
+
+        let (out, branch_id) = stage_res?;
         on_applied();
-        if let Some(frame) = unsynced_tap {
-            shared.flusher.emit_tapped_frames(&[frame]);
+        if out.is_finalizer {
+            self.run_post_finalize(PostFinalize {
+                need: out.need,
+                unsynced_tap: out.unsynced_tap,
+                sync: sync && !out.flushed_early,
+                branch_id,
+            })?;
+        } else {
+            let data_write_tier = shared.write_tier_for_branch_id(branch_id);
+            shared.writeback.throttle(data_write_tier);
         }
-        if sync {
-            shared.flusher.flush();
-        }
-        shared.maybe_auto_checkpoint(need)?;
-        let data_write_tier = shared.write_tier_for_branch_id(branch_id);
-        if data_write_tier == WriteTier::Protected {
-            shared.writeback.note_protected_write();
-        }
-        shared.writeback.throttle(data_write_tier);
         Ok((
-            commit,
+            out.commit,
             WalSyncFuture {
                 store: self.clone(),
-                commit: Some(commit),
-                catalog_version,
-                lsn,
-                term,
+                commit: Some(out.commit),
+                catalog_version: out.catalog_version,
+                lsn: out.lsn,
+                term: out.term,
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 done: false,
             },
@@ -5141,7 +6860,9 @@ impl KvistStore {
         {
             let mut pending = self.shared.pending_notifies.lock();
             let later = pending.split_off(&up_to_lsn.saturating_add(1));
-            let ready = std::mem::replace(&mut *pending, later).into_values();
+            let ready = std::mem::replace(&mut *pending, later)
+                .into_values()
+                .flatten();
             dispatch.queue.borrow_mut().extend(ready.map(|mut p| {
                 if force_resync {
                     p.written_keys.clear();
@@ -5205,6 +6926,26 @@ impl KvistStore {
     // ---- Lock-Free Parallel MVCC Read API ----
 
     pub fn read_branch(&self, branch: &str) -> Result<ReadSnapshot> {
+        if has_staged_overlay() {
+            let staged = STAGED_COMMIT_CTX.with(|cell| {
+                let ctx = cell.borrow();
+                let ctx = ctx.as_ref()?;
+                if ctx.store_id == self.shared.store_id && ctx.branch_name == branch {
+                    Some((ctx.base_head, ctx.staged_commit_id, ctx.staged_root_page))
+                } else {
+                    None
+                }
+            });
+            if let Some((base_head, staged_cid, staged_root)) = staged {
+                let mut snap = {
+                    let dag = self.shared.dag.read();
+                    self.shared.pin(&dag, base_head)?
+                };
+                snap.commit_id = staged_cid;
+                snap.root_page = staged_root;
+                return Ok(snap);
+            }
+        }
         let dag = self.shared.dag.read();
         let head = dag.branch(branch)?.head;
         self.shared.pin(&dag, head)
@@ -5212,6 +6953,25 @@ impl KvistStore {
 
     /// Snapshot of the branch head plus the exact catalog version it corresponds to.
     pub fn read_branch_versioned(&self, branch: &str) -> Result<(ReadSnapshot, u64)> {
+        if has_staged_overlay() {
+            let staged = STAGED_COMMIT_CTX.with(|cell| {
+                let ctx = cell.borrow();
+                let ctx = ctx.as_ref()?;
+                if ctx.store_id == self.shared.store_id && ctx.branch_name == branch {
+                    Some((ctx.base_head, ctx.staged_commit_id, ctx.staged_root_page))
+                } else {
+                    None
+                }
+            });
+            if let Some((base_head, staged_cid, staged_root)) = staged {
+                let dag = self.shared.dag.read();
+                let cat_ver = dag.branch(branch)?.catalog.get();
+                let mut snap = self.shared.pin(&dag, base_head)?;
+                snap.commit_id = staged_cid;
+                snap.root_page = staged_root;
+                return Ok((snap, cat_ver));
+            }
+        }
         // Writers bump the version while holding the DAG lock exclusively.
         let dag = self.shared.dag.read();
         let b = dag.branch(branch)?;
@@ -5219,6 +6979,26 @@ impl KvistStore {
     }
 
     pub fn read_commit(&self, commit: CommitId) -> Result<ReadSnapshot> {
+        if commit.0 >= STAGED_COMMIT_BASE && has_staged_overlay() {
+            let staged = STAGED_COMMIT_CTX.with(|cell| {
+                let ctx = cell.borrow();
+                let ctx = ctx.as_ref()?;
+                if ctx.store_id == self.shared.store_id && ctx.staged_commit_id == commit {
+                    Some((ctx.base_head, ctx.staged_root_page))
+                } else {
+                    None
+                }
+            });
+            if let Some((base_head, staged_root)) = staged {
+                let mut snap = {
+                    let dag = self.shared.dag.read();
+                    self.shared.pin(&dag, base_head)?
+                };
+                snap.commit_id = commit;
+                snap.root_page = staged_root;
+                return Ok(snap);
+            }
+        }
         let dag = self.shared.dag.read();
         self.shared.pin(&dag, commit)
     }
@@ -5240,6 +7020,20 @@ impl KvistStore {
     }
 
     fn head_root(&self, branch: &str) -> Result<PageId> {
+        if has_staged_overlay() {
+            let staged = STAGED_COMMIT_CTX.with(|cell| {
+                let ctx = cell.borrow();
+                let ctx = ctx.as_ref()?;
+                if ctx.store_id == self.shared.store_id && ctx.branch_name == branch {
+                    Some(ctx.staged_root_page)
+                } else {
+                    None
+                }
+            });
+            if let Some(staged_root) = staged {
+                return Ok(staged_root);
+            }
+        }
         if branch == "main" {
             return Ok(self.shared.main_root_page.load(Ordering::Acquire));
         }
@@ -6237,6 +8031,20 @@ impl KvistStore {
     }
 
     pub fn branch_head(&self, branch: &str) -> Result<CommitId> {
+        if has_staged_overlay() {
+            let staged = STAGED_COMMIT_CTX.with(|cell| {
+                let ctx = cell.borrow();
+                let ctx = ctx.as_ref()?;
+                if ctx.store_id == self.shared.store_id && ctx.branch_name == branch {
+                    Some(ctx.staged_commit_id)
+                } else {
+                    None
+                }
+            });
+            if let Some(staged_cid) = staged {
+                return Ok(staged_cid);
+            }
+        }
         Ok(self.shared.dag.read().branch(branch)?.head)
     }
 

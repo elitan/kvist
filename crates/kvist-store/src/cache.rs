@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -145,6 +145,74 @@ impl TlsInternalCache {
 
 thread_local! {
     static TLS_INTERNAL: RefCell<TlsInternalCache> = RefCell::new(TlsInternalCache::new());
+    static STAGED_OVERLAY_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static STAGED_OVERLAY: RefCell<Option<StagedOverlay>> = const { RefCell::new(None) };
+}
+
+struct StagedOverlay {
+    cache_store_id: u64,
+    pages: FxHashMap<PageId, Page>,
+}
+
+/// Scoped thread-local overlay allowing `validate` closures in a same-branch coalescing wave to
+/// read uncommitted staged CoW pages from prior accepted transactions in the same wave without
+/// publishing them into `PageCache` or `TLS_INTERNAL`.
+pub(crate) struct StagedPageOverlayGuard<'a> {
+    dst: &'a mut FxHashMap<PageId, Page>,
+    prev: Option<StagedOverlay>,
+}
+
+impl<'a> StagedPageOverlayGuard<'a> {
+    pub(crate) fn enter(cache_store_id: u64, pages: &'a mut FxHashMap<PageId, Page>) -> Self {
+        let moved = std::mem::take(pages);
+        let prev = STAGED_OVERLAY.with(|cell| {
+            cell.borrow_mut().replace(StagedOverlay {
+                cache_store_id,
+                pages: moved,
+            })
+        });
+        STAGED_OVERLAY_ACTIVE.set(true);
+        Self { dst: pages, prev }
+    }
+}
+
+impl Drop for StagedPageOverlayGuard<'_> {
+    fn drop(&mut self) {
+        let current = STAGED_OVERLAY.with(|cell| {
+            let cur = cell.borrow_mut().take();
+            if let Some(prev) = self.prev.take() {
+                *cell.borrow_mut() = Some(prev);
+                STAGED_OVERLAY_ACTIVE.set(true);
+            } else {
+                STAGED_OVERLAY_ACTIVE.set(false);
+            }
+            cur
+        });
+        if let Some(overlay) = current {
+            *self.dst = overlay.pages;
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn has_staged_overlay() -> bool {
+    STAGED_OVERLAY_ACTIVE.get()
+}
+
+#[inline]
+fn with_staged_page<R>(
+    cache_store_id: u64,
+    page_id: PageId,
+    f: impl FnOnce(&Page) -> R,
+) -> Option<R> {
+    STAGED_OVERLAY.with(|cell| {
+        let borrow = cell.borrow();
+        let overlay = borrow.as_ref()?;
+        if overlay.cache_store_id != cache_store_id {
+            return None;
+        }
+        overlay.pages.get(&page_id).map(f)
+    })
 }
 
 /// Cache admission / promotion hint for page reads.
@@ -651,6 +719,11 @@ impl PageCache {
         }
     }
 
+    #[inline]
+    pub(crate) fn cache_store_id(&self) -> u64 {
+        self.store_id
+    }
+
     /// Current relaxed moving average of data-page `pread` latency in nanoseconds (`0` if no
     /// cold page has been read yet).
     #[inline]
@@ -688,6 +761,25 @@ impl PageCache {
     /// with ZERO locks and ZERO atomic RMWs, falling back to a single FxHash shard read for leaves!
     #[inline]
     pub fn with_page<R>(
+        &self,
+        io: &dyn StorageIo,
+        page_id: PageId,
+        f: impl FnOnce(&Page) -> R,
+    ) -> Result<R> {
+        if STAGED_OVERLAY_ACTIVE.get() {
+            let mut visit = Some(f);
+            if let Some(res) =
+                with_staged_page(self.store_id, page_id, |p| (visit.take().unwrap())(p))
+            {
+                return Ok(res);
+            }
+            return self.with_page_cached(io, page_id, visit.unwrap());
+        }
+        self.with_page_cached(io, page_id, f)
+    }
+
+    #[inline]
+    fn with_page_cached<R>(
         &self,
         io: &dyn StorageIo,
         page_id: PageId,
@@ -776,6 +868,11 @@ impl PageCache {
         hit: Hit,
     ) -> Result<Arc<Page>> {
         crate::worker_guard::maybe_inject_inline_offload()?;
+        if STAGED_OVERLAY_ACTIVE.get()
+            && let Some(page) = with_staged_page(self.store_id, page_id, |p| Arc::new(p.clone()))
+        {
+            return Ok(page);
+        }
         let sidx = Self::shard_idx(page_id);
         let shard_lock = &self.shards[sidx].0;
         {
@@ -832,6 +929,11 @@ impl PageCache {
         page_id: PageId,
     ) -> Result<Arc<Page>> {
         crate::worker_guard::maybe_inject_inline_offload()?;
+        if STAGED_OVERLAY_ACTIVE.get()
+            && let Some(page) = with_staged_page(self.store_id, page_id, |p| Arc::new(p.clone()))
+        {
+            return Ok(page);
+        }
         let cached = {
             let shard = self.shard(page_id).read();
             shard.pages.get(&page_id).map(|e| Arc::clone(&e.page))
@@ -842,6 +944,11 @@ impl PageCache {
     /// Fast 16-byte Merkle-lite subtree hash lookup without cloning `Arc<Page>` on cache hit!
     #[inline]
     pub fn get_subtree_hash(&self, io: &dyn StorageIo, page_id: PageId) -> Result<Hash128> {
+        if STAGED_OVERLAY_ACTIVE.get()
+            && let Some(h) = with_staged_page(self.store_id, page_id, Page::subtree_hash)
+        {
+            return Ok(h);
+        }
         let sidx = Self::shard_idx(page_id);
         let shard_lock = &self.shards[sidx].0;
         {

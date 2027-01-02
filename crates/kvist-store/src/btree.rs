@@ -329,6 +329,34 @@ impl PageSource<'_> {
     }
 }
 
+/// Owned transient CoW page state detached from a [`PageAlloc`] so a same-branch coalescing wave
+/// can safely pass in-flight CoW pages across threads (zero `unsafe`).
+pub(crate) struct StagedPages {
+    pub(crate) tx_id: u64,
+    pub(crate) owned_in_tx: FxHashSet<PageId>,
+    pub(crate) staged: FxHashMap<PageId, Page>,
+    pub(crate) wrote_overflow: bool,
+    pub(crate) flushed_to_cache: bool,
+}
+
+impl StagedPages {
+    /// Release all uncommitted pooled pages back to `pool` (and evict from `cache` if flushed).
+    pub(crate) fn rollback_with(&mut self, cache: &PageCache, pool: &SharedPagePool) {
+        let owned = std::mem::take(&mut self.owned_in_tx);
+        self.staged.clear();
+        let flushed = std::mem::replace(&mut self.flushed_to_cache, false);
+        self.wrote_overflow = false;
+        if !owned.is_empty() {
+            if flushed {
+                for &pid in &owned {
+                    cache.remove(pid);
+                }
+            }
+            pool.release_many(owned);
+        }
+    }
+}
+
 /// Page allocation context for a single CoW write transaction.
 /// Pages allocated inside the current `tx_id` live in `staged` (zero cache locks, zero Arc clones!)
 /// and have their Merkle-lite subtree hashes refreshed ONCE at batch commit (`finish_batch`).
@@ -400,6 +428,42 @@ impl<'a> PageAlloc<'a> {
             wrote_overflow: false,
             flushed_to_cache: false,
             auto_rollback_on_drop: true,
+        }
+    }
+
+    /// Reattach detached [`StagedPages`] to a pooled [`PageAlloc`] with `skip_hashes = true` and
+    /// automatic unwind rollback armed.
+    pub(crate) fn from_staged(
+        io: &'a dyn StorageIo,
+        cache: &'a PageCache,
+        pool: &'a SharedPagePool,
+        staged: StagedPages,
+    ) -> Self {
+        Self {
+            io,
+            cache,
+            source: PageSource::Pooled(pool),
+            tx_id: staged.tx_id,
+            owned_in_tx: staged.owned_in_tx,
+            staged: staged.staged,
+            defer_hashes: false,
+            skip_hashes: true,
+            stop: None,
+            wrote_overflow: staged.wrote_overflow,
+            flushed_to_cache: staged.flushed_to_cache,
+            auto_rollback_on_drop: true,
+        }
+    }
+
+    /// Detach owned transient CoW page state without triggering rollback on drop.
+    pub(crate) fn into_staged(mut self) -> StagedPages {
+        self.auto_rollback_on_drop = false;
+        StagedPages {
+            tx_id: self.tx_id,
+            owned_in_tx: std::mem::take(&mut self.owned_in_tx),
+            staged: std::mem::take(&mut self.staged),
+            wrote_overflow: self.wrote_overflow,
+            flushed_to_cache: self.flushed_to_cache,
         }
     }
 
