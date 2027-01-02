@@ -3145,4 +3145,189 @@ fn unnest_tsvector_review_regressions_plpgsql_conflicts_and_enum_alignment() {
         ),
         "NULL|sad;a|happy"
     );
+
+    // 3. PL/pgSQL bind.rs re-review regressions:
+    //    (a) Mode::First vs Mode::Again lockstep with late binding (table + ORDER BY lexeme + LIMIT,
+    //        GROUP BY lexeme, and RECORD r.*)
+    //    (b) Preceding table in FROM must NOT shadow declared tsvector variable in unnest(v)
+    //    (c) Multi-arg aliased unnest(d.tsv, d.tags) AS u(l, p, w, t) and unnest(d.tags, d.tsv) AS u(t, l, p, w)
+    //        must NOT produce false conflicts for renamed lexeme/positions/weights columns
+    run(
+        &mut s,
+        r#"CREATE TABLE t_late (id INT PRIMARY KEY, label TEXT);
+           INSERT INTO t_late VALUES (1, 'ok'), (2, 'other');
+
+           CREATE FUNCTION f_late_order_limit(v TSVECTOR, x INT, lim INT) RETURNS TEXT LANGUAGE plpgsql AS $$
+           #variable_conflict use_column
+           DECLARE
+               lexeme TEXT := 'var_lex';
+               out_w TEXT;
+           BEGIN
+               SELECT lexeme INTO out_w
+               FROM unnest(v), t_late
+               WHERE id = x
+               ORDER BY lexeme
+               LIMIT lim;
+               RETURN out_w;
+           END;
+           $$;
+
+           CREATE FUNCTION f_late_group_by_and_record(v TSVECTOR) RETURNS TEXT LANGUAGE plpgsql AS $$
+           #variable_conflict use_column
+           DECLARE
+               lexeme TEXT := 'var_lex';
+               r RECORD;
+               out_w TEXT;
+           BEGIN
+               SELECT 1 AS k INTO r;
+               SELECT lexeme INTO out_w
+               FROM unnest(v), (SELECT r.*) AS s
+               GROUP BY lexeme
+               ORDER BY lexeme
+               LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;
+
+           CREATE FUNCTION f_table_before_unnest_var_err(v TSVECTOR) RETURNS TEXT LANGUAGE plpgsql AS $$
+           DECLARE
+               lexeme TEXT := 'var_value';
+               out_w TEXT;
+           BEGIN
+               SELECT lexeme INTO out_w FROM docs_pl d, unnest(v) LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;
+
+           CREATE FUNCTION f_table_before_unnest_var_col(v TSVECTOR) RETURNS TEXT LANGUAGE plpgsql AS $$
+           #variable_conflict use_column
+           DECLARE
+               lexeme TEXT := 'var_value';
+               out_w TEXT;
+           BEGIN
+               SELECT lexeme INTO out_w FROM docs_pl d, unnest(v) LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;
+
+           CREATE FUNCTION f_table_before_unnest_var_var(v TSVECTOR) RETURNS TEXT LANGUAGE plpgsql AS $$
+           #variable_conflict use_variable
+           DECLARE
+               lexeme TEXT := 'var_value';
+               out_w TEXT;
+           BEGIN
+               SELECT lexeme INTO out_w FROM docs_pl d, unnest(v) LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;
+
+           CREATE FUNCTION f_multi_aliased_default() RETURNS TEXT LANGUAGE plpgsql AS $$
+           DECLARE
+               lexeme TEXT := 'var_value';
+               out_w TEXT;
+           BEGIN
+               SELECT lexeme INTO out_w
+               FROM docs_pl d, unnest(d.tsv, d.tags) AS u(l, p, w, t)
+               LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;
+
+           CREATE FUNCTION f_multi_aliased_use_col() RETURNS TEXT LANGUAGE plpgsql AS $$
+           #variable_conflict use_column
+           DECLARE
+               lexeme TEXT := 'var_value';
+               out_w TEXT;
+           BEGIN
+               SELECT lexeme INTO out_w
+               FROM docs_pl d, unnest(d.tsv, d.tags) AS u(l, p, w, t)
+               LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;
+
+           CREATE FUNCTION f_multi_aliased_swapped() RETURNS TEXT LANGUAGE plpgsql AS $$
+           DECLARE
+               positions TEXT := 'var_pos';
+               out_w TEXT;
+           BEGIN
+               SELECT positions INTO out_w
+               FROM docs_pl d, unnest(d.tags, d.tsv) AS u(t, l, p, w)
+               LIMIT 1;
+               RETURN out_w;
+           END;
+           $$;"#,
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT f_late_order_limit(to_tsvector('simple', 'zebra alpha'), 1, 1)"
+        ),
+        "alpha"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT f_late_group_by_and_record(to_tsvector('simple', 'zebra alpha'))"
+        ),
+        "alpha"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT f_table_before_unnest_var_err(to_tsvector('simple', 'colvalue'))"
+        ),
+        "42702"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT f_table_before_unnest_var_col(to_tsvector('simple', 'colvalue'))"
+        ),
+        "colvalue"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT f_table_before_unnest_var_var(to_tsvector('simple', 'colvalue'))"
+        ),
+        "var_value"
+    );
+    assert_eq!(q(&mut s, "SELECT f_multi_aliased_default()"), "var_value");
+    assert_eq!(q(&mut s, "SELECT f_multi_aliased_use_col()"), "var_value");
+    assert_eq!(q(&mut s, "SELECT f_multi_aliased_swapped()"), "var_pos");
+
+    // 4. Interaction with PR #532 (SRF in SELECT with GROUP BY)
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(to_tsvector('simple', 'hello world hello')) AS w, COUNT(*)
+             GROUP BY w
+             ORDER BY w"
+        ),
+        "(hello,\"{1,3}\",\"{D,D}\")|1;(world,{2},{D})|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (unnest(to_tsvector('simple', 'hello world hello'))).lexeme AS w, COUNT(*)
+             GROUP BY w
+             ORDER BY w"
+        ),
+        "hello|1;world|1"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "WITH t(tsv) AS (
+                 VALUES (to_tsvector('simple', 'hello world')),
+                        (to_tsvector('simple', 'hello'))
+             )
+             SELECT (unnest(t.tsv)).lexeme AS w, COUNT(*)
+             FROM t
+             GROUP BY w
+             ORDER BY w"
+        ),
+        "hello|2;world|1"
+    );
 }

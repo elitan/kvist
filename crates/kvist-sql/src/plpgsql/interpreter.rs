@@ -787,14 +787,14 @@ impl<'a, 'h> Frame<'a, 'h> {
             let mut are_columns = BTreeSet::new();
             for conflict in &sql.conflicts {
                 if self.has_column(&conflict.outputs, &conflict.column)?
-                    || self.has_tsvector_column(&conflict.unnest_output_tsvector_cols)?
+                    || self.has_unnest_column(&conflict.unnest_output_checks, &conflict.column)?
                 {
                     are_columns.insert(conflict.reference);
                     continue;
                 }
                 if !conflict.certain
                     && !self.has_column(&conflict.tables, &conflict.column)?
-                    && !self.has_tsvector_column(&conflict.unnest_tsvector_cols)?
+                    && !self.has_unnest_column(&conflict.unnest_checks, &conflict.column)?
                 {
                     continue;
                 }
@@ -836,16 +836,49 @@ impl<'a, 'h> Frame<'a, 'h> {
     }
 
     /// Whether any candidate `(schema, table, column)` has type `tsvector`.
-    fn has_tsvector_column(
-        &mut self,
-        cols: &[(Option<String>, String, String)],
-    ) -> SqlResult<bool> {
+    fn has_tsvector_column(&mut self, cols: &[super::bind::TableColRef]) -> SqlResult<bool> {
         for (schema, table, col) in cols {
             let columns = self.host.table_columns(schema.as_deref(), table)?;
             if columns.is_some_and(|cs| {
                 cs.iter()
                     .any(|c| c.name == *col && c.data_type == DataType::TsVector)
             }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether any speculative `unnest(...)` item in `checks` produces an unaliased column named
+    /// `column` at runtime after resolving each argument's `tsvector` vs array width and applying
+    /// `col_aliases`.
+    fn has_unnest_column(
+        &mut self,
+        checks: &[super::bind::UnnestCheck],
+        column: &str,
+    ) -> SqlResult<bool> {
+        for check in checks {
+            let mut pos = 0usize;
+            for arg in &check.args {
+                let is_tsv = match arg {
+                    Ok(known) => *known,
+                    Err(cands) => self.has_tsvector_column(cands)?,
+                };
+                if is_tsv {
+                    for name in ["lexeme", "positions", "weights"] {
+                        if pos >= check.col_aliases_len && name == column {
+                            return Ok(true);
+                        }
+                        pos += 1;
+                    }
+                } else {
+                    if pos >= check.col_aliases_len && check.default_col == column {
+                        return Ok(true);
+                    }
+                    pos += 1;
+                }
+            }
+            if check.with_ordinality && pos >= check.col_aliases_len && column == "ordinality" {
                 return Ok(true);
             }
         }
